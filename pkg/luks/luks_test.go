@@ -77,6 +77,42 @@ func TestFormatIdempotent(t *testing.T) {
 	}
 }
 
+// TestFormatNewReportsWhatItWrote: FormatNew reports a header it wrote,
+// and not one the device already carried.
+func TestFormatNewReportsWhatItWrote(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name   string
+		isLuks storage.FakeResponse
+		want   bool
+	}{
+		{"empty device", storage.FakeResponse{Err: errFakeNotLuks}, true},
+		{"header already there", storage.FakeResponse{}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			fx := storage.NewFakeExec()
+			fx.Expect("cryptsetup isLuks /dev/sda", tc.isLuks)
+			fx.Expect("blkid -p -o export /dev/sda", storage.FakeResponse{Err: storage.FakeExitError{Code: 2}})
+
+			wrote, err := luks.NewCryptsetup(fx, anyBlockDevice()).FormatNew(t.Context(), "/dev/sda", []byte("k"))
+			if err != nil {
+				t.Fatalf("FormatNew: %v", err)
+			}
+
+			formatted := slices.ContainsFunc(fx.CommandLines(), func(line string) bool {
+				return strings.HasPrefix(line, "cryptsetup luksFormat ")
+			})
+
+			if wrote != tc.want || formatted != tc.want {
+				t.Fatalf("reported %v and ran luksFormat %v, want %v", wrote, formatted, tc.want)
+			}
+		})
+	}
+}
+
 // TestOpenRunsLuksOpen.
 func TestOpenRunsLuksOpen(t *testing.T) {
 	fx := storage.NewFakeExec()
