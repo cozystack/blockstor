@@ -37,7 +37,8 @@ func (o *ObserverRunnable) refreshDeviceSizes() {
 
 	o.volMu.Lock()
 	for name, cache := range o.volCache {
-		for volNum, vol := range cache {
+		for volNum := range cache {
+			vol := cache[volNum]
 			if vol.Minor != "" && !vol.Removed {
 				samples = append(samples, sample{name: name, volume: volNum, minor: vol.Minor, cached: vol.DeviceSizeKib})
 			}
@@ -69,7 +70,8 @@ func (o *ObserverRunnable) refreshDeviceSizes() {
 
 // sysfsDrbdSizeKib reads the size of DRBD minor from sysfs, in KiB.
 func sysfsDrbdSizeKib(minor string) (int64, error) {
-	if _, err := strconv.ParseUint(minor, 10, 32); err != nil {
+	_, err := strconv.ParseUint(minor, 10, 32)
+	if err != nil {
 		return 0, errors.Wrapf(err, "parse DRBD minor %q", minor)
 	}
 
