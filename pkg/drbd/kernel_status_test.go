@@ -92,10 +92,18 @@ func TestKernelStatusReadsTheWorkaroundShapes(t *testing.T) {
 
 	want := drbd.ResyncDependency{
 		Volume: 0, Active: "n1", Paused: "n2", PercentInSync: 42.17,
-		OutOfSync: 14592, Received: 113448, Outstanding: 542, PausedOutstanding: 70,
+		OutOfSync: 14592, Received: 113448, Outstanding: 542, PausedOutstanding: 70, PausedConnected: true,
 	}
 	if !ok || dep != want {
 		t.Errorf("ResyncDependency = %+v, %v; want %+v", dep, ok, want)
+	}
+
+	if id, ok := stall.PeerNodeID("n2"); !ok || id != 1 {
+		t.Errorf("PeerNodeID(n2) = %d, %v; want 1, true", id, ok)
+	}
+
+	if _, ok := stall.PeerNodeID("n9"); ok {
+		t.Error("PeerNodeID of a peer with no connection reported one")
 	}
 
 	if _, ok := idle.ResyncDependency(); ok {
@@ -315,8 +323,11 @@ func TestKernelStatusPrimaryRuledOutBesides(t *testing.T) {
 }
 
 // The active peer of a resync dependency holds the only copy when the
-// paused peer, like this node, has no UpToDate disk of the volume: the
-// shape of an initial sync. An UpToDate paused peer is a second copy.
+// paused peer, connected like this node, has no UpToDate disk of the
+// volume: the shape of an initial sync. An UpToDate paused peer is a
+// second copy. A paused peer stuck connecting has a disk this node
+// cannot read, and on the stand it was UpToDate while a wedged link to
+// the active peer held its connect back: not an initial sync.
 func TestKernelStatusResyncDependencyActiveOnlyCopy(t *testing.T) {
 	t.Parallel()
 
@@ -324,11 +335,24 @@ func TestKernelStatusResyncDependencyActiveOnlyCopy(t *testing.T) {
  "connections":[
   {"name":"a","connection-state":"Connected","peer-role":"Primary","peer_devices":[{"volume":0,
    "replication-state":"SyncTarget","peer-disk-state":"UpToDate","resync-suspended":"no","out-of-sync":8}]},
-  {"name":"b","connection-state":"Connected","peer-role":"Secondary","peer_devices":[{"volume":0,
-   "replication-state":"PausedSyncS","peer-disk-state":"%s","resync-suspended":"dependency","out-of-sync":8}]}]}`
+  {"name":"b",%s,"peer_devices":[{"volume":0,
+   "replication-state":"%s","peer-disk-state":"%s","resync-suspended":"dependency","out-of-sync":8}]}]}`
 
-	for disk, want := range map[string]bool{"Inconsistent": true, "UpToDate": false} {
-		resources := kernelStatus(t, "["+fmt.Sprintf(shape, disk)+"]")
+	connected := `"connection-state":"Connected","peer-role":"Secondary"`
+
+	for name, tc := range map[string]struct {
+		link, replication, disk string
+		want                    bool
+	}{
+		"Inconsistent": {link: connected, replication: "PausedSyncS", disk: "Inconsistent", want: true},
+		"UpToDate":     {link: connected, replication: "PausedSyncT", disk: "UpToDate", want: false},
+		"stuck connecting": {
+			link:        `"connection-state":"Connecting","peer-role":"Unknown"`,
+			replication: "Off", disk: "DUnknown", want: false,
+		},
+	} {
+		resources := kernelStatus(t, "["+fmt.Sprintf(shape, tc.link, tc.replication, tc.disk)+"]")
+		disk, want := name, tc.want
 
 		dep, ok := resources[0].ResyncDependency()
 		if !ok || dep.ActiveOnlyCopy != want {
