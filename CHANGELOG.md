@@ -4,6 +4,25 @@ All notable changes to blockstor are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and the project follows
 [Semantic Versioning](https://semver.org/).
 
+## v0.4.1-alpha.3 — 2026-11-29
+
+Pre-release for checking the stalled-resync workaround with a writing Primary and the online-resize size report on a cluster adopted from LINSTOR. It is built from main and the open pull requests #350, #348, #352, #354, #356, #359 and #361.
+
+### Changes since v0.4.1-alpha.2
+
+- **The stalled-resync action reconnects the Primary a stalled resync pulls from (#359).** With a Primary in sight, a node whose volumes are all Inconsistent now reconnects the active peer when that peer is the Primary, which is the stall that blocks guest writes. The paused peer is disconnected first only when it holds requests, a paused peer stuck `Connecting` is no longer taken for an empty one, and a paused Primary is never dropped. The by-hand advice in the Event names the active peer and the forced disconnect.
+- **A stalled-resync disconnect that fails is reported and forced (#361).** A failed disconnect or connect is a `DRBDWorkaroundFailed` Warning Event, and the next attempt is `drbdsetup disconnect <res> <node-id> --force`, bounded at 30 s; if that fails on the paused peer, the active peer is reconnected next.
+- **The workaround loop's `drbdsetup status` is bounded (#356).** It goes through the same status timeout as every other status read, so a wedged netlink dump fails one pass instead of stopping the loop and the resource it holds.
+- **`deviceSizeKib` follows an online resize (#354).** The satellite reads every DRBD device's size from sysfs on its 5 s resync, because an online resize does not reliably bring an events2 frame.
+
+### Changes in v0.4.1-alpha.2
+
+- **The REST apiserver closes keep-alive connections that stay idle (#352).** Both listeners drop a connection after 2 minutes without a request, so a client that opens a new transport on every call no longer leaves a connection and a goroutine behind each time.
+- **LUKS volumes are sized by the header cryptsetup actually wrote (#350).** A new LUKS volume is no longer 16 MiB short of the definition when cryptsetup writes a 32 MiB header, and a LUKS resize completes.
+- **`linstor encryption status` works with the stock client (#348).**
+- **Every new resource definition gets DRBD peer authentication (#346).**
+- The snapshot orphan cleanup integration test retries its finalizer update on a conflict (#344).
+
 ## v0.4.0 — 2026-11-27
 
 blockstor serves linstor-csi v1.13 with server-side dual Primary and REST API 1.29, deletes storage only when it is asked to, the way LINSTOR does, and takes over the DRBD workarounds of the LINSTOR plunger. Most of the other changes come from running a cluster adopted from LINSTOR: migration and adoption fixes, DRBD peer slots and block sizes as LINSTOR sets them, and faster bring-up of busy and rebooted nodes.
