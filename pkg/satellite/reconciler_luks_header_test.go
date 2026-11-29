@@ -90,3 +90,43 @@ func TestLUKSNewVolumeBackingHoldsTheHeaderCryptsetupWrote(t *testing.T) {
 		})
 	}
 }
+
+// A volume whose header the first probe missed, as one failing for a
+// moment right after a reboot, is not taken for one this pass formatted:
+// Format finds the header and writes nothing, and the backing, which
+// holds data and DRBD's metadata at its end, does not grow before the
+// open, even under a 32 MiB header.
+func TestLUKSHeaderMissedByAProbeIsNotGrown(t *testing.T) {
+	t.Parallel()
+
+	run := &luksRun{
+		header: true,
+		blkid:  storage.FakeResponse{Stdout: []byte("TYPE=crypto_LUKS\n")},
+		keys:   &fakeLUKSKeys{all: []byte("pw")},
+		expect: map[string]storage.FakeResponse{"cryptsetup luksDump " + keyDev: luksDumpAt("33554432")},
+		seq: map[string][]storage.FakeResponse{
+			"cryptsetup isLuks " + keyDev: {{Err: errNotALUKSDevice}},
+		},
+	}
+	run.apply(t)
+
+	if !run.ok {
+		t.Fatalf("apply failed: %s", run.message)
+	}
+
+	calls := run.fx.CommandLines()
+	open := slices.Index(calls, keyOpen)
+
+	if open < 0 {
+		t.Fatalf("never opened: %v", calls)
+	}
+
+	if slices.Contains(calls, keyFormat) {
+		t.Fatalf("formatted a device that carries a header: %v", calls)
+	}
+
+	grow := slices.IndexFunc(calls, func(line string) bool { return strings.HasPrefix(line, "lvextend ") })
+	if grow >= 0 && grow < open {
+		t.Fatalf("grew the backing at %d, before the open at %d: %v", grow, open, calls)
+	}
+}

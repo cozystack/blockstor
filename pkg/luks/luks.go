@@ -87,18 +87,29 @@ const HeaderKiB = 16 * 1024
 // with ErrDeviceHoldsData rather than formatted: luksFormat over it
 // destroys what is there. See probeSignatures.
 func (c *Cryptsetup) Format(ctx context.Context, device string, key []byte) error {
+	_, err := c.FormatNew(ctx, device, key)
+
+	return err
+}
+
+// FormatNew is Format that also reports whether it wrote the header. It
+// reports false for a device that already carried one, which Format
+// leaves as it is: a caller that probed the device earlier and found no
+// header, because the probe failed for a moment, must not take that
+// device for one that holds nothing but a new header.
+func (c *Cryptsetup) FormatNew(ctx context.Context, device string, key []byte) (bool, error) {
 	err := c.runProbe(ctx, "isLuks", device)
 	if err == nil {
-		return nil
+		return false, nil
 	}
 
 	signatures, err := c.probeSignatures(ctx, device)
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	if len(signatures) > 0 {
-		return errors.Wrapf(ErrDeviceHoldsData,
+		return false, errors.Wrapf(ErrDeviceHoldsData,
 			"%s carries %s; refusing luksFormat. Only if nothing was ever written to this volume and the signature is left over from an earlier one on the same extents, clear it with wipefs; DRBD metadata on a volume already in use is its own",
 			device, strings.Join(signatures, ", "))
 	}
@@ -112,10 +123,10 @@ func (c *Cryptsetup) Format(ctx context.Context, device string, key []byte) erro
 	err = c.runWithKey(ctx, key, "luksFormat", "--batch-mode", "--type", "luks2",
 		"--pbkdf", "pbkdf2", "--pbkdf-force-iterations", "1000", device, "--key-file", "-")
 	if err != nil {
-		return errors.Wrapf(err, "luksFormat %s", device)
+		return false, errors.Wrapf(err, "luksFormat %s", device)
 	}
 
-	return nil
+	return true, nil
 }
 
 // IsLUKS reports whether device carries a LUKS header. A probe that fails

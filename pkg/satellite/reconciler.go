@@ -1660,16 +1660,22 @@ func (r *Reconciler) luksPassword(ctx context.Context, vol LUKSVolume, dev strin
 }
 
 // formatLUKS writes a LUKS header on dev, which holds nothing else, and
-// records it for fitBackingToLUKSHeader.
+// records it for fitBackingToLUKSHeader. Only a header this call wrote is
+// recorded: dev may carry one after all, when the probe luksPassword ran
+// failed for a moment, as right after a reboot, and Format then leaves
+// it as it is. That device holds data behind its header, and growing its
+// backing before the open would move what DRBD keeps at its end.
 func (r *Reconciler) formatLUKS(ctx context.Context, vol LUKSVolume, dev string, key []byte) error {
-	err := r.cfg.Cryptsetup.Format(ctx, dev, key)
+	wrote, err := r.cfg.Cryptsetup.FormatNew(ctx, dev, key)
 	if err != nil {
 		clear(key)
 
 		return errors.Wrapf(err, "luks format %s", dev)
 	}
 
-	r.noteLUKSFormatted(vol.Resource, vol.Volume)
+	if wrote {
+		r.noteLUKSFormatted(vol.Resource, vol.Volume)
+	}
 
 	return nil
 }
