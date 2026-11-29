@@ -75,6 +75,11 @@ func TestStatusOfAWedgedKernelFailsInsteadOfHanging(t *testing.T) {
 
 			return fmt.Errorf("suspend states: %w", err)
 		},
+		"kernel status": func(ctx context.Context) error {
+			_, err := adm.KernelStatus(ctx)
+
+			return fmt.Errorf("kernel status: %w", err)
+		},
 		"one resource": func(ctx context.Context) error {
 			_, err := adm.SuspendState(ctx, "pvc-a")
 
