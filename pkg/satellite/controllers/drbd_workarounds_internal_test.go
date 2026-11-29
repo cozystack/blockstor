@@ -105,6 +105,19 @@ func (f *fakeWorkaroundAdm) DisconnectPeer(_ context.Context, res, peer string) 
 	return err
 }
 
+func (f *fakeWorkaroundAdm) ForceDisconnectPeer(_ context.Context, res, peer string, peerNodeID int32) error {
+	err := f.act(fmt.Sprintf("force-disconnect %s:%s(%d)", res, peer, peerNodeID))
+	if err == nil {
+		if f.away == nil {
+			f.away = map[string]bool{}
+		}
+
+		f.away[res+":"+peer] = true
+	}
+
+	return err
+}
+
 func (f *fakeWorkaroundAdm) ConnectPeer(_ context.Context, res, peer string) error {
 	err := f.act("connect " + res + ":" + peer)
 	if err == nil {
@@ -1270,21 +1283,102 @@ func TestStalledResyncFallsBackToTheActivePeer(t *testing.T) {
 // A disconnect of the paused peer that failed may still have gone
 // through, so its connect is owed all the same; here it did not go
 // through, the peer is still connected, and the debt settles with no
-// command. The next stall then tries the paused peer again before the
-// active one.
-func TestStalledResyncRetriesAFailedDisconnectOfThePausedPeer(t *testing.T) {
+// command. The failure is a Warning Event, and the next stall tries the
+// paused peer again, forced, before the active one: on the 0.4.1 stand
+// a plain disconnect of a wedged resource hit drbdadm's 10 s limit every
+// time while `drbdsetup disconnect --force` returned within seconds.
+func TestStalledResyncForcesAFailedDisconnectOfThePausedPeer(t *testing.T) {
 	t.Parallel()
 
 	adm := &fakeWorkaroundAdm{errs: map[string][]error{"disconnect pvc-stall:n2": {errAdjustBusy}}}
-	w, _ := newTestWorkarounds(t, adm, stallConfig(), "pvc-stall")
+	w, recorder := newTestWorkarounds(t, adm, stallConfig(), "pvc-stall")
 
 	runResync(t, w, adm, "Secondary", frozen(5)...)
+
+	evs := drainEvents(recorder)
+	if len(evs) != 2 || !strings.Contains(evs[1], "Warning DRBDWorkaroundFailed") ||
+		!strings.Contains(evs[1], "the disconnect of n2 for a stalled resync failed; the next action forces it, "+
+			"`drbdsetup disconnect pvc-stall 2 --force`") || !strings.Contains(evs[1], errAdjustBusy.Error()) {
+		t.Errorf("events = %v, want the stall and then the failure with what comes next", evs)
+	}
 
 	adm.actions = nil
 
 	got := runResync(t, w, adm, "Secondary", frozen(4)...)
-	if want := []string{"disconnect pvc-stall:n2"}; !slices.Equal(got, want) {
+	if want := []string{"force-disconnect pvc-stall:n2(2)"}; !slices.Equal(got, want) {
 		t.Errorf("actions after a failed disconnect = %v, want %v", got, want)
+	}
+}
+
+// A forced disconnect of the paused peer that fails too moves on to the
+// reconnect of the active peer on the next stall.
+func TestStalledResyncMovesOnAfterAFailedForcedDisconnect(t *testing.T) {
+	t.Parallel()
+
+	adm := &fakeWorkaroundAdm{errs: map[string][]error{
+		"disconnect pvc-stall:n2":          {errAdjustBusy},
+		"force-disconnect pvc-stall:n2(2)": {errAdjustBusy},
+	}}
+	w, recorder := newTestWorkarounds(t, adm, stallConfig(), "pvc-stall")
+
+	got := runResync(t, w, adm, "Secondary", frozen(13)...)
+
+	want := []string{
+		"disconnect pvc-stall:n2", "force-disconnect pvc-stall:n2(2)",
+		"disconnect pvc-stall:n1", "connect pvc-stall:n1",
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("actions = %v, want %v", got, want)
+	}
+
+	if evs := drainEvents(recorder); !slices.ContainsFunc(evs, func(ev string) bool {
+		return strings.Contains(ev, "the forced disconnect of n2 for a stalled resync failed; the next action reconnects n1 instead")
+	}) {
+		t.Errorf("events = %v, want the forced failure reported", evs)
+	}
+}
+
+// The reconnect of the active peer, here the Primary as on the stand,
+// whose disconnect failed is forced on the next stall and then connects;
+// a forced one that fails is forced again.
+func TestStalledResyncForcesAFailedDisconnectOfTheActivePeer(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		passes int
+		errs   map[string][]error
+		want   []string
+	}{
+		"forced goes through": {
+			passes: 9,
+			errs:   map[string][]error{"disconnect pvc-stall:n1": {errAdjustBusy}},
+			want:   []string{"disconnect pvc-stall:n1", "force-disconnect pvc-stall:n1(1)", "connect pvc-stall:n1"},
+		},
+		"forced fails": {
+			passes: 13,
+			errs: map[string][]error{
+				"disconnect pvc-stall:n1":          {errAdjustBusy},
+				"force-disconnect pvc-stall:n1(1)": {errAdjustBusy},
+			},
+			want: []string{
+				"disconnect pvc-stall:n1", "force-disconnect pvc-stall:n1(1)",
+				"force-disconnect pvc-stall:n1(1)", "connect pvc-stall:n1",
+			},
+		},
+	} {
+		adm := &fakeWorkaroundAdm{
+			status: stallShape{n1Role: "Primary", n2Connecting: true}.status(frozen(1)[0]),
+			errs:   tc.errs,
+		}
+		w, _ := newTestWorkarounds(t, adm, stallConfig(), "pvc-stall")
+
+		for range tc.passes {
+			w.pass(t.Context(), logr.Discard())
+		}
+
+		if !slices.Equal(adm.actions, tc.want) {
+			t.Errorf("%s: actions = %v, want %v", name, adm.actions, tc.want)
+		}
 	}
 }
 
