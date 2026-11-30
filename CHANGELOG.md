@@ -4,6 +4,30 @@ All notable changes to blockstor are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and the project follows
 [Semantic Versioning](https://semver.org/).
 
+## v0.4.1 — 2026-11-30
+
+blockstor gives every new resource definition DRBD peer authentication, as LINSTOR does, and fixes what running v0.4.0 turned up: LUKS volumes sized for a header shorter than the one cryptsetup wrote, an apiserver that kept idle connections until it ran out of memory, a stale device size after an online resize, and a stalled-resync action that did not release a stall with a writing Primary.
+
+### Upgrade notes
+
+- **Existing definitions keep running without peer authentication (#346).** Only definitions created after the upgrade get a shared secret. Switching it on under live connections fails every handshake between a satellite that has applied it and one that has not, so an existing definition is left as it is. To turn it on for one, set `DrbdOptions/Net/shared-secret` and `DrbdOptions/Net/cram-hmac-alg` on it together while every satellite of that definition is online and none of its nodes is being rebooted or drained, as `docs/usage.md` describes. Definitions adopted from LINSTOR are not changed either.
+- **LUKS volumes created short keep their size until resized (#350).** A LUKS volume created on a device where cryptsetup wrote a 32 MiB header came out 16 MiB short. It stays that size after the upgrade, nothing shrinks, and its next resize ends at the requested size. A LUKS resize stuck since v0.4.0 completes after the upgrade.
+
+### Added
+
+- **DRBD peer authentication on every new resource definition (#346).** Every create path, `rd create`, `rg spawn`, clone and snapshot restore over REST and `rd c`, `rg spawn-resources` and `s resource restore` in the CLI, sets a random 20-character `DrbdOptions/Net/shared-secret` and `DrbdOptions/Net/cram-hmac-alg sha1`, the way LINSTOR does. A clone or a restore gets a new secret instead of its source's. `drbd_secret` on `rd create` is now used as the secret instead of being ignored, and a value the .res file cannot carry is refused with a 400. A secret or digest already set on the definition, its resource group or the controller is kept.
+
+### Fixed
+
+- **LUKS volumes are sized by the header cryptsetup wrote (#350).** The LUKS layer assumed a 16 MiB LUKS2 header, but cryptsetup aligns the data offset to the device and on some zvols writes 32 MiB, so new LUKS volumes came out 16 MiB short and a LUKS resize never finished. The satellite now reads the data offset from the header once per device and uses it for resize, for the grow before attach and for the mapper size check, and grows a freshly formatted backing by what the header takes beyond 16 MiB before the mapper is opened.
+- **The apiserver closes idle keep-alive connections (#352).** A client that makes a new transport per call, as piraeus-operator does on every reconcile, left a connection behind each time, and the apiserver held them all until it was OOM-killed. Both listeners now close a connection idle for 2 minutes, longer than the 90 s default of Go's transport; a running request, including the SSE endpoints, is not affected.
+- **`deviceSizeKib` follows an online resize (#354).** The satellite rereads the size of every DRBD device it knows from sysfs every 5 seconds, so a replica's status no longer keeps the size from before a resize until some other state change. A device sysfs does not list, or lists at zero, keeps the size it had.
+- **The stalled-resync action reconnects a Primary the resync pulls from (#359).** With a Primary in sight, an Inconsistent Secondary whose stalled resync pulled from the Primary was never reconnected, which on a test stand left the Primary's writes blocked until the link was reconnected by hand. The action now first disconnects the paused peer and keeps it apart while a Primary is in sight, then reconnects the Primary, rereading the status before each step and leaving the stall to an operator when a third peer with a disk could become the source. The owed reconnect of the Primary survives a satellite restart. A paused peer stuck `Connecting` is no longer taken for an initial sync, a paused peer that is the Primary is never dropped, and the advice in the Event for that case no longer waits for a Primary to go away.
+- **A failed stalled-resync disconnect is forced on the next action (#361).** The plain `drbdadm disconnect` hit drbdadm's 10 s limit every time on a test stand, the failure went only to the log, and the same command was retried for as long as the stall lasted. A failed disconnect or connect is now a `DRBDWorkaroundFailed` Warning Event, and the next action runs `drbdsetup disconnect <res> <node-id> --force`, bounded at 30 s. If the forced disconnect of the paused peer fails too, the next action reconnects the active peer instead. Report-only mode still runs no command.
+- `linstor encryption status` works again: `GET /v1/encryption/passphrase` answers one `{"status": "..."}` object, as the LINSTOR controller and python-linstor do, instead of an array (#348).
+- The kernel status the DRBD workaround loop reads is bounded like every other `drbdsetup status` call, so a hung netlink dump no longer stops the loop or blocks applies and deletes of the resource it holds (#356).
+- An integration test retries the snapshot finalizer stamp on a version conflict instead of failing now and then with a 409 (#344).
+
 ## v0.4.0 — 2026-11-27
 
 blockstor serves linstor-csi v1.13 with server-side dual Primary and REST API 1.29, deletes storage only when it is asked to, the way LINSTOR does, and takes over the DRBD workarounds of the LINSTOR plunger. Most of the other changes come from running a cluster adopted from LINSTOR: migration and adoption fixes, DRBD peer slots and block sizes as LINSTOR sets them, and faster bring-up of busy and rebooted nodes.
