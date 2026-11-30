@@ -4,6 +4,33 @@ All notable changes to blockstor are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and the project follows
 [Semantic Versioning](https://semver.org/).
 
+## v0.4.1-alpha.5 — 2026-11-30
+
+Pre-release for a stand run of the review fixes to the stalled-resync reconnect of the Primary. It is built from main, which now includes #348, #350, #352 and #356, and the open pull requests #354, #359 and #361.
+
+### Changes since v0.4.1-alpha.4
+
+- **The connect owed to the Primary keeps its condition across a restart (#359).** The owed-reconnect record marks the peer that was the Primary this node resynced from, so a satellite that restarts before the connect still connects it only while every volume here is Inconsistent. The record is replaced whole, and the Primary is not disconnected when the record cannot be written.
+- **The paused peer goes down before the Primary is reconnected (#359).** A paused Secondary, connected or stuck connecting, could otherwise become this node's resync source the moment the link to the Primary drops, and the node would take the Primary's writes and a resync from a third node at once. Its connect stays owed while a Primary is in sight. The status is read again before each step, and a third peer that could become a source leaves the stall to an operator.
+- **A failed disconnect of the Primary in that action is forced at once (#361).** With the paused peer down, no later pass would see the stall again.
+
+### Changes in v0.4.1-alpha.4
+
+- **Only a LUKS backing this pass formatted is grown before the open (#350).**
+
+### Changes in v0.4.1-alpha.3
+
+- **The stalled-resync action reconnects the Primary a stalled resync pulls from (#359).**
+- **A stalled-resync disconnect that fails is reported and forced (#361).**
+- **The workaround loop's `drbdsetup status` is bounded (#356).**
+- **`deviceSizeKib` follows an online resize (#354).**
+
+### Changes in v0.4.1-alpha.2
+
+- **The REST apiserver closes keep-alive connections that stay idle (#352).**
+- **LUKS volumes are sized by the header cryptsetup actually wrote (#350).**
+- **`linstor encryption status` works with the stock client (#348).**
+
 ## v0.4.0 — 2026-11-27
 
 blockstor serves linstor-csi v1.13 with server-side dual Primary and REST API 1.29, deletes storage only when it is asked to, the way LINSTOR does, and takes over the DRBD workarounds of the LINSTOR plunger. Most of the other changes come from running a cluster adopted from LINSTOR: migration and adoption fixes, DRBD peer slots and block sizes as LINSTOR sets them, and faster bring-up of busy and rebooted nodes.
