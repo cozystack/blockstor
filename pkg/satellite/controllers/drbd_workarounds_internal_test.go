@@ -64,6 +64,10 @@ type fakeWorkaroundAdm struct {
 
 	// away holds the links ("pvc-x:n2") this fake disconnected.
 	away map[string]bool
+
+	// onDisconnect, keyed by link ("pvc-x:n2"), is the status every read
+	// hands out once this fake disconnected that link.
+	onDisconnect map[string]string
 }
 
 func (f *fakeWorkaroundAdm) KernelStatus(context.Context) ([]drbd.KernelResource, error) {
@@ -100,6 +104,10 @@ func (f *fakeWorkaroundAdm) DisconnectPeer(_ context.Context, res, peer string) 
 		}
 
 		f.away[res+":"+peer] = true
+
+		if status, ok := f.onDisconnect[res+":"+peer]; ok {
+			f.status, f.next = status, nil
+		}
 	}
 
 	return err
@@ -2281,5 +2289,102 @@ func TestStalledResyncReconnectSettlesEachPeerOnItsOwn(t *testing.T) {
 
 	if _, err := os.Stat(record); !os.IsNotExist(err) {
 		t.Errorf("the record of a settled reconnect is still there: %v", err)
+	}
+}
+
+// The connect owed to the Primary this node resynced from keeps its mark
+// across a restart. A node that turned UpToDate while the link to the
+// Primary was down may hold stale bits toward it; after a restart, with
+// n1 StandAlone and n2 Connected to a Secondary, the gate of a plain
+// owed connect passes, and the next satellite must still hold it.
+func TestStalledResyncHoldsTheConnectOfThePrimaryAcrossARestart(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+
+	stall := stallShape{n1Role: "Primary", n2Connecting: true}.status(frozen(1)[0])
+	done := afterStall(`"connection-state":"Connected","peer-role":"Primary"`)
+
+	// The node turns UpToDate between the disconnect of n1 and the
+	// connect, from n2.
+	adm := &fakeWorkaroundAdm{status: stall, onDisconnect: map[string]string{"pvc-stall:n1": done}}
+	w, _ := newTestWorkarounds(t, adm, stallConfig(), "pvc-stall")
+	w.StateDir = dir
+
+	for range 5 {
+		w.pass(t.Context(), logr.Discard())
+	}
+
+	if slices.Contains(adm.actions, "connect pvc-stall:n1") {
+		t.Fatalf("actions = %v, want the connect of the Primary held", adm.actions)
+	}
+
+	restarted := &fakeWorkaroundAdm{status: done, away: map[string]bool{"pvc-stall:n1": true}}
+	w2, recorder := newTestWorkarounds(t, restarted, stallConfig(), "pvc-stall")
+	w2.StateDir = dir
+
+	for range 3 {
+		w2.pass(t.Context(), logr.Discard())
+	}
+
+	if slices.Contains(restarted.actions, "connect pvc-stall:n1") {
+		t.Errorf("after a restart an UpToDate node connected the Primary it was disconnected from: %v", restarted.actions)
+	}
+
+	if evs := drainEvents(recorder); len(evs) != 1 || !strings.Contains(evs[0], "not connecting again n1") {
+		t.Errorf("events = %v, want the wait reported", evs)
+	}
+}
+
+// A satellite that restarts between the disconnect of the Primary and
+// its connect finds the mark in the record and connects the Primary
+// while this node is still all Inconsistent and the paused peer down;
+// the paused peer keeps waiting for no Primary in sight.
+func TestStalledResyncRestartMidSequenceConnectsThePrimaryWhileInconsistent(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	record := filepath.Join(dir, "pvc-stall"+satellite.ReconnectPendingSuffix)
+
+	err := os.WriteFile(record, []byte("n1 "+primarySourceMark+"\nn2\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Both links dropped, nothing resyncs: what the kernel shows after
+	// the two disconnects of the action.
+	stall := stallShape{n1Role: "Primary", n2Role: "Secondary", n2Disk: "UpToDate", n2Idle: true}.status(frozen(1)[0])
+	adm := &fakeWorkaroundAdm{status: stall, away: map[string]bool{"pvc-stall:n1": true, "pvc-stall:n2": true}}
+	w, _ := newTestWorkarounds(t, adm, stallConfig(), "pvc-stall")
+	w.StateDir = dir
+
+	for range 3 {
+		w.pass(t.Context(), logr.Discard())
+	}
+
+	if want := []string{"connect pvc-stall:n1"}; !slices.Equal(adm.actions, want) {
+		t.Fatalf("actions = %v, want %v", adm.actions, want)
+	}
+
+	if got, err := os.ReadFile(record); err != nil || string(got) != "n2\n" {
+		t.Errorf("record after the connect of the Primary = %q, %v; want n2 still owed, unmarked", got, err)
+	}
+}
+
+// Without a record to carry the mark of the Primary's connect, a restart
+// would forget it: the Primary is not disconnected.
+func TestStalledResyncKeepsThePrimaryWhenTheMarkCannotBeRecorded(t *testing.T) {
+	t.Parallel()
+
+	adm := &fakeWorkaroundAdm{status: stallShape{n1Role: "Primary", n2Connecting: true}.status(frozen(1)[0])}
+	w, _ := newTestWorkarounds(t, adm, stallConfig(), "pvc-stall")
+	w.StateDir = filepath.Join(t.TempDir(), "missing")
+
+	for range 5 {
+		w.pass(t.Context(), logr.Discard())
+	}
+
+	if slices.Contains(adm.actions, "disconnect pvc-stall:n1") {
+		t.Errorf("actions = %v, want the Primary kept", adm.actions)
 	}
 }

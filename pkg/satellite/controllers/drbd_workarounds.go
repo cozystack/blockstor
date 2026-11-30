@@ -252,8 +252,10 @@ type DRBDWorkaroundsRunnable struct {
 	// primarySourceOwed holds, per resource, the peers owed a connect
 	// that were the Primary this node resynced from when a stalled
 	// resync reconnected them. Such a connect is safe only while every
-	// volume here is still Inconsistent (reconnectSafe). Process memory
-	// only: the record in StateDir names peers, not their roles.
+	// volume here is still Inconsistent (reconnectSafe). The record in
+	// StateDir carries the mark (primarySourceMark): once StandAlone,
+	// the peer's role cannot be read, and the gate of a plain owed
+	// connect lets it through.
 	primarySourceOwed map[string]map[string]bool
 
 	// owedReconnectLoaded is whether the reconnects recorded in StateDir
@@ -834,7 +836,7 @@ func (w *DRBDWorkaroundsRunnable) disconnectPausedPeer(
 	// peer StandAlone, and no apply connects it (shouldSkipNetOnAdjust).
 	// A connect owed to a peer that is not StandAlone is settled without
 	// one.
-	w.oweReconnect(logger, res.Name, dep.Paused)
+	w.oweReconnect(logger, res.Name, dep.Paused, false)
 
 	err := w.Adm.DisconnectPeer(ctx, res.Name, dep.Paused)
 	if err != nil {
@@ -858,11 +860,17 @@ func (w *DRBDWorkaroundsRunnable) reconnectActivePeer(
 		"%s: disconnecting and connecting %s (LINBIT/drbd#149)", stuck, dep.Active))
 
 	// Owed until the connect went through, for the reason
-	// disconnectPausedPeer gives.
-	w.oweReconnect(logger, res.Name, dep.Active)
+	// disconnectPausedPeer gives. The Primary's connect is marked in the
+	// record: a satellite that restarts before the connect holds it to
+	// the same condition (reconnectSafe). Without a record to carry the
+	// mark, the Primary is not disconnected.
+	primarySource := !res.PrimaryRuledOut()
+	if !w.oweReconnect(logger, res.Name, dep.Active, primarySource) && primarySource {
+		w.settleReconnect(logger, res.Name, dep.Active)
+		logger.Info("DRBD workaround: not disconnecting the Primary a stalled resync pulls from: "+
+			"its owed connect could not be recorded as the Primary's", "resource", res.Name, "peer", dep.Active)
 
-	if !res.PrimaryRuledOut() {
-		w.owePrimarySource(res.Name, dep.Active)
+		return
 	}
 
 	err := w.Adm.DisconnectPeer(ctx, res.Name, dep.Active)
@@ -885,20 +893,6 @@ func (w *DRBDWorkaroundsRunnable) reconnectActivePeer(
 	}
 
 	w.settleReconnect(logger, res.Name, dep.Active)
-}
-
-// owePrimarySource marks the connect owed to peer of name as the one of
-// the Primary this node resynced from (primarySourceOwed).
-func (w *DRBDWorkaroundsRunnable) owePrimarySource(name, peer string) {
-	if w.primarySourceOwed == nil {
-		w.primarySourceOwed = map[string]map[string]bool{}
-	}
-
-	if w.primarySourceOwed[name] == nil {
-		w.primarySourceOwed[name] = map[string]bool{}
-	}
-
-	w.primarySourceOwed[name][peer] = true
 }
 
 // reconnectSafe reads the kernel status again and reports whether the
@@ -939,11 +933,17 @@ func (w *DRBDWorkaroundsRunnable) reconnectPendingPath(name string) string {
 	return filepath.Join(w.StateDir, name+satellite.ReconnectPendingSuffix)
 }
 
+// primarySourceMark follows a peer on its line of an owed-reconnect
+// record when the peer was the Primary this node resynced from
+// (primarySourceOwed).
+const primarySourceMark = "primary-source"
+
 // oweReconnect records that name owes the connect of peer, which a
 // stalled-resync action disconnected (reconnectOwed), in memory and in
-// the state dir. A record that cannot be written is logged; the debt
-// still holds until the satellite restarts.
-func (w *DRBDWorkaroundsRunnable) oweReconnect(logger logr.Logger, name, peer string) {
+// the state dir; primarySource marks it as the Primary's
+// (primarySourceOwed). A record that cannot be written is logged and
+// reported as false; the debt still holds until the satellite restarts.
+func (w *DRBDWorkaroundsRunnable) oweReconnect(logger logr.Logger, name, peer string, primarySource bool) bool {
 	if w.owedReconnect == nil {
 		w.owedReconnect = map[string][]string{}
 	}
@@ -955,7 +955,26 @@ func (w *DRBDWorkaroundsRunnable) oweReconnect(logger logr.Logger, name, peer st
 	}
 
 	w.owedReconnect[name] = peers
-	w.recordReconnect(logger, name)
+
+	if primarySource {
+		w.markPrimarySource(name, peer)
+	}
+
+	return w.recordReconnect(logger, name)
+}
+
+// markPrimarySource marks the connect owed to peer of name as the one of
+// the Primary this node resynced from (primarySourceOwed).
+func (w *DRBDWorkaroundsRunnable) markPrimarySource(name, peer string) {
+	if w.primarySourceOwed == nil {
+		w.primarySourceOwed = map[string]map[string]bool{}
+	}
+
+	if w.primarySourceOwed[name] == nil {
+		w.primarySourceOwed[name] = map[string]bool{}
+	}
+
+	w.primarySourceOwed[name][peer] = true
 }
 
 // settleReconnect drops the connect of peer from name's owed reconnect,
@@ -989,19 +1008,56 @@ func (w *DRBDWorkaroundsRunnable) settleReconnect(logger logr.Logger, name, peer
 	}
 }
 
-// recordReconnect writes name's owed reconnect to the state dir.
-func (w *DRBDWorkaroundsRunnable) recordReconnect(logger logr.Logger, name string) {
+// recordReconnect writes name's owed reconnect to the state dir, one
+// peer a line, followed by primarySourceMark when it is marked, and
+// reports whether it did; true without a state dir. The record replaces
+// the last one whole (rename), so a crash leaves the old one or the new
+// one, never a line cut short of its mark.
+func (w *DRBDWorkaroundsRunnable) recordReconnect(logger logr.Logger, name string) bool {
 	path := w.reconnectPendingPath(name)
 	if path == "" {
-		return
+		return true
 	}
 
-	record := strings.Join(w.owedReconnect[name], "\n") + "\n"
+	var record strings.Builder
 
-	err := os.WriteFile(path, []byte(record), reconnectPendingPerm)
+	for _, peer := range w.owedReconnect[name] {
+		record.WriteString(peer)
+
+		if w.primarySourceOwed[name][peer] {
+			record.WriteString(" " + primarySourceMark)
+		}
+
+		record.WriteString("\n")
+	}
+
+	err := writeFileAtomic(path, []byte(record.String()), reconnectPendingPerm)
 	if err != nil {
 		logger.Error(err, "record the reconnect owed to a resource", "resource", name)
+
+		return false
 	}
+
+	return true
+}
+
+// writeFileAtomic writes data to path through a temporary file renamed
+// over it.
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	tmp := path + ".tmp"
+
+	err := os.WriteFile(tmp, data, perm)
+	if err == nil {
+		err = os.Rename(tmp, path)
+	}
+
+	if err != nil {
+		_ = os.Remove(tmp)
+
+		return errors.WithStack(err)
+	}
+
+	return nil
 }
 
 // loadOwedReconnects reads, once, the reconnects an earlier run of the
@@ -1035,9 +1091,19 @@ func (w *DRBDWorkaroundsRunnable) loadOwedReconnects(logger logr.Logger) {
 		}
 
 		peers := w.owedReconnect[name]
-		for peer := range strings.FieldsSeq(string(record)) {
+		for line := range strings.Lines(string(record)) {
+			fields := strings.Fields(line)
+			if len(fields) == 0 {
+				continue
+			}
+
+			peer := fields[0]
 			if !slices.Contains(peers, peer) {
 				peers = append(peers, peer)
+			}
+
+			if slices.Contains(fields[1:], primarySourceMark) {
+				w.markPrimarySource(name, peer)
 			}
 		}
 
@@ -1196,9 +1262,22 @@ func (w *DRBDWorkaroundsRunnable) reportReconnectWait(logger logr.Logger, replic
 
 	w.acted(logger, replica, name, "DRBDResyncStalled", fmt.Sprintf(
 		"not connecting again %s, disconnected for a stalled resync, while a Primary is in sight or not ruled out "+
-			"(LINBIT/drbd#153); the link stays down until none can be, and a failover after the Primary's node fails "+
+			"(LINBIT/drbd#153)%s; the link stays down until none can be, and a failover after the Primary's node fails "+
 			"may need it up for quorum; connect it by hand on %s: %s",
-		strings.Join(peers, ", "), w.NodeName, strings.Join(commands, ", ")))
+		strings.Join(peers, ", "), w.primarySourceWait(name, peers), w.NodeName, strings.Join(commands, ", ")))
+}
+
+// primarySourceWait is the condition the connect of a Primary among
+// peers waits for, for reportReconnectWait, or "".
+func (w *DRBDWorkaroundsRunnable) primarySourceWait(name string, peers []string) string {
+	for _, peer := range peers {
+		if w.primarySourceOwed[name][peer] {
+			return fmt.Sprintf(", and %s, the Primary this node resynced from, only while every volume here is "+
+				"still Inconsistent", peer)
+		}
+	}
+
+	return ""
 }
 
 // Workaround for DRBD auto-demote not firing
