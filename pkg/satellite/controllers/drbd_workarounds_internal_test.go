@@ -494,8 +494,10 @@ func TestStalledResyncNeverActsWithAPrimaryInSightFromAConsistentNode(t *testing
 // stall shows again with a Primary at the active end, the fallback
 // reconnects the active peer, the Primary, from a node whose volumes are
 // all Inconsistent: the handshake can only make this node its
-// SyncTarget. A node holding an UpToDate volume is refused, and told to
-// wait for that.
+// SyncTarget. The paused Secondary goes first, so it cannot become the
+// resync source here while the Primary writes, and its connect waits
+// while the Primary is in sight. A node holding an UpToDate volume is
+// refused, and told to wait for that.
 func TestStalledResyncFallbackToAPrimaryNeedsAnInconsistentNode(t *testing.T) {
 	t.Parallel()
 
@@ -508,8 +510,8 @@ func TestStalledResyncFallbackToAPrimaryNeedsAnInconsistentNode(t *testing.T) {
 	}{
 		"all Inconsistent": {
 			status: active,
-			want:   []string{"disconnect pvc-stall:n1", "connect pvc-stall:n1"},
-			event:  []string{"disconnecting and connecting n1"},
+			want:   []string{"disconnect pvc-stall:n2", "disconnect pvc-stall:n1", "connect pvc-stall:n1"},
+			event:  []string{"disconnecting n2 first", "disconnecting and connecting n1, the Primary"},
 		},
 		"volume UpToDate": {
 			status: strings.Replace(active, `"devices":[`, `"devices":[{"volume":1,"disk-state":"UpToDate","open":false},`, 1),
@@ -546,8 +548,16 @@ func TestStalledResyncFallbackToAPrimaryNeedsAnInconsistentNode(t *testing.T) {
 		}
 
 		evs := drainEvents(recorder)
-		if len(evs) != 1 || slices.ContainsFunc(tc.event, func(part string) bool { return !strings.Contains(evs[0], part) }) {
-			t.Errorf("%s: events = %v, want one naming %q", name, evs, tc.event)
+		if len(evs) == 0 || slices.ContainsFunc(tc.event, func(part string) bool { return !strings.Contains(evs[0], part) }) {
+			t.Errorf("%s: events = %v, want the first naming %q", name, evs, tc.event)
+		}
+
+		if len(tc.want) > 0 && (len(evs) != 2 || !strings.Contains(evs[1], "not connecting again n2")) {
+			t.Errorf("%s: events = %v, want the wait of n2 reported", name, evs)
+		}
+
+		if len(tc.want) == 0 && len(evs) != 1 {
+			t.Errorf("%s: events = %v, want one", name, evs)
 		}
 	}
 }
@@ -557,14 +567,15 @@ func TestStalledResyncFallbackToAPrimaryNeedsAnInconsistentNode(t *testing.T) {
 // Primary's guest writes and only a forced disconnect and a connect of
 // the active peer, run on this node, released it. This node is an
 // Inconsistent Secondary in every row, so a handshake can only make it a
-// SyncTarget. The active peer is reconnected when it is the Primary;
-// the paused peer goes first only when its link holds requests for the
-// disconnect to cancel; a paused peer that is the Primary is never
-// dropped, and the advice then is the reconnect of the active peer.
+// SyncTarget. The active peer is reconnected when it is the Primary,
+// after the paused peer is disconnected, connected or stuck connecting,
+// so it cannot become the resync source here while the Primary writes;
+// a paused peer that is the Primary is never dropped, and the advice
+// then is the reconnect of the active peer.
 func TestStalledResyncDecisionTableWithAPrimary(t *testing.T) {
 	t.Parallel()
 
-	reconnectN1 := []string{"disconnect pvc-stall:n1", "connect pvc-stall:n1"}
+	reconnectN1 := []string{"disconnect pvc-stall:n2", "disconnect pvc-stall:n1", "connect pvc-stall:n1"}
 	byHandN1 := "`drbdadm disconnect pvc-stall:n1` (if it does not return, `drbdsetup disconnect pvc-stall 1 --force`), " +
 		"then `drbdadm connect pvc-stall:n1`, only while every volume here is still Inconsistent"
 
@@ -578,19 +589,23 @@ func TestStalledResyncDecisionTableWithAPrimary(t *testing.T) {
 		"Primary source, paused peer stuck connecting": {
 			shape:    stallShape{n1Role: "Primary", n2Connecting: true},
 			want:     reconnectN1,
-			event:    []string{"disconnecting and connecting n1"},
+			event:    []string{"disconnecting n2 first", "disconnecting and connecting n1, the Primary"},
 			notEvent: []string{"initial sync"},
 		},
 		"Primary source, paused Secondary with nothing outstanding": {
 			shape: stallShape{n1Role: "Primary", n2Role: "Secondary", n2Disk: "UpToDate", n2Idle: true},
 			want:  reconnectN1,
-			event: []string{"disconnecting and connecting n1"},
+			event: []string{"disconnecting n2 first", "disconnecting and connecting n1, the Primary"},
 		},
 		"Primary source, paused peer stuck connecting, report-only": {
 			shape:    stallShape{n1Role: "Primary", n2Connecting: true},
 			reportOn: true,
-			event:    []string{"report-only", byHandN1},
-			notEvent: []string{"initial sync", "pvc-stall:n2"},
+			event: []string{
+				"report-only", byHandN1,
+				"first `drbdadm disconnect pvc-stall:n2` (if it does not return, `drbdsetup disconnect pvc-stall 2 --force`)",
+				"`drbdadm connect pvc-stall:n2` only once no Primary is in sight",
+			},
+			notEvent: []string{"initial sync"},
 		},
 		"Secondary source, paused Primary with nothing outstanding": {
 			shape:    stallShape{n1Role: "Secondary", n2Role: "Primary", n2Disk: "UpToDate", n2Idle: true},
@@ -649,19 +664,16 @@ func TestStalledResyncHoldsTheConnectOfThePrimaryOnceConsistent(t *testing.T) {
 	stall := stallShape{n1Role: "Primary", n2Connecting: true}.status(frozen(1)[0])
 	done := afterStall(`"connection-state":"Connected","peer-role":"Primary"`)
 
-	adm := &fakeWorkaroundAdm{status: stall}
+	// The re-read after the disconnect of n1 finds this node UpToDate.
+	adm := &fakeWorkaroundAdm{status: stall, onDisconnect: map[string]string{"pvc-stall:n1": done}}
 	w, recorder := newTestWorkarounds(t, adm, stallConfig(), "pvc-stall")
 
-	for range 4 {
+	for range 5 {
 		w.pass(t.Context(), logr.Discard())
 	}
 
-	// The fifth pass reads the stall, then the re-read before the
-	// connect finds this node UpToDate.
-	adm.next = []string{stall, done}
-	w.pass(t.Context(), logr.Discard())
-
-	if want := []string{"disconnect pvc-stall:n1"}; !slices.Equal(adm.actions, want) {
+	held := []string{"disconnect pvc-stall:n2", "disconnect pvc-stall:n1"}
+	if !slices.Equal(adm.actions, held) {
 		t.Fatalf("actions = %v, want the connect of the Primary held", adm.actions)
 	}
 
@@ -671,7 +683,7 @@ func TestStalledResyncHoldsTheConnectOfThePrimaryOnceConsistent(t *testing.T) {
 		w.pass(t.Context(), logr.Discard())
 	}
 
-	if want := []string{"disconnect pvc-stall:n1"}; !slices.Equal(adm.actions, want) {
+	if !slices.Equal(adm.actions, held) {
 		t.Errorf("actions = %v, want no connect of the Primary from an UpToDate node", adm.actions)
 	}
 
@@ -2336,6 +2348,47 @@ func TestStalledResyncHoldsTheConnectOfThePrimaryAcrossARestart(t *testing.T) {
 	}
 }
 
+// A paused Secondary Connected with nothing outstanding would become
+// this node's resync source the moment the link to the Primary drops,
+// and the node would take the Primary's writes and a resync from a
+// third node at once (LINBIT/drbd#143), the shape of alpha.17. So the
+// paused peer goes first, and stays down while the Primary is in sight;
+// the Primary is reconnected only once no other link can bring a source.
+func TestStalledResyncDropsThePausedSecondaryBeforeThePrimary(t *testing.T) {
+	t.Parallel()
+
+	for name, shape := range map[string]stallShape{
+		"paused Secondary Connected and idle": {n1Role: "Primary", n2Role: "Secondary", n2Disk: "UpToDate", n2Idle: true},
+		"paused peer stuck connecting":        {n1Role: "Primary", n2Connecting: true},
+	} {
+		adm := &fakeWorkaroundAdm{status: shape.status(frozen(1)[0])}
+		w, recorder := newTestWorkarounds(t, adm, stallConfig(), "pvc-stall")
+
+		for range 5 {
+			w.pass(t.Context(), logr.Discard())
+		}
+
+		want := []string{"disconnect pvc-stall:n2", "disconnect pvc-stall:n1", "connect pvc-stall:n1"}
+		if !slices.Equal(adm.actions, want) {
+			t.Errorf("%s: actions = %v, want %v", name, adm.actions, want)
+
+			continue
+		}
+
+		drainEvents(recorder)
+
+		adm.status = afterStall(`"connection-state":"Connected","peer-role":"Primary"`)
+
+		for range 3 {
+			w.pass(t.Context(), logr.Discard())
+		}
+
+		if slices.Contains(adm.actions[3:], "connect pvc-stall:n2") {
+			t.Errorf("%s: connected the paused Secondary with the Primary in sight: %v", name, adm.actions)
+		}
+	}
+}
+
 // A satellite that restarts between the disconnect of the Primary and
 // its connect finds the mark in the record and connects the Primary
 // while this node is still all Inconsistent and the paused peer down;
@@ -2368,6 +2421,76 @@ func TestStalledResyncRestartMidSequenceConnectsThePrimaryWhileInconsistent(t *t
 
 	if got, err := os.ReadFile(record); err != nil || string(got) != "n2\n" {
 		t.Errorf("record after the connect of the Primary = %q, %v; want n2 still owed, unmarked", got, err)
+	}
+}
+
+// The status is read again right before the action: a node that is no
+// longer SyncTarget of the Primary, or turned UpToDate, since the pass
+// read it is left alone.
+func TestStalledResyncRereadsTheStatusBeforeReconnectingThePrimary(t *testing.T) {
+	t.Parallel()
+
+	stall := stallShape{n1Role: "Primary", n2Role: "Secondary", n2Disk: "UpToDate", n2Idle: true}.status(frozen(1)[0])
+
+	for name, changed := range map[string]string{
+		"UpToDate":             afterStall(`"connection-state":"Connected","peer-role":"Primary"`),
+		"no longer SyncTarget": strings.Replace(stall, `"replication-state":"SyncTarget"`, `"replication-state":"Established"`, 1),
+	} {
+		adm := &fakeWorkaroundAdm{status: stall}
+		w, _ := newTestWorkarounds(t, adm, stallConfig(), "pvc-stall")
+
+		for range 4 {
+			w.pass(t.Context(), logr.Discard())
+		}
+
+		adm.next = []string{stall, changed}
+		w.pass(t.Context(), logr.Discard())
+
+		if len(adm.actions) != 0 {
+			t.Errorf("%s: actions = %v, want none", name, adm.actions)
+		}
+	}
+}
+
+// A third peer with a disk, Connected or connecting, could become the
+// resync source here once the link to the Primary drops: the check
+// leaves the stall to an operator. A diskless one cannot.
+func TestStalledResyncLeavesTheStallAloneWithAThirdSource(t *testing.T) {
+	t.Parallel()
+
+	stall := stallShape{n1Role: "Primary", n2Role: "Secondary", n2Disk: "UpToDate", n2Idle: true}.status(frozen(1)[0])
+
+	for name, tc := range map[string]struct {
+		n4   string
+		want []string
+	}{
+		"UpToDate Secondary": {
+			n4: `"connection-state":"Connected","peer-role":"Secondary","peer_devices":[{"volume":0,"peer-disk-state":"UpToDate"}]`,
+		},
+		"connecting": {
+			n4: `"connection-state":"Connecting","peer-role":"Unknown","peer_devices":[{"volume":0,"peer-disk-state":"DUnknown"}]`,
+		},
+		"diskless": {
+			n4:   `"connection-state":"Connected","peer-role":"Secondary","peer_devices":[{"volume":0,"peer-disk-state":"Diskless"}]`,
+			want: []string{"disconnect pvc-stall:n2", "disconnect pvc-stall:n1", "connect pvc-stall:n1"},
+		},
+	} {
+		status := strings.Replace(stall, `"connections":[`, `"connections":[{"name":"n4",`+tc.n4+`},`, 1)
+
+		adm := &fakeWorkaroundAdm{status: status}
+		w, recorder := newTestWorkarounds(t, adm, stallConfig(), "pvc-stall")
+
+		for range 5 {
+			w.pass(t.Context(), logr.Discard())
+		}
+
+		if !slices.Equal(adm.actions, tc.want) {
+			t.Errorf("%s: actions = %v, want %v", name, adm.actions, tc.want)
+		}
+
+		if evs := drainEvents(recorder); tc.want == nil && (len(evs) != 1 || !strings.Contains(evs[0], "LINBIT/drbd#143")) {
+			t.Errorf("%s: events = %v, want the third source reported", name, evs)
+		}
 	}
 }
 

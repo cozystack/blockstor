@@ -252,10 +252,10 @@ type DRBDWorkaroundsRunnable struct {
 	// primarySourceOwed holds, per resource, the peers owed a connect
 	// that were the Primary this node resynced from when a stalled
 	// resync reconnected them. Such a connect is safe only while every
-	// volume here is still Inconsistent (reconnectSafe). The record in
-	// StateDir carries the mark (primarySourceMark): once StandAlone,
-	// the peer's role cannot be read, and the gate of a plain owed
-	// connect lets it through.
+	// volume here is still Inconsistent and no other link can bring a
+	// resync source (reconnectSafe). The record in StateDir carries the
+	// mark (primarySourceMark): once StandAlone, the peer's role cannot
+	// be read, and the gate of a plain owed connect lets it through.
 	primarySourceOwed map[string]map[string]bool
 
 	// owedReconnectLoaded is whether the reconnects recorded in StateDir
@@ -554,11 +554,16 @@ func (*DRBDWorkaroundsRunnable) failed(logger logr.Logger, err error, resource, 
 // The disconnect of a paused peer that is not the Primary: a disconnect
 // starts no handshake, and the connect that would stays owed until no
 // Primary is in sight. And the reconnect of the active peer when it is
-// the Primary: the connect runs at once, and only while this node is
-// still all Inconsistent (reconnectSafe); a node that turned UpToDate in
-// between leaves it owed and reported. Disconnecting this node from the
-// Primary touches nothing on the Primary's disk; the Primary keeps
-// writing to its other peers. On alpha.19, with the Primary the active
+// the Primary (reconnectPrimarySource): the paused peer is disconnected
+// first, as the one link that could otherwise bring this node a resync
+// source from a third node while the Primary writes (LINBIT/drbd#143);
+// the connect of the Primary runs at once, and only while this node is
+// still all Inconsistent with no other link able to bring a source
+// (reconnectSafe); a node that turned UpToDate in between leaves it owed,
+// marked as the Primary's in the record so a restart keeps the
+// condition, and reported. Disconnecting this node from the Primary
+// touches nothing on the Primary's disk; the Primary keeps writing to
+// its other peers. On alpha.19, with the Primary the active
 // peer, a reconnect of the active peer restarted the resync and it
 // stalled again at once, the requests sent to the paused peer still
 // unanswered; the disconnect of the paused peer let it finish within the
@@ -708,6 +713,12 @@ func (w *DRBDWorkaroundsRunnable) checkStalledResync(
 		return
 	}
 
+	if !paused && !res.PrimaryRuledOut() {
+		w.reconnectPrimarySource(ctx, logger, res, replica, &dep, stuck)
+
+		return
+	}
+
 	if !paused {
 		w.reconnectActivePeer(ctx, logger, res, replica, &dep, stuck)
 
@@ -726,8 +737,9 @@ func (w *DRBDWorkaroundsRunnable) checkStalledResync(
 // also tells an operator what to weigh before running the command by
 // hand. With a Primary in sight only a node whose volumes are all
 // Inconsistent acts, and then only to disconnect a paused peer that is
-// not the Primary, or to reconnect an active peer that is: see the
-// comment above heldRequestsMaxClearFactor. The owed connect of the
+// not the Primary, or to reconnect an active peer that is, when no link
+// but the paused one could bring this node another resync source: see
+// the comment above heldRequestsMaxClearFactor. The owed connect of the
 // paused peer is left to the gate of reconnectOwed, which cannot read the
 // role of the StandAlone peer it connects, so a paused peer that is the
 // Primary itself is left to an operator.
@@ -738,6 +750,10 @@ func (w *DRBDWorkaroundsRunnable) stalledResyncRefusal(res *drbd.KernelResource,
 	case !res.PrimaryRuledOut() && !primarySafeAction(res, dep, paused):
 		return "a Primary is in sight or not ruled out, and a reconnect between two Secondaries of a Primary " +
 			"can make a Secondary the SyncSource while the Primary writes, leaving them diverged (LINBIT/drbd#153)"
+	case !res.PrimaryRuledOut() && !paused && !res.SourceRuledOutBesides(dep.Active, dep.Paused):
+		return "a link other than the ones to " + dep.Active + " and " + dep.Paused + " could bring this node a " +
+			"resync source once the link to the Primary drops, and the node would take the Primary's writes and a " +
+			"resync from a third node at once (LINBIT/drbd#143)"
 	case !w.Config.StalledResyncAct:
 		return "report-only (--drbd-workaround-stalled-resync-act is off)"
 	default:
@@ -792,6 +808,13 @@ func stalledResyncCommand(res *drbd.KernelResource, dep *drbd.ResyncDependency, 
 
 	if primaryRuledOut {
 		return command
+	}
+
+	if res.PeerPrimary(dep.Active) && !res.StandAlone(dep.Paused) {
+		command = fmt.Sprintf("first `drbdadm disconnect %s:%s` (if it does not return, `%s`), so it cannot become "+
+			"the resync source here while the Primary writes (LINBIT/drbd#143), and `drbdadm connect %s:%s` only once "+
+			"no Primary is in sight; then %s", name, dep.Paused, forcedDisconnectCommand(res, dep.Paused),
+			name, dep.Paused, command)
 	}
 
 	command += ", only while every volume here is still Inconsistent: such a node cannot become " +
@@ -849,9 +872,8 @@ func (w *DRBDWorkaroundsRunnable) disconnectPausedPeer(
 }
 
 // reconnectActivePeer disconnects and connects the peer the stalled
-// resync pulls from, as the LINSTOR plunger does. With a Primary in
-// sight that peer is the Primary, and the connect runs only while this
-// node is still all Inconsistent (reconnectSafe).
+// resync pulls from, as the LINSTOR plunger does, with no Primary in
+// sight; reconnectPrimarySource is the case with one.
 func (w *DRBDWorkaroundsRunnable) reconnectActivePeer(
 	ctx context.Context, logger logr.Logger, res *drbd.KernelResource,
 	replica *blockstoriov1alpha1.Resource, dep *drbd.ResyncDependency, stuck string,
@@ -860,28 +882,13 @@ func (w *DRBDWorkaroundsRunnable) reconnectActivePeer(
 		"%s: disconnecting and connecting %s (LINBIT/drbd#149)", stuck, dep.Active))
 
 	// Owed until the connect went through, for the reason
-	// disconnectPausedPeer gives. The Primary's connect is marked in the
-	// record: a satellite that restarts before the connect holds it to
-	// the same condition (reconnectSafe). Without a record to carry the
-	// mark, the Primary is not disconnected.
-	primarySource := !res.PrimaryRuledOut()
-	if !w.oweReconnect(logger, res.Name, dep.Active, primarySource) && primarySource {
-		w.settleReconnect(logger, res.Name, dep.Active)
-		logger.Info("DRBD workaround: not disconnecting the Primary a stalled resync pulls from: "+
-			"its owed connect could not be recorded as the Primary's", "resource", res.Name, "peer", dep.Active)
-
-		return
-	}
+	// disconnectPausedPeer gives.
+	w.oweReconnect(logger, res.Name, dep.Active, false)
 
 	err := w.Adm.DisconnectPeer(ctx, res.Name, dep.Active)
 	if err != nil {
 		w.failed(logger, err, res.Name, "reconnect the peer a resync stalled on")
 
-		return
-	}
-
-	if w.primarySourceOwed[res.Name][dep.Active] && !w.reconnectSafe(ctx, logger, res.Name, dep.Active) {
-		// Left owed: reconnect reports it and connects it once safe.
 		return
 	}
 
@@ -895,22 +902,145 @@ func (w *DRBDWorkaroundsRunnable) reconnectActivePeer(
 	w.settleReconnect(logger, res.Name, dep.Active)
 }
 
-// reconnectSafe reads the kernel status again and reports whether the
-// connect of peer, the Primary, is still safe: peer StandAlone and every
-// volume here Inconsistent, so the handshake can only make this node its
-// SyncTarget. A node that turned UpToDate meanwhile, from another peer,
-// may hold stale bits toward the Primary.
-func (w *DRBDWorkaroundsRunnable) reconnectSafe(ctx context.Context, logger logr.Logger, name, peer string) bool {
+// reconnectPrimarySource disconnects and connects the active peer when
+// it is the Primary, from a node whose volumes are all Inconsistent
+// (primarySafeAction), in three steps, each after the kernel status is
+// read again.
+//
+// First, the paused peer is disconnected unless it is StandAlone
+// already. Once the link to the Primary drops, the paused peer is the
+// only source left: a Connected one with an UpToDate disk takes over the
+// resync at once (on the 0.4.1 stand, R4 on alpha.3: `PausedSyncT ->
+// SyncTarget`), and one stuck connecting can finish its handshake the
+// moment the wedged link goes. After the connect of the Primary this node
+// would then take the Primary's writes and a resync from a third node at
+// once, the shape that left 361 blocks different on alpha.17
+// (LINBIT/drbd#143). Its connect stays owed until no Primary is in
+// sight (reconnectOwed), as after disconnectPausedPeer.
+//
+// Then the Primary is disconnected, its connect owed and marked as the
+// Primary's in StateDir before (primarySourceMark): a satellite that
+// restarts before the connect reads the mark back and holds the connect
+// to the same condition. Without a record to carry the mark, nothing is
+// disconnected.
+//
+// Last, the Primary is connected again, only while this node is still
+// all Inconsistent and no other link can bring a source
+// (reconnectSafe); otherwise the connect stays owed and reported.
+func (w *DRBDWorkaroundsRunnable) reconnectPrimarySource(
+	ctx context.Context, logger logr.Logger, res *drbd.KernelResource,
+	replica *blockstoriov1alpha1.Resource, dep *drbd.ResyncDependency, stuck string,
+) {
+	name, primary, paused := res.Name, dep.Active, dep.Paused
+
+	if !w.primarySourceStill(ctx, logger, name, primary, paused) {
+		return
+	}
+
+	note := fmt.Sprintf("%s: disconnecting and connecting %s, the Primary", stuck, primary)
+	dropPaused := !res.StandAlone(paused)
+
+	if dropPaused {
+		note = fmt.Sprintf("%s: disconnecting %s first, so it cannot become the resync source here while the Primary "+
+			"writes (LINBIT/drbd#143), connecting it again once no Primary is in sight; then disconnecting and "+
+			"connecting %s, the Primary", stuck, paused, primary)
+	}
+
+	w.acted(logger, replica, name, "DRBDResyncStalled", note+" (LINBIT/drbd#149)")
+
+	if dropPaused {
+		w.oweReconnect(logger, name, paused, false)
+
+		err := w.Adm.DisconnectPeer(ctx, name, paused)
+		if err != nil {
+			w.failed(logger, err, name, "disconnect the paused peer before the Primary a stalled resync pulls from")
+
+			return
+		}
+
+		if !w.primarySourceStill(ctx, logger, name, primary) {
+			return
+		}
+	}
+
+	if !w.oweReconnect(logger, name, primary, true) {
+		w.settleReconnect(logger, name, primary)
+		logger.Info("DRBD workaround: not disconnecting the Primary a stalled resync pulls from: "+
+			"its owed connect could not be recorded as the Primary's", "resource", name, "peer", primary)
+
+		return
+	}
+
+	err := w.Adm.DisconnectPeer(ctx, name, primary)
+	if err != nil {
+		w.failed(logger, err, name, "reconnect the Primary a resync stalled on")
+
+		return
+	}
+
+	if !w.reconnectSafe(ctx, logger, name, primary) {
+		// Left owed: reconnect reports it and connects it once safe.
+		return
+	}
+
+	err = w.Adm.ConnectPeer(ctx, name, primary)
+	if err != nil {
+		w.failed(logger, err, name, "reconnect the Primary a resync stalled on")
+
+		return
+	}
+
+	w.settleReconnect(logger, name, primary)
+}
+
+// primarySourceStill reads the kernel status again right before a step
+// of reconnectPrimarySource and reports whether the stall is still the
+// one it acts on: this node Secondary, every volume Inconsistent, and
+// SyncTarget of primary, still Connected to it as a Primary, with no
+// link but the ones to primary and also can bring a resync source.
+func (w *DRBDWorkaroundsRunnable) primarySourceStill(
+	ctx context.Context, logger logr.Logger, name, primary string, also ...string,
+) bool {
+	res, ok := w.kernelResource(ctx, logger, name)
+
+	still := ok && res.InconsistentSecondary() && res.PeerPrimary(primary) && res.SyncTargetOf(primary) &&
+		res.SourceRuledOutBesides(append([]string{primary}, also...)...)
+	if !still {
+		logger.Info("DRBD workaround: not reconnecting the Primary a stalled resync pulls from: "+
+			"the resource changed since the pass read it", "resource", name, "peer", primary)
+	}
+
+	return still
+}
+
+// kernelResource reads the kernel status again and returns name's.
+func (w *DRBDWorkaroundsRunnable) kernelResource(ctx context.Context, logger logr.Logger, name string) (*drbd.KernelResource, bool) {
 	resources, err := w.Adm.KernelStatus(ctx)
 	if err != nil {
 		logger.Error(err, "read the DRBD kernel status again before a reconnect", "resource", name)
 
-		return false
+		return nil, false
 	}
 
 	i := slices.IndexFunc(resources, func(r drbd.KernelResource) bool { return r.Name == name })
+	if i < 0 {
+		return nil, false
+	}
 
-	return i >= 0 && resources[i].StandAlone(peer) && resources[i].InconsistentSecondary()
+	return &resources[i], true
+}
+
+// reconnectSafe reads the kernel status again and reports whether the
+// connect of peer, the Primary, is still safe: peer StandAlone, every
+// volume here Inconsistent, so the handshake can only make this node its
+// SyncTarget, and no other link able to bring a resync source, so the
+// Primary's writes do not race a resync from a third node. A node that
+// turned UpToDate meanwhile, from another peer, may hold stale bits
+// toward the Primary.
+func (w *DRBDWorkaroundsRunnable) reconnectSafe(ctx context.Context, logger logr.Logger, name, peer string) bool {
+	res, ok := w.kernelResource(ctx, logger, name)
+
+	return ok && res.StandAlone(peer) && res.InconsistentSecondary() && res.SourceRuledOutBesides(peer)
 }
 
 // reconnectPendingPerm is the mode of an owed-reconnect record, the
@@ -1213,7 +1343,8 @@ func (w *DRBDWorkaroundsRunnable) owedPeers(name string, res *drbd.KernelResourc
 
 // connectAllowed reports whether reconnect may connect peer of res now:
 // a Primary ruled out on every other link, or, for the Primary this node
-// resynced from, every volume here still Inconsistent; either read again
+// resynced from, every volume here still Inconsistent and no other link
+// able to bring a resync source (reconnectSafe); either read again
 // right before the connect.
 func (w *DRBDWorkaroundsRunnable) connectAllowed(ctx context.Context, logger logr.Logger, res *drbd.KernelResource, peer string) bool {
 	if w.primarySourceOwed[res.Name][peer] {
@@ -1273,7 +1404,7 @@ func (w *DRBDWorkaroundsRunnable) primarySourceWait(name string, peers []string)
 	for _, peer := range peers {
 		if w.primarySourceOwed[name][peer] {
 			return fmt.Sprintf(", and %s, the Primary this node resynced from, only while every volume here is "+
-				"still Inconsistent", peer)
+				"still Inconsistent and no other link is up to a peer with a disk", peer)
 		}
 	}
 

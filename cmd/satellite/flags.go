@@ -124,9 +124,10 @@ func registerWorkaroundFlags(flagSet *flag.FlagSet, cfg *controllers.Workarounds
 			"Secondary the SyncSource of another Secondary and left the two with different data while DRBD "+
 			"reported both UpToDate (LINBIT/drbd#153, LINBIT/drbd#143), so with a Primary in sight it acts only from a "+
 			"node whose volumes are all Inconsistent, which no handshake can make a SyncSource: it reconnects the "+
-			"peer the stalled resync pulls from when that peer is the Primary, and otherwise only disconnects the "+
-			"waiting peer, never the Primary, and connects it again once every other link is Connected to a "+
-			"Secondary. With a running guest that is when the guest stops. "+
+			"peer the stalled resync pulls from when that peer is the Primary, after disconnecting the waiting peer "+
+			"so it cannot become a resync source while the Primary writes (LINBIT/drbd#143), and otherwise only "+
+			"disconnects the waiting peer, never the Primary; a waiting peer it disconnected is connected again "+
+			"once every other link is Connected to a Secondary. With a running guest that is when the guest stops. "+
 			"Meanwhile the two Secondaries stay apart: if the Primary's node fails, its link is no longer Connected, "+
 			"the connect stays owed, and with three replicas neither Secondary has quorum to be promoted until an "+
 			"operator runs the `drbdadm connect` the Warning Event names.")
