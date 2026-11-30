@@ -200,6 +200,40 @@ func (r *KernelResource) PeerPrimary(peer string) bool {
 	})
 }
 
+// SyncTargetOf reports whether some local volume of the resource is
+// SyncTarget of peer, over a Connected link.
+func (r *KernelResource) SyncTargetOf(peer string) bool {
+	return slices.ContainsFunc(r.Connections, func(c KernelConnection) bool {
+		return c.Name == peer && c.ConnectionState == string(ConnectionStateConnected) &&
+			slices.ContainsFunc(c.PeerDevices, func(p KernelPeerDevice) bool {
+				return p.ReplicationState == "SyncTarget"
+			})
+	})
+}
+
+// SourceRuledOutBesides reports whether no connection but the ones to
+// peers can bring this node a resync source: every other one is
+// StandAlone, or Connected to a peer whose every volume is Diskless. A
+// link still connecting, or down and retrying, may lead to a peer with
+// an UpToDate disk, and its handshake can complete as soon as another
+// link of the resource drops; a Connected peer with a disk may be one
+// already.
+func (r *KernelResource) SourceRuledOutBesides(peers ...string) bool {
+	return !slices.ContainsFunc(r.Connections, func(c KernelConnection) bool {
+		if slices.Contains(peers, c.Name) || c.ConnectionState == string(ConnectionStateStandAlone) {
+			return false
+		}
+
+		if c.ConnectionState != string(ConnectionStateConnected) || len(c.PeerDevices) == 0 {
+			return true
+		}
+
+		return slices.ContainsFunc(c.PeerDevices, func(p KernelPeerDevice) bool {
+			return p.PeerDiskState != string(DiskStateDiskless)
+		})
+	})
+}
+
 // ResyncDependency is the shape of a resync that can stall on another
 // peer: a local Inconsistent volume of the resource is SyncTarget of one
 // peer (Active) while its resync from another one (Paused) waits on it

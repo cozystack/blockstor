@@ -360,3 +360,47 @@ func TestKernelStatusResyncDependencyActiveOnlyCopy(t *testing.T) {
 		}
 	}
 }
+
+func TestKernelStatusSourceRuledOutBesides(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		conn string
+		want bool
+	}{
+		"StandAlone":           {`"connection-state":"StandAlone"`, true},
+		"Connected diskless":   {`"connection-state":"Connected","peer_devices":[{"volume":0,"peer-disk-state":"Diskless"}]`, true},
+		"Connected UpToDate":   {`"connection-state":"Connected","peer_devices":[{"volume":0,"peer-disk-state":"UpToDate"}]`, false},
+		"Connected Outdated":   {`"connection-state":"Connected","peer_devices":[{"volume":0,"peer-disk-state":"Outdated"}]`, false},
+		"Connecting":           {`"connection-state":"Connecting","peer_devices":[{"volume":0,"peer-disk-state":"DUnknown"}]`, false},
+		"Connected, no volume": {`"connection-state":"Connected"`, false},
+	} {
+		raw := `[{"name":"r","role":"Secondary","devices":[{"volume":0,"disk-state":"Inconsistent"}],"connections":[
+ {"name":"p","connection-state":"StandAlone"},{"name":"x",` + tc.conn + `}]}]`
+
+		res := kernelStatus(t, raw)
+
+		if got := res[0].SourceRuledOutBesides("p"); got != tc.want {
+			t.Errorf("%s: SourceRuledOutBesides = %v, want %v", name, got, tc.want)
+		}
+
+		if !res[0].SourceRuledOutBesides("p", "x") {
+			t.Errorf("%s: a peer named besides counted", name)
+		}
+	}
+}
+
+func TestKernelStatusSyncTargetOf(t *testing.T) {
+	t.Parallel()
+
+	raw := `[{"name":"r","role":"Secondary","devices":[{"volume":0,"disk-state":"Inconsistent"}],"connections":[
+ {"name":"a","connection-state":"Connected","peer_devices":[{"volume":0,"replication-state":"SyncTarget"}]},
+ {"name":"b","connection-state":"Connected","peer_devices":[{"volume":0,"replication-state":"PausedSyncT"}]}]}]`
+
+	res := kernelStatus(t, raw)
+
+	if !res[0].SyncTargetOf("a") || res[0].SyncTargetOf("b") || res[0].SyncTargetOf("c") {
+		t.Errorf("SyncTargetOf a, b, c = %v, %v, %v; want true, false, false",
+			res[0].SyncTargetOf("a"), res[0].SyncTargetOf("b"), res[0].SyncTargetOf("c"))
+	}
+}
