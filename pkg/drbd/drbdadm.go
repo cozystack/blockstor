@@ -65,6 +65,10 @@ type Adm struct {
 	// statusTimeout bounds each `drbdsetup status` call (status);
 	// DefaultStatusTimeout when zero.
 	statusTimeout time.Duration
+
+	// forceDisconnectTimeout bounds each forced disconnect
+	// (ForceDisconnectPeer); ForceDisconnectTimeout when zero.
+	forceDisconnectTimeout time.Duration
 }
 
 // schemaFailure is a failed schema read and when it failed.
