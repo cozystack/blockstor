@@ -46,9 +46,11 @@ type KernelDevice struct {
 	Open      yesNo  `json:"open"`
 }
 
-// KernelConnection is one peer of a KernelResource.
+// KernelConnection is one peer of a KernelResource. PeerNodeID is nil
+// when drbd-utils did not report it.
 type KernelConnection struct {
 	Name            string             `json:"name"`
+	PeerNodeID      *int32             `json:"peer-node-id"`
 	ConnectionState string             `json:"connection-state"`
 	PeerRole        string             `json:"peer-role"`
 	PeerDevices     []KernelPeerDevice `json:"peer_devices"`
@@ -180,6 +182,18 @@ func (r *KernelResource) InconsistentSecondary() bool {
 		})
 }
 
+// PeerNodeID is the node id of this node's connection to peer, as
+// `drbdsetup` names a connection, and false when the status did not
+// report it.
+func (r *KernelResource) PeerNodeID(peer string) (int32, bool) {
+	i := slices.IndexFunc(r.Connections, func(c KernelConnection) bool { return c.Name == peer && c.PeerNodeID != nil })
+	if i < 0 {
+		return 0, false
+	}
+
+	return *r.Connections[i].PeerNodeID, true
+}
+
 // PeerPrimary reports whether this node's connection to peer is
 // Connected to a Primary.
 func (r *KernelResource) PeerPrimary(peer string) bool {
@@ -221,13 +235,14 @@ func (r *KernelResource) ResyncDependency() (ResyncDependency, bool) {
 					}
 				case dep.Paused == "" && slices.Contains(strings.Split(peerDevice.ResyncSuspended, ","), "dependency"):
 					dep.Paused = conn.Name
+					dep.PausedConnected = conn.ConnectionState == string(ConnectionStateConnected)
 					dep.PausedOutstanding = peerDevice.Pending + peerDevice.Unacked
 				}
 			}
 		}
 
 		if dep.Active != "" && dep.Paused != "" {
-			dep.ActiveOnlyCopy = !r.peerUpToDateExcept(dev.Volume, dep.Active)
+			dep.ActiveOnlyCopy = dep.PausedConnected && !r.peerUpToDateExcept(dev.Volume, dep.Active)
 
 			return dep, true
 		}
@@ -243,9 +258,14 @@ func (r *KernelResource) ResyncDependency() (ResyncDependency, bool) {
 // PausedOutstanding is the same count on the Paused link: resync
 // requests sent to that peer before it was paused that it never
 // answered, the ones the active resync's replies can defer to.
-// ActiveOnlyCopy is whether Active holds the only UpToDate disk of the
-// volume this node sees, the Paused peer lacking the data too: the shape
-// of an initial sync, where the data exists on its source alone.
+// PausedConnected is whether the Paused link is Connected; one that is
+// not holds no requests (a disconnect drops them) and has a disk this
+// node cannot read. ActiveOnlyCopy is whether Active holds the only
+// UpToDate disk of the volume this node sees, the Paused peer connected
+// and lacking the data too: the shape of an initial sync, where the data
+// exists on its source alone. A Paused peer stuck connecting is not
+// taken for an empty one: a wedged link to Active holds the two-phase
+// commit of its connect back, and it can be UpToDate all the while.
 type ResyncDependency struct {
 	Volume            int32
 	Active            string
@@ -255,6 +275,7 @@ type ResyncDependency struct {
 	Received          int64
 	Outstanding       int64
 	PausedOutstanding int64
+	PausedConnected   bool
 	ActiveOnlyCopy    bool
 }
 
