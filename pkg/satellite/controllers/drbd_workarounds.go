@@ -179,6 +179,7 @@ func (c WorkaroundsConfig) logState(logger logr.Logger) {
 type workaroundAdm interface {
 	KernelStatus(ctx context.Context) ([]drbd.KernelResource, error)
 	DisconnectPeer(ctx context.Context, resource, peer string) error
+	ForceDisconnectPeer(ctx context.Context, resource, peer string, peerNodeID int32) error
 	ConnectPeer(ctx context.Context, resource, peer string) error
 	Secondary(ctx context.Context, resource string) error
 	Down(ctx context.Context, resource string) error
@@ -483,6 +484,17 @@ func (w *DRBDWorkaroundsRunnable) acted(logger logr.Logger, obj runtime.Object, 
 	}
 }
 
+// failedOn logs a workaround action that did not go through and records
+// it on obj as a Warning Event, so `kubectl describe` does not show the
+// action it announced with nothing saying it failed.
+func (w *DRBDWorkaroundsRunnable) failedOn(logger logr.Logger, obj runtime.Object, err error, resource, note string) {
+	logger.Error(err, "DRBD workaround: "+note, "resource", resource)
+
+	if w.Recorder != nil && obj != nil {
+		w.Recorder.Eventf(obj, nil, corev1.EventTypeWarning, "DRBDWorkaroundFailed", "DRBDWorkaround", "%s: %v", note, err)
+	}
+}
+
 // failed logs a workaround action that did not go through.
 func (*DRBDWorkaroundsRunnable) failed(logger logr.Logger, err error, resource, what string) {
 	logger.Error(err, "DRBD workaround: "+what, "resource", resource)
@@ -609,13 +621,16 @@ const heldRequestsMaxClearFactor = 8
 // resyncProgress is how far the resync of a resource from Active got
 // when it was last seen, and on how many passes in a row it stalled.
 // PausedTried is the active peer a disconnect of the paused peer was
-// already tried for, kept while the resource is Inconsistent.
+// already tried for, kept while the resource is Inconsistent. Unforced
+// is the peer whose plain disconnect failed on the last action: the next
+// disconnect of it is forced (disconnectStalled), kept the same way.
 type resyncProgress struct {
 	drbd.ResyncDependency
 
 	At          time.Time
 	Passes      int
 	PausedTried string
+	Unforced    string
 }
 
 // stalled reports whether the resync moved too little from prev to dep
@@ -654,7 +669,7 @@ func (w *DRBDWorkaroundsRunnable) now() time.Time {
 // progress is dep as seen on this pass, with the stalled passes in a row
 // counted on from prev when seen.
 func (w *DRBDWorkaroundsRunnable) progress(prev *resyncProgress, seen bool, dep *drbd.ResyncDependency) resyncProgress {
-	progress := resyncProgress{ResyncDependency: *dep, At: w.now(), PausedTried: prev.PausedTried}
+	progress := resyncProgress{ResyncDependency: *dep, At: w.now(), PausedTried: prev.PausedTried, Unforced: prev.Unforced}
 
 	// The kernel zeroes received on a reconnect (drbd_nl.c), so a drop
 	// means the link to the active peer is a new one: count afresh.
@@ -679,8 +694,8 @@ func (w *DRBDWorkaroundsRunnable) checkStalledResync(
 
 	dep, ok := res.ResyncDependency()
 	if !ok {
-		if prev.PausedTried != "" && res.Inconsistent() {
-			stalls[res.Name] = resyncProgress{PausedTried: prev.PausedTried}
+		if (prev.PausedTried != "" || prev.Unforced != "") && res.Inconsistent() {
+			stalls[res.Name] = resyncProgress{PausedTried: prev.PausedTried, Unforced: prev.Unforced}
 		}
 
 		return
@@ -714,20 +729,27 @@ func (w *DRBDWorkaroundsRunnable) checkStalledResync(
 	}
 
 	if !paused && !res.PrimaryRuledOut() {
-		w.reconnectPrimarySource(ctx, logger, res, replica, &dep, stuck)
+		progress.Unforced = w.reconnectPrimarySource(ctx, logger, res, replica, &dep, stuck, progress.Unforced)
+		stalls[res.Name] = progress
 
 		return
 	}
 
 	if !paused {
-		w.reconnectActivePeer(ctx, logger, res, replica, &dep, stuck)
+		progress.Unforced = w.reconnectActivePeer(ctx, logger, res, replica, &dep, stuck, progress.Unforced == dep.Active)
+		stalls[res.Name] = progress
 
 		return
 	}
 
-	if w.disconnectPausedPeer(ctx, logger, res, replica, &dep, stuck) {
-		stalls[res.Name] = resyncProgress{ResyncDependency: dep, At: progress.At, PausedTried: dep.Active}
+	progress.Unforced = w.disconnectPausedPeer(ctx, logger, res, replica, &dep, stuck, progress.Unforced == dep.Paused)
+	if progress.Unforced == "" {
+		// Gone through, or failed forced as well: the next action is the
+		// reconnect of the active peer.
+		progress.PausedTried = dep.Active
 	}
+
+	stalls[res.Name] = progress
 }
 
 // stalledResyncRefusal is why the check leaves the stall of dep in res to
@@ -845,11 +867,13 @@ func forcedDisconnectCommand(res *drbd.KernelResource, peer string) string {
 // connect it sooner: it runs `adjust --skip-net` while a peer is
 // StandAlone with its volumes still registered, which is how a
 // disconnect leaves it (pkg/satellite reconciler.go
-// shouldSkipNetOnAdjust). It reports whether the disconnect went through.
+// shouldSkipNetOnAdjust). force is whether the plain disconnect of the
+// paused peer already failed; it returns the peer whose plain disconnect
+// failed now, or "" (disconnectStalled).
 func (w *DRBDWorkaroundsRunnable) disconnectPausedPeer(
 	ctx context.Context, logger logr.Logger, res *drbd.KernelResource,
-	replica *blockstoriov1alpha1.Resource, dep *drbd.ResyncDependency, stuck string,
-) bool {
+	replica *blockstoriov1alpha1.Resource, dep *drbd.ResyncDependency, stuck string, force bool,
+) string {
 	w.acted(logger, replica, res.Name, "DRBDResyncStalled", fmt.Sprintf(
 		"%s: disconnecting %s, connecting it again on a later pass with a Primary ruled out (LINBIT/drbd#149)",
 		stuck, dep.Paused))
@@ -861,23 +885,65 @@ func (w *DRBDWorkaroundsRunnable) disconnectPausedPeer(
 	// one.
 	w.oweReconnect(logger, res.Name, dep.Paused, false)
 
-	err := w.Adm.DisconnectPeer(ctx, res.Name, dep.Paused)
-	if err != nil {
-		w.failed(logger, err, res.Name, "disconnect the peer a stalled resync waits on")
+	unforced, _ := w.disconnectStalled(ctx, logger, res, replica, dep.Paused, force,
+		"the next action reconnects "+dep.Active+" instead")
 
-		return false
+	return unforced
+}
+
+// disconnectStalled drops the link of res to peer for a stalled-resync
+// action, with `drbdadm disconnect`, or, when force is set because that
+// failed on the last action, `drbdsetup disconnect --force`. On the
+// 0.4.1 stand a plain disconnect of a link whose peer stopped draining
+// it, or of another link of the resource (the state change has to pass
+// the wedged one), hit drbdadm's 10 s limit every time and changed
+// nothing, while the forced one returned within seconds. A failure is
+// logged and recorded as a Warning Event with what the next action does;
+// a forced one that fails is followed by afterForced. It returns the peer
+// whose plain disconnect failed, for the next action to force, or "",
+// and whether the disconnect went through.
+func (w *DRBDWorkaroundsRunnable) disconnectStalled(
+	ctx context.Context, logger logr.Logger, res *drbd.KernelResource,
+	replica *blockstoriov1alpha1.Resource, peer string, force bool, afterForced string,
+) (string, bool) {
+	nodeID, known := res.PeerNodeID(peer)
+	forced := force && known
+
+	var err error
+	if forced {
+		err = w.Adm.ForceDisconnectPeer(ctx, res.Name, peer, nodeID)
+	} else {
+		err = w.Adm.DisconnectPeer(ctx, res.Name, peer)
 	}
 
-	return true
+	if err == nil {
+		return "", true
+	}
+
+	// force without a node id to force with ran the plain one again;
+	// count it as forced, so the action still moves on.
+	if force {
+		w.failedOn(logger, replica, err, res.Name, fmt.Sprintf(
+			"the forced disconnect of %s for a stalled resync failed; %s", peer, afterForced))
+
+		return "", false
+	}
+
+	w.failedOn(logger, replica, err, res.Name, fmt.Sprintf(
+		"the disconnect of %s for a stalled resync failed; the next action forces it, `%s`",
+		peer, forcedDisconnectCommand(res, peer)))
+
+	return peer, false
 }
 
 // reconnectActivePeer disconnects and connects the peer the stalled
 // resync pulls from, as the LINSTOR plunger does, with no Primary in
-// sight; reconnectPrimarySource is the case with one.
+// sight; reconnectPrimarySource is the case with one. force and the
+// result are disconnectStalled's.
 func (w *DRBDWorkaroundsRunnable) reconnectActivePeer(
 	ctx context.Context, logger logr.Logger, res *drbd.KernelResource,
-	replica *blockstoriov1alpha1.Resource, dep *drbd.ResyncDependency, stuck string,
-) {
+	replica *blockstoriov1alpha1.Resource, dep *drbd.ResyncDependency, stuck string, force bool,
+) string {
 	w.acted(logger, replica, res.Name, "DRBDResyncStalled", fmt.Sprintf(
 		"%s: disconnecting and connecting %s (LINBIT/drbd#149)", stuck, dep.Active))
 
@@ -885,21 +951,28 @@ func (w *DRBDWorkaroundsRunnable) reconnectActivePeer(
 	// disconnectPausedPeer gives.
 	w.oweReconnect(logger, res.Name, dep.Active, false)
 
-	err := w.Adm.DisconnectPeer(ctx, res.Name, dep.Active)
-	if err != nil {
-		w.failed(logger, err, res.Name, "reconnect the peer a resync stalled on")
+	unforced, ok := w.disconnectStalled(ctx, logger, res, replica, dep.Active, force,
+		"the next action forces it again")
+	if !ok {
+		if unforced == "" {
+			// Forced and failed: force it again.
+			unforced = dep.Active
+		}
 
-		return
+		return unforced
 	}
 
-	err = w.Adm.ConnectPeer(ctx, res.Name, dep.Active)
+	err := w.Adm.ConnectPeer(ctx, res.Name, dep.Active)
 	if err != nil {
-		w.failed(logger, err, res.Name, "reconnect the peer a resync stalled on")
+		w.failedOn(logger, replica, err, res.Name, fmt.Sprintf(
+			"the connect of %s after its disconnect for a stalled resync failed; it is retried on the next pass", dep.Active))
 
-		return
+		return ""
 	}
 
 	w.settleReconnect(logger, res.Name, dep.Active)
+
+	return ""
 }
 
 // reconnectPrimarySource disconnects and connects the active peer when
@@ -927,14 +1000,23 @@ func (w *DRBDWorkaroundsRunnable) reconnectActivePeer(
 // Last, the Primary is connected again, only while this node is still
 // all Inconsistent and no other link can bring a source
 // (reconnectSafe); otherwise the connect stays owed and reported.
+//
+// unforced is the peer whose plain disconnect failed on the last action,
+// and the result the one whose plain disconnect failed now
+// (disconnectStalled): either disconnect that failed plain is forced on
+// the next action. That action still sees the stall: a StandAlone paused
+// peer keeps resync-suspended:dependency in the kernel status (the
+// 0.4.1-alpha.5 stand), so drbd.KernelResource.ResyncDependency still
+// names it, and a paused peer already StandAlone is not disconnected
+// again.
 func (w *DRBDWorkaroundsRunnable) reconnectPrimarySource(
 	ctx context.Context, logger logr.Logger, res *drbd.KernelResource,
-	replica *blockstoriov1alpha1.Resource, dep *drbd.ResyncDependency, stuck string,
-) {
+	replica *blockstoriov1alpha1.Resource, dep *drbd.ResyncDependency, stuck, unforced string,
+) string {
 	name, primary, paused := res.Name, dep.Active, dep.Paused
 
 	if !w.primarySourceStill(ctx, logger, name, primary, paused) {
-		return
+		return ""
 	}
 
 	note := fmt.Sprintf("%s: disconnecting and connecting %s, the Primary", stuck, primary)
@@ -951,53 +1033,70 @@ func (w *DRBDWorkaroundsRunnable) reconnectPrimarySource(
 	if dropPaused {
 		w.oweReconnect(logger, name, paused, false)
 
-		err := w.Adm.DisconnectPeer(ctx, name, paused)
-		if err != nil {
-			w.failed(logger, err, name, "disconnect the paused peer before the Primary a stalled resync pulls from")
+		failed, ok := w.disconnectStalled(ctx, logger, res, replica, paused, unforced == paused,
+			"the next action forces it again")
+		if !ok {
+			if failed == "" {
+				// Forced and failed: force it again.
+				failed = paused
+			}
 
-			return
+			return failed
 		}
 
 		if !w.primarySourceStill(ctx, logger, name, primary) {
-			return
+			return ""
 		}
 	}
 
-	w.reconnectPrimary(ctx, logger, name, primary)
+	return w.reconnectPrimary(ctx, logger, res, replica, primary, unforced == primary)
 }
 
 // reconnectPrimary is the last two steps of reconnectPrimarySource: the
-// disconnect of primary, its connect owed and marked first, and the
-// connect once reconnectSafe.
-func (w *DRBDWorkaroundsRunnable) reconnectPrimary(ctx context.Context, logger logr.Logger, name, primary string) {
+// disconnect of primary, its connect owed and marked first, forced when
+// force is set, and the connect once reconnectSafe. The result is
+// disconnectStalled's: the peer whose plain disconnect failed, for the
+// next action to force.
+func (w *DRBDWorkaroundsRunnable) reconnectPrimary(
+	ctx context.Context, logger logr.Logger, res *drbd.KernelResource,
+	replica *blockstoriov1alpha1.Resource, primary string, force bool,
+) string {
+	name := res.Name
+
 	if !w.oweReconnect(logger, name, primary, true) {
 		w.settleReconnect(logger, name, primary)
 		logger.Info("DRBD workaround: not disconnecting the Primary a stalled resync pulls from: "+
 			"its owed connect could not be recorded as the Primary's", "resource", name, "peer", primary)
 
-		return
+		return ""
 	}
 
-	err := w.Adm.DisconnectPeer(ctx, name, primary)
-	if err != nil {
-		w.failed(logger, err, name, "reconnect the Primary a resync stalled on")
+	failed, ok := w.disconnectStalled(ctx, logger, res, replica, primary, force, "the next action forces it again")
+	if !ok {
+		if failed == "" {
+			// Forced and failed: force it again.
+			failed = primary
+		}
 
-		return
+		return failed
 	}
 
 	if !w.reconnectSafe(ctx, logger, name, primary) {
 		// Left owed: reconnect reports it and connects it once safe.
-		return
+		return ""
 	}
 
-	err = w.Adm.ConnectPeer(ctx, name, primary)
+	err := w.Adm.ConnectPeer(ctx, name, primary)
 	if err != nil {
-		w.failed(logger, err, name, "reconnect the Primary a resync stalled on")
+		w.failedOn(logger, replica, err, name, fmt.Sprintf(
+			"the connect of %s after its disconnect for a stalled resync failed; it is retried on the next pass", primary))
 
-		return
+		return ""
 	}
 
 	w.settleReconnect(logger, name, primary)
+
+	return ""
 }
 
 // primarySourceStill reads the kernel status again right before a step

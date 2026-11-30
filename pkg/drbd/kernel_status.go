@@ -23,7 +23,9 @@ import (
 	"context"
 	"encoding/json"
 	"slices"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/cockroachdb/errors"
 )
@@ -125,6 +127,33 @@ func (a *Adm) KernelStatus(ctx context.Context) ([]KernelResource, error) {
 // `drbdadm disconnect <resource>:<peer>`. Nothing on disk changes.
 func (a *Adm) DisconnectPeer(ctx context.Context, resource, peer string) error {
 	return a.run(ctx, "disconnect", resource+":"+peer)
+}
+
+// ForceDisconnectTimeout bounds one forced disconnect. On the stand it
+// returned within 3 s where the plain one hit drbdadm's 10 s limit.
+const ForceDisconnectTimeout = 30 * time.Second
+
+// ForceDisconnectPeer drops this node's connection to peer, whose node id
+// is peerNodeID, for resource with `drbdsetup disconnect <resource>
+// <peer-node-id> --force`: the link goes down without waiting for the
+// cluster-wide state change a plain disconnect waits on, which never
+// commits while a peer stops draining the link. Nothing on disk changes,
+// here or on the peer. Bounded by ForceDisconnectTimeout.
+func (a *Adm) ForceDisconnectPeer(ctx context.Context, resource, peer string, peerNodeID int32) error {
+	timeout := a.forceDisconnectTimeout
+	if timeout <= 0 {
+		timeout = ForceDisconnectTimeout
+	}
+
+	callCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	_, err := a.exec.Run(callCtx, "drbdsetup", "disconnect", resource, strconv.Itoa(int(peerNodeID)), "--force")
+	if err != nil {
+		return errors.Wrapf(err, "drbdsetup disconnect %s %d --force (%s)", resource, peerNodeID, peer)
+	}
+
+	return nil
 }
 
 // ConnectPeer connects this node to peer for resource again, `drbdadm
