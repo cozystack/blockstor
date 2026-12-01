@@ -38,6 +38,7 @@ import (
 	"github.com/cozystack/blockstor/pkg/passphrase"
 	"github.com/cozystack/blockstor/pkg/satellite/stream"
 	storek8s "github.com/cozystack/blockstor/pkg/store/k8s"
+	"github.com/cozystack/blockstor/pkg/tenantkey"
 )
 
 // reconcileTriggerBuffer bounds the observer → reconciler trigger
@@ -373,6 +374,7 @@ func wireLUKSKeys(mgr manager.Manager, cfg *Config) {
 		Unlocker: &passphrase.Unlocker{
 			Secrets: passphrase.Secrets{Reader: reader, Namespace: cfg.Namespace},
 		},
+		Tenants: &tenantkey.Loader{Reader: reader},
 	})
 }
 

@@ -20,6 +20,7 @@ package controllers
 
 import (
 	"bytes"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -39,6 +40,7 @@ import (
 	"github.com/cozystack/blockstor/pkg/passphrase"
 	"github.com/cozystack/blockstor/pkg/satellite"
 	intent "github.com/cozystack/blockstor/pkg/satellite/intent"
+	"github.com/cozystack/blockstor/pkg/tenantkey"
 )
 
 const keysNS = "blockstor-system"
@@ -78,6 +80,16 @@ func newKeysRig(t *testing.T, unlocked bool, objs ...client.Object) *keysRig {
 		pass = "wrong"
 	}
 
+	// The replicas' definition, under the cluster master key, unless the
+	// test brings its own.
+	if !slices.ContainsFunc(objs, func(obj client.Object) bool {
+		_, isRD := obj.(*blockstoriov1alpha1.ResourceDefinition)
+
+		return isRD
+	}) {
+		objs = append(objs, &blockstoriov1alpha1.ResourceDefinition{ObjectMeta: metav1.ObjectMeta{Name: "pvc-k"}})
+	}
+
 	objs = append(objs,
 		&corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{Name: passphrase.KeyringSecretName, Namespace: keysNS},
@@ -97,6 +109,7 @@ func newKeysRig(t *testing.T, unlocked bool, objs ...client.Object) *keysRig {
 			Client:   cli,
 			Reader:   cli,
 			Unlocker: &passphrase.Unlocker{Secrets: passphrase.Secrets{Reader: cli, Namespace: keysNS}},
+			Tenants:  &tenantkey.Loader{Reader: cli},
 		},
 	}
 }
