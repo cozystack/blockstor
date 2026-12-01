@@ -174,6 +174,9 @@ type ResourceReconciler struct {
 
 	// waits reports an apply that waits too long for the controller.
 	waits controllerWaits
+
+	// failures keeps a refusal from being reported on every retry.
+	failures failureEvents
 }
 
 // Reconcile runs one pass of reconcileResource, retries one that lost
@@ -383,6 +386,7 @@ func (r *ResourceReconciler) reconcileResource(ctx context.Context, req ctrl.Req
 			r.retries.reset(req.Name)
 			r.deleteRetries.reset(req.Name)
 			r.waits.forget(req.Name)
+			r.failures.forget(req.Name)
 
 			return ctrl.Result{}, nil
 		}
@@ -748,6 +752,7 @@ func (r *ResourceReconciler) nextPass(
 		return ctrl.Result{RequeueAfter: applyFailureRequeue}
 	}
 
+	r.failures.forget(res.Name)
 	r.recordRecovery(res, r.retries.reset(res.Name), logger)
 
 	if retryAsked {
@@ -956,6 +961,9 @@ func (r *ResourceReconciler) holdForAdoptedPeers(
 // for it reads as a fault that is not there. Only a wait that lasts
 // past a minute is reported, once (trackControllerWait).
 //
+// A refusal is reported once while the replica keeps meeting it
+// (failureEvents); the log line stays on every pass.
+//
 // A peer the apply reconnected after the kernel dropped it is reported
 // here as well (recordReconnectedPeers), whether the apply went through
 // or not.
@@ -989,7 +997,9 @@ func (r *ResourceReconciler) recordPerResourceFailures(
 		}
 
 		reason, note := applyFailureEvent(result.GetMessage())
-		r.Config.Recorder.Eventf(res, nil, corev1.EventTypeWarning, reason, "Apply", "%s", note)
+		if r.failures.report(res.Name, reason) {
+			r.Config.Recorder.Eventf(res, nil, corev1.EventTypeWarning, reason, "Apply", "%s", note)
+		}
 	}
 
 	waiting := anyFailed && !anyFault
