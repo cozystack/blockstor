@@ -58,7 +58,7 @@ func NewInMemory() *InMemory {
 		resourceDefinitions:    rds,
 		resources:              resources,
 		volumeDefinitions:      &inMemoryVolumeDefinitions{m: map[vdKey]apiv1.VolumeDefinition{}},
-		snapshots:              &inMemorySnapshots{m: map[snapKey]apiv1.Snapshot{}},
+		snapshots:              &inMemorySnapshots{m: map[snapKey]apiv1.Snapshot{}, rds: rds},
 		physicalDevices:        &inMemoryPhysicalDevices{m: map[string]apiv1.PhysicalDevice{}},
 		controllerProps:        &inMemoryControllerProps{props: map[string]string{}},
 		storagePoolDefinitions: &inMemoryStoragePoolDefinitions{m: map[string]StoragePoolDefinition{}},

@@ -623,6 +623,7 @@ func (r *AutoSnapshotRunnable) createAutoSnapshot(
 			SuspendIO:         true,
 			VolumeDefinitions: volumeRefsFromRD(rd),
 			LUKSKeys:          target.luksKeys,
+			EncryptionKeyRef:  tenantKeyRefOf(rd),
 		},
 	}
 
@@ -976,4 +977,14 @@ func volumeRefsFromRD(rd *blockstoriov1alpha1.ResourceDefinition) []blockstoriov
 	}
 
 	return out
+}
+
+// tenantKeyRefOf is the tenant key rd wraps its volume passwords under, nil
+// for the cluster master key.
+func tenantKeyRefOf(rd *blockstoriov1alpha1.ResourceDefinition) *blockstoriov1alpha1.TenantKeyRef {
+	if rd.Spec.Encryption == nil {
+		return nil
+	}
+
+	return rd.Spec.Encryption.KeySecretRef.DeepCopy()
 }

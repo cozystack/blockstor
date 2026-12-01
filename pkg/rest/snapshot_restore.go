@@ -1447,7 +1447,7 @@ func (s *Server) materializeRestoredRD(ctx context.Context, srcRD string, req *s
 		PeerSlots: store.ReplicaPeerSlots(0, srcRDObj.PeerSlots),
 	}
 
-	err = s.shapeRestoredRD(ctx, &newRD, &srcRDObj, overrides)
+	err = s.shapeRestoredRD(ctx, &newRD, &srcRDObj, snap, overrides)
 	if err != nil {
 		return materialisedRD{}, err
 	}
@@ -1519,9 +1519,19 @@ func (s *Server) materializeRestoredRD(ctx context.Context, srcRD string, req *s
 // clone's own edits, then peer authentication. The secret copied from the
 // source is dropped first, so the copy gets one of its own, as LINSTOR
 // generates a new one for every restore and clone.
+//
+// The restored volumes stay under the key the snapshot's passwords are
+// wrapped under: a target already there under another key, or one whose
+// own property or group names another, is refused before anything is
+// written.
 func (s *Server) shapeRestoredRD(
-	ctx context.Context, newRD, srcRD *apiv1.ResourceDefinition, overrides *rdShapeOverrides,
+	ctx context.Context, newRD, srcRD *apiv1.ResourceDefinition, snap *apiv1.Snapshot, overrides *rdShapeOverrides,
 ) error {
+	err := s.refuseRestoreAcrossKeys(ctx, newRD.Name, snap)
+	if err != nil {
+		return err
+	}
+
 	if newRD.Props == nil {
 		newRD.Props = store.TravellingProps(srcRD.Props)
 	}
@@ -1530,7 +1540,34 @@ func (s *Server) shapeRestoredRD(
 
 	overrides.applyTo(newRD)
 
+	err = store.StampTenantKey(ctx, s.Store, newRD, &store.TenantKeySource{
+		Key: snap.EncryptionKey, From: "snapshot '" + snap.Name + "'",
+	})
+	if err != nil {
+		return err //nolint:wrapcheck // surfaced via writeStoreError
+	}
+
 	return store.SeedPeerAuthentication(ctx, s.Store, newRD, "") //nolint:wrapcheck // surfaced via writeStoreError
+}
+
+// refuseRestoreAcrossKeys refuses, before anything is written, a restore or
+// clone whose target ends up under another encryption key than the
+// snapshot's passwords: a target already there under another key, or a
+// new one whose own property or group names one. The passwords would have
+// to be unwrapped under one key and wrapped under the other.
+func (s *Server) refuseRestoreAcrossKeys(ctx context.Context, target string, snap *apiv1.Snapshot) error {
+	source := &store.TenantKeySource{Key: snap.EncryptionKey, From: "snapshot '" + snap.Name + "'"}
+
+	existing, err := s.Store.ResourceDefinitions().GetUncached(ctx, target)
+	if err == nil {
+		return store.RefuseTenantKeyChange(&existing, source) //nolint:wrapcheck // surfaced via writeStoreError
+	}
+
+	if !errors.Is(err, store.ErrNotFound) {
+		return err //nolint:wrapcheck // surfaced via writeStoreError
+	}
+
+	return nil
 }
 
 // flagUnappliedGroupStack annotates rd with the layers its group asks for and

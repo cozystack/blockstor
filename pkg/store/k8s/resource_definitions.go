@@ -429,6 +429,12 @@ func crdToWireRD(crd *crdv1alpha1.ResourceDefinition) apiv1.ResourceDefinition {
 		out.PeerSlots = *crd.Spec.PeerSlots
 	}
 
+	if crd.Spec.Encryption != nil && crd.Spec.Encryption.KeySecretRef != nil {
+		out.EncryptionKey = &apiv1.TenantKeyRef{
+			Namespace: crd.Spec.Encryption.KeySecretRef.Namespace, Name: crd.Spec.Encryption.KeySecretRef.Name,
+		}
+	}
+
 	return out
 }
 
@@ -506,6 +512,14 @@ func wireToCRDRDSpec(in *apiv1.ResourceDefinition) crdv1alpha1.ResourceDefinitio
 	if in.PeerSlots > 0 {
 		slots := in.PeerSlots
 		spec.PeerSlots = &slots
+	}
+
+	// Only the create reads it; every update carries the stored
+	// encryption block across instead.
+	if in.EncryptionKey != nil {
+		spec.Encryption = &crdv1alpha1.EncryptionConfig{KeySecretRef: &crdv1alpha1.TenantKeyRef{
+			Namespace: in.EncryptionKey.Namespace, Name: in.EncryptionKey.Name,
+		}}
 	}
 
 	return spec

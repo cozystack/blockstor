@@ -158,7 +158,7 @@ func (s *Server) spawnCreate(w http.ResponseWriter, r *http.Request, rgName stri
 		return
 	}
 
-	err := s.Store.ResourceDefinitions().Create(r.Context(), &rd)
+	err := s.createSpawnedRD(r.Context(), &rd)
 	if err != nil {
 		writeStoreError(w, err)
 
@@ -215,6 +215,17 @@ func (s *Server) spawnCreate(w http.ResponseWriter, r *http.Request, rgName stri
 		RetCode: maskInfo,
 		Message: "resource definition spawned: " + rd.Name,
 	}}, notReady...))
+}
+
+// createSpawnedRD writes the spawned definition, with the tenant key its
+// group names fixed first, before any replica exists.
+func (s *Server) createSpawnedRD(ctx context.Context, rd *apiv1.ResourceDefinition) error {
+	err := store.StampTenantKey(ctx, s.Store, rd, nil)
+	if err != nil {
+		return err //nolint:wrapcheck // surfaced via writeStoreError
+	}
+
+	return s.Store.ResourceDefinitions().Create(ctx, rd) //nolint:wrapcheck // surfaced via writeStoreError
 }
 
 // refuseSpawnBeyondPeerSlots answers a spawn whose placement the peer

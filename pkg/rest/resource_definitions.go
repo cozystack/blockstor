@@ -287,6 +287,22 @@ func (s *Server) stampRDEffectiveProps(ctx context.Context, rd *apiv1.ResourceDe
 	return nil
 }
 
+// prepareNewRD settles what a new definition gets before it is written:
+// its tenant key, if it or its group names one, fixed before any replica
+// can format a volume under another key, and the peer slots and peer
+// authentication its replicas get, resolved as LINSTOR resolves them when
+// it creates the DRBD layer. False means a refusal has been written.
+func (s *Server) prepareNewRD(w http.ResponseWriter, r *http.Request, rd *apiv1.ResourceDefinition, body *apiv1.ResourceDefinitionCreate) bool {
+	err := store.StampTenantKey(r.Context(), s.Store, rd, nil)
+	if err != nil {
+		writeStoreError(w, err)
+
+		return false
+	}
+
+	return s.prepareDRBDLayer(w, r, rd, body.DrbdPeerSlots, body.DrbdSecret)
+}
+
 func (s *Server) handleRDCreate(w http.ResponseWriter, r *http.Request) {
 	var body apiv1.ResourceDefinitionCreate
 
@@ -365,10 +381,7 @@ func (s *Server) handleRDCreate(w http.ResponseWriter, r *http.Request) {
 	// and the linstor-csi CreateVolume hot path.
 	seedAutoQuorumDefaults(&rd)
 
-	// The peer slots and the peer authentication the definition's
-	// replicas get, resolved now as LINSTOR resolves them when it creates
-	// the definition's DRBD layer.
-	if !s.prepareDRBDLayer(w, r, &rd, body.DrbdPeerSlots, body.DrbdSecret) {
+	if !s.prepareNewRD(w, r, &rd, &body) {
 		return
 	}
 

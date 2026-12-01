@@ -75,6 +75,11 @@ type Snapshot struct {
 	// field, so it never reaches the wire.
 	AbortReason string `json:"-"`
 
+	// EncryptionKey is the CRD's spec.encryptionKeyRef: the tenant key the
+	// snapshot's LUKS passwords are wrapped under, nil for the cluster
+	// master key. Not on the wire.
+	EncryptionKey *TenantKeyRef `json:"-"`
+
 	// DeleteFailures carries the per-node errors the satellites hit
 	// deleting their copies of a deleting snapshot, so the delete call
 	// can answer with them. Internal: LINSTOR has no such field and

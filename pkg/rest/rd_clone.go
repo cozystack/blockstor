@@ -1624,6 +1624,10 @@ func (s *Server) ensureCloneSnapshot(
 
 	snap.Snapshots = makeSnapshotPerNode(snapName, snap.Nodes, snap.VolumeDefinitions)
 
+	// What the store records for it, read off the definition: the clone is
+	// built from this value, not from a read-back.
+	snap.EncryptionKey = src.EncryptionKey
+
 	err = s.Store.Snapshots().Create(ctx, &snap)
 	if err != nil {
 		writeCloneRefused(w, http.StatusInternalServerError, src.Name, cloneName, &apiv1.APICallRc{
@@ -2306,6 +2310,11 @@ func (s *Server) cloneEmptyRDShell(w http.ResponseWriter, r *http.Request,
 
 		return
 	}
+
+	// A copy stays under its source's key. A shell has no data to keep
+	// apart, so its group is not asked, as nothing else about the shell
+	// waits on reading the group either.
+	clone.EncryptionKey = src.EncryptionKey
 
 	err = s.Store.ResourceDefinitions().Create(r.Context(), &clone)
 	if err != nil {

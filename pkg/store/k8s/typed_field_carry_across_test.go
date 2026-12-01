@@ -256,6 +256,9 @@ var classifications = map[string]specClassification{ //nolint:gochecknoglobals /
 			"TakeSnapshot": true,
 			"LUKSKeys":     true,
 			"AbortReason":  true,
+			// The tenant key the LUKSKeys are wrapped under, copied with
+			// them at Create.
+			"EncryptionKeyRef": true,
 		},
 	},
 	"PhysicalDeviceSpec": {
