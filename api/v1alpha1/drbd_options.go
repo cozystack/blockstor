@@ -169,11 +169,9 @@ type DRBDResourceOptions struct {
 
 // EncryptionConfig is the per-ResourceDefinition encryption block.
 //
-// NOT IMPLEMENTED. It was intended to replace the
-// `Props["DrbdOptions/Encryption/passphrase"]` plaintext-in-spec
-// antipattern with a Secret reference, but no code path consumes it.
 // Every LUKS replica gets its own random password, wrapped under the
-// cluster master key that ControllerConfig unlocks. See
+// cluster master key that ControllerConfig unlocks, or under the tenant
+// key keySecretRef names. passphraseSecretRef is NOT IMPLEMENTED. See
 // docs/encryption-keys.md.
 type EncryptionConfig struct {
 	// passphraseSecretRef names a Secret carrying a LUKS passphrase
@@ -193,4 +191,58 @@ type EncryptionConfig struct {
 	// Resources saying so.
 	// +optional
 	PassphraseSecretRef *corev1.LocalObjectReference `json:"passphraseSecretRef,omitempty"`
+
+	// keySecretRef names the tenant key this definition's LUKS volumes
+	// are encrypted under: a Secret, in the tenant's namespace, whose
+	// `passphrase` derives the key every replica's volume password is
+	// wrapped with, in place of the cluster master key. Set once, when the
+	// definition is created; see docs/encryption-keys.md section 13.
+	// +optional
+	KeySecretRef *TenantKeyRef `json:"keySecretRef,omitempty"`
+}
+
+// TenantKeyRef names a tenant key Secret.
+type TenantKeyRef struct {
+	// namespace is the Secret's namespace.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	// +required
+	Namespace string `json:"namespace"`
+
+	// name is the Secret's name.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +required
+	Name string `json:"name"`
+}
+
+// String is the reference as `<namespace>/<name>`.
+func (r *TenantKeyRef) String() string {
+	if r == nil {
+		return ""
+	}
+
+	return r.Namespace + "/" + r.Name
+}
+
+// Equal reports whether r and other name the same Secret; two nil
+// references are equal.
+func (r *TenantKeyRef) Equal(other *TenantKeyRef) bool {
+	if r == nil || other == nil {
+		return r == other
+	}
+
+	return r.Namespace == other.Namespace && r.Name == other.Name
+}
+
+// EncryptionStatus is what the controller observed of a definition's
+// tenant key.
+type EncryptionStatus struct {
+	// keyIDs are the IDs of the key versions the definition's replica and
+	// snapshot volume passwords are wrapped under, sorted. After a tenant
+	// key change it lists only the new version once every password has
+	// been re-wrapped; until then an older version must stay in the
+	// Secret.
+	// +optional
+	KeyIDs []string `json:"keyIDs,omitempty"`
 }

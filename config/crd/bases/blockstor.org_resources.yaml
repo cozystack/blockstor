@@ -444,6 +444,7 @@ spec:
                           description: |-
                             keyID is the public ID of the master key the password is wrapped
                             under.
+                          maxLength: 16
                           pattern: ^[0-9a-f]{16}$
                           type: string
                         origin:
@@ -451,6 +452,7 @@ spec:
                           enum:
                           - Generated
                           - LinstorImport
+                          maxLength: 32
                           type: string
                         wrapped:
                           description: wrapped is nonce || AES-256-GCM ciphertext
@@ -486,11 +488,13 @@ spec:
                   - volumeNumber
                   type: object
                   x-kubernetes-validations:
-                  - message: 'luksKey is set once: it may go from unset to a value
-                      but not be changed or removed, the replica''s data is readable
-                      only with it'
-                    rule: '!has(oldSelf.luksKey) || (has(self.luksKey) && self.luksKey
-                      == oldSelf.luksKey)'
+                  - message: 'luksKey is set once: it may go from unset to a value,
+                      and be re-wrapped under another key version, but not be changed
+                      otherwise or removed, the replica''s data is readable only with
+                      it'
+                    rule: '!has(oldSelf.luksKey) || (has(self.luksKey) && (self.luksKey
+                      == oldSelf.luksKey || (self.luksKey.keyID != oldSelf.luksKey.keyID
+                      && self.luksKey.origin == oldSelf.luksKey.origin)))'
                 type: array
                 x-kubernetes-list-map-keys:
                 - volumeNumber

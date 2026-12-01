@@ -341,7 +341,7 @@ type ResourceSpec struct {
 // Distinct from ResourceVolumeStatus: this carries one-shot seeding
 // hints the satellite consumes during first activation, the Status
 // counterpart carries observed runtime state.
-// +kubebuilder:validation:XValidation:rule="!has(oldSelf.luksKey) || (has(self.luksKey) && self.luksKey == oldSelf.luksKey)",message="luksKey is set once: it may go from unset to a value but not be changed or removed, the replica's data is readable only with it"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.luksKey) || (has(self.luksKey) && (self.luksKey == oldSelf.luksKey || (self.luksKey.keyID != oldSelf.luksKey.keyID && self.luksKey.origin == oldSelf.luksKey.origin)))",message="luksKey is set once: it may go from unset to a value, and be re-wrapped under another key version, but not be changed otherwise or removed, the replica's data is readable only with it"
 type ResourceVolumeSpec struct {
 	// volumeNumber matches the corresponding ResourceDefinition
 	// VolumeDefinition. +required when this struct is populated.
@@ -369,6 +369,7 @@ type ResourceVolumeSpec struct {
 
 // LUKSKeyOrigin says where a volume password came from.
 // +kubebuilder:validation:Enum=Generated;LinstorImport
+// +kubebuilder:validation:MaxLength=32
 type LUKSKeyOrigin string
 
 const (
@@ -386,6 +387,7 @@ type LUKSKey struct {
 	// keyID is the public ID of the master key the password is wrapped
 	// under.
 	// +kubebuilder:validation:Pattern=`^[0-9a-f]{16}$`
+	// +kubebuilder:validation:MaxLength=16
 	// +required
 	KeyID string `json:"keyID"`
 
