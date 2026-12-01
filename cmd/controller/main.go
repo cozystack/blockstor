@@ -399,10 +399,10 @@ func resolveControllerNamespace(flagValue string) string {
 	return "blockstor-system"
 }
 
-// registerMasterKey adds the master-key runnable and the watches it, and
-// the resource view, derive the encryption state from: both derive it
-// over and over, and the watches keep that off the API server while
-// nothing changes.
+// registerMasterKey adds the master-key runnable, the tenant key
+// controller, and the watches the runnable and the resource view derive
+// the encryption state from: both derive it over and over, and the
+// watches keep that off the API server while nothing changes.
 func registerMasterKey(mgr ctrl.Manager, namespace string) (*passphrase.WatchedReader, error) {
 	watches, err := passphrase.AddWatchedReader(mgr, namespace)
 	if err != nil {
@@ -417,6 +417,16 @@ func registerMasterKey(mgr ctrl.Manager, namespace string) (*passphrase.WatchedR
 	}).RegisterWithManager(mgr)
 	if err != nil {
 		return nil, err //nolint:wrapcheck // RegisterWithManager says what it added
+	}
+
+	// The tenant key Secrets are read by name past the cache: a cached
+	// read would make the manager watch every Secret in the cluster.
+	err = (&controller.TenantKeyReconciler{
+		Client: mgr.GetClient(),
+		Reader: mgr.GetAPIReader(),
+	}).SetupWithManager(mgr)
+	if err != nil {
+		return nil, err //nolint:wrapcheck // SetupWithManager says what it set up
 	}
 
 	return watches, nil
