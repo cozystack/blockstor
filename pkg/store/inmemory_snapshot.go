@@ -41,6 +41,10 @@ func snapshotKey(rd, snap string) snapKey { return snapKey(naming.Key(rd + "." +
 type inMemorySnapshots struct {
 	mu sync.RWMutex
 	m  map[snapKey]apiv1.Snapshot
+
+	// rds is where Create reads the tenant key of the snapshot's
+	// definition, as the k8s store does.
+	rds *inMemoryResourceDefinitions
 }
 
 func (s *inMemorySnapshots) List(_ context.Context) ([]apiv1.Snapshot, error) {
@@ -106,12 +110,14 @@ func (s *inMemorySnapshots) Create(_ context.Context, snap *apiv1.Snapshot) erro
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	k := snapshotKey(snap.ResourceName, snap.Name)
-	if _, exists := s.m[k]; exists {
+	key := snapshotKey(snap.ResourceName, snap.Name)
+	if _, exists := s.m[key]; exists {
 		return errors.Wrapf(ErrAlreadyExists, "snapshot %q on resource definition %q", snap.Name, snap.ResourceName)
 	}
 
-	s.m[k] = *snap
+	stored := *snap
+	stored.EncryptionKey = s.encryptionKeyOf(snap.ResourceName)
+	s.m[key] = stored
 
 	return nil
 }
@@ -135,6 +141,8 @@ func (s *inMemorySnapshots) Update(_ context.Context, snap *apiv1.Snapshot) erro
 	// Bug-021: nil wire annotations = "untouched"; empty = "clear".
 	// Mirrors the k8s store's mergeUserAnnotationsInto contract.
 	next.Annotations = carryAnnotationsOnNil(next.Annotations, prev.Annotations)
+	// Set at Create and never changed, as the k8s store keeps it.
+	next.EncryptionKey = prev.EncryptionKey
 	s.m[key] = next
 
 	return nil
@@ -189,4 +197,24 @@ func (s *inMemorySnapshots) Delete(_ context.Context, rdName, snapName string) e
 	delete(s.m, k)
 
 	return nil
+}
+
+// encryptionKeyOf is the tenant key of the definition rdName, as the k8s
+// store copies it onto a new snapshot.
+func (s *inMemorySnapshots) encryptionKeyOf(rdName string) *apiv1.TenantKeyRef {
+	if s.rds == nil {
+		return nil
+	}
+
+	s.rds.mu.RLock()
+	defer s.rds.mu.RUnlock()
+
+	rd, ok := s.rds.m[naming.Key(rdName)]
+	if !ok || rd.EncryptionKey == nil {
+		return nil
+	}
+
+	ref := *rd.EncryptionKey
+
+	return &ref
 }

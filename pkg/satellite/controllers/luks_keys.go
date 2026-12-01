@@ -33,6 +33,7 @@ import (
 	"github.com/cozystack/blockstor/pkg/naming"
 	"github.com/cozystack/blockstor/pkg/passphrase"
 	"github.com/cozystack/blockstor/pkg/satellite"
+	"github.com/cozystack/blockstor/pkg/tenantkey"
 )
 
 // errLUKSKeyRace is a replica that gained a password between the read
@@ -57,6 +58,10 @@ type LUKSKeys struct {
 
 	// Unlocker opens the master key; it is shared by every reconcile.
 	Unlocker *passphrase.Unlocker
+
+	// Tenants reads the tenant keys of definitions that name one. A
+	// volume under a tenant key is wrapped and unwrapped with it alone.
+	Tenants *tenantkey.Loader
 }
 
 var _ satellite.LUKSKeys = (*LUKSKeys)(nil)
@@ -73,20 +78,22 @@ func (k *LUKSKeys) Stored(ctx context.Context, vol satellite.LUKSVolume) ([]byte
 		return nil, errors.Wrapf(luks.ErrNoLUKSKey, "replica %s volume %d", res.Name, vol.Volume)
 	}
 
-	master, err := k.masterKey(ctx)
+	keys, err := k.keysOf(ctx, vol)
 	if err != nil {
 		return nil, err
 	}
 
-	return unwrap(master, stored, res.Name, vol.Volume)
+	return keys.unwrap(stored, res.Name, vol.Volume)
 }
 
 // Generate implements satellite.LUKSKeys.
 func (k *LUKSKeys) Generate(ctx context.Context, vol satellite.LUKSVolume) ([]byte, error) {
-	master, err := k.masterKey(ctx)
+	keys, err := k.keysOf(ctx, vol)
 	if err != nil {
 		return nil, err
 	}
+
+	master := keys.wrap
 
 	password, err := keyring.GeneratePassword()
 	if err != nil {
@@ -131,9 +138,17 @@ func (k *LUKSKeys) SnapshotCandidates(ctx context.Context, vol satellite.LUKSVol
 		return nil, errors.Wrapf(err, "get snapshot %s for its LUKS passwords", name)
 	}
 
-	master, err := k.masterKey(ctx)
+	keys, err := k.keysOf(ctx, vol)
 	if err != nil {
 		return nil, err
+	}
+
+	// A snapshot's passwords are wrapped under the key its source was
+	// under; a volume under another key cannot take them, and is never
+	// handed one key's data to wrap under the other.
+	if !keys.tenant.Equal(snap.Spec.EncryptionKeyRef) {
+		return nil, errors.Wrapf(luks.ErrLUKSKeyMissing, "snapshot %s is under %s and the volume under %s",
+			name, keyName(snap.Spec.EncryptionKeyRef), keyName(keys.tenant))
 	}
 
 	entries := snapshotEntriesFor(&snap, vol)
@@ -146,7 +161,7 @@ func (k *LUKSKeys) SnapshotCandidates(ctx context.Context, vol satellite.LUKSVol
 	for i := range entries {
 		stored := entries[i].LUKSKey
 
-		password, unwrapErr := unwrap(master, &stored, name, vol.Volume)
+		password, unwrapErr := keys.unwrap(&stored, name, vol.Volume)
 		if unwrapErr != nil {
 			errs = errors.CombineErrors(errs, unwrapErr)
 
@@ -198,6 +213,94 @@ func boolOrder(a, b bool) int {
 	default:
 		return -1
 	}
+}
+
+// volumeKeys is what a volume's passwords are wrapped under: the cluster
+// master key, or the versions of its definition's tenant key.
+type volumeKeys struct {
+	// wrap is the key new passwords are wrapped under.
+	wrap *keyring.MasterKey
+
+	// tenant is the definition's tenant key, nil for the master key.
+	tenant *blockstoriov1alpha1.TenantKeyRef
+	ring   *tenantkey.Ring
+}
+
+// keysOf returns the keys of vol's definition. A definition that names a
+// tenant key gets that key or an error, never the master key: a password
+// wrapped under the master key as well would survive the tenant key's
+// deletion.
+func (k *LUKSKeys) keysOf(ctx context.Context, vol satellite.LUKSVolume) (*volumeKeys, error) {
+	ref, err := k.tenantKeyOf(ctx, vol)
+	if err != nil {
+		return nil, err
+	}
+
+	if ref == nil {
+		master, masterErr := k.masterKey(ctx)
+		if masterErr != nil {
+			return nil, masterErr
+		}
+
+		return &volumeKeys{wrap: master}, nil
+	}
+
+	if k.Tenants == nil {
+		return nil, errors.Wrapf(luks.ErrTenantKeyMissing, "no tenant key reader for %s", ref)
+	}
+
+	ring, err := k.Tenants.Load(ctx, ref)
+	if errors.Is(err, tenantkey.ErrSecretMissing) || errors.Is(err, tenantkey.ErrNoPassphrase) {
+		return nil, errors.Wrapf(errors.WithSecondaryError(luks.ErrTenantKeyMissing, err), "resource %s", vol.Resource)
+	}
+
+	if err != nil {
+		return nil, errors.Wrapf(err, "resource %s", vol.Resource)
+	}
+
+	return &volumeKeys{wrap: ring.Active(), tenant: ref, ring: ring}, nil
+}
+
+// tenantKeyOf is the tenant key vol's definition names, nil when it names
+// none. Read past the cache: a definition created a moment ago must not
+// read as one without a key.
+func (k *LUKSKeys) tenantKeyOf(ctx context.Context, vol satellite.LUKSVolume) (*blockstoriov1alpha1.TenantKeyRef, error) {
+	var rd blockstoriov1alpha1.ResourceDefinition
+
+	err := k.Reader.Get(ctx, client.ObjectKey{Name: naming.Key(vol.Resource)}, &rd)
+	if err != nil {
+		return nil, errors.Wrapf(err, "get resource definition %s for its encryption key", vol.Resource)
+	}
+
+	if rd.Spec.Encryption == nil {
+		return nil, nil //nolint:nilnil // the master key
+	}
+
+	return rd.Spec.Encryption.KeySecretRef, nil
+}
+
+// unwrap opens stored with the key version it names.
+func (v *volumeKeys) unwrap(stored *blockstoriov1alpha1.LUKSKey, owner string, vol int32) ([]byte, error) {
+	if v.ring == nil {
+		return unwrap(v.wrap, stored, owner, vol)
+	}
+
+	key, ok := v.ring.ByID(stored.KeyID)
+	if !ok {
+		return nil, errors.Wrapf(luks.ErrTenantKeyMismatch, "%s volume %d: key %s, Secret %s holds %v",
+			owner, vol, stored.KeyID, v.tenant, v.ring.IDs())
+	}
+
+	return unwrap(key, stored, owner, vol)
+}
+
+// keyName names a key for a message.
+func keyName(ref *blockstoriov1alpha1.TenantKeyRef) string {
+	if ref == nil {
+		return "the cluster master key"
+	}
+
+	return "tenant key " + ref.String()
 }
 
 func (k *LUKSKeys) masterKey(ctx context.Context) (*keyring.MasterKey, error) {

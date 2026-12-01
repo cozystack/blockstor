@@ -406,6 +406,11 @@ func resourceDefinitionCreate(ctx context.Context, run *runContext) error {
 		return fmt.Errorf("peer authentication of %s: %w", def.Name, err)
 	}
 
+	err = store.StampTenantKey(ctx, run.Store, def, nil)
+	if err != nil {
+		return fmt.Errorf("encryption key of %s: %w", def.Name, err)
+	}
+
 	err = run.Store.ResourceDefinitions().Create(ctx, def)
 	if err != nil {
 		return fmt.Errorf("create resource definition %s: %w", def.Name, err)

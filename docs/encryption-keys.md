@@ -1,6 +1,6 @@
 # Per-volume LUKS keys under a master key with several passphrases (BYOK stage 1)
 
-Status: stage 1 (section 14, PRs 1 to 5) is implemented; the optional volume re-key (PR 6) and stage 2 are not. Written against `cozystack/blockstor` `origin/main` at `e37f3320` (v0.2.1), PR #192 at `9ec5e81e`, `LINBIT/linstor-server` v1.33.1 and `piraeusdatastore/piraeus-operator` at `4036bcc`.
+Status: stage 1 (section 14, PRs 1 to 5) is implemented, and so are tenant keys, the per-tenant half of stage 2 (section 13a); the optional volume re-key (PR 6), the KMS slot and sealed delivery are not. Written against `cozystack/blockstor` `origin/main` at `e37f3320` (v0.2.1), PR #192 at `9ec5e81e`, `LINBIT/linstor-server` v1.33.1 and `piraeusdatastore/piraeus-operator` at `4036bcc`.
 
 Every choice where another option was reasonable is marked **Decision** and names the option taken and why. The list is collected in section 15.
 
@@ -439,6 +439,89 @@ type VolumeKeys interface {          // local unwrap now, sealed delivery later
 }
 ```
 
+## 13a. Tenant keys (stage 2, implemented)
+
+A tenant can have its own key. Every volume password of a definition under a tenant key is wrapped under that key and under nothing else: no copy is wrapped under the cluster master key. The volumes open unattended while the key is there, after a node reboot as after a move. Deleting the key leaves no way to unwrap the passwords, and the LUKS headers open with nothing but those passwords, so the definition's volumes and snapshots are unreadable from then on (crypto-shredding). LINSTOR has no such key; its REST surface and CLI work as before, and the key is chosen through a property it does not know.
+
+### Where the key lives
+
+A Secret in the tenant's namespace, written by whatever manages the tenant (under Cozystack, its API), never by blockstor:
+
+| Data key | Meaning |
+|---|---|
+| `passphrase` | the current passphrase; new passwords are wrapped under it |
+| `passphrase.<anything>` | an earlier passphrase, kept while the passwords wrapped under it are re-wrapped |
+
+Each passphrase derives one key version: Argon2id with the parameters of the keyring's slots (3, 64 MiB, 4) over the salt SHA-256(`blockstor.org/tenant-key/v1`, NUL, `<namespace>/<name>`), cut to 16 bytes (`keyring.DeriveTenantKey`, `keyring.TenantSalt`). The salt is derived rather than stored, so the key has no state outside the Secret, and the same passphrase in two tenants' Secrets gives two keys. From the derived 32 bytes the key ID and the wrap key come by HKDF exactly as from the master key, and passwords are wrapped with the same AES-256-GCM (`WrapVolumePassword`); `luksKey.keyID` names the version a password is wrapped under. The LUKS password itself is still a random 256-bit password per replica, and its header KDF stays PBKDF2 at minimal cost (D9): the tenant's passphrase never reaches a header.
+
+**Decision (D12): what the tenant supplies.** A passphrase that derives the key (chosen), or a 256-bit key the platform generates. A passphrase lets the tenant choose and keep the key; the cost is an offline guess against the wrapped passwords on the CRs at Argon2id per try, as for the keyring's slots. A generated key would need a way to hand it to the tenant; nothing stops a tenant from choosing a random passphrase.
+
+### How a definition names it
+
+`ResourceDefinition.spec.encryption.keySecretRef: {namespace, name}`, set when the definition is created and never changed, added or removed (CEL on the spec). It can be written directly; through LINSTOR's doors it comes from the property `Aux/blockstor.org/encryption-key-secret` = `<namespace>/<name>`, on the definition or else on its resource group. Every door that creates a definition (REST `rd create`, `rg spawn`, clone and restore, and the bundled CLI's) reads it once, before any replica exists (`store.StampTenantKey`); a value that is not `<namespace>/<name>` is refused with `FAIL_INVLD_PROP`. The property is not read again: editing it on a group later moves no volume to another key.
+
+linstor-csi puts a StorageClass parameter `property.linstor.csi.linbit.com/<key>` on the resource group it makes for the class, so a StorageClass per tenant (or per key) with `property.linstor.csi.linbit.com/Aux/blockstor.org/encryption-key-secret: <namespace>/<secret>` needs no change to linstor-csi. Choosing the key from the namespace of the PVC does not work: linstor-csi writes the PVC's namespace onto the definition only after it has placed the replicas (`pkg/client/linstor.go` `Create`, v1.13.2), which is after they may have formatted. Whoever creates the StorageClasses has to keep a tenant from using another tenant's class.
+
+The older `spec.encryption.passphraseSecretRef` (a Secret name without a namespace) stays unwired and keeps its `EncryptionKeyIgnored` condition.
+
+### Who reads the Secret
+
+| Component | Reads | Why |
+|---|---|---|
+| satellite | by name, past the cache, only to format, open or resize a volume | to wrap a new password and unwrap a stored one; the derived key is kept per Secret revision, so a steady reconcile of an open volume reads nothing |
+| controller | by name, past the cache, on each pass over the definition | to re-wrap after a change (below) |
+| REST server | nothing | copying wrapped passwords to a snapshot or a clone needs no key |
+
+blockstor gets no cluster-wide read on Secrets. The tenant's namespace grants it, by name:
+
+```yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: blockstor-tenant-key, namespace: <tenant>}
+rules:
+- {apiGroups: [""], resources: [secrets], resourceNames: [<secret>], verbs: [get]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: blockstor-tenant-key, namespace: <tenant>}
+subjects:
+- {kind: ServiceAccount, name: blockstor-satellite, namespace: <blockstor namespace>}
+- {kind: ServiceAccount, name: blockstor-controller, namespace: <blockstor namespace>}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: blockstor-tenant-key}
+```
+
+### Without the key
+
+| Situation | Outcome |
+|---|---|
+| the Secret is gone, unreadable, or has no `passphrase` | nothing is formatted, opened or resized; Warning Event `TenantKeyMissing` on the Resource; the data is not touched. A mapper already open keeps serving until it is closed: its volume key is in the kernel. |
+| the Secret holds no version a password names | `TenantKeyMismatch`; nothing is formatted |
+| the cluster master key is locked or unset | no effect on volumes under a tenant key |
+
+The master key is never used in place of a missing tenant key, and nothing is ever wrapped under both.
+
+### Changing the passphrase
+
+1. Write the new passphrase to `passphrase` and keep the old one as `passphrase.<anything>`.
+2. The controller (`TenantKeyReconciler`), on its next pass over each definition naming the Secret (every 5 minutes, and on any spec change), unwraps every replica's and snapshot's password under the old version, wraps it under the new one, checks that it reads back, and writes it. No LUKS header changes. The set-once rules on `luksKey` and `Snapshot.spec.luksKeys` allow exactly this: another key ID, the same origin.
+3. It lists the versions still in use in `ResourceDefinition.status.encryption.keyIDs`. Once every definition naming the Secret lists only the new version, drop the old passphrase.
+
+Every intermediate state opens: while the old passphrase is in the Secret, a password under either version unwraps.
+
+### Snapshots, restores, clones
+
+A snapshot records the key its passwords are wrapped under (`Snapshot.spec.encryptionKeyRef`, set once). A restore or clone stays under that key: a new target takes it, and a target that names another key (its property or its group's), an existing target under another key, or a tenant key for data under the master key or the other way round, is refused with 409 before anything is written. The satellite checks the same before it adopts a snapshot's password. Moving data between keys would need both keys at once and is not offered; copy at the file level instead.
+
+### Existing volumes
+
+A definition without `keySecretRef` is unchanged: its passwords stay under the cluster master key. A volume moves to a tenant key only by copying its data into a volume created under it.
+
+### What it does not give
+
+- Whoever can read the tenant's Secret, or etcd, or a backup of the namespace, can still read the data. Crypto-shredding holds once the Secret is gone from all of them.
+- Root on a node with the volume open reads it, as before.
+- The KMS slot and sealed per-node delivery (seams 1 and 3 of section 13) are not part of this.
+
 ## 14. Plan and tests
 
 Without a legacy path the switch does not need to be staged across releases: PRs 1 to 4 can land in one release, and it is the breaking one.
@@ -451,7 +534,7 @@ Without a legacy path the switch does not need to be staged across releases: PRs
 | 4 `feat(encryption): several master passphrases` | create/enter/modify on slots, the generated unlock Secret (D2), the superseded-slot cleanup (D3), `add`/`remove`/`list` in CLI and REST, parity deltas. | rotation becomes possible |
 | 5 `feat(linstor-migrate): import LUKS volume passwords` | LINSTOR decryption, re-wrap, keyring output with the LINSTOR passphrase as first slot, runbook step 7 rewritten, #257 rewritten. | LUKS migration without `luksAddKey`, piraeus Secret reused |
 | 6 `feat(encryption): change a volume's password` (optional) | Two-phase `luksChangeKey`; `vd set-passphrase`; own password for clones. | header writes, on request |
-| 7 stage 2 | KMS slot, per-tenant keyrings, sealed delivery. Its own design. | |
+| 7 stage 2 | Tenant keys (done, section 13a); KMS slot and sealed delivery still to design. | tenant volumes need their key Secret |
 
 Between PR 3 and PR 4, `create-passphrase` over REST answers 409 under a referenced Secret and is refused without one; if that gap is unwelcome, PR 3 and PR 4 merge together.
 
@@ -483,6 +566,7 @@ Between PR 3 and PR 4, `create-passphrase` over REST answers 409 under a referen
 | D9 | LUKS header KDF for generated passwords | PBKDF2 at minimal cost; can be deferred |
 | D10 | Clone password | Same as the source in stage 1 |
 | D11 | PR #192 | Keep its comment fixes and Condition, drop its guard, replace its design note |
+| D12 | What a tenant supplies for a tenant key | A passphrase in a Secret in its namespace, derived with Argon2id over a salt from the Secret's name |
 
 ### Implementation notes
 

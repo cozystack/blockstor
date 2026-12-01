@@ -1172,6 +1172,8 @@ func luksRefusals() []applyRefusal {
 		{luks.ErrLUKSKeyMismatch, "LUKSKeyMismatch", "the replica's password does not open the device's LUKS header"},
 		{luks.ErrMasterKeyMismatch, "MasterKeyMismatch", "the replica's password is wrapped under another master key"},
 		{luks.ErrMasterKeyLocked, "MasterKeyLocked", "the master key is locked"},
+		{luks.ErrTenantKeyMissing, "TenantKeyMissing", "the tenant key Secret of the volume is missing or unreadable"},
+		{luks.ErrTenantKeyMismatch, "TenantKeyMismatch", "the replica's password is wrapped under a tenant key version the Secret does not hold"},
 	}
 }
 

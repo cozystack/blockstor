@@ -436,6 +436,15 @@ func newRestoredDefinition(
 
 	store.DropCloneSnapshotMarks(def.Props)
 
+	// The restored volumes stay under the key the snapshot's passwords are
+	// wrapped under.
+	err = store.StampTenantKey(ctx, st, def, &store.TenantKeySource{
+		Key: snap.EncryptionKey, From: "snapshot " + snap.Name,
+	})
+	if err != nil {
+		return nil, err //nolint:wrapcheck // names the snapshot and the definition
+	}
+
 	return def, nil
 }
 
@@ -470,6 +479,11 @@ func restoreIntoExistingTarget(
 	existing, err := run.Store.ResourceDefinitions().Get(ctx, rdName)
 	if err != nil {
 		return fmt.Errorf("get resource definition %s: %w", rdName, err)
+	}
+
+	err = store.RefuseTenantKeyChange(&existing, &store.TenantKeySource{Key: snap.EncryptionKey, From: "snapshot " + snap.Name})
+	if err != nil {
+		return fmt.Errorf("restore %s onto %s: %w", snap.Name, rdName, err)
 	}
 
 	if createErr == nil {

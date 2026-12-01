@@ -309,6 +309,15 @@ var ErrLUKSKeyMismatch = errors.New("luks: the replica's password does not open 
 // other than the one the cluster unlocked.
 var ErrMasterKeyMismatch = errors.New("luks: the replica's password is wrapped under another master key")
 
+// ErrTenantKeyMissing is a volume whose definition names a tenant key whose
+// Secret is gone, unreadable, or holds no passphrase. Nothing is opened or
+// formatted; the cluster master key is never used in its place.
+var ErrTenantKeyMissing = errors.New("luks: the tenant key of the volume is missing")
+
+// ErrTenantKeyMismatch is a password wrapped under a tenant key version the
+// tenant key Secret no longer holds.
+var ErrTenantKeyMismatch = errors.New("luks: the replica's password is wrapped under a tenant key version the Secret does not hold")
+
 // ErrMasterKeyLocked is a cluster whose master key the passphrase Secret
 // does not open, or that has none yet.
 var ErrMasterKeyLocked = errors.New("luks: the master key is locked")

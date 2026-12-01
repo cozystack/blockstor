@@ -29,6 +29,7 @@ import (
 // instances are spawned. linstor-csi creates one per PVC.
 //
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.layerStack) || size(oldSelf.layerStack) == 0 || (has(self.layerStack) && size(self.layerStack) > 0)",message="layerStack is decided once: it may be set or replaced, never emptied"
+// +kubebuilder:validation:XValidation:rule="(has(oldSelf.encryption) && has(oldSelf.encryption.keySecretRef)) == (has(self.encryption) && has(self.encryption.keySecretRef)) && (!has(self.encryption) || !has(self.encryption.keySecretRef) || self.encryption.keySecretRef == oldSelf.encryption.keySecretRef)",message="encryption.keySecretRef is set when the definition is created and never changed, added or removed: the volume passwords are wrapped under that key alone"
 type ResourceDefinitionSpec struct {
 	// externalName is the user-facing name surfaced by csi (CSI volume id).
 	// Empty means the same as metadata.name.
@@ -318,6 +319,11 @@ type ResourceDefinitionStatus struct {
 	// by the allocator any more. Bug 268.
 	// +optional
 	DRBDMinor *int32 `json:"drbdMinor,omitempty"`
+
+	// encryption reports the tenant key versions in use, for a definition
+	// with spec.encryption.keySecretRef.
+	// +optional
+	Encryption *EncryptionStatus `json:"encryption,omitempty"`
 }
 
 // +kubebuilder:object:root=true

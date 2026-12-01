@@ -249,6 +249,28 @@ spec:
                   RD. The passphrase is held in a referenced Secret rather than
                   inline in the spec. Phase 10.3.
                 properties:
+                  keySecretRef:
+                    description: |-
+                      keySecretRef names the tenant key this definition's LUKS volumes
+                      are encrypted under: a Secret, in the tenant's namespace, whose
+                      `passphrase` derives the key every replica's volume password is
+                      wrapped with, in place of the cluster master key. Set once, when the
+                      definition is created; see docs/encryption-keys.md section 13.
+                    properties:
+                      name:
+                        description: name is the Secret's name.
+                        maxLength: 253
+                        minLength: 1
+                        type: string
+                      namespace:
+                        description: namespace is the Secret's namespace.
+                        maxLength: 63
+                        minLength: 1
+                        type: string
+                    required:
+                    - name
+                    - namespace
+                    type: object
                   passphraseSecretRef:
                     description: |-
                       passphraseSecretRef names a Secret carrying a LUKS passphrase
@@ -534,6 +556,13 @@ spec:
                 emptied'
               rule: '!has(oldSelf.layerStack) || size(oldSelf.layerStack) == 0 ||
                 (has(self.layerStack) && size(self.layerStack) > 0)'
+            - message: 'encryption.keySecretRef is set when the definition is created
+                and never changed, added or removed: the volume passwords are wrapped
+                under that key alone'
+              rule: (has(oldSelf.encryption) && has(oldSelf.encryption.keySecretRef))
+                == (has(self.encryption) && has(self.encryption.keySecretRef)) &&
+                (!has(self.encryption) || !has(self.encryption.keySecretRef) || self.encryption.keySecretRef
+                == oldSelf.encryption.keySecretRef)
           status:
             description: status defines the observed state of ResourceDefinition
             properties:
@@ -620,6 +649,22 @@ spec:
                   any more. Bug 266.
                 format: int32
                 type: integer
+              encryption:
+                description: |-
+                  encryption reports the tenant key versions in use, for a definition
+                  with spec.encryption.keySecretRef.
+                properties:
+                  keyIDs:
+                    description: |-
+                      keyIDs are the IDs of the key versions the definition's replica and
+                      snapshot volume passwords are wrapped under, sorted. After a tenant
+                      key change it lists only the new version once every password has
+                      been re-wrapped; until then an older version must stay in the
+                      Secret.
+                    items:
+                      type: string
+                    type: array
+                type: object
             type: object
         required:
         - spec

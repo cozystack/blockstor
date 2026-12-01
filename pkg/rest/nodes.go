@@ -35,6 +35,7 @@ import (
 	"github.com/cozystack/blockstor/pkg/drbd"
 	"github.com/cozystack/blockstor/pkg/propwhitelist"
 	"github.com/cozystack/blockstor/pkg/store"
+	"github.com/cozystack/blockstor/pkg/tenantkey"
 )
 
 // DefaultNetInterfaceName is the LINSTOR-canonical name for the
@@ -1623,10 +1624,20 @@ func storeErrorRc(err error, kind storeResourceKind) (int, apiv1.APICallRc) {
 			Message: scrubbedNotFoundMessage,
 		}
 	default:
-		return http.StatusInternalServerError, apiv1.APICallRc{
-			RetCode: apiCallRcError,
-			Message: scrubImplDetails("store error: " + scrubImplDetails(err.Error())),
-		}
+		return otherStoreErrorRc(err)
+	}
+}
+
+// otherStoreErrorRc maps what storeErrorRc's cases do not: the tenant key
+// refusals, and anything else as a 500.
+func otherStoreErrorRc(err error) (int, apiv1.APICallRc) {
+	if status, rc, ok := tenantKeyErrorRc(err); ok {
+		return status, rc
+	}
+
+	return http.StatusInternalServerError, apiv1.APICallRc{
+		RetCode: apiCallRcError,
+		Message: scrubImplDetails("store error: " + scrubImplDetails(err.Error())),
 	}
 }
 
@@ -1714,3 +1725,25 @@ func writeError(w http.ResponseWriter, status int, msg string) {
 // a negative int64 once you set both top bits. We literal-cast to
 // match the wire shape golinstor expects.
 const apiCallRcError int64 = -0x4000_0000_0000_0000
+
+// tenantKeyErrorRc maps the tenant key refusals of store.StampTenantKey and
+// store.RefuseTenantKeyChange; ok is false for any other error.
+func tenantKeyErrorRc(err error) (int, apiv1.APICallRc, bool) {
+	switch {
+	case errors.Is(err, store.ErrTenantKeyConflict):
+		return http.StatusConflict, apiv1.APICallRc{
+			RetCode: apiCallRcError,
+			Message: scrubImplDetails(err.Error()),
+			Cause:   "a volume's passwords are wrapped under one key, and blockstor does not move them to another",
+			Correc:  "restore or clone into a definition under the same key: the same tenant key Secret, or the cluster master key",
+		}, true
+	case errors.Is(err, store.ErrTenantKeyRef):
+		return http.StatusBadRequest, apiv1.APICallRc{
+			RetCode: apiCallRcError | apiCallRcFailInvldProp,
+			Message: scrubImplDetails(err.Error()),
+			Correc:  "set " + tenantkey.PropKey + " to <namespace>/<secret name>",
+		}, true
+	}
+
+	return 0, apiv1.APICallRc{}, false
+}

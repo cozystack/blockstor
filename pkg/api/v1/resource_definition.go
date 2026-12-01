@@ -71,6 +71,12 @@ type ResourceDefinition struct {
 	// in `layer_data[].data.peer_slots` of the DRBD layer, where LINSTOR
 	// reports it.
 	PeerSlots int32 `json:"-"`
+
+	// EncryptionKey is the CRD's spec.encryption.keySecretRef: the tenant
+	// key the definition's LUKS volume passwords are wrapped under, nil for
+	// the cluster master key. Not on the wire: LINSTOR has no such key, and
+	// it is chosen through the property tenantkey.PropKey.
+	EncryptionKey *TenantKeyRef `json:"-"`
 }
 
 // Layer kind constants — the strings LINSTOR uses on the wire.
@@ -309,4 +315,30 @@ type DrbdResourceDefinitionData struct {
 	TransportType      string `json:"transport_type,omitempty"`
 	Secret             string `json:"secret,omitempty"`
 	Down               bool   `json:"down,omitempty"`
+}
+
+// TenantKeyRef names a tenant key Secret; see
+// api/v1alpha1.TenantKeyRef.
+type TenantKeyRef struct {
+	Namespace string
+	Name      string
+}
+
+// String is the reference as `<namespace>/<name>`.
+func (r *TenantKeyRef) String() string {
+	if r == nil {
+		return ""
+	}
+
+	return r.Namespace + "/" + r.Name
+}
+
+// Equal reports whether r and other name the same Secret; two nil
+// references are equal.
+func (r *TenantKeyRef) Equal(other *TenantKeyRef) bool {
+	if r == nil || other == nil {
+		return r == other
+	}
+
+	return *r == *other
 }
