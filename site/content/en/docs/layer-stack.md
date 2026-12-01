@@ -123,7 +123,7 @@ subjects:
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: blockstor-tenant-key}
 ```
 
-A volume takes the key its definition names when it is created, from the property `Aux/blockstor.org/encryption-key-secret` on the definition or its resource group. With linstor-csi, put it in the tenant's StorageClass:
+A volume takes the key its definition names when it is created, from the property `Aux/blockstor.org/tenant-key-ref` on the definition or its resource group. With linstor-csi, put it in the tenant's StorageClass:
 
 ```yaml
 apiVersion: storage.k8s.io/v1
@@ -133,7 +133,7 @@ provisioner: linstor.csi.linbit.com
 parameters:
   linstor.csi.linbit.com/storagePool: data
   linstor.csi.linbit.com/layerList: "drbd luks storage"
-  property.linstor.csi.linbit.com/Aux/blockstor.org/encryption-key-secret: tenant-a/volume-key
+  property.linstor.csi.linbit.com/Aux/blockstor.org/tenant-key-ref: tenant-a/volume-key
 ```
 
 To change the passphrase, write the new one to `passphrase` and keep the old one as `passphrase.previous`. blockstor re-wraps every password under the new one within a few minutes, without touching a disk; drop the old one once `kubectl get resourcedefinitions -o jsonpath='{.items[*].status.encryption.keyIDs}'` shows a single key ID for each of the tenant's volumes. A snapshot or clone stays under the key of its source; one into another tenant's class is refused.

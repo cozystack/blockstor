@@ -51,8 +51,20 @@ import (
 // read once, when the definition is created, into
 // spec.encryption.keySecretRef. linstor-csi sets it on the group it makes
 // for a StorageClass from the parameter
-// `property.linstor.csi.linbit.com/Aux/blockstor.org/encryption-key-secret`.
-const PropKey = "Aux/blockstor.org/encryption-key-secret"
+// `property.linstor.csi.linbit.com/Aux/blockstor.org/tenant-key-ref`.
+//
+// The value is a reference, not key material, and the name must stay clear
+// of the REST redaction deny list (pkg/rest/security_props_redaction.go):
+// linstor-csi reads the group back on every CreateVolume and refuses to go
+// on when a property it set reads back as anything else.
+const PropKey = "Aux/blockstor.org/tenant-key-ref"
+
+// RetiredPropKey is the name PropKey had before any release. The REST
+// layer redacted it, which broke every volume after the first on a
+// StorageClass. A definition whose own or group property still uses it is
+// refused when it is created, rather than silently landing under the
+// cluster master key.
+const RetiredPropKey = "Aux/blockstor.org/encryption-key-secret"
 
 // ActiveDataKey is the Secret data key of the current passphrase, and
 // RetiredDataKeyPrefix the prefix of the earlier ones.

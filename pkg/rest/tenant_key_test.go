@@ -247,3 +247,148 @@ func TestStampTenantKey(t *testing.T) {
 		}
 	}
 }
+
+// The property is a reference, not key material: REST must serve it as
+// written, or linstor-csi refuses the group it made (B1 below).
+func TestTenantKeyPropertyIsNotRedacted(t *testing.T) {
+	t.Parallel()
+
+	if isSensitivePropKey(tenantkey.PropKey) {
+		t.Fatalf("%s matches the redaction deny list", tenantkey.PropKey)
+	}
+}
+
+// getRGProps reads a group back the way linstor-csi does before it reuses
+// the group for another volume.
+func getRGProps(t *testing.T, base, name string) map[string]string {
+	t.Helper()
+
+	resp := httpGet(t, base+"/v1/resource-groups/"+name)
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("get RG %s: %d", name, resp.StatusCode)
+	}
+
+	var rg apiv1.ResourceGroup
+	if err := json.NewDecoder(resp.Body).Decode(&rg); err != nil {
+		t.Fatalf("decode RG %s: %v", name, err)
+	}
+
+	return rg.Props
+}
+
+// csiEnsureRG is what linstor-csi v1.13.2 does on every CreateVolume for a
+// StorageClass (pkg/client/linstor.go, pkg/volume/parameter.go): read the
+// class's group, refuse when a property it wants is already set to another
+// value, then set the properties. It fails with "cannot change existing
+// property value" when a value it wrote reads back as something else.
+func csiEnsureRG(t *testing.T, base, name string, want map[string]string) {
+	t.Helper()
+
+	existing := getRGProps(t, base, name)
+	for key, value := range want {
+		if got, ok := existing[key]; ok && got != value {
+			t.Fatalf("cannot change existing property value: existing = %s, expected = %s (%s)", got, value, key)
+		}
+	}
+
+	body, _ := json.Marshal(map[string]any{"override_props": want})
+
+	resp := httpPut(t, base+"/v1/resource-groups/"+name, body)
+	_ = resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("modify RG %s: %d", name, resp.StatusCode)
+	}
+}
+
+func spawnDefinition(t *testing.T, base, group, name string) int {
+	t.Helper()
+
+	body, _ := json.Marshal(map[string]any{
+		"resource_definition_name": name, "volume_sizes": []int64{1048576}, "definitions_only": true,
+	})
+
+	resp := httpPost(t, base+"/v1/resource-groups/"+group+"/spawn", body)
+	_ = resp.Body.Close()
+
+	return resp.StatusCode
+}
+
+// Regression for the stand defect: a StorageClass with a tenant key made
+// its first volume, and every later CreateVolume on it (restores too)
+// failed because the property read back as `<redacted>`.
+func TestCSICreatesSeveralVolumesOnOneTenantKeyClass(t *testing.T) {
+	t.Parallel()
+
+	st := store.NewInMemory()
+
+	base, stop := startServerWithStore(t, st)
+	defer stop()
+
+	body, _ := json.Marshal(map[string]any{"name": "sc-tenant-a"})
+
+	resp := httpPost(t, base+"/v1/resource-groups", body)
+	_ = resp.Body.Close()
+
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create RG: %d", resp.StatusCode)
+	}
+
+	want := map[string]string{tenantkey.PropKey: "tenant-a/volume-key", "Aux/csi-class": "tenant-a"}
+
+	for _, pvc := range []string{"pvc-1", "pvc-2", "pvc-3"} {
+		csiEnsureRG(t, base, "sc-tenant-a", want)
+
+		if got := getRGProps(t, base, "sc-tenant-a"); got[tenantkey.PropKey] != want[tenantkey.PropKey] {
+			t.Fatalf("%s: read back %q, wrote %q", pvc, got[tenantkey.PropKey], want[tenantkey.PropKey])
+		}
+
+		if status := spawnDefinition(t, base, "sc-tenant-a", pvc); status != http.StatusCreated {
+			t.Fatalf("%s: spawn %d", pvc, status)
+		}
+
+		if got := keyOf(t, st, pvc); !got.Equal(tenantAKey()) {
+			t.Errorf("%s: key %v, want %v", pvc, got, tenantAKey())
+		}
+	}
+}
+
+// The name the property had before any release is refused, on the
+// definition and on its group, instead of being ignored: ignoring it would
+// put a volume the tenant meant to own under the cluster master key.
+func TestRetiredTenantKeyPropertyIsRefused(t *testing.T) {
+	t.Parallel()
+
+	st := store.NewInMemory()
+
+	if err := st.ResourceGroups().Create(t.Context(), &apiv1.ResourceGroup{
+		Name: "sc-old", Props: map[string]string{tenantkey.RetiredPropKey: "tenant-a/volume-key"},
+	}); err != nil {
+		t.Fatalf("seed RG: %v", err)
+	}
+
+	seedKeyedRG(t, st, "plain", "")
+
+	base, stop := startServerWithStore(t, st)
+	defer stop()
+
+	if status := spawnDefinition(t, base, "sc-old", "pvc-old"); status != http.StatusBadRequest {
+		t.Errorf("spawn under a group with the retired property: %d, want 400", status)
+	}
+
+	status, rcs := postRD(t, base, map[string]any{
+		"name": "pvc-own", "resource_group_name": "plain",
+		"props": map[string]string{tenantkey.RetiredPropKey: "tenant-a/volume-key"},
+	})
+	if status != http.StatusBadRequest || len(rcs) == 0 || rcs[0].RetCode != apiCallRcError|apiCallRcFailInvldProp {
+		t.Errorf("rd create with the retired property: %d %+v, want 400 FAIL_INVLD_PROP", status, rcs)
+	}
+
+	for _, name := range []string{"pvc-old", "pvc-own"} {
+		if _, err := st.ResourceDefinitions().Get(t.Context(), name); err == nil {
+			t.Errorf("refused definition %s was created", name)
+		}
+	}
+}

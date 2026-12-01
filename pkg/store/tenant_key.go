@@ -104,16 +104,26 @@ func RefuseTenantKeyChange(target *apiv1.ResourceDefinition, source *TenantKeySo
 // tenantKeyChoice is the key rd's own property or its group's names, and
 // whether either names one.
 func tenantKeyChoice(ctx context.Context, st Store, rd *apiv1.ResourceDefinition) (*apiv1.TenantKeyRef, bool, error) {
+	err := refuseRetiredTenantKeyProp(rd.Props, "definition "+rd.Name)
+	if err != nil {
+		return nil, false, err
+	}
+
 	value, ok := rd.Props[tenantkey.PropKey]
 
 	if !ok && rd.ResourceGroupName != "" {
-		rg, err := st.ResourceGroups().Get(ctx, rd.ResourceGroupName)
+		rg, getErr := st.ResourceGroups().Get(ctx, rd.ResourceGroupName)
 
 		switch {
-		case err == nil:
+		case getErr == nil:
+			err = refuseRetiredTenantKeyProp(rg.Props, "resource group "+rg.Name)
+			if err != nil {
+				return nil, false, err
+			}
+
 			value, ok = rg.Props[tenantkey.PropKey]
-		case !errors.Is(err, ErrNotFound):
-			return nil, false, errors.Wrapf(err, "read resource group %q for its tenant key", rd.ResourceGroupName)
+		case !errors.Is(getErr, ErrNotFound):
+			return nil, false, errors.Wrapf(getErr, "read resource group %q for its tenant key", rd.ResourceGroupName)
 		}
 	}
 
@@ -128,6 +138,18 @@ func tenantKeyChoice(ctx context.Context, st Store, rd *apiv1.ResourceDefinition
 	}
 
 	return &apiv1.TenantKeyRef{Namespace: ref.Namespace, Name: ref.Name}, true, nil
+}
+
+// refuseRetiredTenantKeyProp refuses a definition that names its key
+// through tenantkey.RetiredPropKey: ignoring it would put a volume the
+// tenant meant to own under the cluster master key.
+func refuseRetiredTenantKeyProp(props map[string]string, where string) error {
+	if _, ok := props[tenantkey.RetiredPropKey]; !ok {
+		return nil
+	}
+
+	return errors.Wrapf(ErrTenantKeyRef, "%s sets %s, which is no longer read; name the key with %s",
+		where, tenantkey.RetiredPropKey, tenantkey.PropKey)
 }
 
 func keyName(ref *apiv1.TenantKeyRef) string {
