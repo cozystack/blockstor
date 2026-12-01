@@ -4,6 +4,7 @@ package controllers
 
 import (
 	"testing"
+	"time"
 
 	"github.com/cockroachdb/errors"
 	"github.com/go-logr/logr"
@@ -82,5 +83,37 @@ func TestARefusalIsReportedOncePerStateChange(t *testing.T) {
 
 	if got := drain(recorder); len(got) != 1 {
 		t.Errorf("the refusal after an apply that went through recorded %d Events, want 1: %v", len(got), got)
+	}
+}
+
+// The satellite does not watch a tenant key Secret, so a replica waiting
+// for its key is retried at most every 30 seconds: a Secret put back opens
+// the volume within that, not after the five minutes other failures back
+// off to. Any other failure in the pass keeps the usual back-off.
+func TestAReplicaWaitingForItsTenantKeyIsRetriedEveryHalfMinute(t *testing.T) {
+	t.Parallel()
+
+	missing := []*intent.ResourceApplyResult{{Name: "pvc-1", Message: errors.Wrap(luks.ErrTenantKeyMissing, "luks volume 0").Error()}}
+	other := []*intent.ResourceApplyResult{{Name: "pvc-1", Message: "adjust pvc-1: drbdadm adjust pvc-1: exit status 10"}}
+
+	for name, tc := range map[string]struct {
+		results []*intent.ResourceApplyResult
+		want    []time.Duration
+	}{
+		"tenant key missing": {missing, []time.Duration{5 * time.Second, 10 * time.Second, 20 * time.Second, 30 * time.Second, 30 * time.Second}},
+		"another failure":    {other, []time.Duration{5 * time.Second, 10 * time.Second, 20 * time.Second, 40 * time.Second, 80 * time.Second}},
+	} {
+		r := &ResourceReconciler{}
+		now := time.Unix(0, 0)
+		r.retries.now = func() time.Time { return now }
+
+		for i, want := range tc.want {
+			got := r.retryAfterApply("pvc-1.node-a", tc.results, true, false)
+			if got != want {
+				t.Fatalf("%s: retry %d after %v, want %v", name, i+1, got, want)
+			}
+
+			now = now.Add(got)
+		}
 	}
 }

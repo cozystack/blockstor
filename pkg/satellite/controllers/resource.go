@@ -788,6 +788,8 @@ func (r *ResourceReconciler) retryAfterApply(
 	switch {
 	case waiting, grow:
 		return applyFailureRequeue
+	case anyFailed && waitsForTenantKey(results):
+		return max(r.retries.after(name, applyFailureRequeue, tenantKeyMaxRequeue), failureRequeue(results))
 	case anyFailed:
 		return max(r.retries.next(name), failureRequeue(results))
 	default:
@@ -1148,6 +1150,36 @@ func metadataRefusals() []applyRefusal {
 // queue, for nothing that can change by itself. A change to the Resource
 // or its definition still reconciles at once.
 const refusedApplyRequeue = 5 * time.Minute
+
+// tenantKeyMaxRequeue caps the back-off of a replica waiting for its tenant
+// key. The satellite reads the key Secret by name and does not watch it:
+// blockstor gets get on that one Secret from the tenant's Role, not list or
+// watch. A Secret put back is noticed on the next retry, so the retries are
+// kept at most this far apart rather than the five minutes of other failures.
+// A pass that finds the Secret still missing costs one API read and stops
+// before any disk is touched.
+const tenantKeyMaxRequeue = 30 * time.Second
+
+// waitsForTenantKey reports a pass whose every failure is a missing or
+// mismatched tenant key.
+func waitsForTenantKey(results []*intent.ResourceApplyResult) bool {
+	found := false
+
+	for _, result := range results {
+		if result.GetOk() {
+			continue
+		}
+
+		message := result.GetMessage()
+		if !strings.Contains(message, luks.ErrTenantKeyMissing.Error()) && !strings.Contains(message, luks.ErrTenantKeyMismatch.Error()) {
+			return false
+		}
+
+		found = true
+	}
+
+	return found
+}
 
 // failureRequeue picks the retry interval of an apply that failed.
 func failureRequeue(results []*intent.ResourceApplyResult) time.Duration {

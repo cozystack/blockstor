@@ -502,7 +502,7 @@ The master key is never used in place of a missing tenant key, and nothing is ev
 
 A DRBD replica whose LUKS volume cannot be opened stays down on its node (`Reconciler.keepDownWithoutTenantKey`). Up without its disk it would count as a diskless node without quorum, and an HA controller that watches quorum, piraeus's `ha-controller` among them, taints the node `drbd.linbit.com/lost-quorum:NoSchedule` for it, so a tenant deleting its Secret would keep new pods off every node with a replica. An apply without the key stops before DRBD, as after a reboot, and a resource the kernel still holds from before, Secondary, with no disk attached and nothing open, is taken down with `drbdsetup down`. A volume still served from an open mapper is left alone.
 
-The satellite retries such a replica for as long as it exists. Its `TenantKeyMissing` or `TenantKeyMismatch` Event is recorded once when the refusal starts, and again only after the reason changes, another failure comes in between, the apply goes through, or the satellite restarts; the satellite log keeps a line per pass.
+The satellite reads the Secret by name and does not watch it: the tenant's Role grants `get` on it and nothing else. A replica waiting for its key is therefore retried with a back-off capped at 30 seconds (`tenantKeyMaxRequeue`), so a Secret put back opens the volume within about half a minute; other failures back off to five minutes. The satellite retries such a replica for as long as it exists. Its `TenantKeyMissing` or `TenantKeyMismatch` Event is recorded once when the refusal starts, and again only after the reason changes, another failure comes in between, the apply goes through, or the satellite restarts; the satellite log keeps a line per pass.
 
 ### Changing the passphrase
 

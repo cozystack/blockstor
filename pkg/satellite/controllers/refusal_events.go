@@ -24,8 +24,9 @@ import "sync"
 // replica, so a refusal (applyRefusals) is reported once when the replica
 // starts meeting it rather than on every retry. A refusal is answered the
 // same way until someone acts: a tenant key Secret that was deleted stays
-// deleted, and the replica is retried every half minute for as long as
-// the volume exists. The recorder cannot fold the repeats into one Event
+// deleted, and the replica is retried for as long as the volume exists,
+// every 30 seconds once the back-off reaches tenantKeyMaxRequeue (other
+// refusals back off further, to applyFailureMaxRequeue). The recorder cannot fold the repeats into one Event
 // series: each pass names another resourceVersion of the Resource, so
 // each Event is a new object.
 //
