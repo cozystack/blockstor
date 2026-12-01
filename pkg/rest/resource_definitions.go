@@ -1161,7 +1161,8 @@ func (s *Server) refuseOwnedPropEdits(
 		return true
 	}
 
-	if refuseUnwhitelistedProps(w, propwhitelist.ResourceDefinition, patch.OverrideProps) {
+	if refuseRetiredTenantKeyProp(w, "resource definition '"+name+"'", patch.OverrideProps) ||
+		refuseUnwhitelistedProps(w, propwhitelist.ResourceDefinition, patch.OverrideProps) {
 		return true
 	}
 

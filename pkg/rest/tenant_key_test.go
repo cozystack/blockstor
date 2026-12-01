@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 	"testing"
 
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
@@ -490,5 +491,75 @@ func TestRestoreDoorsRefuseAnotherKeyBeforeWriting(t *testing.T) {
 		if len(vds) != 0 {
 			t.Errorf("refused resource restore wrote %d volume(s) into %s", len(vds), target)
 		}
+	}
+}
+
+// A StorageClass still naming its key with the retired property: linstor-csi
+// creates the group, then sets the class's properties on it before every
+// CreateVolume. Each attempt gets the same refusal naming the new property,
+// and the property never lands on the group, where REST would serve it
+// redacted and linstor-csi would fail on "cannot change existing property
+// value" from the second attempt on.
+func TestCSIGetsTheSameRefusalForTheRetiredPropertyOnEveryAttempt(t *testing.T) {
+	t.Parallel()
+
+	st := store.NewInMemory()
+
+	base, stop := startServerWithStore(t, st)
+	defer stop()
+
+	body, _ := json.Marshal(map[string]any{"name": "sc-old"})
+
+	resp := httpPost(t, base+"/v1/resource-groups", body)
+	_ = resp.Body.Close()
+
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create RG: %d", resp.StatusCode)
+	}
+
+	for attempt := range 3 {
+		if got := getRGProps(t, base, "sc-old"); got[tenantkey.RetiredPropKey] != "" {
+			t.Fatalf("attempt %d: the retired property landed on the group: %v", attempt, got)
+		}
+
+		body, _ := json.Marshal(map[string]any{"override_props": map[string]string{tenantkey.RetiredPropKey: "tenant-a/volume-key"}})
+
+		resp := httpPut(t, base+"/v1/resource-groups/sc-old", body)
+
+		var rcs []apiv1.APICallRc
+		_ = json.NewDecoder(resp.Body).Decode(&rcs)
+		_ = resp.Body.Close()
+
+		if resp.StatusCode != http.StatusBadRequest || len(rcs) == 0 || rcs[0].RetCode != apiCallRcError|apiCallRcFailInvldProp ||
+			!strings.Contains(rcs[0].Correc, tenantkey.PropKey) {
+			t.Fatalf("attempt %d: %d %+v, want 400 FAIL_INVLD_PROP naming %s", attempt, resp.StatusCode, rcs, tenantkey.PropKey)
+		}
+	}
+
+	if status := spawnDefinition(t, base, "sc-old", "pvc-old"); status != http.StatusCreated {
+		t.Errorf("a spawn on the group without the property: %d", status)
+	}
+
+	if got := keyOf(t, st, "pvc-old"); got != nil {
+		t.Errorf("key %v; the group names none", got)
+	}
+
+	// The same on the group's create body and on a definition's modify.
+	body, _ = json.Marshal(map[string]any{"name": "sc-old-2", "props": map[string]string{tenantkey.RetiredPropKey: "tenant-a/volume-key"}})
+
+	resp = httpPost(t, base+"/v1/resource-groups", body)
+	_ = resp.Body.Close()
+
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("create RG with the retired property: %d, want 400", resp.StatusCode)
+	}
+
+	body, _ = json.Marshal(map[string]any{"override_props": map[string]string{tenantkey.RetiredPropKey: "tenant-a/volume-key"}})
+
+	resp = httpPut(t, base+"/v1/resource-definitions/pvc-old", body)
+	_ = resp.Body.Close()
+
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("modify RD with the retired property: %d, want 400", resp.StatusCode)
 	}
 }

@@ -257,7 +257,8 @@ func refuseRGCreateProps(w http.ResponseWriter, rg *apiv1.ResourceGroup) bool {
 		return true
 	}
 
-	if refuseUnwhitelistedProps(w, propwhitelist.ResourceDefinition, rg.Props) ||
+	if refuseRetiredTenantKeyProp(w, "resource group '"+rg.Name+"'", rg.Props, rg.OverrideProps) ||
+		refuseUnwhitelistedProps(w, propwhitelist.ResourceDefinition, rg.Props) ||
 		refuseUnwhitelistedProps(w, propwhitelist.ResourceDefinition, rg.OverrideProps) {
 		return true
 	}
@@ -740,7 +741,8 @@ func (s *Server) refuseRGUpdate(
 		return true
 	}
 
-	if refuseUnwhitelistedProps(w, propwhitelist.ResourceDefinition, patch.Props) ||
+	if refuseRetiredTenantKeyProp(w, "resource group '"+name+"'", patch.Props, patch.OverrideProps) ||
+		refuseUnwhitelistedProps(w, propwhitelist.ResourceDefinition, patch.Props) ||
 		refuseUnwhitelistedProps(w, propwhitelist.ResourceDefinition, patch.OverrideProps) {
 		return true
 	}
