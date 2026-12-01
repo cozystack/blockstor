@@ -1272,6 +1272,7 @@ func (r *Reconciler) applyResource(ctx context.Context, dr *intent.DesiredResour
 
 	devices, luksGrew, err := r.maybeLUKS(ctx, dr, diskless, devices, resized)
 	if err != nil {
+		r.keepDownWithoutTenantKey(ctx, dr, err)
 		failApply(res, err)
 
 		return res
@@ -1443,6 +1444,39 @@ func (r *Reconciler) maybeLUKS(ctx context.Context, dr *intent.DesiredResource, 
 	}
 
 	return r.applyLUKS(ctx, dr, devices, resized)
+}
+
+// keepDownWithoutTenantKey keeps the DRBD resource of a replica down on
+// this node while its tenant key is missing or holds no version its
+// passwords name. The apply stops before DRBD then, so a resource the
+// kernel holds was brought up before: by a pass that found the mapper
+// open and lost it before its adjust, or by hand. Up without its disk it
+// counts as a diskless node without quorum, and an HA controller watching
+// quorum taints the node for it; taken down, it is a replica that is
+// simply not there, as after a reboot. Nothing is written to a disk.
+//
+// Only a Secondary slot with no disk attached and nothing open is taken
+// down (drbd.Adm.DownWithoutDisk): a volume still served from an open
+// mapper is not touched.
+func (r *Reconciler) keepDownWithoutTenantKey(ctx context.Context, dr *intent.DesiredResource, err error) {
+	if r.cfg.Adm == nil || !needsDRBD(dr.GetLayerStack()) {
+		return
+	}
+
+	if !errors.Is(err, luks.ErrTenantKeyMissing) && !errors.Is(err, luks.ErrTenantKeyMismatch) {
+		return
+	}
+
+	down, downErr := r.cfg.Adm.DownWithoutDisk(ctx, dr.GetName())
+
+	switch {
+	case downErr != nil:
+		log.FromContext(ctx).Info("cannot take down a resource whose tenant key is unavailable",
+			"resource", dr.GetName(), "error", downErr.Error())
+	case down:
+		log.FromContext(ctx).Info("took down a resource whose tenant key is unavailable; it stays down until the key is back",
+			"resource", dr.GetName())
+	}
 }
 
 // needsLUKS reports whether the satellite should layer cryptsetup

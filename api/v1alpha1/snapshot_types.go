@@ -27,7 +27,8 @@ import (
 // SnapshotSpec is the desired state of a LINSTOR Snapshot. The composite
 // key is (resource definition, snapshot name); metadata.name encodes that
 // as `<rd>.<snap>`.
-// +kubebuilder:validation:XValidation:rule="!has(oldSelf.luksKeys) || (has(self.luksKeys) && self.luksKeys == oldSelf.luksKeys)",message="luksKeys is set once, when the snapshot is created"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.luksKeys) || (has(self.luksKeys) && size(self.luksKeys) == size(oldSelf.luksKeys))",message="luksKeys is set once, when the snapshot is created; an entry is only re-wrapped under another key"
+// +kubebuilder:validation:XValidation:rule="has(oldSelf.encryptionKeyRef) == has(self.encryptionKeyRef) && (!has(self.encryptionKeyRef) || self.encryptionKeyRef == oldSelf.encryptionKeyRef)",message="encryptionKeyRef is set once, when the snapshot is created"
 type SnapshotSpec struct {
 	// resourceDefinitionName is the parent ResourceDefinition.
 	// +required
@@ -160,6 +161,13 @@ type SnapshotSpec struct {
 	// +optional
 	LUKSKeys []SnapshotLUKSKey `json:"luksKeys,omitempty"`
 
+	// encryptionKeyRef is the tenant key the source definition's volume
+	// passwords, and so luksKeys, are wrapped under; nil for the cluster
+	// master key. A restore or clone goes only to a definition under the
+	// same key.
+	// +optional
+	EncryptionKeyRef *TenantKeyRef `json:"encryptionKeyRef,omitempty"`
+
 	// abortReason, once set, records that the controller aborted the
 	// take, and why. It is written in the same update that clears
 	// suspendIO and takeSnapshot, so the abort is on record before any
@@ -172,6 +180,7 @@ type SnapshotSpec struct {
 }
 
 // SnapshotLUKSKey is the wrapped password of one source replica's volume.
+// +kubebuilder:validation:XValidation:rule="self.keyID == oldSelf.keyID ? self == oldSelf : self.origin == oldSelf.origin",message="a recorded password is only re-wrapped under another key"
 type SnapshotLUKSKey struct {
 	// nodeName is the CR name of the node the replica is on.
 	// +required

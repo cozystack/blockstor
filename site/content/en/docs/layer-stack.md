@@ -95,6 +95,51 @@ blockstor resource-group spawn secure secret-volume 10G
 
 Growing an encrypted volume resizes every layer in order: the storage below, then LUKS, then DRBD.
 
+### A tenant's own key
+
+A volume can be encrypted under a tenant's key instead of the cluster master key. Its password is then wrapped under that key alone: while the key is there the volume opens on its own, after a reboot as after a move, and once the key is deleted the volume and its snapshots cannot be read by anyone. The cluster master key plays no part.
+
+The key is a Secret in the tenant's namespace with the passphrase under `passphrase`. blockstor only reads it, and only by name, so the namespace grants that:
+
+```yaml
+apiVersion: v1
+kind: Secret
+metadata: {name: volume-key, namespace: tenant-a}
+stringData:
+  passphrase: "a long passphrase only the tenant chose"
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: blockstor-tenant-key, namespace: tenant-a}
+rules:
+- {apiGroups: [""], resources: [secrets], resourceNames: [volume-key], verbs: [get]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: blockstor-tenant-key, namespace: tenant-a}
+subjects:
+- {kind: ServiceAccount, name: blockstor-satellite, namespace: blockstor-system}
+- {kind: ServiceAccount, name: blockstor-controller, namespace: blockstor-system}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: blockstor-tenant-key}
+```
+
+A volume takes the key its definition names when it is created, from the property `Aux/blockstor.org/tenant-key-ref` on the definition or its resource group. With linstor-csi, put it in the tenant's StorageClass:
+
+```yaml
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata: {name: tenant-a-encrypted}
+provisioner: linstor.csi.linbit.com
+parameters:
+  linstor.csi.linbit.com/storagePool: data
+  linstor.csi.linbit.com/layerList: "drbd luks storage"
+  property.linstor.csi.linbit.com/Aux/blockstor.org/tenant-key-ref: tenant-a/volume-key
+```
+
+To change the passphrase, write the new one to `passphrase` and keep the old one as `passphrase.previous`. blockstor re-wraps every password under the new one within a few minutes, without touching a disk; drop the old one once `kubectl get resourcedefinitions -o jsonpath='{.items[*].status.encryption.keyIDs}'` shows a single key ID for each of the tenant's volumes. A snapshot or clone stays under the key of its source; one into another tenant's class is refused.
+
+Without the Secret a volume is not opened, and its DRBD replica on that node stays down rather than coming up without a disk, so no node is tainted for lost quorum; the Resource gets one `TenantKeyMissing` Warning Event. Whoever can read the Secret can still read the data, and a volume open at the moment the Secret is deleted stays readable until it is closed.
+
 Limits today:
 
 - A volume keeps the password it was formatted with; changing it is not supported yet.

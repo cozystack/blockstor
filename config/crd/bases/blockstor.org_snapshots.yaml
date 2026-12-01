@@ -73,6 +73,27 @@ spec:
                   set again and the snapshot is never marked SUCCESSFUL, as LINSTOR
                   keeps an aborted snapshot definition failed for good.
                 type: string
+              encryptionKeyRef:
+                description: |-
+                  encryptionKeyRef is the tenant key the source definition's volume
+                  passwords, and so luksKeys, are wrapped under; nil for the cluster
+                  master key. A restore or clone goes only to a definition under the
+                  same key.
+                properties:
+                  name:
+                    description: name is the Secret's name.
+                    maxLength: 253
+                    minLength: 1
+                    type: string
+                  namespace:
+                    description: namespace is the Secret's namespace.
+                    maxLength: 63
+                    minLength: 1
+                    type: string
+                required:
+                - name
+                - namespace
+                type: object
               groupID:
                 description: |-
                   groupID, when non-empty, marks this Snapshot as a member of a
@@ -146,6 +167,7 @@ spec:
                       description: |-
                         keyID is the public ID of the master key the password is wrapped
                         under.
+                      maxLength: 16
                       pattern: ^[0-9a-f]{16}$
                       type: string
                     nodeName:
@@ -157,6 +179,7 @@ spec:
                       enum:
                       - Generated
                       - LinstorImport
+                      maxLength: 32
                       type: string
                     volumeNumber:
                       description: volumeNumber is the volume within the replica.
@@ -174,6 +197,11 @@ spec:
                   - volumeNumber
                   - wrapped
                   type: object
+                  x-kubernetes-validations:
+                  - message: a recorded password is only re-wrapped under another
+                      key
+                    rule: 'self.keyID == oldSelf.keyID ? self == oldSelf : self.origin
+                      == oldSelf.origin'
                 type: array
                 x-kubernetes-list-map-keys:
                 - nodeName
@@ -274,9 +302,13 @@ spec:
             - snapshotName
             type: object
             x-kubernetes-validations:
-            - message: luksKeys is set once, when the snapshot is created
-              rule: '!has(oldSelf.luksKeys) || (has(self.luksKeys) && self.luksKeys
-                == oldSelf.luksKeys)'
+            - message: luksKeys is set once, when the snapshot is created; an entry
+                is only re-wrapped under another key
+              rule: '!has(oldSelf.luksKeys) || (has(self.luksKeys) && size(self.luksKeys)
+                == size(oldSelf.luksKeys))'
+            - message: encryptionKeyRef is set once, when the snapshot is created
+              rule: has(oldSelf.encryptionKeyRef) == has(self.encryptionKeyRef) &&
+                (!has(self.encryptionKeyRef) || self.encryptionKeyRef == oldSelf.encryptionKeyRef)
           status:
             description: status defines the observed state of Snapshot
             properties:

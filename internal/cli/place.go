@@ -336,6 +336,11 @@ func spawnDefinition(ctx context.Context, run *runContext, group *apiv1.Resource
 		return fmt.Errorf("peer authentication of %s: %w", rdName, err)
 	}
 
+	err = store.StampTenantKey(ctx, run.Store, def, nil)
+	if err != nil {
+		return fmt.Errorf("encryption key of %s: %w", rdName, err)
+	}
+
 	err = run.Store.ResourceDefinitions().Create(ctx, def)
 	if err != nil {
 		return fmt.Errorf("create resource definition %s: %w", rdName, err)

@@ -170,6 +170,11 @@ func (s *snapshots) Create(ctx context.Context, in *apiv1.Snapshot) error {
 		return err
 	}
 
+	crd.Spec.EncryptionKeyRef, err = s.sourceKeyRef(ctx, rd.crName)
+	if err != nil {
+		return err
+	}
+
 	err = s.c.Create(ctx, crd)
 	if err != nil {
 		if apierrors.IsAlreadyExists(err) {
@@ -237,12 +242,14 @@ func (s *snapshots) Update(ctx context.Context, in *apiv1.Snapshot) error {
 		// The source replicas' wrapped LUKS passwords, copied at Create:
 		// the snapshot's bytes cannot be read without them.
 		preservedLUKSKeys := existing.Spec.LUKSKeys
+		preservedKeyRef := existing.Spec.EncryptionKeyRef
 		// The controller's record of an aborted take: lost, the next
 		// pass could freeze I/O again for a take that is over.
 		preservedAbortReason := existing.Spec.AbortReason
 
 		existing.Spec = wireToCRDSnapshotSpec(in)
 		existing.Spec.LUKSKeys = preservedLUKSKeys
+		existing.Spec.EncryptionKeyRef = preservedKeyRef
 		existing.Spec.SuspendIO = preservedSuspendIO
 		existing.Spec.TakeSnapshot = preservedTakeSnapshot
 		existing.Spec.GroupID = preservedGroupID
@@ -432,6 +439,10 @@ func crdToWireSnapshot(
 		UUID:                    string(crd.UID),
 		SnapshotDefinitionProps: crd.Spec.Props,
 		AbortReason:             crd.Spec.AbortReason,
+	}
+
+	if ref := crd.Spec.EncryptionKeyRef; ref != nil {
+		out.EncryptionKey = &apiv1.TenantKeyRef{Namespace: ref.Namespace, Name: ref.Name}
 	}
 
 	// A writer that predates Spec.AbortReason keeps the record only in
@@ -774,6 +785,33 @@ func (s *snapshots) sourceLUKSKeys(ctx context.Context, rdCRName string, nodes [
 	}
 
 	return out, nil
+}
+
+// sourceKeyRef is the tenant key the definition rdCRName wraps its volume
+// passwords under, nil for the cluster master key. Read from the API server
+// where the store has a direct reader, as the passwords are.
+func (s *snapshots) sourceKeyRef(ctx context.Context, rdCRName string) (*crdv1alpha1.TenantKeyRef, error) {
+	reader := ctrlclient.Reader(s.c)
+	if s.apiReader != nil {
+		reader = s.apiReader
+	}
+
+	var rd crdv1alpha1.ResourceDefinition
+
+	err := reader.Get(ctx, types.NamespacedName{Name: rdCRName}, &rd)
+	if apierrors.IsNotFound(err) {
+		return nil, nil //nolint:nilnil // no definition, no key
+	}
+
+	if err != nil {
+		return nil, errors.Wrapf(err, "get resource definition %q for its encryption key", rdCRName)
+	}
+
+	if rd.Spec.Encryption == nil {
+		return nil, nil //nolint:nilnil // the cluster master key
+	}
+
+	return rd.Spec.Encryption.KeySecretRef.DeepCopy(), nil
 }
 
 // ResourceCRDsOfDefinition lists the Resource CRs of the definition rdName,

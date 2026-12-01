@@ -108,7 +108,6 @@ func TestLUKSKeyIsSetOnce(t *testing.T) {
 	refused := map[string]func(*crdv1alpha1.Resource){
 		"changed": func(r *crdv1alpha1.Resource) { r.Spec.Volumes[1].LUKSKey = testLUKSKey(3) },
 		"removed": func(r *crdv1alpha1.Resource) { r.Spec.Volumes[1].LUKSKey = nil },
-		"key ID":  func(r *crdv1alpha1.Resource) { r.Spec.Volumes[0].LUKSKey.KeyID = "0000000000000000" },
 		"origin": func(r *crdv1alpha1.Resource) {
 			r.Spec.Volumes[0].LUKSKey.Origin = crdv1alpha1.LUKSKeyOriginLinstorImport
 		},
@@ -119,6 +118,25 @@ func TestLUKSKeyIsSetOnce(t *testing.T) {
 		if !apierrors.IsInvalid(err) {
 			t.Errorf("%s: err %v, want Invalid", name, err)
 		}
+	}
+
+	// A re-wrap under another key version (a tenant key change) is the one
+	// change allowed: another key ID, the same origin.
+	err = update(func(r *crdv1alpha1.Resource) {
+		rewrapped := testLUKSKey(9)
+		rewrapped.KeyID = "0000000000000000"
+		r.Spec.Volumes[0].LUKSKey = rewrapped
+	})
+	if err != nil {
+		t.Errorf("re-wrapping under another key version: %v", err)
+	}
+
+	err = update(func(r *crdv1alpha1.Resource) {
+		r.Spec.Volumes[0].LUKSKey.KeyID = "1111111111111111"
+		r.Spec.Volumes[0].LUKSKey.Origin = crdv1alpha1.LUKSKeyOriginLinstorImport
+	})
+	if !apierrors.IsInvalid(err) {
+		t.Errorf("a re-wrap that changes the origin: err %v, want Invalid", err)
 	}
 
 	err = update(func(r *crdv1alpha1.Resource) { r.Spec.Volumes = r.Spec.Volumes[:1] })
