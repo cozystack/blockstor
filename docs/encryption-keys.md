@@ -494,11 +494,15 @@ roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: blockstor-tenan
 
 | Situation | Outcome |
 |---|---|
-| the Secret is gone, unreadable, or has no `passphrase` | nothing is formatted, opened or resized; Warning Event `TenantKeyMissing` on the Resource; the data is not touched. A mapper already open keeps serving until it is closed: its volume key is in the kernel. |
-| the Secret holds no version a password names | `TenantKeyMismatch`; nothing is formatted |
+| the Secret is gone, unreadable, or has no `passphrase` | nothing is formatted, opened or resized, and a DRBD replica over the volume is not brought up on that node; Warning Event `TenantKeyMissing` on the Resource; the data is not touched. A mapper already open keeps serving until it is closed: its volume key is in the kernel. |
+| the Secret holds no version a password names | `TenantKeyMismatch`; nothing is formatted or opened, and DRBD is kept down as above |
 | the cluster master key is locked or unset | no effect on volumes under a tenant key |
 
 The master key is never used in place of a missing tenant key, and nothing is ever wrapped under both.
+
+A DRBD replica whose LUKS volume cannot be opened stays down on its node (`Reconciler.keepDownWithoutTenantKey`). Up without its disk it would count as a diskless node without quorum, and an HA controller that watches quorum, piraeus's `ha-controller` among them, taints the node `drbd.linbit.com/lost-quorum:NoSchedule` for it, so a tenant deleting its Secret would keep new pods off every node with a replica. An apply without the key stops before DRBD, as after a reboot, and a resource the kernel still holds from before, Secondary, with no disk attached and nothing open, is taken down with `drbdsetup down`. A volume still served from an open mapper is left alone.
+
+The satellite retries such a replica for as long as it exists. Its `TenantKeyMissing` or `TenantKeyMismatch` Event is recorded once when the refusal starts, and again only after the reason changes, another failure comes in between, the apply goes through, or the satellite restarts; the satellite log keeps a line per pass.
 
 ### Changing the passphrase
 
@@ -510,7 +514,7 @@ Every intermediate state opens: while the old passphrase is in the Secret, a pas
 
 ### Snapshots, restores, clones
 
-A snapshot records the key its passwords are wrapped under (`Snapshot.spec.encryptionKeyRef`, set once). A restore or clone stays under that key: a new target takes it, and a target that names another key (its property or its group's), an existing target under another key, or a tenant key for data under the master key or the other way round, is refused with 409 before anything is written. The satellite checks the same before it adopts a snapshot's password. Moving data between keys would need both keys at once and is not offered; copy at the file level instead.
+A snapshot records the key its passwords are wrapped under (`Snapshot.spec.encryptionKeyRef`, set once). A restore or clone stays under that key: a new target takes it, and a target that names another key (its property or its group's), an existing target under another key, or a tenant key for data under the master key or the other way round, is refused with 409 before anything is written, by `snapshot-restore-volume-definition` as by `snapshot-restore-resource` (linstor-csi calls the first one first). The satellite checks the same before it adopts a snapshot's password. Moving data between keys would need both keys at once and is not offered; copy at the file level instead.
 
 ### Existing volumes
 

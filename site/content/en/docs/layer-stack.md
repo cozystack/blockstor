@@ -138,7 +138,7 @@ parameters:
 
 To change the passphrase, write the new one to `passphrase` and keep the old one as `passphrase.previous`. blockstor re-wraps every password under the new one within a few minutes, without touching a disk; drop the old one once `kubectl get resourcedefinitions -o jsonpath='{.items[*].status.encryption.keyIDs}'` shows a single key ID for each of the tenant's volumes. A snapshot or clone stays under the key of its source; one into another tenant's class is refused.
 
-Whoever can read the Secret can still read the data, and a volume open at the moment the Secret is deleted stays readable until it is closed.
+Without the Secret a volume is not opened, and its DRBD replica on that node stays down rather than coming up without a disk, so no node is tainted for lost quorum; the Resource gets one `TenantKeyMissing` Warning Event. Whoever can read the Secret can still read the data, and a volume open at the moment the Secret is deleted stays readable until it is closed.
 
 Limits today:
 
