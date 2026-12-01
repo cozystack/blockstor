@@ -392,3 +392,103 @@ func TestRetiredTenantKeyPropertyIsRefused(t *testing.T) {
 		}
 	}
 }
+
+// seedKeyedSnapshot is a snapshot of a definition under the tenant key.
+func seedKeyedSnapshot(t *testing.T, st store.Store) {
+	t.Helper()
+
+	ctx := t.Context()
+
+	if err := st.ResourceDefinitions().Create(ctx, &apiv1.ResourceDefinition{
+		Name: "src-k", EncryptionKey: tenantAKey(),
+	}); err != nil {
+		t.Fatalf("seed the source: %v", err)
+	}
+
+	if err := st.Snapshots().Create(ctx, &apiv1.Snapshot{
+		Name: "snap-k", ResourceName: "src-k", Nodes: []string{"n1"}, EncryptionKey: tenantAKey(),
+		VolumeDefinitions: []apiv1.SnapshotVolumeDef{{VolumeNumber: 0, SizeKib: 64 * 1024}},
+	}); err != nil {
+		t.Fatalf("seed the snapshot: %v", err)
+	}
+}
+
+// Both restore doors refuse a target under another key before anything is
+// written. linstor-csi calls snapshot-restore-volume-definition first, so a
+// 409 that only snapshot-restore-resource gives comes after volumes were
+// already hydrated into the target.
+func TestRestoreDoorsRefuseAnotherKeyBeforeWriting(t *testing.T) {
+	t.Parallel()
+
+	st := store.NewInMemory()
+	ctx := t.Context()
+	seedKeyedSnapshot(t, st)
+	seedKeyedRG(t, st, "sc-tenant-b", "tenant-b/volume-key")
+
+	for name, key := range map[string]*apiv1.TenantKeyRef{
+		"dst-master": nil,
+		"dst-b":      {Namespace: "tenant-b", Name: "volume-key"},
+		"dst-a":      tenantAKey(),
+	} {
+		if err := st.ResourceDefinitions().Create(ctx, &apiv1.ResourceDefinition{Name: name, EncryptionKey: key}); err != nil {
+			t.Fatalf("seed %s: %v", name, err)
+		}
+	}
+
+	base, stop := startServerWithStore(t, st)
+	defer stop()
+
+	vdRestore := func(target string) int {
+		body, _ := json.Marshal(map[string]string{"to_resource": target})
+
+		resp := httpPost(t, base+"/v1/resource-definitions/src-k/snapshot-restore-volume-definition/snap-k", body)
+		_ = resp.Body.Close()
+
+		return resp.StatusCode
+	}
+
+	for _, target := range []string{"dst-master", "dst-b"} {
+		if status := vdRestore(target); status != http.StatusConflict {
+			t.Errorf("volume-definition restore into %s: %d, want 409", target, status)
+		}
+
+		vds, err := st.VolumeDefinitions().List(ctx, target)
+		if err != nil {
+			t.Fatalf("list %s volumes: %v", target, err)
+		}
+
+		if len(vds) != 0 {
+			t.Errorf("refused volume-definition restore wrote %d volume(s) into %s", len(vds), target)
+		}
+	}
+
+	if status := vdRestore("dst-a"); status != http.StatusOK {
+		t.Errorf("volume-definition restore under the same key: %d, want 200", status)
+	}
+
+	rscRestore := func(target string) int {
+		body, _ := json.Marshal(map[string]any{"to_resource": target, "snapshot_name": "snap-k"})
+
+		resp := httpPost(t, base+"/v1/resource-definitions/src-k/snapshot-restore-resource", body)
+		_ = resp.Body.Close()
+
+		return resp.StatusCode
+	}
+
+	for _, target := range []string{"dst-master", "dst-b"} {
+		if status := rscRestore(target); status != http.StatusConflict {
+			t.Errorf("resource restore into %s: %d, want 409", target, status)
+		}
+	}
+
+	for _, target := range []string{"dst-master", "dst-b"} {
+		vds, err := st.VolumeDefinitions().List(ctx, target)
+		if err != nil {
+			t.Fatalf("list %s volumes: %v", target, err)
+		}
+
+		if len(vds) != 0 {
+			t.Errorf("refused resource restore wrote %d volume(s) into %s", len(vds), target)
+		}
+	}
+}

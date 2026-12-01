@@ -145,7 +145,8 @@ func (s *Server) handleSnapshotRestoreVolumeDefinition(w http.ResponseWriter, r 
 		return
 	}
 
-	if !s.refuseVolumeRestoreIntoMarkedTarget(r.Context(), w, req.ToResource) {
+	if refuseVolumeRestoreAcrossKeys(w, &target, &snap) ||
+		!s.refuseVolumeRestoreIntoMarkedTarget(r.Context(), w, req.ToResource) {
 		return
 	}
 
@@ -1548,6 +1549,24 @@ func (s *Server) shapeRestoredRD(
 	}
 
 	return store.SeedPeerAuthentication(ctx, s.Store, newRD, "") //nolint:wrapcheck // surfaced via writeStoreError
+}
+
+// refuseVolumeRestoreAcrossKeys refuses a volume-definition restore into a
+// target under another key than the snapshot's, before any volume is
+// written, as snapshot-restore-resource refuses it: linstor-csi calls this
+// door first, and the 409 must not come only after it succeeded. True
+// means the refusal has been written.
+func refuseVolumeRestoreAcrossKeys(w http.ResponseWriter, target *apiv1.ResourceDefinition, snap *apiv1.Snapshot) bool {
+	err := store.RefuseTenantKeyChange(target, &store.TenantKeySource{
+		Key: snap.EncryptionKey, From: "snapshot '" + snap.Name + "'",
+	})
+	if err == nil {
+		return false
+	}
+
+	writeStoreError(w, err)
+
+	return true
 }
 
 // refuseRestoreAcrossKeys refuses, before anything is written, a restore or
