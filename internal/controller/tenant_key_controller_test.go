@@ -20,15 +20,18 @@ package controller_test
 
 import (
 	"bytes"
+	"context"
 	"slices"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	blockstoriov1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	"github.com/cozystack/blockstor/internal/controller"
@@ -240,4 +243,31 @@ func TestTenantKeyRotationKeepsAnUnknownVersion(t *testing.T) {
 	if !slices.Equal(ids, want) {
 		t.Errorf("status keyIDs %v, want %v", ids, want)
 	}
+}
+
+// A definition deleted while it is reconciled, its replicas and snapshot
+// with it, is not an error: deleting a volume under a tenant key logged one
+// for every such definition.
+func TestTenantKeyRotationOfADefinitionDeletedMeanwhile(t *testing.T) {
+	t.Parallel()
+
+	oldKey := tkKey(t, "old pass")
+
+	rig := newTKRig(t, map[string]string{"passphrase": "new pass", "passphrase.previous": "old pass"},
+		tkReplica(tkWrap(t, oldKey, "replica-dek")), tkSnapshot(tkWrap(t, oldKey, "snapshot-dek")))
+
+	gone := func(obj client.Object) error {
+		return apierrors.NewNotFound(blockstoriov1alpha1.GroupVersion.WithResource("objects").GroupResource(), obj.GetName())
+	}
+
+	rig.rec.Client = interceptor.NewClient(rig.cli.(client.WithWatch), interceptor.Funcs{
+		Update: func(_ context.Context, _ client.WithWatch, obj client.Object, _ ...client.UpdateOption) error {
+			return gone(obj)
+		},
+		SubResourcePatch: func(_ context.Context, _ client.Client, _ string, obj client.Object, _ client.Patch, _ ...client.SubResourcePatchOption) error {
+			return gone(obj)
+		},
+	})
+
+	rig.reconcile(t)
 }

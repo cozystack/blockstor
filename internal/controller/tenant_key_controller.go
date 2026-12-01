@@ -227,6 +227,11 @@ func (r *TenantKeyReconciler) rewrapReplica(ctx context.Context, res *blockstori
 	}
 
 	err := r.Client.Update(ctx, res)
+	if apierrors.IsNotFound(err) {
+		// Deleted since it was listed: it holds no password any more.
+		return nil, nil
+	}
+
 	if err != nil {
 		return nil, errors.Wrapf(err, "re-wrap the passwords of replica %s", res.Name)
 	}
@@ -265,6 +270,10 @@ func (r *TenantKeyReconciler) rewrapSnapshot(ctx context.Context, snap *blocksto
 	}
 
 	err := r.Client.Update(ctx, snap)
+	if apierrors.IsNotFound(err) {
+		return nil, nil
+	}
+
 	if err != nil {
 		return nil, errors.Wrapf(err, "re-wrap the passwords of snapshot %s", snap.Name)
 	}
@@ -322,6 +331,11 @@ func (r *TenantKeyReconciler) reportKeyIDs(ctx context.Context, rd *blockstoriov
 	patched.Status.Encryption = &blockstoriov1alpha1.EncryptionStatus{KeyIDs: ids}
 
 	err := r.Client.Status().Patch(ctx, patched, client.MergeFrom(rd))
+	if apierrors.IsNotFound(err) {
+		// Deleted since it was read: nothing left to report on.
+		return nil
+	}
+
 	if err != nil {
 		return errors.Wrapf(err, "report the tenant key versions of %s", rd.Name)
 	}
