@@ -172,6 +172,33 @@ func TestPinLayerStackWaitsForAGroupWithoutAStack(t *testing.T) {
 	}
 }
 
+// A group written to the CRD before admission checked the order may carry a
+// stack no door accepts. Admission refuses that stack on the definition, so
+// a pin would only fail on every pass; the RD is left unpinned, a warning
+// Event names the group's stack, and the reconcile neither errors nor
+// requeues on a timer.
+func TestPinLayerStackLeavesAGroupStackItCannotPinUnpinned(t *testing.T) {
+	t.Parallel()
+
+	got := reconcilePin(t, pinClient(t, pinGroup("LUKS", "DRBD", "STORAGE"), pinRD("rg-pin")))
+	if got.err != nil {
+		t.Fatalf("reconcile: %v", got.err)
+	}
+
+	if len(got.rd.Spec.LayerStack) != 0 {
+		t.Errorf("pinned %v from a group whose stack is refused", got.rd.Spec.LayerStack)
+	}
+
+	if got.result.RequeueAfter != 0 {
+		t.Errorf("requeue after %v, want none", got.result.RequeueAfter)
+	}
+
+	if len(got.events) != 1 || !strings.Contains(got.events[0], "LayerStackRefused") ||
+		!strings.Contains(got.events[0], "LUKS,DRBD,STORAGE") {
+		t.Errorf("events %v, want one LayerStackRefused naming the group's stack", got.events)
+	}
+}
+
 // LINSTOR names are case-insensitive. An RD that names its group as the
 // operator spelled it (`--resource-group RG-PIN`) is pinned from the
 // group's CR, which is stored under the folded name.

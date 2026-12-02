@@ -678,15 +678,8 @@ func (r *ResourceReconciler) runApply(ctx context.Context, res *blockstoriov1alp
 	// election relies on (Bug 80).
 	adoptAuthoritativeFlags(res, peers)
 
-	err = r.checkLayerStackPinned(ctx, rd)
-	if errors.Is(err, errLayerStackNotPinned) {
-		logger.Info("waiting for the controller to pin the layer stack", "rd", rd.Name)
-
-		return ctrl.Result{RequeueAfter: layerStackPinRequeue}, nil
-	}
-
-	if err != nil {
-		return ctrl.Result{}, err
+	if result, proceed, err := r.gateLayerStack(ctx, res, rd, logger); !proceed {
+		return result, err
 	}
 
 	// The DRBD-ID allocation gate only matters when the RD actually
