@@ -138,11 +138,33 @@ func (s *Server) handleSpawn(w http.ResponseWriter, r *http.Request) {
 	// `definitions_only` spawns still go through the gate — defining
 	// a 1 TiB VD on a 10 GiB cluster is just as much an operator
 	// error as actually trying to place it.
+	if !canonicalSpawnGroupStack(w, &rg) {
+		return
+	}
+
 	if rejected := s.rejectIfExceedsOversubGate(r.Context(), w, &rg, &req); rejected {
 		return
 	}
 
 	s.spawnCreate(w, r, rgName, &rg, &req)
+}
+
+// canonicalSpawnGroupStack validates the stack a spawn copies from its
+// group, and stores the canonical spelling on the local copy so the spawned
+// RD carries it. The REST group doors validate that stack, but a group
+// written straight to the CRD before admission checked the order may carry
+// one the satellite cannot build; the spawn is then refused with the 400
+// the definition door gives that stack, before anything is written. Returns
+// false when the HTTP error has already been written.
+func canonicalSpawnGroupStack(w http.ResponseWriter, rg *apiv1.ResourceGroup) bool {
+	err := canonicalizeLayerStack(&rg.SelectFilter.LayerStack)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "resource group '"+rg.Name+"': "+err.Error())
+
+		return false
+	}
+
+	return true
 }
 
 // spawnCreate runs the mutation half of handleSpawn — build RD,
