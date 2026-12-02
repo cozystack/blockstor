@@ -82,7 +82,11 @@ type ResourceGroupSelectFilter struct {
 	NotPlaceWithRsc []string `json:"notPlaceWithRsc,omitempty"`
 	// +optional
 	NotPlaceWithRscRegex string `json:"notPlaceWithRscRegex,omitempty"`
+	// layerStack is the stack every definition spawned from this group
+	// inherits. Accepted stacks, top-down: STORAGE; LUKS,STORAGE;
+	// DRBD,STORAGE; DRBD,LUKS,STORAGE.
 	// +optional
+	// +kubebuilder:validation:XValidation:rule="self.size() == 0 || (self.size() == 1 && self[0].trim().upperAscii() == 'STORAGE') || (self.size() == 2 && self[0].trim().upperAscii() in ['DRBD', 'LUKS'] && self[1].trim().upperAscii() == 'STORAGE') || (self.size() == 3 && self[0].trim().upperAscii() == 'DRBD' && self[1].trim().upperAscii() == 'LUKS' && self[2].trim().upperAscii() == 'STORAGE')",message="invalid layer stack: blockstor builds only STORAGE, LUKS,STORAGE, DRBD,STORAGE and DRBD,LUKS,STORAGE, listed top-down with DRBD first when present and STORAGE last; LUKS above DRBD is refused, as in LINSTOR"
 	LayerStack []string `json:"layerStack,omitempty"`
 	// +optional
 	ProviderList []string `json:"providerList,omitempty"`
