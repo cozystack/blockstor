@@ -119,20 +119,6 @@ func postOK(t *testing.T, url string, body any, want int) {
 	}
 }
 
-// An autoplace that gives a definition its first stack stores it in the
-// same canonical spelling as every other write path.
-func TestStoredLayerStackIsCanonical(t *testing.T) {
-	t.Parallel()
-
-	if got := storedLayerStack([]string{"drbd", "storage"}); !slices.Equal(got, wantCanonicalStack()) {
-		t.Fatalf("stored %v, want %v", got, wantCanonicalStack())
-	}
-
-	if got := storedLayerStack([]string{"bogus"}); !slices.Equal(got, []string{"bogus"}) {
-		t.Fatalf("an invalid stack was not kept as given: %v", got)
-	}
-}
-
 // Each call that hands a definition its first stack through a CSI-style
 // layer_list (autoplace, explicit resource create, make-available) stores
 // that stack in canonical case, so a lowercase list reads back the way

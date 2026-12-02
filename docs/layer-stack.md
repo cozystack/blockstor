@@ -29,6 +29,18 @@ where it's the network leg).
 
 The default is `["DRBD","STORAGE"]`, used when neither the RD nor its resource group sets a stack.
 
+These four are the only stacks blockstor accepts, matched case-insensitively. Any other order is refused wherever a stack comes in, with the error the REST definition door gives (`invalid layer order: DRBD must be the first layer when present; got LUKS,DRBD,STORAGE`, HTTP 400), as upstream LINSTOR refuses it: RD and RG create and modify, `rd clone`, `rg spawn`, the `layer_list` of autoplace, explicit resource create and make-available (where linstor-csi passes the StorageClass `layerList`), the native CLI, and CRD admission for a direct `kubectl` or GitOps write.
+
+The satellite asks whether a stack contains a layer and applies the layers it finds in one fixed order, storage, then LUKS, then DRBD, so it never builds a stack in any other order. A stack refused on the way in but stored before the checks above existed (on a definition, or on the group it would be pinned from) is not built: the satellite applies nothing for the replica and emits a `LayerStackRefused` warning Event on the Resource, and the controller leaves such a group's stack unpinned with the same Event on the RD. Neither retries on a timer; a write to the RD or the group reconciles them again. Before these checks, `["LUKS","DRBD","STORAGE"]` stored through autoplace or `kubectl` was built as `["DRBD","LUKS","STORAGE"]` without a word. A volume built that way already holds `DRBD,LUKS,STORAGE` on disk, so setting `spec.layerStack: ["DRBD","LUKS","STORAGE"]` on its RD describes what is there and lets the satellite manage it again. Find such RDs:
+
+```bash
+kubectl get resourcedefinitions.blockstor.org -o json \
+  | jq -r '.items[] | select(.spec.layerStack != null)
+      | [.metadata.name, (.spec.layerStack | map(ascii_upcase) | join(","))]
+      | select(.[1] | IN("STORAGE","LUKS,STORAGE","DRBD,STORAGE","DRBD,LUKS,STORAGE") | not)
+      | @tsv'
+```
+
 An RD's stack is fixed once and then read only from `RD.Spec.LayerStack`. The REST create and `rg spawn` paths copy the group's stack onto the RD when it is created. An RD that ends up with an empty stack in a group that sets one (created with `kubectl apply` or GitOps, or moved by `rd modify --resource-group`) is pinned by the controller, and the satellite builds nothing for it until then:
 
 - An RD that holds no data yet gets the group's stack.
@@ -64,9 +76,8 @@ curl -XPOST http://localhost:3370/v1/resource-definitions \
 
 ```bash
 linstor encryption create-passphrase --passphrase '<32-byte-secret>'
-linstor rg create encrypted-rg
-linstor rg c --place-count 2 encrypted-rg
-linstor rg spawn encrypted-rg pvc-2 1G --layer-list LUKS DRBD
+linstor rg create --place-count 2 --layer-list drbd,luks,storage encrypted-rg
+linstor rg spawn encrypted-rg pvc-2 1G
 ```
 
 (blockstor accepts `linstor`'s `--layer-list` flag verbatim because
@@ -133,10 +144,7 @@ Before this release every LUKS volume was formatted with the one cluster passphr
 
 ## What blockstor doesn't yet support
 
-- **Pluggable layer ordering**: the stack must be one of the four
-  rows in the table above. Arbitrary orderings (e.g. `["LUKS","DRBD","STORAGE"]`
-  with LUKS-over-DRBD instead of DRBD-over-LUKS) aren't yet validated
-  or rendered.
+- **Other layer orders**: the stack must be one of the four rows in the table above. Any other order, LUKS over DRBD (`["LUKS","DRBD","STORAGE"]`) included, is refused, as in upstream LINSTOR.
 - **Changing a volume's own password**: `linstor vd modify-passphrase` answers 400; a volume keeps the password it was formatted with. Re-keying a header (`luksChangeKey`) is a follow-up.
 - **Per-RD key Secrets**: `ResourceDefinition.spec.encryption.passphraseSecretRef` exists in the CRD but is **not implemented**: nothing reads it, and the RD's replicas get their own passwords wrapped under the cluster master key like those of every other RD. A LUKS-layered RD that sets it gets an `EncryptionKeyIgnored` Condition on each of its Resources saying so:
 
@@ -153,6 +161,12 @@ Before this release every LUKS volume was formatted with the one cluster passphr
   set-once-per-RD until migration support lands.
 
 ## Testing
+
+- `pkg/validate/validate_test.go` — the accepted shapes and the refused orders.
+- `pkg/rest/layer_list_order_test.go` — autoplace, explicit resource create, make-available and `rg spawn` refuse an order the definition door refuses, with its message, and write nothing.
+- `internal/controller/layer_stack_admission_test.go` — CRD admission (envtest) agrees with the Go validator on every case.
+- `pkg/satellite/controllers/layer_stack_pin_internal_test.go::TestRunApplyRefusesAStackItCannotBuild` — a stored stack in another order builds nothing and emits `LayerStackRefused`.
+- `tests/integration/layer_list_order_test.go` — `linstor r c --auto-place --layer-list luks,drbd,storage` and the linstor-csi autoplace call are refused end to end.
 
 - `pkg/api/v1/layer_stack_test.go` — RD → RG → default resolution.
 - `pkg/satellite/reconciler_drbd_test.go::TestApplySkipsDRBDWhenLayerStackOmits`

@@ -618,12 +618,25 @@ func (s *Server) refuseResourceCreateOnUnknownPool(w http.ResponseWriter, r *htt
 // POST or CRD create) — we never overwrite an existing stack. Returns
 // false on write error (HTTP response already emitted), true on success
 // or no-op.
+//
+// A layer_list the stack validator refuses is answered with a 400 before
+// anything is written or placed, whether or not the RD already carries a
+// stack: LINSTOR refuses such a list on autoplace too.
 func (s *Server) persistAutoplaceLayerList(w http.ResponseWriter, r *http.Request, rd *apiv1.ResourceDefinition, layerList []string) bool {
-	if len(layerList) == 0 || len(rd.LayerStack) > 0 {
+	if len(layerList) == 0 {
 		return true
 	}
 
-	rd.LayerStack = storedLayerStack(layerList)
+	canonical, ok := canonicalLayerList(w, layerList)
+	if !ok {
+		return false
+	}
+
+	if len(rd.LayerStack) > 0 {
+		return true
+	}
+
+	rd.LayerStack = canonical
 
 	// Bug 205: typed-Patch via PatchResourceDefinitionSpec — the
 	// closure mutates a freshly-fetched live RD on every retry, so
@@ -638,7 +651,7 @@ func (s *Server) persistAutoplaceLayerList(w http.ResponseWriter, r *http.Reques
 			return nil
 		}
 
-		live.LayerStack = storedLayerStack(layerList)
+		live.LayerStack = slices.Clone(canonical)
 
 		return nil
 	})
@@ -1673,23 +1686,9 @@ func (s *Server) createOneResource(w http.ResponseWriter, r *http.Request, rdNam
 		return nil, false
 	}
 
-	// Same CSI pass-through as handleAutoplace: linstor-csi may set
-	// layer_list on the explicit-placement call rather than on RD create.
-	// Persist onto rd.LayerStack if not already set so the satellite
-	// reconciler sees the right composition.
-	if len(env.LayerList) > 0 {
-		// Bug 204b shape: typed-Patch with retry-on-conflict; the
-		// "only if unset" guard re-runs against the live RD on every
-		// retry so a concurrent reconciler write can't surface a 409
-		// (and a concurrent LayerStack set isn't clobbered).
-		_ = s.Store.ResourceDefinitions().PatchResourceDefinitionSpec(r.Context(), rdName,
-			func(rd *apiv1.ResourceDefinition) error {
-				if len(rd.LayerStack) == 0 {
-					rd.LayerStack = storedLayerStack(env.LayerList)
-				}
-
-				return nil
-			})
+	// Same CSI pass-through as handleAutoplace.
+	if !s.pinResourceCreateLayerList(w, r, rdName, env.LayerList) {
+		return nil, false
 	}
 
 	// Bug 327 (P1, recurring — reported 5×): a bare `linstor r c <node>
@@ -2659,25 +2658,8 @@ func (s *Server) handleResourceMakeAvailable(w http.ResponseWriter, r *http.Requ
 
 	// Pass-through for CSI-supplied layer_list, identical to the
 	// autoplace / explicit-create flows. RD-level LayerStack wins.
-	//
-	// Bug 204b shape: typed-Patch with retry-on-conflict; the "only
-	// if unset" guard re-runs against the live RD on every retry so
-	// a concurrent reconciler write can't surface a 409 to the
-	// make-available caller.
-	if len(req.LayerList) > 0 && len(rd.LayerStack) == 0 {
-		err = s.Store.ResourceDefinitions().PatchResourceDefinitionSpec(r.Context(), rdName,
-			func(live *apiv1.ResourceDefinition) error {
-				if len(live.LayerStack) == 0 {
-					live.LayerStack = storedLayerStack(req.LayerList)
-				}
-
-				return nil
-			})
-		if err != nil {
-			writeStoreError(w, err)
-
-			return
-		}
+	if !s.pinMakeAvailableLayerList(w, r, &rd, req.LayerList) {
+		return
 	}
 
 	s.makeAvailableAndPrepareMigration(w, r, &rd, node, &req)
@@ -3196,4 +3178,74 @@ func (s *Server) stampKeepTiebreaker(ctx context.Context, rdName string) error {
 	}
 
 	return err //nolint:wrapcheck // best-effort, caller swallows
+}
+
+// pinResourceCreateLayerList is createOneResource's CSI pass-through:
+// linstor-csi may set layer_list on the explicit-placement call rather
+// than on RD create, so the list is persisted onto rd.LayerStack when the
+// RD has none yet. A list the stack validator refuses is answered with a
+// 400 before the replica is written, as on autoplace. Returns false when
+// the HTTP error has already been written.
+func (s *Server) pinResourceCreateLayerList(w http.ResponseWriter, r *http.Request, rdName string, layerList []string) bool {
+	if len(layerList) == 0 {
+		return true
+	}
+
+	canonical, ok := canonicalLayerList(w, layerList)
+	if !ok {
+		return false
+	}
+
+	// Bug 204b shape: typed-Patch with retry-on-conflict; the "only if
+	// unset" guard re-runs against the live RD on every retry so a
+	// concurrent reconciler write can't surface a 409 (and a concurrent
+	// LayerStack set isn't clobbered).
+	_ = s.Store.ResourceDefinitions().PatchResourceDefinitionSpec(r.Context(), rdName,
+		func(rd *apiv1.ResourceDefinition) error {
+			if len(rd.LayerStack) == 0 {
+				rd.LayerStack = slices.Clone(canonical)
+			}
+
+			return nil
+		})
+
+	return true
+}
+
+// pinMakeAvailableLayerList is the make-available side of the same
+// pass-through: a CSI-supplied layer_list is persisted onto an RD that has
+// no stack yet, and RD-level LayerStack wins. A list the stack validator
+// refuses is answered with a 400, as on autoplace. Returns false when the
+// HTTP error has already been written.
+//
+// Bug 204b shape: typed-Patch with retry-on-conflict; the "only if unset"
+// guard re-runs against the live RD on every retry so a concurrent
+// reconciler write can't surface a 409 to the make-available caller.
+func (s *Server) pinMakeAvailableLayerList(
+	w http.ResponseWriter, r *http.Request, rd *apiv1.ResourceDefinition, layerList []string,
+) bool {
+	if len(layerList) == 0 {
+		return true
+	}
+
+	canonical, ok := canonicalLayerList(w, layerList)
+	if !ok || len(rd.LayerStack) > 0 {
+		return ok
+	}
+
+	err := s.Store.ResourceDefinitions().PatchResourceDefinitionSpec(r.Context(), rd.Name,
+		func(live *apiv1.ResourceDefinition) error {
+			if len(live.LayerStack) == 0 {
+				live.LayerStack = slices.Clone(canonical)
+			}
+
+			return nil
+		})
+	if err != nil {
+		writeStoreError(w, err)
+
+		return false
+	}
+
+	return true
 }
