@@ -56,9 +56,10 @@ const (
 const (
 	reasonEnabled  = "Enabled"
 	reasonEnabling = "Enabling"
-	// reasonProbeRetrying: the device could not be read now (M4 of
-	// review r2); the state stays unset and the probe runs again.
-	reasonProbeRetrying = "ProbeRetrying"
+	// ReasonProbeRetrying: the device could not be read now (M4 of
+	// review r2); the state stays unset and the probe runs again. The
+	// pool Warning of an unprobed space quotes the condition's message.
+	ReasonProbeRetrying = "ProbeRetrying"
 	reasonUnsupported   = "Unsupported"
 	reasonDisabled      = "Disabled"
 	reasonStateLost     = "StateLost"
@@ -262,7 +263,7 @@ func (c *Coordinator) probe(ctx context.Context, dev reservation.Device) {
 	}
 
 	if errors.Is(err, reservation.ErrTransient) {
-		c.setCondition(ctx, crdv1alpha1.SharedSpaceConditionReservations, metav1.ConditionFalse, reasonProbeRetrying,
+		c.setCondition(ctx, crdv1alpha1.SharedSpaceConditionReservations, metav1.ConditionFalse, ReasonProbeRetrying,
 			"the reservation keys cannot be read on this device now; the probe is retried: "+err.Error())
 
 		return

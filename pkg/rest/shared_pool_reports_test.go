@@ -26,6 +26,7 @@ import (
 
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
+	"github.com/cozystack/blockstor/pkg/sharedlun/coordinator"
 	"github.com/cozystack/blockstor/pkg/sharedlun/reservation"
 )
 
@@ -83,6 +84,49 @@ func TestSharedPoolReservationWarnings(t *testing.T) {
 				"n1": "reservations are not enabled yet: the coordinator, node n1, cannot probe: device-mapper device",
 				"n2": "no other member whose device takes reservation commands is ONLINE",
 			},
+		},
+		// m1 of review r5: the dm coordinator's cause wins over a state
+		// it found and left, Enabling and Disabled after Auto.
+		"enabling, coordinator on a multipath map": {
+			mutate: func(s *crdv1alpha1.SharedSpace) {
+				s.Status.Reservations.State, s.Spec.ReservationsEnforced = crdv1alpha1.SharedSpaceReservationsEnabling, false
+				s.Status.Coordinator.Node = "n1"
+				s.Status.Reservations.Nodes[0] = crdv1alpha1.SharedSpaceNodeReservation{
+					Node: "n1", State: crdv1alpha1.SharedSpaceNodeUnregistered, KeyEpoch: 1, Reason: reservation.ReasonDeviceMapper,
+				}
+			},
+			want: map[string]string{"n1": "not enabled yet: the coordinator, node n1, cannot probe", "n2": "ONLINE"},
+		},
+		"auto after disabled": {
+			mutate: func(s *crdv1alpha1.SharedSpace) {
+				s.Status.Reservations = crdv1alpha1.SharedSpaceReservations{State: crdv1alpha1.SharedSpaceReservationsStateDisabled}
+				s.Spec.ReservationsEnforced = false
+			},
+			want: map[string]string{"n1": "not enabled yet: spec.reservations is Auto again", "n2": "Auto again"},
+		},
+		"auto after disabled, coordinator on a multipath map": {
+			mutate: func(s *crdv1alpha1.SharedSpace) {
+				s.Status.Reservations = crdv1alpha1.SharedSpaceReservations{
+					State: crdv1alpha1.SharedSpaceReservationsStateDisabled,
+					Nodes: []crdv1alpha1.SharedSpaceNodeReservation{{
+						Node: "n1", State: crdv1alpha1.SharedSpaceNodeUnregistered, KeyEpoch: 1, Reason: reservation.ReasonDeviceMapper,
+					}},
+				}
+				s.Spec.ReservationsEnforced = false
+				s.Status.Coordinator.Node = "n1"
+			},
+			want: map[string]string{"n1": "node n1, cannot probe: device-mapper device", "n2": "cannot probe"},
+		},
+		"probe retrying": {
+			mutate: func(s *crdv1alpha1.SharedSpace) {
+				s.Status.Reservations.State, s.Spec.ReservationsEnforced = "", false
+				s.Status.Conditions = []metav1.Condition{{
+					Type: crdv1alpha1.SharedSpaceConditionReservations, Status: metav1.ConditionFalse,
+					Reason: coordinator.ReasonProbeRetrying, Message: "the keys cannot be read: sense key 0x7",
+					LastTransitionTime: metav1.Now(),
+				}}
+			},
+			want: map[string]string{"n1": "not enabled yet: the keys cannot be read: sense key 0x7", "n2": "sense key 0x7"},
 		},
 		"enabling": {
 			mutate: func(s *crdv1alpha1.SharedSpace) {
