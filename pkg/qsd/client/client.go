@@ -104,6 +104,12 @@ func (c *Client) Kill(ctx context.Context, name string) error {
 	return c.call(ctx, http.MethodDelete, "/v1/daemons/"+url.PathEscape(name)+"?kill=true", nil, nil)
 }
 
+// Refuse turns an armed standby device back to refusing: what waits on
+// it fails (docs/shared-lun-qcow2.md 9.2).
+func (c *Client) Refuse(ctx context.Context, name string) error {
+	return c.call(ctx, http.MethodPost, "/v1/daemons/"+url.PathEscape(name)+"/refuse", nil, nil)
+}
+
 // List returns the volumes the pod serves.
 func (c *Client) List(ctx context.Context) ([]supervisor.Status, error) {
 	var out []supervisor.Status

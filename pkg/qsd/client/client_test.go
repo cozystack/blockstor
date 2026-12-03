@@ -689,3 +689,29 @@ func TestChanges(t *testing.T) {
 		t.Fatal("no answer after a change")
 	}
 }
+
+// docs/shared-lun-qcow2.md 9.2: POST /v1/daemons/{name}/refuse turns an
+// armed standby device back to refusing; an unknown volume is an error.
+func TestRefuse(t *testing.T) {
+	t.Parallel()
+
+	r := serve(t, server.Health{})
+	ctx := t.Context()
+
+	if _, err := r.cli.Standby(ctx, &r.spec); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.cli.Refuse(ctx, r.spec.Name); err != nil {
+		t.Fatal(err)
+	}
+
+	list, err := r.cli.List(ctx)
+	if err != nil || len(list) != 1 || list[0].Standby != supervisor.StandbyRefusing {
+		t.Fatalf("list %+v %v", list, err)
+	}
+
+	if err := r.cli.Refuse(ctx, "pvc-unknown_00000"); err == nil {
+		t.Fatal("refused an unknown volume")
+	}
+}

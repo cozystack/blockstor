@@ -8,6 +8,10 @@
 #   - hostNetwork: the vdpa netlink family is reachable only from the
 #     host network namespace.
 #   - privileged, hostPath /dev: /dev/vduse/control, the LVs, dm.
+#   - hostPID: the takeover of a qcow2 volume follows QEMU's image
+#     locks (docs/shared-lun-qcow2.md 9.2, QN8), which are read from
+#     /proc/<pid>/fdinfo of the virt-launcher pods' QEMU; a pod in its
+#     own PID namespace sees none of them.
 #   - hostPath /run/blockstor/qsd: socket, recorded specs, permits and
 #     each daemon's TMPDIR. /run on purpose: the reconnect state must
 #     survive a pod restart and must not survive a reboot.
@@ -54,6 +58,7 @@ spec:
       automountServiceAccountToken: false
       priorityClassName: system-node-critical
       hostNetwork: true
+      hostPID: true
       dnsPolicy: ClusterFirstWithHostNet
       tolerations:
         - operator: Exists

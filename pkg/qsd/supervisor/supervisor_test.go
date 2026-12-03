@@ -66,6 +66,8 @@ func (r *rig) boot() {
 		Retry:  5 * time.Millisecond, Poll: time.Hour, FastPoll: time.Hour,
 		ArmPoll: 2 * time.Millisecond, ArmAfter: 30 * time.Millisecond, DisarmAfter: 30 * time.Millisecond,
 		ArmAtStart: r.armAtStart,
+		Locks:      r.w, HolderPoll: 2 * time.Millisecond, HolderScan: 10 * time.Millisecond,
+		LocklessAfter: 100 * time.Millisecond,
 	}
 	r.sup = sup
 

@@ -154,12 +154,20 @@ type Supervisor struct {
 	// ArmPoll and ArmAfter override DefaultArmPoll and DefaultArmAfter,
 	// DisarmAfter DefaultDisarmAfter.
 	ArmPoll, ArmAfter, DisarmAfter time.Duration
+	// Locks reads who holds the consumers' devices and QEMU's image
+	// locks on them (9.2, QN8); nil leaves Status.Holder empty.
+	Locks Locks
+	// HolderPoll, HolderScan and LocklessAfter override
+	// DefaultHolderPoll, DefaultHolderScan and DefaultLocklessAfter.
+	HolderPoll, HolderScan, LocklessAfter time.Duration
+
+	// feed counts the changes the satellite waits for (Changes).
+	feed changes
+	// marks are the holder state and the waiting time of each volume.
+	marks marks
 
 	// handing makes the handovers this supervisor asks for one at a
 	// time, so that each volume pauses alone.
-	// feed counts the changes the satellite waits for (Changes).
-	feed changes
-
 	handing  sync.Mutex
 	mu       sync.Mutex
 	retired  bool
@@ -188,6 +196,10 @@ func (s *Supervisor) Start(ctx context.Context) error {
 	s.ctx = ctx
 	s.volumes = map[string]*volume{}
 	s.retired = s.Retired
+
+	if s.Locks != nil {
+		go s.watchHolders(ctx)
+	}
 
 	// A retired pod restarted with its daemons gone: the newer pod
 	// takes those volumes over by the revive path.
@@ -232,6 +244,20 @@ func (s *Supervisor) Standby(ctx context.Context, spec *VolumeSpec) (string, err
 	res := s.ask(ctx, spec.Name, request{op: opStandby, spec: spec})
 
 	return res.path, res.err
+}
+
+// Refuse turns the armed standby device of name back to refusing: what
+// waits on it fails, and the arming rule arms it again once its holder
+// is still there (9.2). The satellite asks for it when a request has
+// waited too long without a holder that may write: a probe that would
+// otherwise hang until a switchover that may never come.
+func (s *Supervisor) Refuse(ctx context.Context, name string) error {
+	vol, err := s.volume(name, false)
+	if err != nil {
+		return err
+	}
+
+	return vol.call(ctx, request{op: opRefuse}).err
 }
 
 // Stop tears the volume down in order: the consumer's device, the bus,
@@ -582,9 +608,14 @@ type Status struct {
 	Standby Standby `json:"standby,omitempty"`
 	// Waiting: requests wait on an armed device, which asks for the
 	// image (9.2, step 1).
-	Waiting  bool `json:"waiting,omitempty"`
-	Running  bool `json:"running"`
-	Restarts int  `json:"restarts"`
+	Waiting bool `json:"waiting,omitempty"`
+	// WaitingSince is when requests started to wait, while they do.
+	WaitingSince *time.Time `json:"waitingSince,omitempty"`
+	// Holder is what the holders of the consumer's device hold on it
+	// (QN8); empty when the supervisor does not read the locks.
+	Holder   Holder `json:"holder,omitempty"`
+	Running  bool   `json:"running"`
+	Restarts int    `json:"restarts"`
 	// DevicePath is the consumer's device once it exists.
 	DevicePath string `json:"devicePath,omitempty"`
 	Disk       string `json:"disk,omitempty"`
@@ -617,6 +648,7 @@ const (
 	opStandby
 	opArm
 	opDisarm
+	opRefuse
 )
 
 type request struct {
@@ -783,6 +815,8 @@ func (v *volume) handleRequest(ctx context.Context, req *request) result {
 		return result{err: v.arm(ctx)}
 	case opDisarm:
 		return result{err: v.disarm(ctx)}
+	case opRefuse:
+		return result{err: v.refuse(ctx)}
 	}
 
 	return result{}
@@ -1622,6 +1656,17 @@ func (v *volume) status(ctx context.Context) Status {
 	}
 
 	st.Waiting = rec.Standby == StandbyArmed && v.sup.waiting(ctx, &spec, disk, st.Inflight)
+	v.sup.markStatus(&st)
 
 	return st
+}
+
+// markStatus adds the holder state and the waiting time to st.
+func (s *Supervisor) markStatus(st *Status) {
+	holder, since := s.marks.get(st.Name)
+	st.Holder = holder
+
+	if st.Waiting && !since.IsZero() {
+		st.WaitingSince = &since
+	}
 }

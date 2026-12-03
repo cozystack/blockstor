@@ -6,12 +6,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 
 	"github.com/cozystack/blockstor/pkg/qsd/daemon"
 	"github.com/cozystack/blockstor/pkg/qsd/dm"
+	"github.com/cozystack/blockstor/pkg/qsd/holders"
 	"github.com/cozystack/blockstor/pkg/qsd/qmp"
 	"github.com/cozystack/blockstor/pkg/qsd/supervisor"
 	"github.com/cozystack/blockstor/pkg/qsd/vdpa"
@@ -30,11 +32,13 @@ type world struct {
 	inflight  map[string]int64
 	flushes   map[string]int64
 	noDebugfs bool
-	maxKiB    map[string]int64
-	lvBytes   map[string]int64 // image path -> size
-	dms       map[string]*fakeDM
-	loops     map[string]int // device path -> loop devices on it
-	loopsErr  error
+	// holders are the processes that hold the consumer's device.
+	holders  []holders.FD
+	maxKiB   map[string]int64
+	lvBytes  map[string]int64 // image path -> size
+	dms      map[string]*fakeDM
+	loops    map[string]int // device path -> loop devices on it
+	loopsErr error
 
 	// daemons
 	attached []daemon.Spec
@@ -423,6 +427,51 @@ func (w *world) ReplaceWithError(_ context.Context, name string) error {
 	return nil
 }
 
+// --- Locks ---
+
+// holderRdev is the device number of every fake consumer's device.
+const holderRdev = 7
+
+var errNoDevice = errors.New("no such device")
+
+func (w *world) Rdev(path string) (uint64, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if _, ok := w.dms[strings.TrimPrefix(path, "/dev/mapper/")]; !ok {
+		return 0, errNoDevice
+	}
+
+	return holderRdev, nil
+}
+
+func (w *world) Scan(rdevs map[uint64]bool) (map[uint64][]holders.FD, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	out := map[uint64][]holders.FD{}
+	if rdevs[holderRdev] {
+		out[holderRdev] = slices.Clone(w.holders)
+	}
+
+	return out, nil
+}
+
+func (w *world) Refresh(_ uint64, known []holders.FD) []holders.FD {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	var out []holders.FD
+
+	for _, fd := range w.holders {
+		if slices.ContainsFunc(known, func(k holders.FD) bool { return k.PID == fd.PID && k.FD == fd.FD }) {
+			out = append(out, fd)
+		}
+	}
+
+	return out
+}
+
 // live reports whether a daemon of name runs; called with mu held.
 func (w *world) live(name string) bool {
 	for _, h := range w.handles {
@@ -479,6 +528,14 @@ func (w *world) dm(name string) fakeDM {
 	}
 
 	return fakeDM{table: "<none>"}
+}
+
+// setHolders replaces the processes that hold the consumer's device.
+func (w *world) setHolders(fds ...holders.FD) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	w.holders = fds
 }
 
 func (w *world) setOpen(name string, n int) {

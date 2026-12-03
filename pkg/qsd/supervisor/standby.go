@@ -303,6 +303,18 @@ func (v *volume) stopArming() {
 	}
 
 	v.stopA = nil
+	v.sup.marks.setWaiting(v.rec.Spec.Name, false, time.Time{})
+}
+
+// refuse turns an armed device back to refusing even while it is held:
+// the satellite's bound on a request that waits without a holder that
+// may write (Supervisor.Refuse).
+func (v *volume) refuse(ctx context.Context) error {
+	if !v.known || v.rec.Teardown || v.rec.Standby != StandbyArmed {
+		return nil
+	}
+
+	return v.turn(ctx, StandbyRefusing)
 }
 
 // watchRule is what waitForOpener waits for: held, an opener for
@@ -332,6 +344,8 @@ func (s *Supervisor) waitingWatch(spec *VolumeSpec, disk string) func(ctx contex
 		inflight, _ := s.Host.Inflight(disk)
 
 		now := s.waiting(ctx, spec, disk, inflight)
+		s.marks.setWaiting(spec.Name, now, time.Now())
+
 		if now != last {
 			last = now
 

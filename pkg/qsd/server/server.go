@@ -168,6 +168,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/daemons", s.list)
 	mux.HandleFunc("PUT /v1/daemons/{name}", s.put)
 	mux.HandleFunc("DELETE /v1/daemons/{name}", s.remove)
+	mux.HandleFunc("POST /v1/daemons/{name}/refuse", s.refuse)
 	mux.HandleFunc("POST /v1/images", s.format)
 	mux.HandleFunc("POST /v1/handover/{name}", s.handOver)
 	mux.HandleFunc("GET /v1/ready", s.ready)
@@ -241,6 +242,20 @@ func (s *Server) remove(w http.ResponseWriter, r *http.Request) {
 		err = s.Supervisor.Stop(r.Context(), name)
 	}
 
+	if err != nil {
+		fail(w, code(err), err)
+
+		return
+	}
+
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// refuse turns an armed standby device back to refusing (9.2): the
+// satellite's bound on a request that waits without a holder that may
+// write.
+func (s *Server) refuse(w http.ResponseWriter, r *http.Request) {
+	err := s.Supervisor.Refuse(r.Context(), r.PathValue("name"))
 	if err != nil {
 		fail(w, code(err), err)
 

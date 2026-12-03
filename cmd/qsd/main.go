@@ -44,6 +44,7 @@ import (
 	"github.com/cozystack/blockstor/pkg/qsd/client"
 	"github.com/cozystack/blockstor/pkg/qsd/daemon"
 	"github.com/cozystack/blockstor/pkg/qsd/dm"
+	"github.com/cozystack/blockstor/pkg/qsd/holders"
 	"github.com/cozystack/blockstor/pkg/qsd/hostdev"
 	"github.com/cozystack/blockstor/pkg/qsd/owner"
 	"github.com/cozystack/blockstor/pkg/qsd/peers"
@@ -133,6 +134,9 @@ func run(stateDir string, armAtStart bool, logger *slog.Logger) error {
 		Retired:    retired,
 		OnRetire:   func() error { return pods.Retire(self.ID) },
 		ArmAtStart: armAtStart,
+		// The pod runs with hostPID: QEMU's locks are read from the
+		// fdinfo of the host's processes (docs/shared-lun-qcow2.md 9.2).
+		Locks: supervisor.ProcLocks{Proc: holders.Proc{Root: "/proc"}},
 	}
 
 	// The actors outlive the signal: Shutdown below quits the daemons.
