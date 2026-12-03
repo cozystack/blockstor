@@ -411,6 +411,25 @@ func TestAFreshRegistrationKillsTheMappingsFirst(t *testing.T) {
 		t.Fatal("the open LV's table must be wiped before the registration")
 	}
 
+	// m3 of review r3: the LV the coordinator on this node is creating
+	// is left to the create; on another node's coordinator it is killed.
+	for coord, kill := range map[string]bool{node: false, "node-a": true} {
+		creating := newRegWorld(t, 2, func(s *crdv1alpha1.SharedSpace) { s.Status.Coordinator.Node = coord })
+		creating.runner.Swept.Mark("san-a")
+		creating.lvm.SetLV(&vg.LVInfo{
+			Name: "pvc-4_00000", UUID: "lv-4", SizeKib: 1024, Active: true, Tags: []string{vg.TagCreating},
+		})
+
+		err = creating.register(t)
+		if err != nil || !isRegistered(creating.target) {
+			t.Fatalf("coordinator %s: %v", coord, err)
+		}
+
+		if killed := !creating.active(t, "pvc-4_00000"); killed != kill {
+			t.Fatalf("coordinator %s: the creating LV killed %v, want %v", coord, killed, kill)
+		}
+	}
+
 	enabling := newRegWorld(t, 1, func(s *crdv1alpha1.SharedSpace) {
 		s.Status.Reservations.State = crdv1alpha1.SharedSpaceReservationsEnabling
 	})

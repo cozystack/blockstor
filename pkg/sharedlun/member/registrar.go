@@ -299,8 +299,13 @@ func (r *Runner) killMappings(ctx context.Context, space *crdv1alpha1.SharedSpac
 
 	var errs []error
 
+	coordinating := naming.Same(space.Status.Coordinator.Node, r.Node)
+
 	for i := range lvs {
-		if !lvs[i].Active {
+		// An LV the coordinator on this node is creating has no consumer;
+		// its activation belongs to the create, which a kill would break
+		// (m3 of review r3).
+		if !lvs[i].Active || coordinating && lvs[i].HasTag(vg.TagCreating) {
 			continue
 		}
 
