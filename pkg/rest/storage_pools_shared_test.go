@@ -84,30 +84,36 @@ func TestSPCreateSharedKindWireMapping(t *testing.T) {
 	}
 }
 
-// LVM with shared_space keeps today's meaning, an anti-affinity label: the
-// create call is not mapped to a shared kind while N1 is open.
+// LVM and LVM_THIN with shared_space keep today's meaning, an
+// anti-affinity label, as upstream: `linstor sp c lvmthin ... --shared-space`
+// is accepted while the qcow2 kind is not served (D37), and the create
+// call is not mapped to a shared kind while N1 is open.
 func TestSPCreateLVMWithSharedSpaceStaysLVM(t *testing.T) {
-	st := store.NewInMemory()
-	seedNodeForF2(t, st, "node-a")
+	for _, kind := range []string{apiv1.StoragePoolKindLVM, apiv1.StoragePoolKindLVMThin} {
+		t.Run(kind, func(t *testing.T) {
+			st := store.NewInMemory()
+			seedNodeForF2(t, st, "node-a")
 
-	base, stop := startServerWithStore(t, st)
-	defer stop()
+			base, stop := startServerWithStore(t, st)
+			defer stop()
 
-	resp := httpPost(t, base+"/v1/nodes/node-a/storage-pools", []byte(
-		`{"storage_pool_name":"san","provider_kind":"LVM","shared_space":"Label_1","props":{"StorDriver/LvmVg":"vg"}}`))
-	defer func() { _ = resp.Body.Close() }()
+			resp := httpPost(t, base+"/v1/nodes/node-a/storage-pools", []byte(
+				`{"storage_pool_name":"san","provider_kind":"`+kind+`","shared_space":"Label_1","props":{"StorDriver/LvmVg":"vg"}}`))
+			defer func() { _ = resp.Body.Close() }()
 
-	if body := readSharedBody(t, resp); resp.StatusCode != http.StatusCreated {
-		t.Fatalf("create: %d %s", resp.StatusCode, body)
-	}
+			if body := readSharedBody(t, resp); resp.StatusCode != http.StatusCreated {
+				t.Fatalf("create: %d %s", resp.StatusCode, body)
+			}
 
-	stored, err := st.StoragePools().Get(t.Context(), "node-a", "san")
-	if err != nil {
-		t.Fatalf("get: %v", err)
-	}
+			stored, err := st.StoragePools().Get(t.Context(), "node-a", "san")
+			if err != nil {
+				t.Fatalf("get: %v", err)
+			}
 
-	if stored.ProviderKind != apiv1.StoragePoolKindLVM {
-		t.Fatalf("stored kind %q; LVM with shared_space must stay LVM", stored.ProviderKind)
+			if stored.ProviderKind != kind {
+				t.Fatalf("stored kind %q; %s with shared_space must stay %s", stored.ProviderKind, kind, kind)
+			}
+		})
 	}
 }
 
