@@ -73,6 +73,9 @@ func main() {
 	stateDir := flag.String("state-dir", defaultStateDir, "state directory shared with the satellite (hostPath)")
 	probe := flag.String("probe", "",
 		"check this pod's supervisor and exit: ready or live (for the readiness and liveness probes)")
+	armAtStart := flag.Bool("arm-at-start", false,
+		"arm every standby device when it is created, instead of when something other than a loop device holds it "+
+			"(docs/shared-lun-qcow2.md 9.2, QN8): every reader then takes the image, the host's probes included")
 
 	flag.Parse()
 
@@ -91,14 +94,14 @@ func main() {
 		logger.Error("udev reads the devices of qcow2 volumes: install the rules", "err", err)
 	}
 
-	err = run(*stateDir, logger)
+	err = run(*stateDir, *armAtStart, logger)
 	if err != nil {
 		logger.Error("blockstor-qsd stopped", "err", err)
 		os.Exit(1)
 	}
 }
 
-func run(stateDir string, logger *slog.Logger) error {
+func run(stateDir string, armAtStart bool, logger *slog.Logger) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 
@@ -129,6 +132,7 @@ func run(stateDir string, logger *slog.Logger) error {
 		Generation: self.Generation,
 		Retired:    retired,
 		OnRetire:   func() error { return pods.Retire(self.ID) },
+		ArmAtStart: armAtStart,
 	}
 
 	// The actors outlive the signal: Shutdown below quits the daemons.
