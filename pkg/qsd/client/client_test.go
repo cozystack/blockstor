@@ -21,6 +21,7 @@ package client_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"os"
@@ -54,6 +55,8 @@ type node struct {
 	disks  map[string]int64 // VDUSE name -> disk size
 	dms    map[string]*dm.Info
 	tables map[string]string
+	// gate holds every query of the write offsets until it closes.
+	gate chan struct{}
 }
 
 type handle struct {
@@ -72,7 +75,21 @@ func (h *handle) end() { h.once.Do(func() { close(h.exited) }) }
 
 type monitor struct{ n *node }
 
-func (*monitor) QueryNodeStats(context.Context) ([]qmp.BlockStats, error) { return nil, nil }
+func (m *monitor) QueryNodeStats(ctx context.Context) ([]qmp.BlockStats, error) {
+	m.n.mu.Lock()
+	gate := m.n.gate
+	m.n.mu.Unlock()
+
+	if gate != nil {
+		select {
+		case <-gate:
+		case <-ctx.Done():
+			return nil, fmt.Errorf("query: %w", ctx.Err())
+		}
+	}
+
+	return nil, nil
+}
 
 func (*monitor) SetWriteThreshold(context.Context, string, int64) error { return nil }
 
@@ -289,6 +306,7 @@ func serve(t *testing.T, health server.Health) *rig {
 	sup := &supervisor.Supervisor{
 		Store: supervisor.Store{Root: root}, Permits: r.perms, Daemons: r.node, Host: r.node, DM: r.node,
 		Layout: daemon.Layout{Root: root}, Retry: time.Hour, Poll: time.Hour, FastPoll: time.Hour,
+		Stall: 50 * time.Millisecond,
 	}
 
 	err = sup.Start(ctx)
@@ -485,6 +503,51 @@ func TestHandOver(t *testing.T) {
 	// A volume it never served is no error.
 	if err := r.cli.HandOver(ctx, "bsq-unknown", 1); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// QN6: the liveness answer is 204 while the supervisor works and 503
+// while an observation of a watcher does not return.
+func TestLive(t *testing.T) {
+	t.Parallel()
+
+	r := serve(t, server.Health{})
+	ctx := t.Context()
+
+	if err := r.cli.Live(ctx); err != nil {
+		t.Fatalf("live without volumes: %v", err)
+	}
+
+	gate := make(chan struct{})
+	r.node.mu.Lock()
+	r.node.gate = gate
+	r.node.mu.Unlock()
+
+	if err := r.perms.Grant(name); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := r.cli.Put(ctx, &r.spec); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for err := r.cli.Live(ctx); err == nil; err = r.cli.Live(ctx) {
+		if time.Now().After(deadline) {
+			t.Fatal("a hung watcher was not reported")
+		}
+
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	if err := r.cli.Live(ctx); status(t, err) != http.StatusServiceUnavailable {
+		t.Fatalf("live while hung: %v", err)
+	}
+
+	close(gate)
+
+	if err := r.cli.Live(ctx); err != nil {
+		t.Fatalf("live after the hang: %v", err)
 	}
 }
 

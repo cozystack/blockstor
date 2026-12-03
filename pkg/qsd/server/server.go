@@ -168,6 +168,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/images", s.format)
 	mux.HandleFunc("POST /v1/handover/{name}", s.handOver)
 	mux.HandleFunc("GET /v1/ready", s.ready)
+	mux.HandleFunc("GET /v1/live", s.live)
 
 	return mux
 }
@@ -273,6 +274,26 @@ func (s *Server) ready(w http.ResponseWriter, _ *http.Request) {
 }
 
 var errNotReady = errors.New("volumes are still served by an older pod")
+
+// LiveWait bounds how long the liveness answer waits for the
+// supervisor's state.
+const LiveWait = 2 * time.Second
+
+// live answers 200 while the supervisor does its work and 503 when it
+// is hung, for the liveness probe of the pod (QN6).
+func (s *Server) live(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), LiveWait)
+	defer cancel()
+
+	err := s.Supervisor.Live(ctx)
+	if err != nil {
+		fail(w, http.StatusServiceUnavailable, err)
+
+		return
+	}
+
+	w.WriteHeader(http.StatusNoContent)
+}
 
 func (s *Server) format(w http.ResponseWriter, r *http.Request) {
 	var img Image

@@ -73,6 +73,15 @@ spec:
               command: [/usr/local/bin/qsd, --state-dir=/run/blockstor/qsd, --probe=ready]
             periodSeconds: 2
             timeoutSeconds: 5
+          # A hung supervisor would let a full LV fail writes instead
+          # of pausing them: three failed checks restart the container,
+          # and the new supervisor revives every volume (QN6).
+          livenessProbe:
+            exec:
+              command: [/usr/local/bin/qsd, --state-dir=/run/blockstor/qsd, --probe=live]
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
           securityContext:
             privileged: true
           volumeMounts:

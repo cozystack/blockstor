@@ -5,6 +5,7 @@ package supervisor_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"sync"
@@ -40,6 +41,8 @@ type world struct {
 	failOn   daemon.Kind
 	onKill   func(name string)
 	quitGate chan struct{}
+	// qmpGate holds every query of the write offsets until it closes.
+	qmpGate chan struct{}
 	// doubleOpen lists the volumes a daemon was started on while
 	// another daemon of the same volume still ran.
 	doubleOpen []string
@@ -192,7 +195,19 @@ type fakeQMP struct {
 	resized   []int64
 }
 
-func (q *fakeQMP) QueryNodeStats(context.Context) ([]qmp.BlockStats, error) {
+func (q *fakeQMP) QueryNodeStats(ctx context.Context) ([]qmp.BlockStats, error) {
+	q.w.mu.Lock()
+	gate := q.w.qmpGate
+	q.w.mu.Unlock()
+
+	if gate != nil {
+		select {
+		case <-gate:
+		case <-ctx.Done():
+			return nil, fmt.Errorf("query: %w", ctx.Err())
+		}
+	}
+
 	q.w.mu.Lock()
 	defer q.w.mu.Unlock()
 

@@ -562,3 +562,36 @@ func TestValidateRefusesASpecItCannotKeepSafe(t *testing.T) {
 
 // keep sync imported for the fakes' users.
 var _ sync.Locker = (*sync.Mutex)(nil)
+
+// QN6: an observation that does not return makes the supervisor hung,
+// so that the liveness probe restarts it; a watcher waiting for its next
+// poll is not hung.
+func TestLiveFindsAHungWatcher(t *testing.T) {
+	r := newRig(t)
+	r.sup.Stall = 30 * time.Millisecond
+	r.grant()
+
+	if _, err := r.sup.Put(context.Background(), &r.spec); err != nil {
+		t.Fatal(err)
+	}
+
+	time.Sleep(60 * time.Millisecond)
+
+	if err := r.sup.Live(context.Background()); err != nil {
+		t.Fatalf("an idle watcher: %v", err)
+	}
+
+	gate := make(chan struct{})
+	r.w.mu.Lock()
+	r.w.qmpGate = gate
+	r.w.mu.Unlock()
+
+	// The daemon restarts, and the new watcher's first query hangs.
+	r.w.lastHandle().die()
+	eventually(t, "the hang found", func() bool {
+		return errors.Is(r.sup.Live(context.Background()), supervisor.ErrHung)
+	})
+
+	close(gate)
+	eventually(t, "live again", func() bool { return r.sup.Live(context.Background()) == nil })
+}

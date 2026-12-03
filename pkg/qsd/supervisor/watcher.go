@@ -88,6 +88,9 @@ type Watcher struct {
 	// disarms a threshold when it fires.
 	armed   int64
 	lastErr error
+	// busySince is when the observation under way began; zero while
+	// none is (QN6).
+	busySince time.Time
 }
 
 // Seed sets the state the watcher starts from: what the supervisor
@@ -111,6 +114,17 @@ func (w *Watcher) State() WatchState {
 	defer w.mu.Unlock()
 
 	return w.state
+}
+
+// Stalled reports whether an observation of Run has been under way for
+// longer than after: something it waits for does not return, and
+// nothing would suspend the device when the LV runs short (QN6). A
+// watcher waiting for its next poll is not stalled.
+func (w *Watcher) Stalled(after time.Duration) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	return !w.busySince.IsZero() && w.now().Sub(w.busySince) > after
 }
 
 // Err is the error of the last observation, nil when it succeeded.
@@ -150,10 +164,14 @@ func (w *Watcher) Run(ctx context.Context, events <-chan qmp.Event) error {
 		case <-timer.C:
 		}
 
+		w.mu.Lock()
+		w.busySince = w.now()
+		w.mu.Unlock()
+
 		err := w.Observe(ctx, seen)
 
 		w.mu.Lock()
-		w.lastErr = err
+		w.lastErr, w.busySince = err, time.Time{}
 		w.mu.Unlock()
 
 		timer.Reset(w.interval(err))

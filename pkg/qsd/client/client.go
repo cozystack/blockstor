@@ -124,6 +124,11 @@ func (c *Client) Ready(ctx context.Context) error {
 	return c.call(ctx, http.MethodGet, "/v1/ready", nil, nil)
 }
 
+// Live reports nil while the pod's supervisor does its work.
+func (c *Client) Live(ctx context.Context) error {
+	return c.call(ctx, http.MethodGet, "/v1/live", nil, nil)
+}
+
 // Format writes a qcow2 header for an image of virtualBytes on path.
 func (c *Client) Format(ctx context.Context, path string, virtualBytes int64) error {
 	return c.call(ctx, http.MethodPost, "/v1/images", server.Image{Path: path, VirtualBytes: virtualBytes}, nil)

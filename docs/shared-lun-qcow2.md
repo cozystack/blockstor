@@ -527,7 +527,17 @@ In all of them the workload is paused, not corrupted, and not told about an erro
 
 What can still reach the LV after the suspend returns is what was in flight below the device: at most hardware queues times queue depth times the largest request. `suspendBelowMiB` must exceed that. With four queues of 256 and the kernel's default 1280 KiB request limit the bound is 1280 MiB, above the 1 GiB default. So the supervisor, when it creates the device, reads the queue limits of the VDUSE disk and lowers its `max_sectors_kb` until the bound is at most three quarters of `suspendBelowMiB`, and refuses a policy for which it cannot. The remaining quarter covers what completes between the event and the suspend. X4 checks the bound under a mounted filesystem with a full page cache and under a VM.
 
-Two things remain outside the guarantee, stated plainly. A supervisor that is alive but stuck suspends nothing, and the write then fails with an I/O error: a filesystem goes read-only, KubeVirt pauses the VM under its error policy. And after a node reboot the recorded offset is gone; the new attach seeds the watcher from `allocatedKib` and asks for an extension at once when that is within `extendBelowMiB` of the LV size, which covers a volume that was close to its marks when the node went down.
+Two things remain outside the guarantee, stated plainly.
+
+**Decision (QN6): a hung supervisor remains the one case where a full LV fails a write with an I/O error, and the liveness probe bounds how long it can last.** A supervisor that is alive but whose watcher does not get through an observation suspends nothing; a write that reaches the end of the LV in that time fails with an I/O error: a filesystem goes read-only, KubeVirt pauses the VM under its error policy. This is not closed further in this phase. What bounds it is the pod's liveness probe: `qsd --probe=live` asks `GET /v1/live` on the pod's own socket, which answers 503 when the supervisor's state cannot be read within 2 s or when an observation of any watcher (the QMP query of the write offsets, the size of the LV, a suspend) has been under way for more than 30 s (`Supervisor.Stall`). A watcher that waits for its next poll is not hung. After three failed checks, ten seconds apart, the kubelet restarts the container: every daemon of the node ends with it, the new supervisor revives each volume on its device (5.5), and the new watcher seeds from the recorded offset and suspends if the volume is past its second mark. The cost is the node-wide pause of 5.5 for every qcow2 volume of the node; a supervisor that is really hung has stopped serving all of them anyway.
+
+| Alternative | Why not |
+|---|---|
+| A watchdog thread in the supervisor that kills a hung daemon | a hang in the supervisor's own code is not seen by a thread of the same process that can hang the same way; the kubelet is outside it |
+| A probe that only checks that the socket answers | the HTTP server keeps answering while a watcher hangs in a call |
+| Suspend every device pre-emptively when a watcher is late | a suspend is itself one of the calls that can hang, and a suspend without the event would pause healthy volumes |
+
+And after a node reboot the recorded offset is gone; the new attach seeds the watcher from `allocatedKib` and asks for an extension at once when that is within `extendBelowMiB` of the LV size, which covers a volume that was close to its marks when the node went down.
 
 | Alternative | Why not |
 |---|---|
@@ -885,7 +895,7 @@ Section 6.2. Decided on X11's numbers.
 | `pkg/qsd/server/server.go:199-207` | four routes | the routes of 5.3 |
 | `cmd/qsd/main.go:72-129` | exits on SIGTERM; comment says daemons outlive it | `quit` every daemon on SIGTERM; comment corrected |
 | `pkg/qsd/dm` | used by tests only | used by the supervisor; request-size limit before create; `--noudevsync`; suspends that do not wait for each other |
-| new | | `Dockerfile.qsd`, the DaemonSet manifest, the cap function; `pkg/qsd/owner` (the per-volume ownership lock) and `pkg/qsd/peers` (pod generations, sockets, retirement), with `POST /v1/handover/{name}` and `GET /v1/ready` on the socket and a `--probe=ready` mode for the readiness probe (5.6) |
+| new | | `Dockerfile.qsd`, the DaemonSet manifest, the cap function; `pkg/qsd/owner` (the per-volume ownership lock) and `pkg/qsd/peers` (pod generations, sockets, retirement), with `POST /v1/handover/{name}` and `GET /v1/ready` on the socket and a `--probe=ready` mode for the readiness probe (5.6); `GET /v1/live` and `--probe=live` for the liveness probe (QN6) |
 
 ## 15. What is not verified
 
@@ -921,7 +931,7 @@ Also from knowledge and not re-read: that a container's processes all end with i
 - The watcher against a fake QMP server: first mark requests and arms the second; second mark suspends; a larger device releases and arms the first; recorded state survives a restart; a device suspended before a restart stays suspended.
 - The spec: the command line of each graph kind; `backing: null`, `cache.direct`, `writethrough` present and not overridable; a policy whose in-flight bound exceeds its margin is refused.
 - The supervisor: two supervisors on one state directory: handovers one at a time, quit before the new start, the old pod dying mid-handover, the new pod dying after a volume was handed out, a slow quit, a record changed by the old pod, volumes moving only to a newer generation; the ownership lock held by one at a time; restart on exit; no start, restart or start from the recorded set of a daemon on an image without its permit; a permit removed during a start: the request to stand by is answered only when no daemon has the image; no start on a device with waiting requests while the LV is short, a growth request instead; a daemon that exits after `quit` is not brought back, with and without a restart of the supervisor in between; a kind change is on disk before `quit` is sent; SIGTERM quits every daemon; a kill ends in a drain daemon and an error table; `msg_timeout` is 0 on every device it creates.
-- The socket API: every route of 5.3, including a repeated `PUT`.
+- The socket API: every route of 5.3, including a repeated `PUT`; `GET /v1/live` answers 503 while an observation of a watcher hangs and 204 again once it returns, and an idle watcher is not hung.
 - A standby device: starts behind a drain daemon and never opens the image; arms by the rule of 9.2, without a change of the device-mapper table; a waiting request on an armed device is reported; `image` to `standby` quits the daemon and keeps the device; the device's page cache is dropped when the node gets the image.
 - The attacher for qcow2 with a fake supervisor and a fake lock: the order lock, activation, permit, supervisor call on the way in, and permit removed, daemon gone, deactivated, released on the way out, with a crash injected between every two steps; a member that is not the writer stands by, holds no lock and has no active LV; a fenced node means, for every volume of the space: permit removed, kill, no `quit`, and no registration.
 - The coordinator with `storage.FakeExec`: the command lines of a qcow2 create; the extend target takes the writer's request and nobody else's, capped; extensions precede creates.
@@ -980,6 +990,7 @@ Stages 1 to 4 are the fixed scope. Stage 2 can start before phase 1 is merged, b
 | QN1 | API surface | `SharedSpace.spec.qcow2` with six fields in place of `spec.thin`, defaulted and checked by CEL; `Resource.status.shared[].allocatedKib`; the conditions `ImageFull`, `GrowthStarved` and `Contended` (4.1) |
 | QN2 | Default growth policy | oVirt's: a fixed 2560 MiB step asked for below 2048 MiB free (vdsm `volume_utilization_chunk_mb`, `volume_utilization_percent`, commit a90335c); `suspendBelowMiB` 1024; the rate is an opt-in by widening the step range (7.2) |
 | QN3 | Upgrading the QSD image | a surge rollout, `maxSurge: 1`, `maxUnavailable: 0`: the new pod takes the volumes over one at a time, the old one quits each daemon and leaves the devices; the ownership between supervisors is a per-volume `flock`, separate from the satellite's permit; volumes move only to a newer pod generation; the new pod is ready when it holds them all (5.6) |
+| QN6 | A hung supervisor | stays the one case where a full LV fails a write; the pod's liveness probe (`GET /v1/live`: state readable in 2 s, no watcher observation under way for over 30 s) restarts it, and the new supervisor revives every volume (7.4) |
 | QN5 | A filling VG | as in LINSTOR: the oversubscription ratios alone, as for `LVM_THIN`; `growthReservePercent` optional, 0 by default (10) |
 
 **Needs owner**
@@ -987,6 +998,5 @@ Stages 1 to 4 are the fixed scope. Stage 2 can start before phase 1 is merged, b
 | # | Question | Proposed |
 |---|---|---|
 | QN4 | Live migration of qcow2 volumes is the last stage and is dropped if X9 fails. It stalls the target guest once, for one takeover after the switchover: 1 to 2.5 s by estimate plus the lock's release and acquire, not measured (9.3). Until then VMs that must migrate live use the raw pool | yes |
-| QN6 | A stuck supervisor is the one case where a full LV is an I/O error and not a pause (7.4). Closing it needs a watchdog on the supervisor inside the pod | not in this phase |
 | QN7 | Two nodes on a qcow2 volume are not concurrent sharing: one node at a time does I/O and the other waits (9.5) | accept, as a known delta; the raw pool is the one that shares |
 | QN8 | The standby device is armed by a rule about who has it open, not by an event (9.2). If X9 shows it arming too late even once, the fallback arms from the start and every migration then stalls the source guest once, for up to two takeovers | the rule first, the fallback on evidence |

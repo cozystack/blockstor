@@ -43,6 +43,11 @@ import (
 	"github.com/cozystack/blockstor/pkg/qsd/vdpa"
 )
 
+// DefaultStall is how long one observation of a watcher may take
+// before the supervisor counts as hung (QN6): far longer than a QMP
+// call, a device-size read and a suspend take.
+const DefaultStall = 30 * time.Second
+
 // DefaultRetry is how often a volume that could not be brought to what
 // was asked for is tried again, and the shortest time between two
 // starts of a daemon that keeps dying.
@@ -69,6 +74,9 @@ var (
 	// ErrHeldByPeer: another supervisor of the node serves the volume
 	// and has not handed it over.
 	ErrHeldByPeer = errors.New("qsd: another supervisor serves the volume")
+	// ErrHung: the supervisor no longer does its work; the liveness
+	// probe restarts the container (QN6).
+	ErrHung = errors.New("qsd: the supervisor is hung")
 	// ErrNotNewer: a handover was asked for by a supervisor that is not
 	// newer than this one; volumes move only to a newer pod.
 	ErrNotNewer = errors.New("qsd: volumes are handed only to a newer supervisor")
@@ -101,6 +109,8 @@ type Supervisor struct {
 	Retry time.Duration
 	// Poll and FastPoll override the watcher's polls.
 	Poll, FastPoll time.Duration
+	// Stall overrides DefaultStall.
+	Stall time.Duration
 	// Log receives what goes wrong in the background; nil discards it.
 	Log *slog.Logger
 	// Owners is the ownership of the volumes among the supervisors of
@@ -302,6 +312,25 @@ func (s *Supervisor) Ready() bool {
 	return true
 }
 
+// Live reports ErrHung when the supervisor no longer does its work
+// (QN6): its state cannot be read within ctx, or an observation of a
+// watcher has been under way for longer than Stall. A hung watcher
+// is the one case where a full LV would fail a write instead of pausing
+// it (7.4); the liveness probe then restarts the container, and the new
+// supervisor revives every volume on its device (5.5).
+func (s *Supervisor) Live(ctx context.Context) error {
+	answer := make(chan error, 1)
+
+	go func() { answer <- s.stalled() }()
+
+	select {
+	case err := <-answer:
+		return err
+	case <-ctx.Done():
+		return errors.Wrap(ErrHung, "its state cannot be read")
+	}
+}
+
 // Statuses reports every volume, sorted by name.
 func (s *Supervisor) Statuses(ctx context.Context) []Status {
 	s.mu.Lock()
@@ -357,6 +386,34 @@ func (s *Supervisor) pull(ctx context.Context, name string) (bool, error) {
 	defer s.handing.Unlock()
 
 	return true, errors.Wrapf(s.Peers.HandOver(ctx, name), "qsd: hand %s over", name)
+}
+
+// stalled finds a watcher that has stopped observing.
+func (s *Supervisor) stalled() error {
+	s.mu.Lock()
+	vols := make([]*volume, 0, len(s.volumes))
+
+	for _, vol := range s.volumes {
+		vols = append(vols, vol)
+	}
+	s.mu.Unlock()
+
+	stall := s.Stall
+	if stall <= 0 {
+		stall = DefaultStall
+	}
+
+	for _, vol := range vols {
+		vol.mu.Lock()
+		w, name := vol.snap.watcher, vol.snap.rec.Spec.Name
+		vol.mu.Unlock()
+
+		if w != nil && w.Stalled(stall) {
+			return errors.Wrapf(ErrHung, "an observation of the watcher of %s has taken over %s", name, stall)
+		}
+	}
+
+	return nil
 }
 
 // volume returns the actor of name, creating one when create is set.

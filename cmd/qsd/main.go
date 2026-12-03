@@ -70,7 +70,8 @@ const (
 
 func main() {
 	stateDir := flag.String("state-dir", defaultStateDir, "state directory shared with the satellite (hostPath)")
-	probe := flag.String("probe", "", "check this pod's supervisor and exit: ready (for the readiness probe)")
+	probe := flag.String("probe", "",
+		"check this pod's supervisor and exit: ready or live (for the readiness and liveness probes)")
 
 	flag.Parse()
 
@@ -266,6 +267,8 @@ func runProbe(stateDir, what string) int {
 	switch what {
 	case "ready":
 		err = cli.Ready(ctx)
+	case "live":
+		err = cli.Live(ctx)
 	default:
 		err = fmt.Errorf("%w: %q", errUnknownProbe, what)
 	}
