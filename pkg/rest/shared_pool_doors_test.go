@@ -22,7 +22,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"regexp"
 	"strings"
 	"testing"
 
@@ -82,72 +81,51 @@ func nodeProp(t *testing.T, st *store.InMemory, node, id string) bool {
 	return apiv1.NodeInSharedSpace(n.Props, id)
 }
 
-const cdpShared = `{"provider_kind":"LVM","device_paths":["/dev/sdb"],"pool_name":"san_a",` +
-	`"with_storage_pool":{"name":"san","shared_space":"san-a"}}`
-
-var pvUUIDForm = regexp.MustCompile(`^[0-9A-Za-z]{6}(-[0-9A-Za-z]{4}){5}-[0-9A-Za-z]{6}$`)
-
-// 4.3, first door: `ps cdp` with a shared space claims the space for this
-// node and device and generates the PV UUID; it never stamps the device
-// for the local attach, which would wipe it. A second `ps cdp` for the
-// same id initialises nothing and only registers its node's pool.
-func TestSharedDevicePoolClaimsOnce(t *testing.T) {
+// D53: once the operator made the shared volume group on the LUN, a plain
+// `ps cdp lvm` on that device, from any node, must never reach the
+// satellite's local attach, which wipes and runs pvcreate --force: the
+// device carries an LVM signature, discovery marked it not free, and the
+// call is refused without stamping it.
+func TestDevicePoolNeverForcesAnLVMSignature(t *testing.T) {
 	st := doorStore(t)
+
+	dev, err := st.PhysicalDevices().Get(t.Context(), "node-a.sdb")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	free := false
+	dev.Free, dev.FreeReason, dev.FreeMessage = &free, "SignatureFound", "found existing LVM2_member signature"
+
+	err = st.PhysicalDevices().Update(t.Context(), &dev)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	base, stop := startServerWithStore(t, st)
 	defer stop()
 
-	code, got := sharedCall(t, http.MethodPost, base+"/v1/physical-storage/node-a", cdpShared)
-	if code >= http.StatusBadRequest {
-		t.Fatalf("first: %d %s", code, got)
+	code, got := sharedCall(t, http.MethodPost, base+"/v1/physical-storage/node-a",
+		`{"provider_kind":"LVM","device_paths":["/dev/sdb"],"pool_name":"san_a","with_storage_pool":{"name":"san"}}`)
+	if code != http.StatusConflict || !strings.Contains(got, "SignatureFound") {
+		t.Fatalf("got %d %s; want 409 naming the signature", code, got)
 	}
 
-	claimed, ok := space(t, st, "san-a")
-	if !ok || claimed.Annotations[crdv1alpha1.SharedSpaceInitNodeAnnotation] != "node-a" ||
-		claimed.Annotations[crdv1alpha1.SharedSpaceInitDeviceAnnotation] != "/dev/sdb" ||
-		claimed.Spec.VGName != "san_a" || len(claimed.Status.PVUUIDs) != 1 || !pvUUIDForm.MatchString(claimed.Status.PVUUIDs[0]) {
-		t.Fatalf("space %+v", claimed)
-	}
-
-	dev, err := st.PhysicalDevices().Get(t.Context(), "node-a.sdb")
-	if err != nil || dev.AttachTo != nil {
-		t.Fatalf("device stamped for the local attach: %+v %v", dev.AttachTo, err)
-	}
-
-	code, got = sharedCall(t, http.MethodPost, base+"/v1/physical-storage/node-b", cdpShared)
-	if code >= http.StatusBadRequest {
-		t.Fatalf("second: %d %s", code, got)
-	}
-
-	again, _ := space(t, st, "san-a")
-	if again.Annotations[crdv1alpha1.SharedSpaceInitNodeAnnotation] != "node-a" ||
-		again.Status.PVUUIDs[0] != claimed.Status.PVUUIDs[0] {
-		t.Fatalf("the second request changed the claim: %+v", again)
-	}
-
-	for _, node := range []string{"node-a", "node-b"} {
-		pool, err := st.StoragePools().Get(t.Context(), node, "san")
-		if err != nil || pool.ProviderKind != apiv1.StoragePoolKindSharedLVM || pool.SharedSpaceID != "san-a" ||
-			!nodeProp(t, st, node, "san-a") {
-			t.Fatalf("%s: pool %+v %v", node, pool, err)
-		}
+	after, _ := st.PhysicalDevices().Get(t.Context(), "node-a.sdb")
+	if after.AttachTo != nil {
+		t.Fatalf("the device was stamped for the local attach: %+v", after.AttachTo)
 	}
 }
 
 // 11: a node whose satellite does not report the shared kinds gets no
-// shared pool and claims nothing.
+// shared pool and no space.
 func TestSharedDoorsRefuseAnOlderSatellite(t *testing.T) {
 	st := doorStore(t)
 
 	base, stop := startServerWithStore(t, st)
 	defer stop()
 
-	code, got := sharedCall(t, http.MethodPost, base+"/v1/physical-storage/node-old", cdpShared)
-	if code != http.StatusConflict {
-		t.Fatalf("ps cdp: %d %s", code, got)
-	}
-
-	code, got = sharedCall(t, http.MethodPost, base+"/v1/nodes/node-old/storage-pools",
+	code, got := sharedCall(t, http.MethodPost, base+"/v1/nodes/node-old/storage-pools",
 		`{"storage_pool_name":"san","provider_kind":"SHARED_LVM","shared_space":"san-a","props":{"StorDriver/LvmVg":"san_a"}}`)
 	if code != http.StatusConflict {
 		t.Fatalf("sp c: %d %s", code, got)
@@ -254,44 +232,6 @@ func TestSharedStoragePoolDeleteDropsTheNodeProperty(t *testing.T) {
 		if left := i == 0; nodeProp(t, st, "node-a", "san-a") != left {
 			t.Fatalf("after deleting %s the property is %v", pool, !left)
 		}
-	}
-}
-
-// qcow2 over a shared LUN is not served yet: `ps cdp lvmthin` with a
-// shared space is refused before it claims anything.
-func TestSharedDevicePoolRefusesQcow2(t *testing.T) {
-	st := doorStore(t)
-
-	base, stop := startServerWithStore(t, st)
-	defer stop()
-
-	code, got := sharedCall(t, http.MethodPost, base+"/v1/physical-storage/node-a",
-		`{"provider_kind":"LVM_THIN","device_paths":["/dev/sdb"],"pool_name":"san_a","with_storage_pool":{"name":"san","shared_space":"san-a"}}`)
-	if code != http.StatusBadRequest || !strings.Contains(got, "not served") {
-		t.Fatalf("got %d %s", code, got)
-	}
-
-	if _, ok := space(t, st, "san-a"); ok {
-		t.Fatal("the space was claimed")
-	}
-}
-
-// The space id names the SharedSpace object, so `ps cdp` refuses one that
-// is not a DNS-1123 subdomain before it claims anything.
-func TestSharedDevicePoolRefusesABadSpaceID(t *testing.T) {
-	st := doorStore(t)
-
-	base, stop := startServerWithStore(t, st)
-	defer stop()
-
-	code, got := sharedCall(t, http.MethodPost, base+"/v1/physical-storage/node-a",
-		`{"provider_kind":"LVM","device_paths":["/dev/sdb"],"pool_name":"san_a","with_storage_pool":{"name":"san","shared_space":"San_A"}}`)
-	if code != http.StatusBadRequest {
-		t.Fatalf("got %d %s", code, got)
-	}
-
-	if _, err := st.StoragePools().Get(t.Context(), "node-a", "san"); err == nil {
-		t.Fatal("a pool was registered")
 	}
 }
 

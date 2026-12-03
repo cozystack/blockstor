@@ -78,27 +78,3 @@ func TestRegisterSharedPoolRollsBack(t *testing.T) {
 		t.Fatalf("the pool stayed without the node property: %v", err)
 	}
 }
-
-// 4.3: a second claim of a space changes nothing.
-func TestClaimSharedSpaceOnce(t *testing.T) {
-	t.Parallel()
-
-	mem := store.NewInMemory()
-
-	claimed, err := store.ClaimSharedSpace(t.Context(), mem, store.SharedClaim{SpaceID: "san-a", VGName: "san_a", Node: "node-a", Device: "/dev/sdb"})
-	if err != nil || !claimed {
-		t.Fatalf("first: %v %v", claimed, err)
-	}
-
-	first, _ := mem.SharedSpaces().Get(t.Context(), "san-a")
-
-	claimed, err = store.ClaimSharedSpace(t.Context(), mem, store.SharedClaim{SpaceID: "san-a", VGName: "san_a", Node: "node-b", Device: "/dev/sdc"})
-	if err != nil || claimed {
-		t.Fatalf("second: %v %v", claimed, err)
-	}
-
-	again, _ := mem.SharedSpaces().Get(t.Context(), "san-a")
-	if again.Annotations[crdv1alpha1.SharedSpaceInitNodeAnnotation] != "node-a" || again.Status.PVUUIDs[0] != first.Status.PVUUIDs[0] {
-		t.Fatalf("the second claim changed the space: %+v", again)
-	}
-}

@@ -20,10 +20,8 @@ package store
 
 import (
 	"context"
-	"crypto/rand"
 	"errors"
 	"fmt"
-	"math/big"
 	"strings"
 
 	"github.com/go-logr/logr"
@@ -56,105 +54,7 @@ const propLvmVG = "StorDriver/LvmVg"
 // sharedNodePropValue is the value of the property of D26.
 const sharedNodePropValue = "true"
 
-// SharedClaim is what `ps cdp` with a shared space records: the node
-// allowed to initialise the LUN and the device it names there.
-type SharedClaim struct {
-	SpaceID string
-	VGName  string
-	Node    string
-	Device  string
-}
-
-// ClaimSharedSpace is the first door of 4.3: it creates the space with the
-// one node allowed to initialise it and the PV UUID it will write.
-// Creating the object is the claim; it reports false when the space
-// already existed, and then changes nothing.
-func ClaimSharedSpace(ctx context.Context, st Store, claim SharedClaim) (bool, error) {
-	shared, ok := st.(SharedStore)
-	if !ok {
-		return false, ErrNoSharedStore
-	}
-
-	err := checkSharedNames(claim.SpaceID, claim.VGName)
-	if err != nil {
-		return false, err
-	}
-
-	space := &crdv1alpha1.SharedSpace{
-		ObjectMeta: metav1.ObjectMeta{Name: claim.SpaceID, Annotations: map[string]string{
-			crdv1alpha1.SharedSpaceInitNodeAnnotation:   claim.Node,
-			crdv1alpha1.SharedSpaceInitDeviceAnnotation: claim.Device,
-		}},
-		Spec:   crdv1alpha1.SharedSpaceSpec{VGName: claim.VGName},
-		Status: crdv1alpha1.SharedSpaceStatus{PVUUIDs: []string{NewPVUUID()}},
-	}
-
-	err = shared.SharedSpaces().Create(ctx, space)
-	if errors.Is(err, ErrAlreadyExists) {
-		return false, nil
-	}
-
-	if err != nil {
-		return false, fmt.Errorf("claim shared space %s: %w", claim.SpaceID, err)
-	}
-
-	return true, nil
-}
-
-// CreateSharedDevicePool is `ps cdp` with a shared space: the claim of
-// ClaimSharedSpace and the node's pool of RegisterSharedPool. A claim this
-// call made is withdrawn when the pool cannot be registered, so a refused
-// call leaves no space behind that names a node and device for an
-// initialisation nothing will ask for. Until a pool of the space exists no
-// satellite stands for it (5.1), so nothing was written to the LUN yet.
-func CreateSharedDevicePool(ctx context.Context, st Store, claim SharedClaim, node *apiv1.Node, pool *apiv1.StoragePool) error {
-	claimed, err := ClaimSharedSpace(ctx, st, claim)
-	if err != nil {
-		return err
-	}
-
-	err = RegisterSharedPool(ctx, st, node, pool, nil)
-	if err == nil || !claimed {
-		return err
-	}
-
-	return errors.Join(err, withdrawClaim(ctx, st, claim))
-}
-
-// withdrawClaim deletes the space claim made, unless it was initialised or
-// another pool of it was registered meanwhile.
-func withdrawClaim(ctx context.Context, st Store, claim SharedClaim) error {
-	shared, _ := st.(SharedStore)
-
-	space, err := shared.SharedSpaces().Get(ctx, claim.SpaceID)
-	if err != nil {
-		return nil //nolint:nilerr // gone already, nothing to withdraw
-	}
-
-	if space.Status.VGUUID != "" || !strings.EqualFold(space.Annotations[crdv1alpha1.SharedSpaceInitNodeAnnotation], claim.Node) {
-		return nil
-	}
-
-	pools, err := st.StoragePools().List(ctx)
-	if err != nil {
-		return fmt.Errorf("list storage pools: %w", err)
-	}
-
-	for i := range pools {
-		if pools[i].SharedSpaceID == claim.SpaceID && apiv1.IsSharedPoolKind(pools[i].ProviderKind) {
-			return nil
-		}
-	}
-
-	err = shared.SharedSpaces().Delete(ctx, claim.SpaceID)
-	if err != nil && !errors.Is(err, ErrNotFound) {
-		return fmt.Errorf("withdraw the claim of shared space %s: %w", claim.SpaceID, err)
-	}
-
-	return nil
-}
-
-// RegisterSharedPool is the second and third door of 4.3: it registers a
+// RegisterSharedPool is the door of 4.3 (D53): it registers a
 // node's pool of a shared space, and gives the node the property of D26 in
 // the same call. A pool of a shared kind on a node without the property
 // is never placed on (10.4), so the pool is created first; when the
@@ -392,33 +292,4 @@ func checkSharedNames(spaceID, vgName string) error {
 	}
 
 	return nil
-}
-
-// NewPVUUID returns a random UUID in LVM's form: 32 characters of
-// [0-9A-Za-z] in groups of 6-4-4-4-4-4-6.
-func NewPVUUID() string {
-	const alphabet = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
-
-	groups := []int{6, 4, 4, 4, 4, 4, 6}
-
-	var out strings.Builder
-
-	limit := big.NewInt(int64(len(alphabet)))
-
-	for i, size := range groups {
-		if i > 0 {
-			out.WriteByte('-')
-		}
-
-		for range size {
-			n, err := rand.Int(rand.Reader, limit)
-			if err != nil {
-				panic(fmt.Sprintf("read random: %v", err))
-			}
-
-			out.WriteByte(alphabet[n.Int64()])
-		}
-	}
-
-	return out.String()
 }
