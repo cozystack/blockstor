@@ -625,6 +625,10 @@ const PathAddDeadline = 5 * time.Second
 // errPathAddLate: the deadline passed before a path was registered.
 var errPathAddLate = errors.New("the member was read too long ago to register a path")
 
+// maxReportedBound caps the reported command bound at the API field's
+// maximum.
+const maxReportedBound = 24 * time.Hour
+
 // errNotReportedMultipath: the node's entry does not say Multipath yet,
 // so the coordinator would not settle a fence of it; the path is added
 // once the report is in, a pass later.
@@ -811,7 +815,7 @@ func (r *Runner) writeEntry(ctx context.Context, spaceID string, member crdv1alp
 	}
 
 	cur, ok := attach.Observed(&space, r.Node)
-	next.Device = cur.Device
+	next.Device, next.PathCommandBoundSeconds = cur.Device, cur.PathCommandBoundSeconds
 
 	if ok && cur == next {
 		return nil
@@ -834,7 +838,7 @@ func (r *Runner) writeEntry(ctx context.Context, spaceID string, member crdv1alp
 		}
 
 		// The device report as stored, not as cached (m1 of review r6).
-		next.Device = nodes[i].Device
+		next.Device, next.PathCommandBoundSeconds = nodes[i].Device, nodes[i].PathCommandBoundSeconds
 
 		next.Node = nodes[i].Node
 		nodes[i] = next
@@ -842,13 +846,18 @@ func (r *Runner) writeEntry(ctx context.Context, spaceID string, member crdv1alp
 }
 
 // reportKind writes in the node's entry, when there is one, how the node
-// reaches the LUN (D52). It compares against a direct read and writes
-// only that field, so a stale cache neither skips nor undoes the report
-// (m1 of review r6).
+// reaches the LUN (D52) and, on a multipath map, how long a command to
+// one of its paths can still reach the target (M1 of review r6). It
+// compares against a direct read and writes only those fields, so a
+// stale cache neither skips nor undoes the report (m1 of review r6).
 func (r *Runner) reportKind(ctx context.Context, spaceID string, dev reservation.Device) {
 	kind := crdv1alpha1.SharedSpaceNodeSinglePath
-	if _, isMP := dev.(reservation.Multipath); isMP {
+
+	var bound int32
+
+	if mpath, isMP := dev.(reservation.Multipath); isMP {
 		kind = crdv1alpha1.SharedSpaceNodeMultipath
+		bound = int32(min(mpath.CommandBound(), maxReportedBound) / time.Second) //nolint:gosec // capped at a day
 	}
 
 	var space crdv1alpha1.SharedSpace
@@ -858,7 +867,7 @@ func (r *Runner) reportKind(ctx context.Context, spaceID string, dev reservation
 		return
 	}
 
-	if seen, ok := attach.Observed(&space, r.Node); !ok || seen.Device == kind {
+	if seen, ok := attach.Observed(&space, r.Node); !ok || (seen.Device == kind && seen.PathCommandBoundSeconds == bound) {
 		return
 	}
 
@@ -866,6 +875,7 @@ func (r *Runner) reportKind(ctx context.Context, spaceID string, dev reservation
 		for i := range s.Reservations.Nodes {
 			if naming.Same(s.Reservations.Nodes[i].Node, r.Node) {
 				s.Reservations.Nodes[i].Device = kind
+				s.Reservations.Nodes[i].PathCommandBoundSeconds = bound
 			}
 		}
 	})

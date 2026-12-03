@@ -511,9 +511,9 @@ func Member(space *v1alpha1.SharedSpace, node string) (v1alpha1.SharedSpaceMembe
 
 // Observed is what is observed of node's key in space.status.
 func Observed(space *v1alpha1.SharedSpace, node string) (v1alpha1.SharedSpaceNodeReservation, bool) {
-	for _, e := range space.Status.Reservations.Nodes {
-		if strings.EqualFold(e.Node, node) {
-			return e, true
+	for i := range space.Status.Reservations.Nodes {
+		if strings.EqualFold(space.Status.Reservations.Nodes[i].Node, node) {
+			return space.Status.Reservations.Nodes[i], true
 		}
 	}
 

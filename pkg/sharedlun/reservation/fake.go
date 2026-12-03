@@ -23,6 +23,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 )
 
 // FakeTarget is a LUN with SPC-4 persistent reservations as a
@@ -63,6 +64,9 @@ type FakeTarget struct {
 	// map: their opener opens one nexus per live path, as BlockOpener
 	// does (D52).
 	Multipath map[string][]string
+	// PathBound is the command bound of a node's multipath map; a node
+	// without one reports an unknown bound.
+	PathBound map[string]time.Duration
 	// DownPaths are the paths, as "<node>/<path>", that are not live: the
 	// opener leaves them out, and a command on one opened before answers
 	// ErrTransient.
@@ -208,6 +212,7 @@ func (o fakeOpener) Open(path string) (Device, error) {
 	mapper := o.t.DeviceMapper[o.node]
 	refused := o.t.Refused[o.node]
 	names := slices.Clone(o.t.Multipath[o.node])
+	bound := o.t.PathBound[o.node]
 	down := map[string]bool{}
 
 	for _, name := range names {
@@ -236,7 +241,7 @@ func (o fakeOpener) Open(path string) (Device, error) {
 		}
 	}
 
-	return NewMultipath(live)
+	return NewMultipath(live, bound)
 }
 
 type fakeDevice struct {

@@ -720,7 +720,7 @@ func (c *Coordinator) fence(ctx context.Context, dev reservation.Device, own uin
 		return fmt.Errorf("read the shared space: %w", err)
 	}
 
-	settled, err := c.settled(dev, own, m, settleFor(&fresh, m.Node, c.cfg.Timings.settleAfter()))
+	settled, err := c.settled(dev, own, m, settleFor(&fresh, m.Node, &c.cfg.Timings))
 	if err != nil || !settled {
 		return err
 	}
@@ -791,16 +791,24 @@ func (c *Coordinator) settled(dev reservation.Device, own uint64, m crdv1alpha1.
 	return false, nil
 }
 
-// settleFor is how long a fence of node settles (D52): only a node on a
-// multipath map adds a path behind its registration, so a node whose
-// satellite reported a single path is recorded at once; one that did not
-// report, or reported a multipath map, waits.
-func settleFor(space *crdv1alpha1.SharedSpace, node string, wait time.Duration) time.Duration {
-	if seen, ok := attach.Observed(space, node); ok && seen.Device == crdv1alpha1.SharedSpaceNodeSinglePath {
+// settleFor is how long a fence of node settles (D52). Only a node on a
+// multipath map adds a path behind its registration while it has
+// mappings, so a node whose satellite reported a single path is
+// recorded at once. A node on a multipath map waits for its reported
+// command bound plus SettleMargin, and at least SettleAfter (M1 of
+// review r6); one with no bound reported, or no report at all, waits
+// SettleUnknown.
+func settleFor(space *crdv1alpha1.SharedSpace, node string, timings *Timings) time.Duration {
+	seen, ok := attach.Observed(space, node)
+
+	switch {
+	case ok && seen.Device == crdv1alpha1.SharedSpaceNodeSinglePath:
 		return 0
+	case ok && seen.Device == crdv1alpha1.SharedSpaceNodeMultipath && seen.PathCommandBoundSeconds > 0:
+		return max(timings.settleAfter(), time.Duration(seen.PathCommandBoundSeconds)*time.Second+SettleMargin)
 	}
 
-	return wait
+	return timings.settleUnknown()
 }
 
 // preemptPrefix removes every key of node's prefix. A preempt counts only
@@ -941,6 +949,8 @@ func (c *Coordinator) observe(ctx context.Context, entry *crdv1alpha1.SharedSpac
 		}
 
 		next.ConflictsUnwatched, next.Device = nodes[i].ConflictsUnwatched, nodes[i].Device
+		next.PathCommandBoundSeconds = nodes[i].PathCommandBoundSeconds
+
 		if (match != nil && !match(nodes[i])) || nodes[i] == next {
 			return false
 		}

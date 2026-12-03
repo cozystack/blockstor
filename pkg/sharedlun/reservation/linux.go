@@ -126,7 +126,7 @@ func (o BlockOpener) Open(path string) (Device, error) {
 		live = append(live, Path{Name: name, Device: dev})
 	}
 
-	mp, err := NewMultipath(live)
+	mp, err := NewMultipath(live, MapCommandBound(sysBlock, paths))
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}

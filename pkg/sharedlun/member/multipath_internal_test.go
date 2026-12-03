@@ -142,6 +142,27 @@ func TestTheDeviceReportIsNotTakenFromTheCache(t *testing.T) {
 	}
 }
 
+// M1 of review r6: a node on a multipath map reports its command bound
+// with its device, and an unknown bound as none.
+func TestTheCommandBoundIsReported(t *testing.T) {
+	t.Parallel()
+
+	w := newMultipathWorld(t)
+	w.target.PathBound = map[string]time.Duration{node: 160 * time.Second}
+
+	err := w.register(t)
+	if err != nil || w.entry(t).PathCommandBoundSeconds != 160 {
+		t.Fatalf("want the bound reported, got %v %+v", err, w.entry(t))
+	}
+
+	w.target.PathBound = nil
+
+	err = w.register(t)
+	if err != nil || w.entry(t).PathCommandBoundSeconds != 0 {
+		t.Fatalf("want an unknown bound reported as none, got %v %+v", err, w.entry(t))
+	}
+}
+
 func (w *regWorld) pathKey(path string) bool {
 	k, ok := w.target.RegisteredPath(node, path)
 

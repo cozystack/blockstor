@@ -119,6 +119,9 @@ func newPRWorld(t *testing.T, mutate func(*crdv1alpha1.SharedSpace), objs ...cli
 
 	w := &prWorld{cli: cli, target: target, coord: coord, now: time.Now()}
 	coord.now = func() time.Time { return w.now }
+	// A node that reported nothing waits as long as SettleAfter here;
+	// TestTheSettleFollowsTheReportedBound pins the real default.
+	coord.cfg.Timings.SettleUnknown = DefaultSettleAfter
 
 	return w
 }
@@ -895,6 +898,67 @@ func TestTheSettleIsDecidedOnADirectRead(t *testing.T) {
 
 	if w.observed(t, peer).Preempted {
 		t.Fatal("a fence of a node the API server reports on a multipath map must settle")
+	}
+}
+
+// setBound writes the command bound a node's satellite reported.
+func (w *prWorld) setBound(t *testing.T, node string, seconds int32) {
+	t.Helper()
+
+	err := w.coord.updateSpace(t.Context(), func(space *crdv1alpha1.SharedSpace) bool {
+		for i := range space.Status.Reservations.Nodes {
+			if space.Status.Reservations.Nodes[i].Node == node {
+				space.Status.Reservations.Nodes[i].PathCommandBoundSeconds = seconds
+			}
+		}
+
+		return true
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// M1 of review r6: a node on a multipath map has its fence settle for
+// its reported command bound plus SettleMargin, never less than
+// SettleAfter; with no bound reported, or no report, for SettleUnknown.
+func TestTheSettleFollowsTheReportedBound(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		device crdv1alpha1.SharedSpaceNodeDevice
+		bound  int32
+		want   time.Duration
+	}{
+		"a long bound":       {crdv1alpha1.SharedSpaceNodeMultipath, 100, 100*time.Second + SettleMargin},
+		"a short bound":      {crdv1alpha1.SharedSpaceNodeMultipath, 5, DefaultSettleAfter},
+		"no bound":           {crdv1alpha1.SharedSpaceNodeMultipath, 0, DefaultSettleUnknown},
+		"no device reported": {"", 0, DefaultSettleUnknown},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			w := enabled(t)
+			w.coord.cfg.Timings.SettleUnknown = 0
+			w.setDevice(t, peer, tc.device)
+			w.setBound(t, peer, tc.bound)
+			w.fenceMember(t, peer)
+			mustPass(t, w)
+
+			w.now = w.now.Add(tc.want - time.Second)
+			mustPass(t, w)
+
+			if w.observed(t, peer).Preempted {
+				t.Fatalf("recorded before %v", tc.want)
+			}
+
+			w.now = w.now.Add(2 * time.Second)
+			mustPass(t, w)
+
+			if !w.observed(t, peer).Preempted {
+				t.Fatalf("not recorded after %v", tc.want)
+			}
+		})
 	}
 }
 

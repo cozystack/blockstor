@@ -55,8 +55,13 @@ type Timings struct {
 	// SettleAfter is how long a verified preempt waits before the fence
 	// is recorded (D52): the keys are read again then, and a key of the
 	// node that came back is preempted again and the wait restarts.
-	// Zero is DefaultSettleAfter.
+	// Zero is DefaultSettleAfter. It is the floor: a node on a
+	// multipath map that reported its command bound waits that bound
+	// plus SettleMargin when it is longer (M1 of review r6).
 	SettleAfter time.Duration
+	// SettleUnknown is the settle of a fence of a node whose command
+	// bound is not known. Zero is DefaultSettleUnknown.
+	SettleUnknown time.Duration
 }
 
 // DefaultSettleAfter is longer than the time a node may take from its
@@ -65,6 +70,25 @@ type Timings struct {
 // (sd's 30 s), plus one 10-second pass of the satellite, which also runs
 // at once on a reservation conflict in the kernel log.
 const DefaultSettleAfter = 45 * time.Second
+
+// DefaultSettleUnknown is the settle of a fence of a node whose command
+// bound is not known (no report, or a path whose transport is neither
+// iSCSI nor FC): iSCSI's default recovery_tmo of 120 s, the command and
+// error-handler timeouts and SettleMargin, rounded up.
+const DefaultSettleUnknown = 180 * time.Second
+
+// SettleMargin is added to a node's reported command bound: the node's
+// member.PathAddDeadline (5 s) from its read of the member to the
+// register, and one 10-second satellite pass.
+const SettleMargin = 15 * time.Second
+
+func (t *Timings) settleUnknown() time.Duration {
+	if t.SettleUnknown > 0 {
+		return t.SettleUnknown
+	}
+
+	return DefaultSettleUnknown
+}
 
 func (t *Timings) settleAfter() time.Duration {
 	if t.SettleAfter > 0 {
@@ -101,6 +125,7 @@ func DefaultTimings() Timings {
 		CommandTimeout: 8 * time.Second,  //nolint:mnd // D10
 		Resync:         10 * time.Second,
 		SettleAfter:    DefaultSettleAfter,
+		SettleUnknown:  DefaultSettleUnknown,
 	}
 }
 

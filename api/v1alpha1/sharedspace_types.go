@@ -319,6 +319,18 @@ type SharedSpaceNodeReservation struct {
 	// it is recorded (D52).
 	// +optional
 	Device SharedSpaceNodeDevice `json:"device,omitempty"`
+
+	// pathCommandBoundSeconds is, for a node on a multipath map, how long
+	// a reservation command sent to one of its paths can still reach the
+	// target: the largest, over the map's paths, of the transport's
+	// recovery time (iSCSI recovery_tmo, FC fast_io_fail_tmo or
+	// dev_loss_tmo) plus the SCSI command and error-handler timeouts.
+	// Unset when not known; the coordinator then waits its longest
+	// settle (D52).
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=86400
+	// +optional
+	PathCommandBoundSeconds int32 `json:"pathCommandBoundSeconds,omitempty"`
 }
 
 // SharedSpaceReservations is the state of the space's persistent

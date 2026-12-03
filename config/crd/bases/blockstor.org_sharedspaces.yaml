@@ -366,6 +366,19 @@ spec:
                           maxLength: 253
                           minLength: 1
                           type: string
+                        pathCommandBoundSeconds:
+                          description: |-
+                            pathCommandBoundSeconds is, for a node on a multipath map, how long
+                            a reservation command sent to one of its paths can still reach the
+                            target: the largest, over the map's paths, of the transport's
+                            recovery time (iSCSI recovery_tmo, FC fast_io_fail_tmo or
+                            dev_loss_tmo) plus the SCSI command and error-handler timeouts.
+                            Unset when not known; the coordinator then waits its longest
+                            settle (D52).
+                          format: int32
+                          maximum: 86400
+                          minimum: 0
+                          type: integer
                         preempted:
                           description: |-
                             preempted is set on a Fenced entry once the coordinator's preempt

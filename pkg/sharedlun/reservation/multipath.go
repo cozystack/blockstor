@@ -21,6 +21,7 @@ package reservation
 import (
 	"errors"
 	"fmt"
+	"time"
 )
 
 // ErrPartial: a register of a key over itself found the key held on some
@@ -45,23 +46,31 @@ type Multipath interface {
 
 	// Paths are the paths that were live when the map was opened.
 	Paths() []Path
+
+	// CommandBound is how long a command sent to any path of the map,
+	// live or not, can still reach the target (PathCommandBound); zero
+	// when it is not known.
+	CommandBound() time.Duration
 }
 
-// NewMultipath is the Device over the live paths of a map. At least one
-// path is needed.
-func NewMultipath(paths []Path) (Multipath, error) {
+// NewMultipath is the Device over the live paths of a map, with the
+// map's command bound (zero for unknown). At least one path is needed.
+func NewMultipath(paths []Path, bound time.Duration) (Multipath, error) {
 	if len(paths) == 0 {
 		return nil, fmt.Errorf("%w: no path of the multipath map is live", ErrTransient)
 	}
 
-	return &multipath{paths: paths}, nil
+	return &multipath{paths: paths, bound: bound}, nil
 }
 
 type multipath struct {
 	paths []Path
+	bound time.Duration
 }
 
 func (m *multipath) Paths() []Path { return m.paths }
+
+func (m *multipath) CommandBound() time.Duration { return m.bound }
 
 func (m *multipath) Close() error {
 	errs := make([]error, 0, len(m.paths))
