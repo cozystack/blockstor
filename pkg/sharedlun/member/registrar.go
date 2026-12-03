@@ -487,6 +487,36 @@ func (r *Runner) reportDevice(ctx context.Context, space *crdv1alpha1.SharedSpac
 	}
 }
 
+// CheckFailingAfter is how many checks in a row must reach no decision
+// before the entry says so (m2 of review r5): one path blip is not news.
+const CheckFailingAfter = 3
+
+// CheckStuckAfter is how many such checks in a row make the entry
+// checkStuck: the registration is still kept, but no new volume of the
+// space is placed on the node.
+const CheckStuckAfter = 30
+
+// streak counts a check of space that failed, or ends the count, and
+// answers the count.
+func (r *Runner) streak(spaceID string, failed bool) int {
+	r.checkMu.Lock()
+	defer r.checkMu.Unlock()
+
+	if !failed {
+		delete(r.checkStreak, spaceID)
+
+		return 0
+	}
+
+	if r.checkStreak == nil {
+		r.checkStreak = map[string]int{}
+	}
+
+	r.checkStreak[spaceID]++
+
+	return r.checkStreak[spaceID]
+}
+
 // noteCheck records in this node's Registered entry why its check reached
 // no decision, or clears it.
 func (r *Runner) noteCheck(ctx context.Context, spaceID string, member crdv1alpha1.SharedSpaceMember, failing string) {
@@ -495,6 +525,13 @@ func (r *Runner) noteCheck(ctx context.Context, spaceID string, member crdv1alph
 		failing = failing[:most]
 	}
 
+	n := r.streak(spaceID, failing != "")
+	if n > 0 && n < CheckFailingAfter {
+		return
+	}
+
+	stuck := n >= CheckStuckAfter
+
 	var space crdv1alpha1.SharedSpace
 
 	err := r.Client.Get(ctx, client.ObjectKey{Name: spaceID}, &space)
@@ -502,7 +539,7 @@ func (r *Runner) noteCheck(ctx context.Context, spaceID string, member crdv1alph
 		return
 	}
 
-	if cur, ok := attach.Observed(&space, r.Node); !ok || cur.CheckFailing == failing {
+	if cur, ok := attach.Observed(&space, r.Node); !ok || (cur.CheckFailing == failing && cur.CheckStuck == stuck) {
 		return
 	}
 
@@ -510,7 +547,7 @@ func (r *Runner) noteCheck(ctx context.Context, spaceID string, member crdv1alph
 		for i := range s.Reservations.Nodes {
 			e := &s.Reservations.Nodes[i]
 			if naming.Same(e.Node, r.Node) && e.State == crdv1alpha1.SharedSpaceNodeRegistered && e.KeyEpoch == member.KeyEpoch {
-				e.CheckFailing = failing
+				e.CheckFailing, e.CheckStuck = failing, stuck
 			}
 		}
 	})

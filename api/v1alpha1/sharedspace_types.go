@@ -276,13 +276,20 @@ type SharedSpaceNodeReservation struct {
 	// +optional
 	Reason string `json:"reason,omitempty"`
 
-	// checkFailing says why the node's last registration check reached
-	// no decision (a path failure, an I/O error); the registration is
-	// kept and the check is repeated on the next pass. Empty once a check
-	// answered.
+	// checkFailing says why the node's registration checks reached no
+	// decision (a path failure, an I/O error) for several passes in a
+	// row; the registration is kept and the check is repeated on the
+	// next pass. Empty once a check answered.
 	// +kubebuilder:validation:MaxLength=1024
 	// +optional
 	CheckFailing string `json:"checkFailing,omitempty"`
+
+	// checkStuck is set once the checks have reached no decision for a
+	// long streak: the registration is still kept, but the node is no
+	// longer offered for new volumes of the space. Cleared with
+	// checkFailing.
+	// +optional
+	CheckStuck bool `json:"checkStuck,omitempty"`
 
 	// conflictsUnwatched says why the node's satellite cannot read the
 	// kernel log for reservation conflicts (dmesg_restrict, no

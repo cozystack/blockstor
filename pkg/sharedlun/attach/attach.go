@@ -546,7 +546,9 @@ func PreemptReported(space *v1alpha1.SharedSpace, node string) bool {
 // Offered is the topology key of D26 (M6 of review r2): whether
 // linstor-csi may place volumes of space on node. It is false only for
 // a node that will not be able to take one for a while: no member, a
-// fenced member, or a member whose registrar reports a lasting refusal.
+// fenced member, a member whose registrar reports a lasting refusal, or
+// one whose registration checks have reached no decision for a long
+// streak (checkStuck, m2 of review r5).
 // A lost registration or a new epoch not registered yet passes in
 // seconds; the gate of D50 (Registered) covers that window, and a
 // topology that flapped with it would make linstor-csi reschedule.
@@ -561,7 +563,15 @@ func Offered(space *v1alpha1.SharedSpace, node string) bool {
 	}
 
 	seen, ok := Observed(space, node)
-	if !ok || seen.KeyEpoch != member.KeyEpoch || seen.State != v1alpha1.SharedSpaceNodeUnregistered {
+	if !ok || seen.KeyEpoch != member.KeyEpoch {
+		return true
+	}
+
+	if seen.State == v1alpha1.SharedSpaceNodeRegistered {
+		return !seen.CheckStuck
+	}
+
+	if seen.State != v1alpha1.SharedSpaceNodeUnregistered {
 		return true
 	}
 

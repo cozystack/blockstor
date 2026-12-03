@@ -130,6 +130,14 @@ func seen(state blockstoriov1alpha1.SharedSpaceNodeReservationState, epoch int64
 	return []blockstoriov1alpha1.SharedSpaceNodeReservation{{Node: "n1", State: state, KeyEpoch: epoch, Preempted: preempted, Reason: reason}}
 }
 
+// checkFailing is n1 registered at epoch 1 with its checks failing.
+func checkFailing(stuck bool) []blockstoriov1alpha1.SharedSpaceNodeReservation {
+	out := seen(blockstoriov1alpha1.SharedSpaceNodeRegistered, 1, false, "")
+	out[0].CheckFailing, out[0].CheckStuck = "path failed", stuck
+
+	return out
+}
+
 // D51: the controller alone keeps the fence decision. It creates a member
 // for every node with a pool, fences on evidence only where reservations
 // run or are being enabled, raises the epoch after a lost registration,
@@ -295,7 +303,11 @@ func TestFencePublishesTheTopologyKey(t *testing.T) {
 		"no persistence":     {fenceCase{state: enabled, members: member(1, false), observed: seen(blockstoriov1alpha1.SharedSpaceNodeUnregistered, 1, false, coordinator.ReasonNoPersistence+"refused")}, "false"},
 		"fenced":             {fenceCase{state: enabled, members: member(1, true), observed: seen(blockstoriov1alpha1.SharedSpaceNodeFenced, 1, false, ""), tainted: true}, "false"},
 		"no reservations":    {fenceCase{state: blockstoriov1alpha1.SharedSpaceReservationsUnsupported}, "true"},
-		"still enabling":     {fenceCase{state: blockstoriov1alpha1.SharedSpaceReservationsEnabling}, "true"},
+		// m2 of review r5: checks failing for a while keep the node
+		// offered; a long streak takes it out, still registered.
+		"check failing":  {fenceCase{state: enabled, members: member(1, false), observed: checkFailing(false)}, "true"},
+		"check stuck":    {fenceCase{state: enabled, members: member(1, false), observed: checkFailing(true)}, "false"},
+		"still enabling": {fenceCase{state: blockstoriov1alpha1.SharedSpaceReservationsEnabling}, "true"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

@@ -44,6 +44,7 @@ type sharedSpaceCollector struct {
 	reservations *prometheus.Desc
 	fenced       *prometheus.Desc
 	unwatched    *prometheus.Desc
+	checkFailing *prometheus.Desc
 }
 
 func newSharedSpaceCollector(st store.SharedStore) *sharedSpaceCollector {
@@ -65,6 +66,13 @@ func newSharedSpaceCollector(st store.SharedStore) *sharedSpaceCollector {
 				"so a lost registration is found only by the periodic check; 0 otherwise.",
 			[]string{labelSpace, labelNode}, nil,
 		),
+		checkFailing: prometheus.NewDesc(
+			"blockstor_shared_space_node_check_failing",
+			"1 when the node's registration checks have reached no decision for several passes in a row "+
+				"(its registration is kept), 2 once the streak is long enough that no new volume is placed "+
+				"on it; 0 otherwise.",
+			[]string{labelSpace, labelNode}, nil,
+		),
 	}
 }
 
@@ -75,6 +83,8 @@ func (c *sharedSpaceCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- c.fenced
 
 	ch <- c.unwatched
+
+	ch <- c.checkFailing
 }
 
 // Collect implements prometheus.Collector.
@@ -110,6 +120,9 @@ func (c *sharedSpaceCollector) Collect(ch chan<- prometheus.Metric) {
 
 			ch <- prometheus.MustNewConstMetric(c.unwatched, prometheus.GaugeValue,
 				boolGauge(entry.ConflictsUnwatched != ""), spaces[i].Name, entry.Node)
+
+			ch <- prometheus.MustNewConstMetric(c.checkFailing, prometheus.GaugeValue,
+				boolGauge(entry.CheckFailing != "")+boolGauge(entry.CheckStuck), spaces[i].Name, entry.Node)
 		}
 	}
 }

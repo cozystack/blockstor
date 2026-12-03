@@ -39,6 +39,8 @@ func TestSharedSpaceMetrics(t *testing.T) {
 		Nodes: []crdv1alpha1.SharedSpaceNodeReservation{
 			{Node: "n1", State: crdv1alpha1.SharedSpaceNodeRegistered, KeyEpoch: 1, ConflictsUnwatched: "permission denied"},
 			{Node: "n2", State: crdv1alpha1.SharedSpaceNodeFenced, KeyEpoch: 1, Preempted: true},
+			{Node: "n3", State: crdv1alpha1.SharedSpaceNodeRegistered, KeyEpoch: 1, CheckFailing: "path failed"},
+			{Node: "n4", State: crdv1alpha1.SharedSpaceNodeRegistered, KeyEpoch: 1, CheckFailing: "path failed", CheckStuck: true},
 		},
 	}
 	must(t, st.SharedSpaces().Create(t.Context(), space))
@@ -62,6 +64,9 @@ func TestSharedSpaceMetrics(t *testing.T) {
 		`blockstor_shared_space_node_fenced{node="n2",space="san-a"} 1`,
 		`blockstor_shared_space_node_conflicts_unwatched{node="n1",space="san-a"} 1`,
 		`blockstor_shared_space_node_conflicts_unwatched{node="n2",space="san-a"} 0`,
+		`blockstor_shared_space_node_check_failing{node="n1",space="san-a"} 0`,
+		`blockstor_shared_space_node_check_failing{node="n3",space="san-a"} 1`,
+		`blockstor_shared_space_node_check_failing{node="n4",space="san-a"} 2`,
 	} {
 		if !strings.Contains(string(body), want) {
 			t.Errorf("missing %s", want)

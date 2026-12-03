@@ -323,12 +323,19 @@ spec:
                       properties:
                         checkFailing:
                           description: |-
-                            checkFailing says why the node's last registration check reached
-                            no decision (a path failure, an I/O error); the registration is
-                            kept and the check is repeated on the next pass. Empty once a check
-                            answered.
+                            checkFailing says why the node's registration checks reached no
+                            decision (a path failure, an I/O error) for several passes in a
+                            row; the registration is kept and the check is repeated on the
+                            next pass. Empty once a check answered.
                           maxLength: 1024
                           type: string
+                        checkStuck:
+                          description: |-
+                            checkStuck is set once the checks have reached no decision for a
+                            long streak: the registration is still kept, but the node is no
+                            longer offered for new volumes of the space. Cleared with
+                            checkFailing.
+                          type: boolean
                         conflictsUnwatched:
                           description: |-
                             conflictsUnwatched says why the node's satellite cannot read the

@@ -154,6 +154,20 @@ func TestSharedPoolReservationWarnings(t *testing.T) {
 				"n1": "", "n2": "node n2 is being fenced on shared space san-a; its volumes stay where they are",
 			},
 		},
+		// m2 of review r5: checks that reached no decision for a while.
+		"a node whose check fails": {
+			mutate: func(s *crdv1alpha1.SharedSpace) { s.Status.Reservations.Nodes[1].CheckFailing = "path failed" },
+			want: map[string]string{
+				"n1": "", "n2": "node n2 cannot check its reservation key on shared space san-a; the registration is kept " +
+					"and the check repeated (path failed)",
+			},
+		},
+		"a node whose check is stuck": {
+			mutate: func(s *crdv1alpha1.SharedSpace) {
+				s.Status.Reservations.Nodes[1].CheckFailing, s.Status.Reservations.Nodes[1].CheckStuck = "path failed", true
+			},
+			want: map[string]string{"n1": "", "n2": "no new volume of the space is placed on it"},
+		},
 		"a node that cannot register": {
 			mutate: func(s *crdv1alpha1.SharedSpace) {
 				s.Status.Reservations.Nodes[1].State = crdv1alpha1.SharedSpaceNodeUnregistered
@@ -213,7 +227,7 @@ func checkWarning(t *testing.T, node string, reports []apiv1.APICallRc, want str
 
 	for _, rc := range reports {
 		// Upstream MASK_WARN: the two top bits are 10.
-		if uint64(rc.RetCode)>>62 == 2 && strings.Contains(rc.Message, want) {
+		if uint64(rc.RetCode)>>62 == 2 && strings.Contains(rc.Message+" ("+rc.Cause+")", want) {
 			return
 		}
 	}

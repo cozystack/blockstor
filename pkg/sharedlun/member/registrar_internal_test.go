@@ -312,21 +312,52 @@ func TestATransientCheckLosesNothing(t *testing.T) {
 	// lost registration; only a conflict or a list without the key is.
 	unknown := errUnknownStatus
 
-	for _, set := range []func(){
+	// m2 of review r5: the entry says so only after CheckFailingAfter
+	// checks in a row, whatever the failure.
+	fail := func(n int) {
+		t.Helper()
+
+		for range n {
+			err := w.register(t)
+			if err == nil {
+				t.Fatal("want the failure back")
+			}
+		}
+	}
+
+	for i, set := range []func(){
 		func() { w.target.Transient = true },
 		func() { w.target.Transient, w.target.TransientRegister = false, true },
 		func() { w.target.TransientRegister, w.target.FailRegister = false, unknown },
 	} {
 		set()
 
-		err = w.register(t)
-		if err == nil {
-			t.Fatal("want the failure back")
+		if i == 0 {
+			fail(CheckFailingAfter - 1)
+
+			if e := w.entry(t); e.State != crdv1alpha1.SharedSpaceNodeRegistered || e.CheckFailing != "" {
+				t.Fatalf("a short streak must not be reported, got %+v", e)
+			}
 		}
 
-		if e := w.entry(t); e.State != crdv1alpha1.SharedSpaceNodeRegistered || e.CheckFailing == "" {
+		fail(1)
+
+		if e := w.entry(t); e.State != crdv1alpha1.SharedSpaceNodeRegistered || e.CheckFailing == "" || e.CheckStuck {
 			t.Fatalf("a failed check must keep the key and say why, got %+v", e)
 		}
+	}
+
+	// A long streak takes the node out of placement, still registered.
+	fail(CheckStuckAfter - (CheckFailingAfter + 2) - 1) // the three kinds above made CheckFailingAfter+2
+
+	if e := w.entry(t); e.CheckStuck {
+		t.Fatalf("want no checkStuck below CheckStuckAfter, got %+v", e)
+	}
+
+	fail(1)
+
+	if e := w.entry(t); e.State != crdv1alpha1.SharedSpaceNodeRegistered || !e.CheckStuck {
+		t.Fatalf("want checkStuck on a Registered entry, got %+v", e)
 	}
 
 	w.target.FailRegister = nil
@@ -336,8 +367,16 @@ func TestATransientCheckLosesNothing(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if e := w.entry(t); e.State != crdv1alpha1.SharedSpaceNodeRegistered || e.CheckFailing != "" {
+	if e := w.entry(t); e.State != crdv1alpha1.SharedSpaceNodeRegistered || e.CheckFailing != "" || e.CheckStuck {
 		t.Fatalf("a passing check must clear the failure, got %+v", e)
+	}
+
+	// The count starts again after a check that answered.
+	w.target.FailRegister = unknown
+	fail(CheckFailingAfter - 1)
+
+	if e := w.entry(t); e.CheckFailing != "" {
+		t.Fatalf("a new streak starts from zero, got %+v", e)
 	}
 }
 

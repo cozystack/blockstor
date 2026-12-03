@@ -287,6 +287,11 @@ type Runner struct {
 
 	unwatched atomic.Pointer[string]
 
+	// checkMu guards checkStreak: per space, the checks in a row that
+	// reached no decision.
+	checkMu     sync.Mutex
+	checkStreak map[string]int
+
 	leaseMu   sync.Mutex
 	leaseSeen map[string]leaseObservation
 	// now replaces time.Now in tests.
