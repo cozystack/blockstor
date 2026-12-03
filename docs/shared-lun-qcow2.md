@@ -10,8 +10,8 @@ Decided by the owner:
 
 - two pull requests: shared thick LVM first (phase 1), qcow2 over shared LVM through VDUSE second (this document), stacked on the first;
 - the pool kind is `SHARED_LVM_QCOW2`, shown to LINSTOR clients as `LVM_THIN` with `shared_space`;
-- a second node gets a qcow2 volume through a switch between an exclusive and a shared mode of the volume, not through NBD forwarding (section 9);
-- blockstor does not fence nodes; that is the work of medik8s, piraeus-ha-controller and the like. What blockstor provides is an exclusive-access lock on a volume, enforced on the storage itself and not only in API state, the way DRBD's quorum is. A node that was deleted from the cluster and still has a volume open keeps blocking it. The lock belongs to phase 1. Which mechanism carries it (lvmlockd with sanlock, SCSI-3 persistent reservations) is being measured on the stand and is not decided here.
+- no NBD forwarding for the second node of a qcow2 volume; the image moves between the two nodes (section 9);
+- blockstor does not fence nodes; that is the work of medik8s, piraeus-ha-controller and the like. What blockstor provides is an exclusive-access lock on a volume, enforced on the storage itself and not only in API state, the way DRBD's quorum is. A node that was deleted from the cluster and still has a volume open keeps blocking it. The lock belongs to phase 1, and so does the choice of what carries it; this document states what it needs of the lock (2.5) and picks nothing.
 
 One premise is carried over from phase 1: LVM snapshots are never used. Snapshots as qcow2 chains are a follow-up, and this design must not close the door on them (section 13.1).
 
@@ -21,7 +21,7 @@ One premise is carried over from phase 1: LVM snapshots are never used. Snapshot
 - The consumer sees an ordinary block device of the full virtual size, `/dev/mapper/bs-<definition>_<number>`, usable by a container (filesystem or raw block) and by a KubeVirt VM (as a raw disk).
 - A volume that outruns its LV is paused, not failed: the device is suspended until the LV has grown. This holds when the LV service is away, when the Kubernetes API is away and when the VG is full.
 - A storage daemon that dies, and a QSD pod that is replaced for an upgrade, pause the volumes concerned and lose nothing that was acknowledged.
-- Live migration of a VM on a qcow2 volume, in the last stage and only if experiment X9 passes. Until then a qcow2 volume moves between nodes when it is not in use, and VMs that must migrate live use the thick pool. A volume that was live-migrated once is fully allocated in the VG from then on (9.1).
+- Live migration of a VM on a qcow2 volume, in the last stage and only if experiment X9 passes. Until then a qcow2 volume moves between nodes when it is not in use, and VMs that must migrate live use the thick pool.
 
 Not in this phase: snapshots and clones, LUKS, reclaiming space from a volume that shrank, a direct vhost-vdpa path for VMs (section 13).
 
@@ -32,7 +32,7 @@ Not in this phase: snapshots and clones, LUKS, reclaiming space from a volume th
 | Thing | What it is | Where |
 |---|---|---|
 | `SharedSpace` | one per LUN: VG identity, capacity, policy | `api/v1alpha1/sharedspace_types.go:208` |
-| The LV service | creates, extends and removes LVs of the shared VG. Today it is the coordinator: the satellite that holds the Lease of the space and is the only writer of VG metadata. If phase 1 ends on a lock manager under which every node may change the VG, the service becomes local to a node and the round trip of 7.3 gets shorter; nothing else here changes. This document says "coordinator" for it | `pkg/sharedlun/coordinator/coordinator.go` |
+| The LV service | creates, extends and removes LVs of the shared VG. Today it is the coordinator: the satellite that holds the Lease of the space and is the only writer of VG metadata. Section 7.3 says what changes if phase 1 ends on a lock provider under which only the holder of an LV's lock may extend it. This document says "coordinator" for it | `pkg/sharedlun/coordinator/coordinator.go` |
 | `SharedVolume` | one per LV: `format` (`raw` or `qcow2`), `virtualSizeKib`, `physicalSizeKib`, `maxPhysicalSizeKib`, and `spec.attach`: the nodes that are meant to have the volume (at most two) and `writerNode`, the one meant to have the image open | `api/v1alpha1/sharedvolume_types.go:115-161` |
 | `Resource.status.shared[]` | a node's report per volume: state, device path, the LV size it has refreshed to, the size it asks for | `api/v1alpha1/resource_types.go:429-478` |
 | The volume lock | the exclusive-access lock of a volume, enforced on the storage (2.5) | phase 1; mechanism being measured |
@@ -44,8 +44,8 @@ Phase 1's text and code at the time of writing still have an attach gate made of
 Four rules hold everywhere below:
 
 1. An LV of the shared VG is created, resized and removed only through the LV service.
-2. A daemon opens an image only on a node that holds the volume's lock exclusively. The one exception is the node that already has it open when a second node joins (9.1).
-3. A node that lost its lock stops at once and does not flush (8.4).
+2. A daemon opens an image only on a node that holds the volume's lock, and the supervisor starts it only while the satellite's permit for that volume exists (5.3).
+3. A node whose lock went to another node can no longer write to the LUN. That is the lock provider's guarantee (2.5) and not something the node does; what the node does afterwards is cleanup (8.4).
 4. A node that does not answer is assumed to hold whatever the lock says it holds.
 
 What phase 1 left for qcow2, in the code:
@@ -93,36 +93,47 @@ Three nodes, Talos v1.14.2, kernel 6.18.54, Debian trixie `qemu-storage-daemon` 
 ### 2.4 Prior art used
 
 - **oVirt vdsm.** A thin volume is a qcow2 on an LV of a VG that one host at a time manages. Growth: a 2560 MiB chunk when less than 2048 MiB is free, capped at 1.1 times the virtual size, triggered by `BLOCK_WRITE_THRESHOLD` with a 2 s poll behind it. A late extension pauses the VM (`werror=enospc`). Snapshots are qcow2 chains, one LV per layer (`doc/thin-provisioning.md`, `lib/vdsm/virt/thinp.py`, read for behaviour only).
-- **The LVM+qcow2 CSI driver article** (https://blog.deckhouse.io/lvm-qcow-csi-driver-shared-san-kubernetes-81455201590e, the one `README.md:51` links): qcow2 on LVs of a shared VG under lvmlockd, exported by `qemu-storage-daemon` over VDUSE, `vhost-vdpa` for VMs and `virtio-vdpa` for containers, snapshots as chains. It left open who extends an LV, the process model and fencing, and said itself that switching the cache mode for a second attachment is not multi-writer support.
+- **The LVM+qcow2 CSI driver article** (https://blog.deckhouse.io/lvm-qcow-csi-driver-shared-san-kubernetes-81455201590e, the one `README.md:51` links): qcow2 on LVs of a shared VG, exported by `qemu-storage-daemon` over VDUSE, with a vDPA device for VMs and for containers, and snapshots as chains. Taken from it: the data path. Its text was not re-read for this document, so nothing more is attributed to it.
 - **QEMU.** `vduse-blk` since 7.1; `blockdev-set-active` and export `allow-inactive` since 10.0, which only the NBD export supports: any other export refuses `allow-inactive` and activates the node it is put on (`block/export/export.c:143-161`, v10.0.0). A failed write in an export is answered with `VIRTIO_BLK_S_IOERR`: there is no pause on ENOSPC as a VM has.
 - **KubeVirt** attaches a PVC as `driver type="raw"` and will not open a qcow2 on a PVC (`pkg/virt-launcher/virtwrap/converter/storage/volume.go`), so the qcow2 has to be hidden below the block device.
 
 ### 2.5 The volume lock, as this document needs it
 
-Phase 2 sits on these operations and assumes nothing about what is underneath:
+Phase 2 sits on three operations and assumes nothing about what is underneath:
 
 | Operation | Meaning | Used for |
 |---|---|---|
-| acquire exclusive | no other node holds the lock in any mode | attach (8.2); taking the image in a shared window (9.2) |
-| acquire shared | other nodes may hold it shared, none exclusively | the second node of a live migration (9.1) |
-| convert | exclusive to shared and back, without giving the lock up in between | entering and leaving the shared window on the node that keeps the volume |
-| release | | detach (8.3); handing the image over (9.2) |
-| lost | the holder learns that it no longer holds the lock, or its node is reset | kill without flush (8.4) |
+| acquire | the node holds the volume's lock; no other node does | attach (8.2); taking the image during a live migration (9.2); formatting a new volume (8.1) |
+| release | the node gives it up, after it has stopped using the volume | detach (8.3); handing the image over (9.2) |
+| lost | the provider took the lock from the node | cleanup (8.4) |
 
-Required of it:
+There is no shared mode and no conversion. An earlier version of this document asked for both, for the time two nodes are attached; section 9 no longer needs them, because the second node holds nothing until it takes the image.
 
-- It is enforced on the storage. It holds when the Kubernetes API is down and when the holder's node object was deleted: a node that still has the volume open keeps blocking it.
-- Nothing in blockstor takes a lock away from a node. When a dead node's lock becomes free is the provider's rule (a lease that expires, a reservation that an operator's fencing agent preempts); an attach elsewhere waits for it.
-- It is per volume: one LV, one lock.
+Required of the lock:
 
-What phase 2 still has to learn from the experiment that is running on the stand (lvmlockd with sanlock on Talos; SCSI-3 persistent reservations on the iSCSI LUN), each with what changes here if the answer is no:
+- **Per volume.** One LV, one lock.
+- **On the storage.** It holds when the Kubernetes API is down and when the holder's node object was deleted: a node that still has the volume open keeps blocking it.
+- **I/O fencing before a new grant.** A lock held by node N is granted to another node only after N can no longer write to the LUN: N was reset, or its access was revoked at the storage so that the LUN rejects its writes, the ones already queued included. Telling N is not enough. Writes that a daemon has submitted are in the kernel, in the initiator's queue or in a multipath queue, and neither a SIGKILL nor anything else on N can call them back; and a lock is typically lost when a path stalls, which is exactly when writes sit in those queues and land late.
+- **Nobody in blockstor decides that a node is dead.** Whoever does (a fencing agent, an operator) takes the lock from the node through the provider. Until then an attach elsewhere waits.
 
-| Question | If not |
+Every safety argument below ends in "the other node acquired the lock", and that sentence is worth what the third requirement makes it worth.
+
+What the stand has shown about candidates so far. It is context for the requirement, not a choice:
+
+| Candidate | Measured | Against the requirement |
+|---|---|---|
+| lvmlockd with sanlock, no watchdog | a second activation is refused as long as the lock daemons of both nodes are healthy. When the holder's lock daemons were killed, another node got the lock 142 s later; after a restart of their container, 16 s later. In both cases the old holder's mapping stayed in place and writable, and a write from it landed in the LV the new holder had | fails: the lock lapses by timeout and nothing stops the old holder's I/O |
+| lvmlockd with sanlock and a watchdog | not run. By its documentation the host is reset when its lease cannot be renewed and its LVs are still active after a grace time. In a container that means: every end of the lock container with LVs active resets the node | meets it, at the price of node resets on a rollout, an OOM kill or a stall of the LUN |
+| SCSI-3 persistent reservations | being measured. Preempt-and-abort removes a node's registration and the LUN rejects that node's writes from then on | the mechanism is the requirement itself; a reservation is per LUN, so what makes it per volume is phase 1's question |
+
+What phase 2 needs to learn about the provider that phase 1 picks, as X13:
+
+| Question | Why |
 |---|---|
-| Can the lock be converted between exclusive and shared while the LV stays active and open | the second node holds no lock and has no active LV until the handover; it acquires exclusively and activates inside the stall of 9.3, which gets longer by that |
-| How long do acquire, convert and release take when both nodes are healthy | T of 9.3 is that much longer; a mechanism that needs many seconds for a clean handover makes stage 5 pointless |
-| Is a lost lock reported to the node, or is the node reset | either is enough for rule 3; a report needs the kill path of 8.4, a reset needs nothing |
-| Is it per LV. A persistent reservation is per LUN | a per-LUN mechanism cannot be this lock; it can only back another one |
+| Does the third requirement hold: stall a holder's path with writes in flight, let the lock pass to another node, let the new holder allocate, release the stall. `qemu-img check` and a data checksum afterwards | it is the whole safety of sections 8 and 9 |
+| How long do a release and an acquire take between two healthy nodes | it is part of every takeover (9.3) |
+| What does a node see when it lost a lock: I/O errors from the LUN, a notification, a reset | decides how much of 8.4 runs |
+| May a node that does not hold an LV's lock extend that LV | decides who runs `lvextend` (7.3) |
 
 ## 3. The model
 
@@ -134,11 +145,11 @@ Three processes on a node take part, and each has one job:
 
 | Process | Lives in | Job | Talks to |
 |---|---|---|---|
-| satellite | the satellite pod | everything that needs the Kubernetes API, LVM or the lock: acquiring and releasing the volume lock, `lvchange -ay`, `--refresh`, `-an`, relaying growth requests | the API; the supervisor's socket |
+| satellite | the satellite pod | everything that needs the Kubernetes API, LVM or the lock: acquiring and releasing the volume lock, `lvchange -ay`, `--refresh`, `-an`, the permit (5.3), relaying growth requests | the API; the supervisor's socket |
 | supervisor (`blockstor-qsd`) | the QSD pod | everything on the data path that must work without the API: start and restart daemons, the vDPA bus, the consumer's device-mapper device, watching write offsets, suspending | each daemon's QMP socket |
 | `qemu-storage-daemon` | the QSD pod, one per attached volume | open the image, serve the VDUSE device | the LV |
 
-The satellite decides whether a volume may be open here. The supervisor keeps open what the satellite asked for and protects it. That split is the main change against phase 1's text, where the satellite drove each daemon over QMP itself, and section 5.2 gives the reason.
+The satellite decides whether a volume may be open here. The supervisor keeps open what the satellite asked for, for as long as the satellite's permit is there, and protects it. That split is the main change against phase 1's text, where the satellite drove each daemon over QMP itself, and section 5.2 gives the reason.
 
 ## 4. The pool and the volume
 
@@ -239,7 +250,7 @@ The headroom is `max(1 % of the virtual size, 256 MiB)`, rounded up to an extent
 
 | Option | Why not |
 |---|---|
-| One daemon per node, every volume an export in it, one QMP socket | A node that lost the lock of one volume must stop writing that volume at once, with SIGKILL and without the flush a graceful close does (rule 3). In a shared daemon the only way to stop one volume is to close its node, which flushes qcow2 metadata into an image another node may already own. Besides that: one crash or one hung image stalls every volume of the node, and memory is not accounted per volume |
+| One daemon per node, every volume an export in it, one QMP socket | A node that lost the lock of one volume has to get that volume's daemon out of the way with SIGKILL, because a graceful close flushes into a LUN that rejects the node's writes and may wait on it (8.4). A shared daemon cannot be killed for one volume. Besides that: one crash or one hung image stalls every volume of the node, and memory is not accounted per volume |
 | One Pod per volume | attach would wait for the scheduler and the kubelet and add an object and seconds per volume |
 
 The price is a process per volume. Its memory is not measured (X5): QEMU's qcow2 L2 cache is at most 32 MiB per image by default, which maps 256 GiB of virtual disk without a miss, and each VDUSE device has a kernel bounce buffer of up to 64 MiB. Cache sizes stay at QEMU's defaults until X5 says otherwise (`pkg/qsd/daemon/spec.go:141-142`).
@@ -283,17 +294,19 @@ The supervisor has no access to the Kubernetes API and no knowledge of the lock.
 
 The satellite polls `GET /v1/daemons` every second for the volumes it has attached; that poll is how a growth request and the allocated size reach the API.
 
-One file bypasses the socket on purpose. When a node lost a volume's lock, the satellite, before it asks for the kill, creates `/run/blockstor/qsd/deny/<name>`, and the supervisor refuses to start any daemon whose name has a deny file. If the supervisor is restarting at that moment, the new one must not bring back, from its recorded set, the daemon of a volume this node has just lost. The satellite removes the file when it next holds the lock.
+**Decision (Q18): the supervisor opens an image only while a permit for it exists.** The supervisor restarts daemons by itself, after a crash and after its own restart, and it knows nothing of the lock. So that it cannot bring an image daemon back on a node that has given the volume up, the permission to run one is a file that only the satellite writes: `/run/blockstor/qsd/permit/<name>`. The satellite creates it, with an fsync of the file and of the directory, after it holds the lock and has activated the LV, and removes it, with the same fsync, before it asks for a standby, a stop or a kill and before it deactivates or releases. The supervisor checks for it before every start of a daemon on an image: the first, the restart after an exit (5.4) and the start from its recorded set (5.5). Without the permit it starts nothing, leaves the kernel device without a daemon and says so in `GET /v1/daemons`. A change of a volume's kind is written to the supervisor's state before the daemon is told to quit, so that a restart of the supervisor in between finds a standby and not an image. The permit is a file and not a call because it has to hold while the supervisor is restarting.
 
 ### 5.4 When a daemon dies
 
-The kernel VDUSE device and the device-mapper device stay; I/O waits in the virtqueue without a timeout. The supervisor starts a daemon with the same name and `TMPDIR`; the export reattaches and resubmits what was in flight (measured, 2.3). Nothing acknowledged is lost, because the export is write-through (section 6.3). The pause is the restart time: the supervisor reacts to the exit of the process, not to its 5 s tick as it does today (`cmd/qsd/main.go:51`, `pkg/qsd/supervisor/supervisor.go:239-264`).
+The kernel VDUSE device and the device-mapper device stay; I/O waits in the virtqueue without a timeout. The supervisor starts a daemon with the same name and `TMPDIR`; the export reattaches and resubmits what was in flight (measured, 2.3). Nothing acknowledged is lost, because the export is write-through (section 6.3). It does so only while the volume's permit exists (5.3). The pause is the restart time: the supervisor reacts to the exit of the process, not to its 5 s tick as it does today (`cmd/qsd/main.go:51`, `pkg/qsd/supervisor/supervisor.go:239-264`).
 
 The watcher's state must not be lost with the daemon. `wr_highest_offset` is a statistic of the process and restarts at zero, and a device that was suspended for growth must stay suspended. The supervisor therefore keeps, per volume, the highest offset it has seen and the suspend reasons in a file in the state directory, applies the reasons to the device before it starts a daemon, and uses the larger of the recorded and the polled offset.
 
+A VDUSE device must also survive the time without a daemon. The kernel gives a daemon 30 s to answer a control message (a change of the device's status, a request for a queue's state, an update of the memory map) and after that marks the device broken for good: a daemon that reconnects is refused, and the device can only be destroyed (`drivers/vdpa/vdpa_user/vduse_dev.c:47`, `:205-213`, `:233-236`, Linux v6.18). Requests do not have that limit, control messages do. The supervisor therefore writes 0 into `msg_timeout` of every device when it is created (`:1767-1789`), which makes a control message wait for a daemon instead. The other side of that setting: whatever sent the message (an unbind, `vdpa dev del`) hangs until a daemon answers. Every teardown in this document puts a daemon behind the device first, a drain daemon if no other may run, and X1 and X8 check a control message that arrives while none is there.
+
 ### 5.5 When the supervisor or the pod restarts
 
-The daemons are children of the supervisor in one container. When the supervisor exits, the container ends and the runtime kills every process in it. So a supervisor crash, an OOM kill of the container and a pod replacement are the same event: every qcow2 volume of the node pauses, the new supervisor reads the desired set from its state directory (`pkg/qsd/server/server.go:59-99`) and restarts each daemon, and each reattaches. The comment in `cmd/qsd/main.go:116-117` and the message of commit `c666e61d3` say the daemons outlive the supervisor; inside a container they do not, and the comment is corrected.
+The daemons are children of the supervisor in one container. When the supervisor exits, the container ends and the runtime kills every process in it. So a supervisor crash, an OOM kill of the container and a pod replacement are the same event: every qcow2 volume of the node pauses, the new supervisor reads the desired set from its state directory (`pkg/qsd/server/server.go:59-99`) and restarts each daemon that has a permit, and each reattaches. The comment in `cmd/qsd/main.go:116-117` and the message of commit `c666e61d3` say the daemons outlive the supervisor; inside a container they do not, and the comment is corrected.
 
 **Decision (Q7): accept that coupling, and make the planned case clean.**
 
@@ -340,7 +353,7 @@ machine:
 
 **Decision (Q9): the device a consumer gets is a `dm-linear` over the VDUSE disk.** The VDUSE disk's name changes between attachments. The device-mapper device gives a path that is the same on every node and every attach, an open count for `inUse`, and suspend and resume, which growth (7.4) depends on. The cost is one remapping per request. linstor-csi takes the path from the volume's `device_path` and uses it as is: it mounts it for a filesystem volume and hands it to the kubelet for a block volume.
 
-The VDUSE device is named `bsq-<LV name>`, shortened with a hash when it would not fit (`pkg/qsd/daemon/name.go:52-68`); four queues of 256 by default (`pkg/qsd/daemon/spec.go:58-62`).
+The VDUSE device is named `bsq-<LV name>`, shortened with a hash when it would not fit (`pkg/qsd/daemon/name.go:52-68`); four queues of 256 by default (`pkg/qsd/daemon/spec.go:58-62`). The supervisor runs `dmsetup` with `--noudevsync`: inside the pod there is no udev to answer the cookie that `dmsetup` would otherwise wait for.
 
 The host must leave these devices alone. An exported disk may contain a guest's own partition table and LVM PVs, and host LVM or udev activating them would hold the device open and block detach. The host's LVM `global_filter` rejects `/dev/mapper/bs-*` and the LVs of the shared VG, as phase 1 requires for thick volumes; how to name "VDUSE disks" in a filter on a node whose own disks are also `/dev/vd*`, and what Talos's udev does with a new `bs-*` device, is X12.
 
@@ -414,7 +427,7 @@ request = round up to an extent(highest offset + extendBelowMiB + step), at most
 
 For the first request after an attach the previous point is the attach. Under a steady load a volume asks about once per horizon whatever its rate, so the coordinator's load is bounded by the number of busy volumes divided by the horizon and not by how fast they write. When the load stops, the next request, whenever it comes, sees a low rate and takes the minimum. The step is a pure function of four numbers and is tested as a table.
 
-This is the growing step with the sliding window that the doubling policy lacks: it reaches the right size in one extension instead of approaching it through several, and it decays. Setting `minExtendStepMiB` equal to `maxExtendStepMiB` gives a fixed step; 2560 with `extendBelowMiB: 2048` is vdsm's behaviour exactly.
+Against a doubling step: this one reaches the right size in one extension instead of approaching it through several, and it comes back down when the write rate does. Setting `minExtendStepMiB` equal to `maxExtendStepMiB` gives a fixed step; 2560 with `extendBelowMiB: 2048` is vdsm's behaviour exactly.
 
 The minimum is 1 GiB, not vdsm's 2.5 or phase 1's 4: with the rate deciding the fast case, the minimum only sets how much an idle volume holds, and a thousand idle volumes at 3 GiB instead of 6 GiB is 3 TiB of the LUN.
 
@@ -424,16 +437,22 @@ What the step does not change is the time an extension has before the volume pau
 
 ### 7.3 The round trip
 
+Who runs `lvextend` depends on the lock provider of phase 1, in one respect only: whether a node that does not hold an LV's lock may extend it.
+
+**With a central LV service**, which is today's code and fits a lock that does not live inside LVM (a reservation on the LUN, for one):
+
 1. The supervisor records the request; the satellite reads it in its next poll of `GET /v1/daemons` and writes `requestedPhysicalSizeKib` and `allocatedKib` into its `Resource` status.
 2. The coordinator computes the target: the larger of `spec.physicalSizeKib` and the request of the node that is `attach.writerNode`, at most `maxPhysicalSizeKib`. A request from any other node is ignored. It runs `lvextend` and writes `status.physicalSizeKib`. Extensions are served before creates and deletes in a pass: a volume waiting for one is about to pause a workload.
 3. The writer's satellite sees the new size, runs `lvchange --refresh` and reports `refreshedSizeKib`.
 4. The supervisor sees the larger device in its poll, releases the growth suspend if it was held, and arms the first mark.
 
-The daemon is told nothing: QEMU writes past the old end of a `host_device` once the device is larger. That is vdsm's behaviour with QEMU in a VM and is assumed for the storage daemon (X6). Growth happens only while one node is attached, because a volume with two nodes is at its cap (9.1); so there is one node to refresh.
+**If only the holder of an LV's lock may extend it.** That is how lvmlockd with sanlock behaves, measured on the stand: `lvextend` from another node is refused at once, on the holder it took 0.14 s and the holder's device had the new size immediately. Then step 2 moves to the writer's own satellite: it computes the same target from its own supervisor's request, runs `lvextend` under the provider's VG lock, and writes the new size to the API afterwards, for the record. Step 3 disappears. The round trip no longer passes through the API or through another node, growth works while the API is down, and the ordering of the coordinator's pass no longer matters for growth. What it costs: `lvextend` in every satellite, and VG metadata written from every node, which phase 1 has to allow. The policy of 7.2 and the marks of 7.1 are the same.
+
+In both shapes the daemon is told nothing: QEMU writes past the old end of a `host_device` once the device is larger. That is vdsm's behaviour with QEMU in a VM and is assumed for the storage daemon (X6). Only the node that has the image open has the LV active, so there is one node whose device has to grow, also while two nodes are attached (section 9).
 
 ### 7.4 When the extension does not come
 
-**Decision (Q14): the device is suspended at the second mark and stays suspended until the LV has grown. No write is failed for lack of space.** `dmsetup suspend --nolockfs` on the consumer's device: new I/O queues in the kernel without error and without timeout, requests already below the device complete into the remaining space (`pkg/qsd/dm/dm.go:113-121`). `--nolockfs` because a filesystem freeze would first write back dirty pages, an amount nothing here bounds, into exactly the space that is running out.
+**Decision (Q14): the device is suspended at the second mark and stays suspended until the LV has grown. No write is failed for lack of space.** `dmsetup suspend --nolockfs` on the consumer's device: new I/O queues in the kernel without error and without timeout, requests already below the device complete into the remaining space (`pkg/qsd/dm/dm.go:113-121`). `--nolockfs` because a filesystem freeze would first write back dirty pages, an amount nothing here bounds, into exactly the space that is running out. Suspends do not queue behind each other: a suspend waits for the requests below its device, and when that device's daemon happens to be dead it waits until the daemon is back, which must not delay the suspend of another volume.
 
 | Why the extension is late | What happens |
 |---|---|
@@ -455,14 +474,15 @@ Two things remain outside the guarantee, stated plainly. A supervisor that is al
 |---|---|
 | Fail the write and rely on the margin | turns a slow coordinator failover into I/O errors in guests |
 | A throttle filter in the daemon that slows writes as space runs out | depends on runtime control of throttle groups in the storage daemon, unverified, and still ends in an error when the space is gone |
-| Extend every volume to its cap at attach, so that growth never depends on the coordinator | that is a thick pool. The cap is taken only where it buys what growth cannot give: while two nodes are attached (9.1) |
+| Extend every volume to its cap at attach, so that growth never depends on the coordinator | that is a thick pool |
+| Extend a volume to its cap while two nodes are attached, as an earlier version of this document did | every volume is thick after its first live migration, a node drain fills the VG at once, and a migration fails when the VG is fairly full. It is not needed: only the node with the image open needs the LV's size (9.1) |
 
 ## 8. Volume lifecycle
 
 ### 8.1 Create
 
 1. REST and the controller create the `SharedVolume`: `format: qcow2`, the virtual size, the initial `physicalSizeKib` and the cap. Today the controller writes the virtual size into both (`internal/controller/shared_volume_controller.go:182-190`).
-2. The coordinator: `lvcreate --activate n` of the initial size under a temporary name with the creating tag; write `status.creatingNode`; when that is acknowledged, activate the LV; ask the QSD pod of its own node to format it (`POST /v1/images`); deactivate; clear `creatingNode`; rename; tag; `Ready`. This is the raw create of phase 1 with a format step in place of `wipefs` (`pkg/sharedlun/coordinator/volumes.go:108-161`).
+2. The coordinator: `lvcreate --activate n` of the initial size under a temporary name with the creating tag; write `status.creatingNode`; when that is acknowledged, acquire the volume's lock and activate the LV; ask the QSD pod of its own node to format it (`POST /v1/images`); deactivate and release the lock; clear `creatingNode`; rename; tag; `Ready`. This is the raw create of phase 1 with a format step in place of `wipefs` (`pkg/sharedlun/coordinator/volumes.go:108-161`).
 3. Nothing is attached and nothing holds the lock. Attachments are born inactive.
 
 A coordinator on a node without a working QSD pod cannot format. It leaves the volume in `Creating` with a condition and retries; the volume is not handed to another node, because only the coordinator may create.
@@ -471,37 +491,45 @@ A coordinator on a node without a working QSD pod cannot format. It leaves the v
 
 `make-available` on node A, the volume attached nowhere: `nodes: [A]`, `writerNode: A`.
 
-1. A's satellite acquires the volume lock exclusively and activates the LV; with a lock manager under LVM that is one command. If another node holds the lock, the attach does not happen: the call answers that the volume is in use, linstor-csi retries, and nothing is forced.
-2. `PUT /v1/daemons/<name>` with the spec. The supervisor starts the daemon, puts the device on the vDPA bus and binds it, limits the request size (7.4), resizes the image if the spec's virtual size is larger, creates the `dm-linear`, arms the first mark, and answers with the path.
-3. The satellite reports `Active`, the device path and `refreshedSizeKib`.
+1. A's satellite acquires the volume's lock. If another node holds it, the attach does not happen: the call answers that the volume is in use, linstor-csi retries, and nothing is forced.
+2. `lvchange -ay`. Activation reads the VG metadata, so the device has the LV's current size.
+3. The satellite writes the permit (5.3).
+4. `PUT /v1/daemons/<name>` with the spec. The supervisor checks the permit, starts the daemon, puts the device on the vDPA bus and binds it, limits the request size (7.4), resizes the image if the spec's virtual size is larger, creates the `dm-linear`, seeds the watcher with the volume's last `allocatedKib`, arms the first mark, and answers with the path.
+5. The satellite reports `Active`, the device path and `refreshedSizeKib`.
 
 `make-available` answers when the path is reported, within the 10 s bound it already has; linstor-csi retries past it. Whether the steps fit routinely is part of X1.
 
 ### 8.3 Detach and move
 
-Detach, when the device's open count is zero: `DELETE /v1/daemons/<name>`: remove the device-mapper device, take the device off the vDPA bus, delete the export, `quit` (flush and close); then `lvchange -an`; then release the lock; then report `Inactive`.
+Detach, when the device's open count is zero, in this order:
 
-A move from idle A to B is `nodes: [B]`, `writerNode: B`. A detaches as above; B's exclusive acquire succeeds once A has released, and not before. At every moment at most one daemon has the image open, and that does not rest on anything either node reports.
+1. The satellite removes the permit.
+2. `DELETE /v1/daemons/<name>`: remove the device-mapper device, take the device off the vDPA bus, delete the export, `quit` (flush and close).
+3. The satellite writes the final `allocatedKib` into its report.
+4. `lvchange -an`. Deactivation waits for the I/O below the LV's device, so when it returns nothing of this node is on its way to the LV.
+5. Release the lock. Report `Inactive`.
+
+A move from idle A to B is `nodes: [B]`, `writerNode: B`. A detaches as above; B's acquire succeeds once A has released, and not before.
 
 ### 8.4 A node that lost its lock
 
-A node that learns it no longer holds a volume's lock must stop at once and must not flush: another node may already own the image. A node that is merely cut off from the Kubernetes API has lost nothing. It keeps its lock, its volumes run on, and everybody else waits.
+By the time another node has the lock, this node's writes are rejected at the LUN or the node has been reset (2.5). Nothing below makes anything safe. It gets a dead device out of the consumer's way and frees the node's resources. A node that is merely cut off from the Kubernetes API has lost nothing: it keeps its lock, its volumes run on, and everybody else waits.
 
-1. Create the deny file (5.3).
-2. `DELETE /v1/daemons/<name>?kill=true`: SIGKILL to the daemon.
+1. The satellite removes the permit, so that no restart brings the daemon back.
+2. `DELETE /v1/daemons/<name>?kill=true`: SIGKILL to the daemon. A `quit` would try to flush into a LUN that rejects it and could wait on that.
 3. The supervisor starts a **drain daemon** under the same VDUSE name: a graph that fails every request and never opens the LV. It exists because a kernel device whose daemon is dead cannot be torn down: the requests in flight wait for a daemon, and both the error-target swap and `vdpa dev del` hang on them (measured, 2.3). Today `Detach` revives the dead daemon on the image itself for this (`pkg/qsd/daemon/daemon.go:388-399`), which reopens an image the node no longer owns.
 4. The requests in flight fail; the consumer's device gets the error target; when it is closed, the supervisor removes it and tears the device down in order.
-5. The satellite runs `lvchange -an` and reports `Inactive`.
+5. The satellite runs `lvchange -an`, forced if I/O to the LUN is stuck, and reports `Inactive`.
 
 **Decision (Q15): teardown after a kill goes through a drain daemon.** The graph is `blkdebug` with error injection over `null-co`; that it reattaches to the device of a killed daemon and fails its requests is X8. If it does not, the alternative is to leave the device with waiting I/O until the node reboots, which holds the consumer's process in the kernel.
 
-With a lock provider that resets a node which lost a lock, none of this runs: the node is gone.
+With a provider that resets a node which lost a lock, none of this runs: the node is gone.
 
 ### 8.5 Resize
 
 Growing the virtual size: the controller raises `spec.virtualSizeKib` and the cap with it. The writer's satellite repeats `PUT /v1/daemons/<name>` with the new size; the supervisor runs `block_resize` on the qcow2 node, the export announces the new capacity (measured), and the `dm-linear` is reloaded with the new length (`pkg/qsd/dm/dm.go:175-182`). A volume attached nowhere is resized by the next attach, which compares the image's size with the spec. The wire shows the new size as soon as the spec has it.
 
-Refused: shrinking, as everywhere in blockstor; and a resize while two nodes are attached, because the LV was extended to the cap of the old size and a standby device (section 9) does not learn of a new one. The call answers `FAIL_IN_USE` and linstor-csi's resizer retries.
+Refused: shrinking, as everywhere in blockstor; and a resize while two nodes are attached, because a standby device (section 9) does not learn of a new size. The call answers `FAIL_IN_USE` and linstor-csi's resizer retries.
 
 The LV is not shrunk when a guest frees space. Reclaiming is a follow-up (13.4).
 
@@ -518,149 +546,155 @@ KubeVirt needs the volume on two nodes at once. What happens on the target node 
 | Who | What it does to the device | Source |
 |---|---|---|
 | kubelet | maps the block volume into the pod and attaches a loop device to it, to keep it open for the life of the pod. The device's open count is therefore never zero while the pod exists, on the source as well | Kubernetes v1.33.0, `pkg/volume/util/util.go:456-460`, `pkg/volume/util/volumepathhandler/volume_path_handler_linux.go:38-49` |
-| host udev | may probe a new block device for signatures | not read; X12 |
-| KubeVirt | gives a disk on a block volume `cache=none` unless the VM asks otherwise. Its own check opens the device with O_DIRECT and reads nothing | KubeVirt v1.5.0, `pkg/virt-launcher/virtwrap/converter/converter.go:371-422` and `:255-290` |
+| host udev | may probe a new block device, and a device-mapper device again after every change of its table | not read; X12 |
+| KubeVirt | gives a disk on a block volume `cache=none` unless the VM asks otherwise. Its own check opens the device with O_DIRECT, reads nothing and closes it. A disk without an error policy gets `stop`: on an I/O error the VM is paused | KubeVirt v1.5.0, `pkg/virt-launcher/virtwrap/converter/converter.go:371-422`, `:255-290`, `:230-233` |
+| libvirt | the source launcher makes one peer-to-peer migration call. The target's libvirt starts the target QEMU inside that call, and the memory copy follows directly: nothing waits in between for an answer through the Kubernetes API | KubeVirt v1.5.0, `pkg/virt-launcher/virtwrap/live-migration-source.go:99-100`, `:992`; libvirt's side from knowledge, not read |
 | QEMU, at open | with O_DIRECT it probes the alignment with `pread` at offset 0. Any outcome but EINVAL counts as success, an I/O error included. The format is given as raw, so nothing is probed for it | QEMU v10.0.0, `block/file-posix.c:396-470`, `raw_is_io_aligned` at `:375-394` |
-| QEMU, until the switchover | no disk I/O: the disks of an incoming VM stay inactive until the migration ends | from knowledge of the migration code, not re-read |
+| QEMU, until the switchover | no disk I/O: the disks of an incoming VM stay inactive until the migration ends | from knowledge of the migration code, not re-read; X9 |
 
 At the switchover the source QEMU flushes its disks, inactivates them and stops; the target activates its disks and the guest runs there. In a pre-copy migration the source QEMU exits soon after; in a post-copy migration it lives on until the last page is sent. The volume is unpublished on the source only after the source pod is gone, seconds to tens of seconds later. Nothing tells the storage layer when the switchover happens.
 
-So on the target there is one read at open whose result does not matter, then silence, then the guest's I/O, which must see every byte the source wrote.
+So on the target there is one read at open whose result does not matter, then silence for as long as the memory copy takes, which for a small idle VM on a fast link may be well under a second, then the guest's I/O, which must see every byte the source wrote.
 
-### 9.1 The shared window
-
-A volume is in its shared window while `attach.nodes` has two members. Entering it, when `make-available` arrives for B while A has the volume:
-
-1. `nodes: [A, B]`, `writerNode: A`, and in the same write `spec.physicalSizeKib` is raised to `spec.maxPhysicalSizeKib`.
-2. The coordinator extends the LV to the cap, ahead of everything else in its pass. A refreshes and reports `refreshedSizeKib` equal to the cap. A's growth marks are off from here on (7.1).
-3. A converts its lock from exclusive to shared. Its daemon keeps the image open: this is the exception of rule 2.
-4. B, once the volume's status and A's report both show the cap: acquires the lock shared and activates the LV, which is now active on both nodes. It asks its supervisor for a standby device (9.2) and reports `Active` with the device path.
-
-When the VG cannot hold the cap, the extension fails, B's `make-available` is refused with `FAIL_NOT_ENOUGH_FREE_SPACE`, B is taken out of `nodes` again, and the volume goes on running on A.
-
-Leaving it, when one of the two is unpublished: that node detaches (9.2) and releases; the other converts its lock back to exclusive. The marks are armed again; with the LV at its cap they have nothing to do.
-
-What the window buys:
-
-- While two nodes map the LV, its size and the VG metadata do not change, and neither node has to refresh.
-- Moving the image between the two nodes takes no LVM command on the way and does not involve the coordinator.
-- A takeover never meets a growth suspend.
-- Every daemon opens the LV with `cache.direct=on`, as always (Q11), so no host page cache holds blocks of the image on either node.
-
-What it costs, and this is the price of the decision:
-
-- **The volume is thick from its first live migration on.** `spec.physicalSizeKib` never decreases and an attached LV is not shrunk. A 1 TiB volume with 100 GiB written takes about 920 GiB of the VG the first time its VM migrates, and keeps it. On a platform that drains nodes by migrating VMs, a qcow2 pool turns into a thick pool with qcow2 overhead over time, until the give-back of 13.4 exists. This is QN9.
-- **A migration needs that space free** at the moment it starts, and it needs the coordinator: with the coordinator away no volume enters the window, so no VM on a qcow2 volume migrates.
-- The growth reserve of section 10 does not protect other volumes from it: the extension to the cap uses everything, like any extension.
-
-### 9.2 One opener, also in the window
+### 9.1 Two nodes attached, one of them has the volume
 
 Bypassing the host page cache is necessary and not sufficient. A daemon that has a qcow2 open keeps, in its own memory: the header and the L1 table, read once at open; a cache of L2 tables and of refcount blocks; and the position from which it searches for free clusters. None of it is re-read. The source writes into a region the image has never touched: its daemon allocates a new L2 table, writes it, and updates one L1 entry on the LUN. A daemon on the target that opened the image earlier still has the old L1 in memory. It reads that region as zeros. When it writes, it allocates from refcounts it read earlier, hands out clusters the source has used since, and overwrites them. O_DIRECT changes nothing here, on either node.
 
-**Decision (Q16): in the window the LV is active on both nodes and the image is open on one. The second node does not open the image before the handover. It takes the image on its first request after it is armed, and it opens it only when it holds the lock exclusively.** The daemon that serves a node is started after the previous holder's daemon is gone and its lock released, so everything it knows it read from the LUN after the last flush. There is no cache to invalidate, because there is no cache yet.
+**Decision (Q16): of two attached nodes, one has the volume: the lock, the active LV, the permit and the daemon. The other has a device and nothing else. The image moves to it on its first request after it is armed, by a release on one node and an acquire on the other.** A daemon is started on a node only after that node acquired the lock, and the lock is granted only after the previous holder is out (2.5). So everything a daemon knows it read from the LUN after the last write of the one before it. There is no cache to invalidate, because there is no cache yet.
 
-The second node's device goes through three states, all behind one `/dev/mapper/bs-*` whose table is swapped under the consumer's open file:
+`make-available` for B while A has the volume: `nodes: [A, B]`, `writerNode: A`. B's satellite takes no lock and activates nothing. It asks its supervisor for a standby device, which needs the volume's name and virtual size and not the LV, and reports `Active` with the device path. Nothing changes on A, and the coordinator is not involved.
 
-| State | The table | A request | Leaves the state when |
+Growth goes on as in section 7, for the node that has the image. The LV keeps the size it has: an earlier version of this document extended it to its cap for the time two nodes are attached, and that is gone (7.4, rejected). A volume is as thin after a migration as before it. The node that takes the image activates the LV at that moment and so maps it at its current size.
+
+When one of the two is unpublished: a standby is removed (9.2). If it is the node that has the image, which is what happens after a migration whose target guest has not yet done any I/O, it detaches as in 8.3 and the remaining node becomes `writerNode` and takes the image at once, as in an attach (8.2), without waiting for a request.
+
+Every daemon opens the LV with `cache.direct=on`, as always (Q11), so no host page cache holds blocks of the image below the daemon on either node.
+
+### 9.2 The standby device and the takeover
+
+The consumer's device on the second node is the same `dm-linear` over a VDUSE disk as on any node, created once. Its table never changes. What changes is what is behind the VDUSE disk:
+
+| State | Behind the VDUSE disk | A request | Leaves the state when |
 |---|---|---|---|
-| **refusing** | `error` | fails at once. QEMU's probe at open accepts that; a udev probe ends quickly; a failed read leaves nothing in the page cache | an opener other than the kubelet's loop device has held the device for 300 ms and no request was refused in the last 200 ms. Then the supervisor arms the device |
-| **armed** | `linear` over a parked VDUSE disk: the kernel device exists, no daemon is behind it | waits in the virtqueue, without error and without timeout, and asks for the image | the node has the image |
-| **serving** | `linear` over the VDUSE disk of a daemon on the image | served | the node is asked for the image, or detaches |
+| **refusing** | a drain daemon (8.4), which does not open the LV | fails at once. QEMU's probe at open accepts that; a udev probe and the kernel's partition scan end quickly; a failed read leaves nothing in the page cache | the supervisor arms the device, by the rule below |
+| **armed** | nothing: the kernel device exists, no daemon is attached | waits in the virtqueue, without error and without timeout (`msg_timeout` is 0, 5.5), and asks for the image | the node has the image |
+| **serving** | a daemon on the image | served | the node gives the image up, or detaches |
 
-Arming needs no API and is the supervisor's own step. It starts a drain daemon (8.4) under the volume's VDUSE name and with the volume's size, which creates the kernel device and answers the kernel's partition scan with errors; binds the device; sets the device's `msg_timeout` to 0, so that a control message which finds no daemon waits instead of marking the device broken after 30 s (`drivers/vdpa/vdpa_user/vduse_dev.c:47`, `:233-236`, `:1767-1789`, Linux v6.18); quits the drain daemon, which keeps the kernel device (measured); and swaps the table. That a request to a device without a daemon waits and is served by the next daemon is measured (2.3).
+Arming is: quit the drain daemon. The kernel device stays (measured), and that a request to a device without a daemon waits and is served by the next daemon is measured too (2.3). Because no device-mapper table is loaded and no device is added or resized, at arming or when the image arrives, the kernel sends no uevent and udev has no reason to read the device. An earlier version swapped an `error` table for a linear one here, which would have made udev's rules for device-mapper probe the freshly armed device and take the image from the running source in every migration.
 
-The rule for arming is a guess at "QEMU has finished opening", and it may be wrong in both directions without harm to the data:
+**When to arm.** The wanted moment is "the target QEMU has finished opening the disk". No event at the block layer marks it: QEMU's last read at open and the guest's first read after the switchover differ in nothing but time. The rule is therefore about who has the device open: **arm when an opener other than the kubelet's loop devices has held the device for 100 ms without a break.** The supervisor polls the open count of standby devices every 20 ms and subtracts the loop devices backed by the device. KubeVirt's own check and a udev probe open and close within milliseconds; QEMU opens and stays. No refused request is needed for it, so a VM without O_DIRECT, whose QEMU reads nothing at open, is armed the same way.
 
-- Armed too early, QEMU's probe is a waiting request and takes the image from the running source. The source gets it back with its own next request. That is two takeovers and a stall of the source guest, once.
-- Armed too late, after the switchover, the guest's first request is refused and KubeVirt pauses the VM on the error. For that the switchover has to come within half a second of the target QEMU opening its disk, and KubeVirt starts sending memory only after the target reported ready through the API. X9 tries it with the smallest VM.
+It can be wrong in both directions, and neither loses data:
+
+- Armed before QEMU's probe (a QEMU that probes later than 100 ms after its open, or some other process that holds the device): the probe waits and takes the image from the running source, and the source takes it back with its own next request. That is two takeovers and a stall of the source guest, once.
+- Armed after the switchover: the guest's first request is refused. With KubeVirt's default error policy the VM is paused and stays so until somebody resumes it; with `errorPolicy: report` the guest sees the error. For this the whole memory copy has to fit into the 100 to 120 ms after the target QEMU's open. X9 measures the shortest time between that open and the guest's first request, with the smallest idle VM and the migration bandwidth unlimited.
+
+**The fallback is deterministic: a standby that is armed from the start**, with no refusing state, no rule and no timer. Every reader of the device then takes the image: QEMU's probe always, so every migration begins with two takeovers and one stall of the source guest of up to 2 T, and a udev probe or a partition scan as well unless the host is kept from them (X12). It replaces the rule if X9 records a single request refused after a switchover (QN8).
 
 A takeover, B armed, A serving:
 
 1. A request waits on B. B's supervisor sees it (it polls the disk's `inflight` counter every 100 ms) and lists the device as waiting; B's satellite marks waiting I/O in its report.
 2. The controller makes B the `writerNode`.
-3. A's satellite sees that it is not the writer. It tells the supervisor to stand by: `quit` to the daemon, which completes the requests it has, flushes, closes the image and leaves the kernel device; after the stop timeout, SIGKILL. When the process is gone, A deactivates the LV and releases its lock. A's device is now armed: its own requests wait as B's did.
-4. B converts its lock to exclusive. That succeeds only when no other node holds the lock, so it is the proof that A is out, and it does not depend on what A reports. Before the daemon starts, the supervisor drops the page cache of the consumer's device and of the VDUSE disk on B (`BLKFLSBUF`).
-5. B's supervisor starts a daemon on the image under the same VDUSE name. It opens the image, attaches to the device, and the waiting requests are served.
+3. A's satellite sees that it is not the writer, and gives the volume up in this order:
+   1. remove the permit (5.3);
+   2. tell the supervisor to stand by. The supervisor writes the kind `standby`, armed, to its state, then sends `quit`: the daemon completes the requests it has, flushes, closes the image and leaves the kernel device. After the stop timeout, SIGKILL. A growth suspend on the device, if one is held, is lifted: the requests behind it now wait in the virtqueue instead;
+   3. when the process is gone, `lvchange -an`, which waits for the I/O below the LV's device;
+   4. release the lock.
+   A's device is now armed: its own requests wait as B's did.
+4. B's satellite acquires the lock. It tries from the moment it is the writer and succeeds when A has released, or when the provider took the lock from A; it does not depend on what A reports.
+5. B: `lvchange -ay`, which maps the LV at its current size; drop the page cache of the consumer's device and of the VDUSE disk (`BLKFLSBUF`); write the permit; ask the supervisor for the image. The supervisor checks the permit and starts a daemon under the same VDUSE name. It opens the image, attaches to the device, and the waiting requests are served. Its growth marks are armed from the image's allocation as at any attach, and if the LV is short, growth starts right there.
 
-Steps 1 to 3 are cooperation and go through the API. Safety is in step 4 alone. Whatever A acknowledged is on the LUN, because A's export is write-through; a SIGKILL in step 3 can leak clusters and cannot lose a write. If A needs the image back, the same steps run the other way, with B releasing altogether and A acquiring exclusively and activating.
+Steps 1 to 3 are cooperation and go through the API. Safety is in step 4, and through it in the lock's guarantee. Whatever A acknowledged is on the LUN, because A's export is write-through; a SIGKILL in step 3 can leak clusters and cannot lose a write. If A needs the image back, the same steps run the other way.
 
-Detaching a standby device: in the refusing state it is removed; in the armed state a drain daemon goes behind it first, so that a waiting request fails instead of blocking the teardown.
+What keeps A from reopening on its own between those steps is the order in step 3: without the permit the supervisor starts no daemon on the image, whether the daemon exits, the supervisor restarts or the pod is replaced; and the recorded kind is already `standby` when `quit` is sent.
+
+Detaching a standby device: in the refusing state the drain daemon is already there and the device is torn down in order; in the armed state a drain daemon goes behind it first, so that a waiting request fails instead of blocking the teardown.
 
 ### 9.3 A KubeVirt migration, step by step
 
-T is the time of one takeover: up to 0.1 s to notice; two writes through the API and their watches, 0.2 to 0.5 s; the old daemon's `quit`, 0.1 to 0.5 s; the lock's release and conversion, unknown until X13; the new daemon's start, open and attach, 0.3 to 1 s. Without the lock that is 1 to 2 s by estimate, and the target is 2 s plus the lock. Nothing of it is measured (X9, X13).
+T is the time of one takeover: up to 0.1 s to notice; two writes through the API and their watches, 0.2 to 0.5 s; the old daemon's `quit`, 0.1 to 0.5 s; deactivation on one node and activation on the other, about 0.1 s each (plain `lvchange` on the stand); the lock's release and acquire, unknown until X13; the new daemon's start, open and attach, 0.3 to 1 s. Without the lock that is 1 to 2.5 s by estimate. Nothing of the whole is measured (X9, X13).
 
 | Step | What the storage does | Who waits |
 |---|---|---|
-| the target pod starts; the volume is published on B | enters the window (9.1); B's device refuses | nobody; the target pod's start is longer by the extension round trip |
-| kubelet's loop device, udev | refused at once | nobody |
-| the target QEMU opens the disk and probes it | the probe is refused, which QEMU accepts; half a second later the device is armed | nobody |
-| memory is copied | nothing; A serves, B is armed and silent | nobody |
+| the target pod starts; the volume is published on B | B gets a standby device, refusing. No LVM command, no lock, nothing on A | nobody; the publish is quicker than a first attach |
+| kubelet's loop device, udev, KubeVirt's check | refused at once, or nothing is read | nobody |
+| the migration starts: the target QEMU opens the disk and probes it | the probe is refused, which QEMU accepts; 100 to 120 ms after the open the device is armed | nobody |
+| memory is copied | nothing; A serves and grows, B is armed and silent | nobody |
 | switchover: the source flushes and stops, the target runs | the target guest's first request waits and takes the image: one takeover | the target guest, for T, on top of the migration's own downtime |
-| the source QEMU exits, the source pod ends, the volume is unpublished on A | A's armed device is removed; B converts to exclusive; the window is left | nobody |
+| the source QEMU exits, the source pod ends, the volume is unpublished on A | A's armed device is removed. If the target guest has done no I/O yet, A still has the image: it detaches and B takes it (9.1) | nobody |
 
-The stall is T, once, on the target, right after the switchover: with the estimate above, 2 to 3 s plus what the lock takes. A guest disk on virtio-blk waits it out; a guest disk on virtio-scsi has 30 s. The stall does not depend on when the source QEMU exits, on when the source pod ends or on the kind of migration: after the switchover the source does no I/O, so nothing asks for the image back.
+The stall is T, once, on the target, right after the switchover, or at the guest's first I/O if that comes later. A guest disk on virtio-blk waits it out; a guest disk on virtio-scsi has 30 s. The stall does not depend on when the source QEMU exits, on when the source pod ends or on the kind of migration: after the switchover the source does no I/O, so nothing asks for the image back.
 
 ### 9.4 When it goes wrong
 
 | Case | What happens |
 |---|---|
-| the migration is aborted or fails before the switchover | the target is unpublished: B's device, refusing or armed, is removed; B releases; A converts back to exclusive. A never noticed. The volume stays at its cap |
+| the migration is aborted or fails before the switchover | the target is unpublished and B's device, refusing or armed, is removed. A never noticed |
 | the migration fails after the switchover | by then the guest runs on the target and the image is on B or on its way there; the source is torn down as after a success |
 | the target was armed early and its probe took the image | the source guest's next request takes it back; the source stalls for up to 2 T, once (9.2) |
+| the switchover came before the target was armed | the guest's first request is refused; KubeVirt pauses the VM (9.2). One such case in X9 and the fallback replaces the rule |
 | the source's daemon does not stop on `quit` | SIGKILL after the stop timeout, 10 s today; the target's stall is longer by that; nothing acknowledged is lost |
-| the source's satellite does not act: restarting, cut off from the API | the target guest waits. The source keeps its shared lock, so B's conversion does not succeed, which is right: the source's daemon still has the image open. It ends when the source's satellite is back, or when the source loses its lock by the provider's rule |
-| the source node dies in the window, before the switchover | the VM died with it; KubeVirt fails the migration and the target is unpublished |
-| the source node dies after the switchover, before it released | the target guest waits until the dead node's lock is gone: the provider's expiry time, or as long as it takes whoever fences nodes. Then B's conversion succeeds and it opens the image; what the source acknowledged is on the LUN. A guest on virtio-scsi will have seen timeouts by then |
-| the target node dies in the window | A serves throughout; the target's lock goes by the provider's rule; A converts back when it is gone |
+| the source's satellite does not act: restarting, cut off from the API | the target guest waits. A keeps the lock, so B's acquire does not succeed, which is right: A's daemon still has the image open. It ends when A's satellite is back, or when somebody takes A's lock through the provider |
+| the source node dies before the switchover | the VM died with it; KubeVirt fails the migration and the target is unpublished |
+| the source node dies after the switchover, before it released | the target guest waits until the dead node's lock was taken from it by whoever may decide that, with the provider fencing its I/O. Then B acquires and opens the image; what the source acknowledged is on the LUN. A guest on virtio-scsi will have seen timeouts by then |
+| A's satellite crashes between the steps of giving up | the permit is gone first, so nothing reopens; on restart the satellite finds itself not the writer, with a lock and perhaps an active LV, and finishes: daemon gone, deactivate, release |
+| B's satellite crashes after it acquired | on restart it is the writer and holds the lock: it continues with activation, permit and daemon. The guest waited that much longer |
+| the target node dies | A serves throughout. If B had the image by then, it is a dead holder (section 12) |
 | the API is down at the switchover | steps 1 to 3 of the takeover cannot run; the target guest waits until it is back |
-| the source loses its lock while it serves | rule 3: its daemon is killed without a flush (8.4); B's conversion then succeeds |
-| a post-copy migration | the same as pre-copy. The source QEMU lives on after the switchover and does no disk I/O |
+| the lock is taken from the node that has the image | its writes no longer reach the LUN (2.5); the other node's acquire succeeds; cleanup of 8.4 on the first |
+| the VG is full while two nodes are attached | as with one node: the volume pauses on the node that has the image (7.4). A takeover still works, and the pause moves with the image |
+| a post-copy migration | the same as pre-copy, assuming the source QEMU does no disk I/O after the switchover (X9) |
 
 ### 9.5 What remains at risk
 
 - **Two consumers that both do I/O stall each other.** Each change of hands costs both sides T. It is correct and unusable. Two nodes on a qcow2 volume are for a live migration; a workload that needs two nodes on a block device at once belongs on the raw pool. A volume whose image changes hands more than a few times a minute carries a condition `Contended`, and there is a counter per volume.
-- **Anything on the target node that reads an armed device takes the image from the running VM.** While the device refuses, probes cost nothing; after it is armed nobody but the target QEMU is expected to touch it. X12 has to show that the host leaves these devices alone.
-- **The arming rule is a heuristic** with two timers. Its failure modes are a stall of the source or a paused VM (9.2), not damage, but the second is a failed migration that a user sees.
-- **Something on the target might need a successful read before the switchover**: a version of QEMU, libvirt or KubeVirt other than the ones read here. The migration then fails at the target's start, loudly, and the answer is a standby that parks from the beginning, at the price of the takeover at open.
-- **An armed device has no daemon for the whole of the memory copy.** Only requests are expected to arrive at it, and requests wait. With `msg_timeout` at 0 a control message waits too, and a control message that waits for the length of a migration is its own unknown. X9 leaves a device armed for an hour.
-- **The stall grows with the lock.** A provider that needs seconds for a clean release and conversion makes T that much longer, and a dead source costs the provider's whole expiry time.
+- **The arming rule is a rule about time**, because no event exists for what it wants to know (9.2). Its failure modes are a stall of the source or a paused VM, not damage, but the second is a failed migration that a user sees. The fallback has no such case and costs a stall of the source in every migration.
+- **Anything on the target node that reads an armed device takes the image from the running VM.** The design itself no longer causes such a read: nothing about the device changes at arming. What else on a host reads block devices unasked (a monitoring agent, an LVM scan without a filter, a second udev rule set) is X12, and an LVM scan that meets a device without a daemon hangs on it (measured on the stand), which is one more reason for the filter phase 1 requires.
+- **Something on the target might need a successful read before the switchover**: a version of QEMU, libvirt or KubeVirt other than the ones read here. The migration then fails at the target's start, loudly, and the answer is the fallback.
+- **An armed device has no daemon for the whole of the memory copy.** Requests wait, and with `msg_timeout` at 0 a control message waits too; a control message that waits for the length of a migration is its own unknown. X9 leaves a device armed for an hour.
+- **The stall grows with the lock.** A provider that needs seconds for a release and an acquire makes T that much longer, and a dead source costs as long as it takes somebody to fence it.
+- **"The process is gone" is taken to mean "it submits nothing more"**, and `lvchange -an` to mean "nothing of this node is on its way to the LV". Both are assumed (X9). If either is wrong, the lock's fencing does not help in a cooperative takeover, because A released by itself.
 - **Noticing waiting I/O rests on a sysfs counter** and a 100 ms poll.
-- **A VM whose disk is not opened with O_DIRECT** reads through the host page cache of the consumer's device. Step 4 drops that cache; it is one more thing that must not be forgotten on any path that gives a node the image.
+- **A VM whose disk is not opened with O_DIRECT** reads through the host page cache of the consumer's device. Step 5 drops that cache; it is one more thing that must not be forgotten on any path that gives a node the image.
 
 ### 9.6 Alternatives and the experiment
 
-The mechanism that was put up for evaluation: keep the image closed on the target; give the target a device on an `error` table and suspend it; let the target QEMU open it; at the switchover the guest's first request blocks in the suspended device; the source's satellite sees its consumer close, stops its daemon and releases; the target starts a fresh daemon, loads the linear table and resumes. Section 9.2 is that mechanism with three changes:
+The mechanism that was put up for evaluation: keep the image closed on the target; give the target a device on an `error` table and suspend it; let the target QEMU open it; at the switchover the guest's first request blocks in the suspended device; the source's satellite sees its consumer close, stops its daemon and releases; the target starts a fresh daemon, loads the linear table and resumes. Sections 9.1 and 9.2 are that mechanism with these changes:
 
 | From the proposal | Kept or changed | Why |
 |---|---|---|
-| no image open on the target before the handover; a fresh daemon after the source released; the LV at its cap and active on both | kept | this is what makes the handover safe (9.2) |
-| an `error` table so that probes fail fast | kept, and kept live while QEMU opens the device | QEMU with `cache=none`, which is KubeVirt's default on a block volume, reads at open. On a suspended device that read blocks, the target never becomes ready, and the migration never starts. On an `error` table it fails, which QEMU accepts |
-| hold the guest's requests in a suspended device | changed: hold them in a parked VDUSE disk under a live table | a suspended device-mapper device queues requests where nothing counts them, so nobody can tell that one is waiting. A parked disk shows it in `inflight` |
+| no image open on the target before the handover; a fresh daemon after the source released | kept | this is what makes the handover safe (9.1) |
+| the LV at its cap and active on both nodes | dropped | only the node with the image needs the LV, and it gets the current size by activating. Extending to the cap made every migrated volume thick |
+| probes fail fast while the target waits | kept, and kept while QEMU opens the device, but by a daemon that fails requests instead of an `error` table | QEMU with `cache=none`, which is KubeVirt's default on a block volume, reads at open. On a suspended device that read blocks, the target QEMU never finishes starting, and the migration fails. A failed read QEMU accepts. And a table that is swapped later makes udev read the device (9.2) |
+| hold the guest's requests in a suspended device | changed: hold them in a VDUSE disk without a daemon | a suspended device-mapper device queues requests where nothing counts them, so nobody can tell that one is waiting. A VDUSE disk shows it in `inflight` |
 | trigger: the source's consumer closed | changed: the target's first request | the kubelet's loop device keeps the source's open count above zero until the pod is gone, so "closed" would mean telling openers apart. In a post-copy migration the source QEMU does not exit until the last page, and the target guest would stand still for all of it. A source QEMU that hangs on exit would hold the target for ever. The target's first request needs none of that and is there the moment it matters. What the proposal's trigger has and this one lacks: a stray read on the target could never disturb the source |
 
 | Rejected | Why |
 |---|---|
-| **NBD forwarding**: the second node's daemon is a client of the first node's daemon, one open image serves both | the owner's decision. For the record: it gives both nodes coherent reads and writes, so no takeover and no thick LV; it costs a network hop for the guest's I/O from the switchover to the unpublish, an NBD server and a key per volume |
-| Both daemons open the image, with O_DIRECT | 9.2: stale L1, L2 and refcounts; reads of zeros, clusters allocated twice |
-| The target's daemon opens the image inactive and is activated at the handover (`blockdev-add` with `active: false`, `blockdev-set-active`, QEMU 10) | activation re-reads what a fresh open reads, so it is no safer and hardly faster than starting the daemon after the other is gone. And a `vduse-blk` export cannot sit on an inactive node: only the NBD export accepts `allow-inactive`, every other export activates its node when it is added (`block/export/export.c:143-161`). Worth another look if upstream lets `vduse-blk` export an inactive node and hold its requests |
+| **NBD forwarding**: the second node's daemon is a client of the first node's daemon, one open image serves both | the owner's decision. For the record: it gives both nodes coherent reads and writes, so no takeover; it costs a network hop for the guest's I/O from the switchover to the unpublish, an NBD server and a key per volume |
+| Both daemons open the image, with O_DIRECT | 9.1: stale L1, L2 and refcounts; reads of zeros, clusters allocated twice |
+| A shared mode of the lock for the time two nodes are attached, with conversions to and from exclusive, as in an earlier version of this document | the second node needs no lock while it does not open the image, and after the first takeover every move is a release and an acquire anyway. It would ask the provider for a mode that a reservation on a LUN does not have per volume |
+| The target's daemon opens the image inactive and is activated at the handover (`blockdev-add` with `active: false`, `blockdev-set-active`, QEMU 10) | activation re-reads what a fresh open reads, so it is no safer and hardly faster than starting the daemon after the other is gone. And a `vduse-blk` export cannot sit on an inactive node: only an export that declares support for it accepts `allow-inactive`, every other export activates its node when it is added (`block/export/export.c:143-161`). Worth another look if upstream lets `vduse-blk` export an inactive node and hold its requests |
 | A reader on the target that drops its caches periodically | stale between two drops |
-| Allocate all metadata on entering the window, so that no write changes L1, L2 or refcounts and two openers behave as on a raw LV | this would remove the takeover altogether. QEMU has no operation that preallocates the unallocated part of an open image; writing zeros over it takes as long as filling the disk, and allocating without writing shows the guest whatever was on those extents before |
+| Allocate all metadata when the second node attaches, so that no write changes L1, L2 or refcounts and two openers behave as on a raw LV | this would remove the takeover altogether. QEMU has no operation that preallocates the unallocated part of an open image; writing zeros over it takes as long as filling the disk, and allocating without writing shows the guest whatever was on those extents before |
 | Hold the target until the source is unpublished | the stall is the time from the switchover to `ControllerUnpublish` on the source: the pod's termination, the kubelet's unmap, the deletion of the VolumeAttachment. 10 to 40 s by estimate, not measured, with nothing that bounds it |
-| A parked device from the start, no refusing state | simpler by one state and one heuristic; every migration then begins with the probe taking the image from the running source. It is the fallback if the refusing state breaks something (9.5) |
+| Arm on the first refused request | the kubelet's loop device and udev read the device seconds before QEMU exists; the device would be armed by them and QEMU's probe would take the image every time |
+| Tell QEMU's probe from other reads by its size and flags | a guess about one version of QEMU |
 | Watch KubeVirt's migration objects for the phase | ties the storage to one consumer's API, and the target's requests still have to wait for a takeover |
 
 **X9**, on the stand, with real KubeVirt migrations. It passes only if all of this holds:
 
-1. A VM with a qcow2 volume runs `fio` with verification that keeps writing into regions the image has not allocated yet, so that the source allocates L2 tables and updates L1 while the target is attached. Migrate it back and forth 50 times, some migrations cancelled half-way, some in post-copy.
-2. In the guest: no I/O error, no timeout, no pause, `fio` verifies. Guests with virtio-blk and with virtio-scsi. The smallest VM that KubeVirt will migrate, for the arming rule.
+1. A VM with a qcow2 volume runs `fio` with verification that keeps writing into regions the image has not allocated yet, so that the source allocates L2 tables, updates L1 and grows the LV while the target is attached. Migrate it back and forth 50 times, some migrations cancelled half-way, some in post-copy.
+2. In the guest: no I/O error, no timeout, no pause, `fio` verifies. Guests with virtio-blk and with virtio-scsi.
 3. After the run, with the VM stopped: `qemu-img check` on the LV reports no errors (leaks only if a daemon was killed), and the data read through a fresh daemon equals a checksum the guest took before it stopped.
-4. Recorded per migration: the number of takeovers (one is expected), T and its parts, the longest request latency the guest saw after the switchover, the requests the target's device refused before it was armed and who sent them.
-5. The source's daemon, satellite and node killed at each step of the takeover: the target opens the image only under the exclusive lock, and two daemons never have it open.
-6. A device left armed for an hour, then used.
-7. A negative control on a scratch volume: two daemons opened on one image on purpose, the same workload, and the checks of point 3 must fail. A test that cannot see the corruption proves nothing.
+4. Recorded per migration: the number of takeovers (one is expected), T and its parts, the longest request latency the guest saw after the switchover, every request the target's device refused and who sent it, and every request that reached it between arming and the switchover (none is expected).
+5. The arming rule at its edge: the smallest idle VM that KubeVirt will migrate, the migration bandwidth unlimited, 50 times. Recorded: the time from the target QEMU's open to the guest's first request. Not one request may be refused after a switchover.
+6. The source's daemon, supervisor, satellite and node killed at each step of the takeover: the target starts its daemon only after it acquired the lock, a daemon never comes back on the source, and two daemons never have the image open.
+7. A device left armed for an hour, then used.
+8. The LV after the run is no larger than growth made it: a migration allocates nothing.
+9. A negative control on a scratch volume: two daemons opened on one image on purpose, the same workload, and the checks of point 3 must fail. A test that cannot see the corruption proves nothing.
 
-If X9 fails, stage 5 is left out, the second node stays refused with `FAIL_INVLD_LAYER_STACK`, and a migration fails loudly with nothing at risk.
+If X9 fails with the rule, it is repeated with the fallback. If it fails with that too, stage 5 is left out, the second node stays refused with `FAIL_INVLD_LAYER_STACK`, and a migration fails loudly with nothing at risk.
 
 ## 10. Capacity
 
@@ -675,7 +709,7 @@ The virtual sizes of a qcow2 pool may exceed the VG. The existing oversubscripti
 
 A full VG does not corrupt anything, and it does pause every growing volume at once. Two pools draw from one VG, and a large raw volume can take the space that existing qcow2 volumes were going to grow into.
 
-**Decision (Q17): new volumes stop before growth does.** The placer and the create path treat `growthReservePercent` of the VG, 10 by default, as unavailable for new volumes of either pool, raw or qcow2, as long as qcow2 volumes below their cap exist. Extensions of existing volumes use everything, and so does the extension to the cap when a second node attaches (9.1). The space also reports a condition `GrowthStarved` when free space is below the sum of the open growth requests, and the coordinator emits an Event for each failed extension. Metrics per volume: virtual, LV size, allocated, cap, suspended seconds.
+**Decision (Q17): new volumes stop before growth does.** The placer and the create path treat `growthReservePercent` of the VG, 10 by default, as unavailable for new volumes of either pool, raw or qcow2, as long as qcow2 volumes below their cap exist. Extensions of existing volumes use everything. The space also reports a condition `GrowthStarved` when free space is below the sum of the open growth requests, and the coordinator emits an Event for each failed extension. Metrics per volume: virtual, LV size, allocated, cap, suspended seconds.
 
 ## 11. On the wire
 
@@ -708,7 +742,6 @@ Rows for `docs/cli-parity-known-deltas.md`:
 | `vd set-size` while two nodes are attached | `FAIL_IN_USE` | 8.5 |
 | `s c`, `rd clone`, snapshot restore on a qcow2 pool | refused | follow-up 13.1 |
 | `r make-available` for a second node, before stage 5 | `FAIL_INVLD_LAYER_STACK` | section 9 |
-| `r make-available` for a second node when the VG cannot hold the volume's cap | `FAIL_NOT_ENOUGH_FREE_SPACE` | 9.1 |
 | a `ReadWriteMany` block volume on a qcow2 pool used from two nodes at once | I/O on the node that does not have the image waits for a takeover; two active consumers stall each other | one opener of a qcow2 image (section 9); the raw pool shares for real |
 
 What LINSTOR itself answers for these on a shared `LVM_THIN` pool has not been compared against an oracle; the rows say "not compared" where that matters, as phase 1's do.
@@ -717,20 +750,19 @@ What LINSTOR itself answers for these on a shared `LVM_THIN` pool has not been c
 
 | Event | Effect | Recovery |
 |---|---|---|
-| satellite restarts | none on I/O; growth requests and attach changes wait | it reads `GET /v1/daemons` and continues |
-| a storage daemon dies | that volume pauses; nothing acknowledged is lost | the supervisor restarts it at once; it reattaches (5.4) |
-| the supervisor crashes, or the QSD pod is replaced | every qcow2 volume of the node pauses | the new supervisor restarts every daemon from its recorded set (5.5) |
+| satellite restarts | none on I/O; growth requests and attach changes wait | it reads `GET /v1/daemons` and continues; permits are files and are still there |
+| a storage daemon dies | that volume pauses; nothing acknowledged is lost | the supervisor restarts it at once if its permit exists; it reattaches (5.4) |
+| the supervisor crashes, or the QSD pod is replaced | every qcow2 volume of the node pauses | the new supervisor restarts every daemon that has a permit (5.5) |
 | the QSD pod is gone for good (image missing, modules missing) | the node's qcow2 volumes stay paused; the pool reports `Faulty`; nothing new is placed or attached there | fix the pod. The node keeps its locks, so nothing else takes the volumes over |
 | the LV runs short and the coordinator is slow, gone, or unreachable | the volume pauses at the second mark | resumes when the LV has grown (7.4) |
 | the VG is full | growing volumes pause one by one; creates were refused earlier (Q17) | free or add space |
-| the Kubernetes API is unreachable | no create, attach, detach, resize or extension; attached volumes run until their margin is used, then pause | everything resumes with the API |
-| a node with a volume open dies | the volume is attachable nowhere while the dead node's lock stands | when the lock is free by the provider's rule, the next attach opens the image; leaked clusters at most |
+| the Kubernetes API is unreachable | no create, attach, detach or resize, and with a central LV service no extension; attached volumes run until their margin is used, then pause | everything resumes with the API |
+| a node with a volume open dies | the volume is attachable nowhere while the dead node holds the lock | somebody who may decide that the node is dead takes the lock from it through the provider, which fences its I/O; the next attach opens the image; leaked clusters at most |
 | a node with a volume open is cut off from the API, or its node object is deleted | its workloads keep running on the LUN and it keeps the lock; elsewhere the volume is blocked | on return it carries on. Getting the volume elsewhere means fencing the node, which is not blockstor's |
-| a node loses a volume's lock while its daemon runs | the daemon must not write another byte | deny file, kill, drain (8.4), or the provider resets the node |
-| the node reboots | nothing of any volume is open: `/run` is empty, autoactivation is off | its locks go by the provider's rule; volumes attach again on demand |
-| the node that has the image open dies while two are attached | I/O on the other node waits | when the dead node's lock is gone the other converts to exclusive and opens the image (9.4) |
+| a node's lock is taken while its daemon runs | its writes are rejected at the LUN, or the node is reset | cleanup of 8.4 |
+| the node reboots | nothing of any volume is open: `/run` is empty, permits included, autoactivation is off | what becomes of its locks is the provider's rule; volumes attach again on demand |
+| the node that has the image open dies while two are attached | I/O on the other node waits | as for any dead holder: once its lock was taken from it, the other node acquires and opens the image (9.4) |
 | both attached nodes do I/O in turns | every change of hands stalls both for the time of a takeover | none: two nodes on a qcow2 volume are for a live migration (9.5) |
-| no space in the VG for the cap when a second node asks | the second attach is refused; the volume keeps running where it is | free space, or migrate later |
 | the supervisor is alive but stuck when space runs out | writes fail with an I/O error | the one case that is an error and not a pause (7.4) |
 
 ## 13. Follow-ups
@@ -739,8 +771,8 @@ What LINSTOR itself answers for these on a shared `LVM_THIN` pool has not been c
 
 Not in this phase. The model, so that nothing built now is in its way:
 
-- A volume becomes a chain of layers, one LV per layer, each a qcow2 whose backing is the layer below. A snapshot freezes the current top layer and puts a new, empty LV on top as the writable one; online, the writer's daemon does the switch atomically with `blockdev-snapshot`. A restore or a clone is another top layer over the same frozen one. This is vdsm's model and the one that article proposes. It costs nothing at snapshot time, where an LVM snapshot would cost a copy-on-write table in one node's kernel that no other node can share.
-- A frozen layer is immutable, so several nodes may open it read-only at once for different volumes. Rule 2 then reads: a writable image is opened under the exclusive lock, a frozen one under a shared lock. A layer is an LV with a lock of its own, and its removal waits until nobody holds it. That is why `SharedVolume` stays "one LV": a layer will be an object of that shape with a backing reference, not a list inside a volume.
+- A volume becomes a chain of layers, one LV per layer, each a qcow2 whose backing is the layer below. A snapshot freezes the current top layer and puts a new, empty LV on top as the writable one; online, the writer's daemon does the switch atomically with `blockdev-snapshot`. A restore or a clone is another top layer over the same frozen one. This is vdsm's model and the one that article describes. It costs nothing at snapshot time, where an LVM snapshot would cost a copy-on-write table in one node's kernel that no other node can share.
+- A frozen layer is immutable, so several nodes may open it read-only at once for different volumes. Rule 2 then covers writable images only. A frozen layer has to be held by several nodes at once, which the lock of 2.5 cannot express; the follow-up has to ask phase 1 for it, and a layer's removal waits until nobody holds it. That is why `SharedVolume` stays "one LV": a layer will be an object of that shape with a backing reference, not a list inside a volume.
 - LINSTOR deletes snapshots and volumes independently. Deleting a layer that one other layer is built on means merging first (`block-stream` into the child, online in the writer's daemon or offline in a temporary one); a layer with several children stays, hidden, until one is left.
 - A frozen layer can be cut down to what it holds, `allocatedKib`, once it is frozen and mapped nowhere.
 
@@ -761,8 +793,6 @@ Section 6.2. Decided on X11's numbers.
 | Reclaim: shrink an LV to what its image holds | only detached; `qemu-img check` for the image's end, then `lvreduce` by the coordinator |
 | Automatic leak repair | `qemu-img check -r leaks` at the first attach after an unclean close |
 | Per-volume upgrade handover between two QSD pods | 5.6, if X1 calls for it |
-| Give the space back after a shared window | 9.1. Needs an LV shrink under which the remaining node has refreshed before the extents are reused |
-| No takeover at the target's open | 9.3. Needs a way to tell the open-time probe from guest I/O, or an inactive mode for the `vduse-blk` export upstream |
 | Discard of an LV's extents on delete | for LUNs that are thin themselves; `lvremove` with discards can outlast the coordinator's command timeout |
 | A watchdog on the supervisor | closes the stuck-supervisor case of 7.4 |
 
@@ -773,19 +803,19 @@ Section 6.2. Decided on X11's numbers.
 | `pkg/api/v1/storage_pool.go:127-170`, `api/v1alpha1/storagepool_types.go:50-69`, `pkg/satellite/factory.go:45-98`, the oversubscription lists | `SHARED_LVM_THIN` | `SHARED_LVM_QCOW2` |
 | `api/v1alpha1/sharedspace_types.go:71-120` | `spec.thin` with a fixed step | `spec.qcow2` as in 4.1 |
 | `api/v1alpha1/resource_types.go:429-478` | no allocated size; `forwardStoppedEpoch` and `forwardEndpoint` for NBD forwarding | `allocatedKib` and a mark that I/O is waiting on the node; the two forwarding fields removed, with their copies in `pkg/api/v1/resource.go:563-566`, `pkg/sharedlun/door/door.go:227-229` and `pkg/store/k8s/resources.go:1449-1450` |
-| `pkg/sharedlun/attach/attach.go:114-116, 197-205` | the second consumer of a qcow2 volume is refused behind `SecondConsumerQcow2` | the shared window: the floor of the LV size goes to the cap in the same write; `writerNode` moves to a member that reports waiting I/O. On whatever phase 1 turns this package into |
+| `pkg/sharedlun/attach/attach.go:114-116, 197-205` | the second consumer of a qcow2 volume is refused behind `SecondConsumerQcow2` | the second node is admitted as a standby; `writerNode` moves to a member that reports waiting I/O. On whatever phase 1 turns this package into |
 | `pkg/qsd/qmp/commands.go:94` and the NBD export in `pkg/qsd/qmp/qapi.go:101`; `ReasonHandover` in `pkg/qsd/dm/suspend.go:31-37` | written for NBD forwarding | removed, nothing uses them |
 | `internal/controller/shared_volume_controller.go:164-198` | physical size = virtual size for qcow2 | initial size and cap (4.2, 4.3) |
 | `pkg/sharedlun/coordinator/volumes.go:111-119, 293-325` | qcow2 parked; extend ignores requests | create with a format step; extend to the writer's request, extensions first |
-| `pkg/sharedlun/attacher/attacher.go:317-361` | activate is `lvchange -ay` | for qcow2: the lock, then the supervisor call (8.2); standby and takeover (9.2); the kill path of 8.4 on a lost lock |
-| `pkg/qsd/daemon/spec.go:73-87, 143-193` | one graph: image | kinds `image`, `standby` (no daemon on the image: an error table, then a parked device, 9.2), `drain`; `backing: null`; `discard=unmap`; device-mapper name, virtual size, policy |
+| `pkg/sharedlun/attacher/attacher.go:317-361` | activate is `lvchange -ay` | for qcow2: lock, activation, permit, then the supervisor call (8.2), and the reverse order on the way out (8.3); standby and takeover (9.2); the cleanup of 8.4 |
+| `pkg/qsd/daemon/spec.go:73-87, 143-193` | one graph: image | kinds `image`, `standby` (a drain daemon, then no daemon, 9.2), `drain`; `backing: null`; `discard=unmap`; device-mapper name, virtual size, policy |
 | `pkg/qsd/daemon/daemon.go:177-204, 388-399` | a dead daemon is revived on the image for teardown | revived as a drain daemon when the stop is a kill |
 | `pkg/qsd/supervisor/policy.go:24-95` | fixed step; initial size one step | rate-following step (Q13); initial size `extendBelow + minStep` |
 | `pkg/qsd/supervisor/watcher.go:67-146` | one threshold; suspend decided on a poll; state in memory | two-stage threshold (Q12); state persisted; LV size from the device |
-| `pkg/qsd/supervisor/supervisor.go:128-264` | restart on a 5 s tick; sequential starts; no watcher run | restart on exit; concurrent starts; a watcher and a suspender per daemon; deny files |
+| `pkg/qsd/supervisor/supervisor.go:128-264` | restart on a 5 s tick; sequential starts; no watcher run | restart on exit; concurrent starts; a watcher and a suspender per daemon; the permit check before every start on an image; a kind change persisted before `quit`; `msg_timeout` on every device |
 | `pkg/qsd/server/server.go:199-207` | four routes | the routes of 5.3 |
 | `cmd/qsd/main.go:72-129` | exits on SIGTERM; comment says daemons outlive it | `quit` every daemon on SIGTERM; comment corrected |
-| `pkg/qsd/dm` | used by tests only | used by the supervisor; request-size limit before create |
+| `pkg/qsd/dm` | used by tests only | used by the supervisor; request-size limit before create; `--noudevsync`; suspends that do not wait for each other |
 | new | | `Dockerfile.qsd`, the DaemonSet manifest, the cap function |
 
 ## 15. What is not verified
@@ -794,23 +824,23 @@ Each experiment is a throwaway run on the stand, with the shared LUN the stand h
 
 | # | Question | Rests on today | If the answer is no |
 |---|---|---|---|
-| X1 | Delete the QSD pod of a node with 20 and 50 attached volumes under write load: how long is the pause, does every export reattach, does a virtio-scsi guest see a timeout; how long is one attach against the 10 s bound | one reattach of one daemon on a file | build the per-volume handover of 5.6 before the image is ever upgraded in place |
+| X1 | Delete the QSD pod of a node with 20 and 50 attached volumes under write load: how long is the pause, does every export reattach, does a virtio-scsi guest see a timeout, is a control message that arrives while no daemon runs answered afterwards; how long is one attach against the 10 s bound | one reattach of one daemon on a file | build the per-volume handover of 5.6 before the image is ever upgraded in place |
 | X2 | `fio` on the LUN: write-through against write cache against a raw LV; `aio=native` against `io_uring`; with and without an iothread | nothing | the fallback of Q11; tune the spec |
 | X3 | The extension round trip under the highest write rate the LUN gives; how many extensions per second the coordinator serves with 10 and 50 volumes growing; how often a volume pauses at the default marks | estimate | raise `extendBelowMiB` and the horizon |
 | X4 | Suspend at the second mark under a mounted filesystem with a full page cache, and under a VM: how much reaches the LV after the event | arithmetic over queue limits | raise `suspendBelowMiB`; lower queue depth |
 | X5 | Memory of one daemon idle and under load, with a 1 TiB image; kernel memory per VDUSE device | QEMU defaults, from knowledge | sizing; a cache setting in the spec |
 | X6 | Does the daemon write past the old end of a `host_device` after `lvextend` and `--refresh`, with no call | vdsm's behaviour with QEMU in a VM | a QMP call after each refresh; if none works, reopen the node |
 | X7 | SIGKILL under allocating writes on an LV of the shared VG, many rounds, raw and under a filesystem: is anything acknowledged lost; how much leaks per kill | three rounds on a file | the fallback of Q11; raise the headroom of Q3 |
-| X8 | Does a `blkdebug` drain daemon reattach to the device of a killed daemon and fail its requests, so that the error swap and `vdpa dev del` complete | that the vduse-blk reconnect does not depend on the graph, an assumption | leave a killed volume's device until reboot, and document it |
-| X9 | Section 9 under real KubeVirt migrations, as laid out in 9.6: no corruption and no lost write with the source writing into unallocated regions during the migration; the time of a takeover; that one takeover per migration is the rule; a device parked for an hour | measured: a request to a device without a daemon waits and is served by the next one. Read in sources: what the kubelet, KubeVirt and QEMU do on the target (section 9). The rest is inference | qcow2 volumes do not migrate live; stage 5 is left out |
-| X13 | The questions of 2.5 to the lock provider, answered by the experiment of phase 1 | nothing | as listed in 2.5 |
+| X8 | Does a `blkdebug` drain daemon reattach to the device of a killed daemon and fail its requests, so that the error swap and `vdpa dev del` complete; does it also answer a control message that has been waiting since before it started | that the vduse-blk reconnect does not depend on the graph, an assumption | leave a killed volume's device until reboot, and document it |
+| X9 | Section 9 under real KubeVirt migrations, as laid out in 9.6: no corruption and no lost write with the source writing into unallocated regions during the migration; the time of a takeover; that one takeover per migration is the rule; that no request reaches an armed device before the switchover; a device armed for an hour | measured: a request to a device without a daemon waits and is served by the next one. Read in sources: what the kubelet, KubeVirt, libvirt's migration call and QEMU do on the target (section 9). The rest is inference | the fallback of 9.2, a standby that is armed from the start; if that fails too, qcow2 volumes do not migrate live and stage 5 is left out |
 | X10 | Does the export offer discard and write-zeroes to the host disk; does `fstrim` make clusters reusable | from knowledge of QEMU, not re-read | drop `discard=unmap`; document that trimmed space is not reused |
 | X11 | `fio` in a guest on a qcow2 volume against a raw LV | nothing | decides the vhost-vdpa follow-up |
 | X12 | Talos's udev and host LVM on a new `/dev/vdX` and `bs-*` device that carries a guest's partition table and PV | nothing | another discriminator for the filter, or a documented limit |
+| X13 | The four questions of 2.5 to the lock provider that phase 1 picks, the first of them before anything else: with a holder's path stalled and writes in flight, does a new holder ever see one of those writes | for lvmlockd with sanlock and no watchdog, measured: it does not hold. For the others: nothing | no provider that fails the first question can carry stage 4; the others change numbers and who runs `lvextend` |
 
 The stand's LUN is a file behind an iSCSI target with a write cache, on one node: good for coherence and for these measurements relative to each other, not for absolute performance numbers and not for durability across a crash of that node.
 
-Also from knowledge and not re-read: that a container's processes all end with its main process under the stand's runtime; that qcow2 with `lazy_refcounts=off` leaks but does not corrupt on a kill; the 30 s default of the guest SCSI timeout; that `quit` drains requests in flight before it closes; the kernel's default 1280 KiB request limit; KubeVirt's publish and unpublish order during a migration; that an incoming QEMU does no disk I/O between opening its disks and the end of the migration; that `/sys/block/<disk>/inflight` counts requests waiting in a virtqueue.
+Also from knowledge and not re-read: that a container's processes all end with its main process under the stand's runtime; that qcow2 with `lazy_refcounts=off` leaks but does not corrupt on a kill; the 30 s default of the guest SCSI timeout; that `quit` drains requests in flight before it closes; the kernel's default 1280 KiB request limit; KubeVirt's publish and unpublish order during a migration; that an incoming QEMU does no disk I/O between opening its disks and the end of the migration, and that the source does none after the switchover, post-copy included; that deactivating an LV waits for the I/O below it; that `/sys/block/<disk>/inflight` counts requests waiting in a virtqueue.
 
 ## 16. Tests
 
@@ -820,16 +850,16 @@ Also from knowledge and not re-read: that a container's processes all end with i
 - The step policy as a table: no history, idle then burst, steady rate, rate above the maximum, at the cap, equal minimum and maximum (fixed step); requests are rounded to extents and never decrease.
 - The watcher against a fake QMP server: first mark requests and arms the second; second mark suspends; a larger device releases and arms the first; recorded state survives a restart; a device suspended before a restart stays suspended.
 - The spec: the command line of each graph kind; `backing: null`, `cache.direct`, `writethrough` present and not overridable; a policy whose in-flight bound exceeds its margin is refused.
-- The supervisor: restart on exit; a deny file blocks a start; SIGTERM quits every daemon; a kill ends in a drain daemon and an error table.
+- The supervisor: restart on exit; no start, restart or start from the recorded set of a daemon on an image without its permit; a daemon that exits after `quit` is not brought back, with and without a restart of the supervisor in between; a kind change is on disk before `quit` is sent; SIGTERM quits every daemon; a kill ends in a drain daemon and an error table; `msg_timeout` is 0 on every device it creates.
 - The socket API: every route of 5.3, including a repeated `PUT`.
-- A standby device: starts on an error table and never opens the image; arms by the rule of 9.2; a waiting request on an armed device is reported; `image` to `standby` quits the daemon and keeps the device; the device's page cache is dropped when the node gets the image.
-- The attacher for qcow2 with a fake supervisor and a fake lock: no supervisor call before the lock is held exclusively; a member that is not the writer stands by and reports waiting I/O; a writer that is asked for the image quits its daemon and only then releases; a lost lock means deny file, kill, no `quit`.
+- A standby device: starts behind a drain daemon and never opens the image; arms by the rule of 9.2, without a change of the device-mapper table; a waiting request on an armed device is reported; `image` to `standby` quits the daemon and keeps the device; the device's page cache is dropped when the node gets the image.
+- The attacher for qcow2 with a fake supervisor and a fake lock: the order lock, activation, permit, supervisor call on the way in, and permit removed, daemon gone, deactivated, released on the way out, with a crash injected between every two steps; a member that is not the writer stands by, holds no lock and has no active LV; a lost lock means permit removed, kill, no `quit`.
 - The coordinator with `storage.FakeExec`: the command lines of a qcow2 create; the extend target takes the writer's request and nobody else's, capped; extensions precede creates.
 - REST: the wire mapping of section 11; resize refused with two nodes; the growth reserve in the capacity gate.
 
-**Envtest integration**, with the mock satellite playing writer and coordinator: create through REST yields one `SharedVolume` with the right sizes; a growth request travels status to `lvextend` to refresh; the request of a node that is no longer the writer is ignored; the shared window as a state machine over a fake lock: the second node becomes `Active` only after the LV is at its cap and refreshed on the first; `writerNode` moves only to a member that reports waiting I/O; the new owner opens only under the exclusive lock; killing either side at any step never leaves two openers.
+**Envtest integration**, with the mock satellite playing writer and coordinator: create through REST yields one `SharedVolume` with the right sizes; a growth request travels status to `lvextend` to refresh; the request of a node that is no longer the writer is ignored; two attached nodes as a state machine over a fake lock: `writerNode` moves only to a member that reports waiting I/O; the node that gives the image up releases only after its daemon is gone and its LV inactive; the node that takes it starts nothing before it holds the lock. That no daemon comes back by itself is not something a mock satellite can show; it is tested at the supervisor (above) and on a node (below).
 
-**On a node** (`pkg/qsd/daemon/e2e_test.go`, run with `QSD_E2E_DIR` in a privileged pod): the existing lifecycle, quit-keeps-device, fallback and dead-daemon tests, plus the watcher against a real daemon on a loop-backed LV and the drain daemon.
+**On a node** (`pkg/qsd/daemon/e2e_test.go`, run with `QSD_E2E_DIR` in a privileged pod): the existing lifecycle, quit-keeps-device, fallback and dead-daemon tests, plus the watcher against a real daemon on a loop-backed LV, the drain daemon, and the permit: `quit` or kill a daemon, restart the supervisor at each point, and the image is reopened only when the permit is there.
 
 **e2e on the stand**
 
@@ -843,15 +873,15 @@ Also from knowledge and not re-read: that a container's processes all end with i
 
 ## 17. Plan
 
-Two pull requests. Phase 1, shared thick LVM, from `feat/shared-lvm`: the pool, the LV service, the volume lock, raw volumes. Phase 2, this document, stacked on it; its stages are numbered on their own. No stage leaves the tree able to open an image without the lock.
+Two pull requests. Phase 1, shared thick LVM, from `feat/shared-lvm`: the pool, the LV service, the volume lock, raw volumes. Phase 2, this document, stacked on it; its stages are numbered on their own. No stage leaves the tree able to open an image without the lock and the permit.
 
 | Stage | Content | What works after it | Depends on |
 |---|---|---|---|
 | 1 Names and sizes | the kind `SHARED_LVM_QCOW2`; `spec.qcow2`; `allocatedKib`; the cap function; the controller's sizes. No runtime | qcow2 volumes are created as objects with correct sizes and still parked in `Creating` | phase 1's API types |
 | 2 The QSD pod | image, DaemonSet, machine-configuration note; the supervisor changes of section 14: data path ownership, two-stage watcher, rate policy, persistence, drain, SIGTERM, health | a daemon with growth watching and suspend on one node, driven through the socket, without blockstor's API | nothing of phase 1. X1, X2, X4, X6, X8 |
 | 3 Create, grow, delete | the LV service's qcow2 create, extend on request, priority; the growth reserve | qcow2 LVs exist on the LUN and grow on a request written by hand | phase 1's LV service. X3 |
-| 4 Attach | the attacher's qcow2 path on the exclusive lock, the lost-lock kill path, resize; the wire; capacity; known-deltas rows | a qcow2 RWO volume, and an RWX volume on one node at a time, through linstor-csi: create, attach, grow, resize, move, delete; a daemon killed under load loses nothing | phase 1's lock, exclusive mode. X5, X7, X10, X12; a dev pre-release run |
-| 5 Second node | the shared window: the cap on entry, standby devices, takeover on waiting I/O | KubeVirt live migration on a qcow2 volume | phase 1's lock, shared mode and conversion (X13). X9; left out if it fails |
+| 4 Attach | the attacher's qcow2 path on the lock, permits, the cleanup after a lost lock, resize; the wire; capacity; known-deltas rows | a qcow2 RWO volume, and an RWX volume on one node at a time, through linstor-csi: create, attach, grow, resize, move, delete; a daemon killed under load loses nothing | phase 1's lock, with I/O fencing shown (X13). X5, X7, X10, X12; a dev pre-release run |
+| 5 Second node | standby devices, arming, takeover on waiting I/O | KubeVirt live migration on a qcow2 volume | the same lock as stage 4, nothing more. X9; left out if it fails |
 
 Stages 1 to 4 are the fixed scope. Stage 2 can start before phase 1 is merged, because it touches nothing of it. Section 13 lists what follows.
 
@@ -874,18 +904,19 @@ Stages 1 to 4 are the fixed scope. Stage 2 can start before phase 1 is merged, b
 | Q13 | Growth step | write rate times a 60 s horizon, between 1 GiB and 32 GiB; equal bounds give a fixed step |
 | Q14 | No space in time | suspend the device; never an error for lack of space |
 | Q15 | Teardown after a kill | a drain daemon that fails every request and never opens the LV |
-| Q16 | Second node | a shared window: the LV at its cap and active on both nodes under shared locks, growth off; the image open on one node at a time, the other standing by without opening it and taking it, under the exclusive lock, on its first I/O. NBD forwarding is rejected by the owner |
+| Q16 | Second node | the second node holds no lock, has no active LV and does not open the image; its device refuses requests until QEMU has opened it, then holds them; the first held request moves the image, by release and acquire of the lock. Growth goes on throughout. NBD forwarding is rejected by the owner |
 | Q17 | A filling VG | new volumes are refused below a growth reserve; extensions use everything |
+| Q18 | Who enforces rule 2 where images are opened | a permit file per volume, written by the satellite under the lock and checked by the supervisor before every start |
 
 **Needs owner**
 
 | # | Question | Proposed |
 |---|---|---|
-| QN1 | New and changed API surface: `SharedSpace.spec.qcow2` with six fields in place of `spec.thin`; `Resource.status.shared[].allocatedKib`; the conditions `ImageFull` and `GrowthStarved`; a mark of waiting I/O in `Resource.status.shared[]` in place of `forwardStoppedEpoch` and `forwardEndpoint`, and the condition `Contended` (stage 5) | as in sections 4.1, 7, 9 and 10 |
+| QN1 | New and changed API surface: `SharedSpace.spec.qcow2` with six fields in place of `spec.thin`; `Resource.status.shared[].allocatedKib`; the conditions `ImageFull` and `GrowthStarved`; a mark of waiting I/O in `Resource.status.shared[]` in place of `forwardStoppedEpoch` and `forwardEndpoint`, and the condition `Contended` (stage 5); the permit directory under `/run/blockstor/qsd` | as in sections 4.1, 7, 9 and 10 |
 | QN2 | Default growth policy: rate-following, or vdsm's fixed 2560 MiB chunk with the rate as an opt-in (7.2) | rate-following |
 | QN3 | Upgrading the QSD image pauses every qcow2 volume of a node for the pod replacement, target under 10 s; the per-volume handover is built only if X1 says the pause is too long (5.6) | accept the pause for the first release |
-| QN4 | Live migration of qcow2 volumes is the last stage. It needs the lock's shared mode from phase 1 and is dropped if X9 fails; it stalls the target guest for one takeover after the switchover, target 2 s plus the lock's own time, not measured (9.3). Until then VMs that must migrate live use the raw pool | yes |
-| QN9 | A volume that was in a shared window once stays at its cap: a thin volume is thick after its first live migration, and a migration needs the missing space free in the VG (9.1) | accept for the first release of stage 5; build the give-back of 13.4 before qcow2 pools are recommended for VMs that migrate routinely |
-| QN10 | Two nodes on a qcow2 volume are not concurrent sharing: one node at a time does I/O and the other waits (9.5) | accept, as a known delta; the raw pool is the one that shares |
+| QN4 | Live migration of qcow2 volumes is the last stage and is dropped if X9 fails. It stalls the target guest once, for one takeover after the switchover: 1 to 2.5 s by estimate plus the lock's release and acquire, not measured (9.3). Until then VMs that must migrate live use the raw pool | yes |
 | QN5 | The growth reserve refuses new volumes, raw ones included, when less than 10 % of the VG is free (section 10) | yes, per space, 0 turns it off |
 | QN6 | A stuck supervisor is the one case where a full LV is an I/O error and not a pause (7.4). Closing it needs a watchdog on the supervisor inside the pod | not in this phase |
+| QN7 | Two nodes on a qcow2 volume are not concurrent sharing: one node at a time does I/O and the other waits (9.5) | accept, as a known delta; the raw pool is the one that shares |
+| QN8 | The standby device is armed by a rule about who has it open, not by an event (9.2). If X9 shows it arming too late even once, the fallback arms from the start and every migration then stalls the source guest once, for up to two takeovers | the rule first, the fallback on evidence |

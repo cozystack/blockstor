@@ -32,8 +32,8 @@ a: "Node A: writer of the volume" {
     sup -> d: QMP
   }
 
-  sat: "satellite\nlvchange -ay / --refresh / -an\nthe volume lock, reports\nrelays growth requests" {class: proc}
-  lv: "/dev/<vg>/<rd>_00000\nLV; active on one node, on both in the shared window" {class: dev}
+  sat: "satellite\nlvchange -ay / --refresh / -an\nthe volume lock, the permit, reports\nrelays growth requests" {class: proc}
+  lv: "/dev/<vg>/<rd>_00000\nLV; active on the node that has the image open" {class: dev}
 
   consumer -> dm: {style.stroke: "#222222"}
   dm -> vd: {style.stroke: "#222222"}
@@ -42,12 +42,12 @@ a: "Node A: writer of the volume" {
   sat -> qsd.sup: "unix socket" {style.stroke: "#3b6fb6"}
 }
 
-b: "Node B: second node of a live migration (shared window)" {
+b: "Node B: second node of a live migration (standby)" {
   class: node
 
   consumer: "target QEMU\nsilent until the switchover" {class: proc}
   dm: "/dev/mapper/bs-<rd>_00000" {class: dev}
-  vd: "/dev/vdX\nrefuses, then parked: requests wait" {class: dev}
+  vd: "/dev/vdX\nrefuses, then armed: requests wait" {class: dev}
   qsd: "blockstor-qsd pod" {
     class: pod
     sup: "supervisor\nnotices waiting I/O" {class: proc}
@@ -56,8 +56,8 @@ b: "Node B: second node of a live migration (shared window)" {
       style.stroke-dash: 4
     }
   }
-  sat: "satellite\nreports waiting I/O \nopens only under the exclusive lock" {class: proc}
-  lv: "/dev/<vg>/<rd>_00000\nactive on both nodes, at its cap" {class: dev}
+  sat: "satellite\nreports waiting I/O\nacquires the lock, activates,\nwrites the permit: then a daemon starts" {class: proc}
+  lv: "/dev/<vg>/<rd>_00000\nnot active here until B has the lock" {class: dev}
 
   consumer -> dm: {style.stroke: "#222222"}
   dm -> vd: {style.stroke: "#222222"}
