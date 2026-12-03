@@ -61,9 +61,10 @@ func (s *Server) sharedAttachWait() time.Duration {
 // was answered.
 func (s *Server) sharedMakeAvailable(w http.ResponseWriter, r *http.Request, rdName, node string, dualPrimary bool) bool {
 	ctx := r.Context()
-	// A second consumer of a raw volume is served (8.3); of a qcow2
-	// volume, it needs the forwarding of 8.4, which is not there yet.
-	opts := attach.Options{DualPrimary: dualPrimary, SecondConsumerRaw: true}
+	// A second consumer is served: of a raw volume as a second mapping
+	// (docs/shared-lun.md 8.3), of a qcow2 volume as a standby device
+	// that takes the image in turns (docs/shared-lun-qcow2.md 9).
+	opts := attach.Options{DualPrimary: dualPrimary, SecondConsumerRaw: true, SecondConsumerQcow2: true}
 
 	deadline := time.Now().Add(s.sharedAttachWait())
 

@@ -56,6 +56,7 @@ func VDUSEName(rdName string, vn int32) string {
 // QSD is the blockstor-qsd pod of this node (pkg/qsd/client).
 type QSD interface {
 	Put(ctx context.Context, spec *supervisor.VolumeSpec) (string, error)
+	Standby(ctx context.Context, spec *supervisor.VolumeSpec) (string, error)
 	Stop(ctx context.Context, name string) error
 	Kill(ctx context.Context, name string) error
 	List(ctx context.Context) ([]supervisor.Status, error)
@@ -98,6 +99,10 @@ type Usage struct {
 	Allocated int64
 	// Blocked says why no daemon runs although one is asked for.
 	Blocked string
+	// Standby: the node has the consumer's device without the image.
+	Standby bool
+	// Waiting: requests wait on the standby device for the image (9.2).
+	Waiting bool
 }
 
 // Exporter drives this node's qcow2 volumes.
@@ -117,17 +122,45 @@ func (e *Exporter) Attach(ctx context.Context, vol *Volume) (string, error) {
 		return "", fmt.Errorf("grant the permit of %s: %w", vol.Image, err)
 	}
 
-	path, err := e.QSD.Put(ctx, &supervisor.VolumeSpec{
-		Spec:      daemon.Spec{Name: name, Image: vol.Image, Driver: daemon.DriverHostDevice, Size: vol.VirtualBytes},
-		DMName:    DMName(vol.Definition, vol.Number),
-		Policy:    vol.Policy,
-		Allocated: vol.Allocated,
-	})
+	path, err := e.QSD.Put(ctx, spec(vol))
 	if err != nil {
 		return "", fmt.Errorf("serve %s: %w", vol.Image, err)
 	}
 
 	return path, nil
+}
+
+// Standby gives the node the consumer's device without the image
+// (docs/shared-lun-qcow2.md 9.2): the permit goes first, then the pod
+// keeps or creates the device and closes the image if it had it open.
+// It returns once no daemon of the pod has the image open; the caller
+// deactivates the LV after it.
+func (e *Exporter) Standby(ctx context.Context, vol *Volume) (string, error) {
+	name := VDUSEName(vol.Definition, vol.Number)
+
+	err := e.Permits.Revoke(name)
+	if err != nil {
+		return "", fmt.Errorf("revoke the permit of %s: %w", name, err)
+	}
+
+	path, err := e.QSD.Standby(ctx, spec(vol))
+	if err != nil {
+		return "", fmt.Errorf("stand by %s: %w", vol.Image, err)
+	}
+
+	return path, nil
+}
+
+func spec(vol *Volume) *supervisor.VolumeSpec {
+	return &supervisor.VolumeSpec{
+		Spec: daemon.Spec{
+			Name: VDUSEName(vol.Definition, vol.Number), Image: vol.Image, Driver: daemon.DriverHostDevice,
+			Size: vol.VirtualBytes,
+		},
+		DMName:    DMName(vol.Definition, vol.Number),
+		Policy:    vol.Policy,
+		Allocated: vol.Allocated,
+	}
 }
 
 // Observe reads the volume's growth state from the pod.
@@ -137,7 +170,9 @@ func (e *Exporter) Observe(ctx context.Context, rdName string, vn int32) (Usage,
 		return Usage{}, err
 	}
 
-	usage := Usage{Allocated: st.Highest, Blocked: st.Blocked}
+	usage := Usage{
+		Allocated: st.Highest, Blocked: st.Blocked, Standby: st.Kind == supervisor.KindStandby, Waiting: st.Waiting,
+	}
 	if st.Requested > st.LVSize {
 		usage.Requested = st.Requested
 	}

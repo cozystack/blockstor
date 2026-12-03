@@ -49,6 +49,13 @@ func (p *pod) Put(_ context.Context, spec *supervisor.VolumeSpec) (string, error
 	return spec.DevicePath(), p.fail
 }
 
+func (p *pod) Standby(_ context.Context, spec *supervisor.VolumeSpec) (string, error) {
+	p.log = append(p.log, "standby"+p.held(spec.Name))
+	p.specs = append(p.specs, *spec)
+
+	return spec.DevicePath(), p.fail
+}
+
 func (p *pod) Stop(_ context.Context, name string) error {
 	p.log = append(p.log, "stop"+p.held(name))
 	delete(p.status, name)
@@ -114,6 +121,42 @@ func TestAttachGrantsThePermitFirst(t *testing.T) {
 	if got.Name != name || got.DMName != "bs-pvc-1_00000" || got.Size != 10*gib || got.Allocated != 3*gib ||
 		got.Policy != pol || got.Driver != daemon.DriverHostDevice {
 		t.Fatalf("spec %+v", got)
+	}
+}
+
+// 9.2, step 3: the permit is gone before the pod is asked to stand by,
+// and the spec is the image's, so that the pod can give the image up or
+// create the device; the status shows a standby and waiting requests.
+func TestStandbyRevokesFirst(t *testing.T) {
+	t.Parallel()
+
+	exp, p := setup(t)
+
+	if err := p.perms.Grant(name); err != nil {
+		t.Fatal(err)
+	}
+
+	path, err := exp.Standby(t.Context(), &thin.Volume{
+		Definition: "pvc-1", Number: 0, Image: "/dev/san_a/pvc-1_00000", VirtualBytes: 10 * gib,
+		Policy: supervisor.DefaultPolicy(11*gib, 4*mib),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if path != "/dev/mapper/bs-pvc-1_00000" || !slices.Equal(p.log, []string{"standby (no permit)"}) {
+		t.Fatalf("path %q, log %v", path, p.log)
+	}
+
+	if got := p.specs[0]; got.Name != name || got.Image != "/dev/san_a/pvc-1_00000" || got.Size != 10*gib {
+		t.Fatalf("spec %+v", got)
+	}
+
+	p.status[name] = supervisor.Status{Name: name, Kind: supervisor.KindStandby, Waiting: true}
+
+	usage, err := exp.Observe(t.Context(), "pvc-1", 0)
+	if err != nil || !usage.Standby || !usage.Waiting {
+		t.Fatalf("usage %+v %v", usage, err)
 	}
 }
 

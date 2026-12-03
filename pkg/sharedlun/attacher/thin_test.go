@@ -43,6 +43,23 @@ type fakeThin struct {
 	// lvActiveAtClose is whether the LV was active at Detach or Kill.
 	lvActiveAtClose bool
 	got             *thin.Volume
+	// standby: the device stands by without the image; waiting: requests
+	// wait on it.
+	standby, waiting bool
+	// lvActiveAtStandby is whether the LV was active when the pod was
+	// asked to stand by.
+	lvActiveAtStandby bool
+}
+
+func (f *fakeThin) Standby(_ context.Context, vol *thin.Volume) (string, error) {
+	f.events = append(f.events, "standby")
+	lv, _ := f.e.lvm.LV(lvName)
+	f.lvActiveAtStandby = lv.Active
+	f.dev.Exists = true
+	f.standby = true
+	f.got = vol
+
+	return thin.DevicePath(vol.Definition, vol.Number), nil
 }
 
 func (f *fakeThin) Attach(ctx context.Context, vol *thin.Volume) (string, error) {
@@ -57,6 +74,7 @@ func (f *fakeThin) Attach(ctx context.Context, vol *thin.Volume) (string, error)
 
 	f.imageOpen = sharedOf(&res).ImageOpenEpoch
 	f.dev.Exists = true
+	f.standby, f.waiting = false, false
 	f.got = vol
 
 	return thin.DevicePath(vol.Definition, vol.Number), nil
@@ -65,7 +83,7 @@ func (f *fakeThin) Attach(ctx context.Context, vol *thin.Volume) (string, error)
 func (f *fakeThin) Observe(context.Context, string, int32) (thin.Usage, error) {
 	f.events = append(f.events, "observe")
 
-	return thin.Usage{Requested: f.want, Allocated: f.allocated}, nil
+	return thin.Usage{Requested: f.want, Allocated: f.allocated, Standby: f.standby, Waiting: f.waiting}, nil
 }
 
 func (f *fakeThin) Device(context.Context, string, int32) (thin.Device, error) { return f.dev, nil }
