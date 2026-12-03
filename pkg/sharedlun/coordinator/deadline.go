@@ -52,6 +52,26 @@ type Timings struct {
 	// not stand again, so another node takes the Lease; zero is three
 	// Lease durations.
 	HoldOff time.Duration
+	// SettleAfter is how long a verified preempt waits before the fence
+	// is recorded (D52): the keys are read again then, and a key of the
+	// node that came back is preempted again and the wait restarts.
+	// Zero is DefaultSettleAfter.
+	SettleAfter time.Duration
+}
+
+// DefaultSettleAfter is longer than the time a node may take from its
+// direct read of its member to a path register landing on the target:
+// member.PathAddDeadline (5 s), plus the SCSI layer's command timeout
+// (sd's 30 s), plus one 10-second pass of the satellite, which also runs
+// at once on a reservation conflict in the kernel log.
+const DefaultSettleAfter = 45 * time.Second
+
+func (t *Timings) settleAfter() time.Duration {
+	if t.SettleAfter > 0 {
+		return t.SettleAfter
+	}
+
+	return DefaultSettleAfter
 }
 
 func (t *Timings) stepDownAfter() time.Duration {
@@ -80,6 +100,7 @@ func DefaultTimings() Timings {
 		HolderDeadline: 20 * time.Second, //nolint:mnd // D10
 		CommandTimeout: 8 * time.Second,  //nolint:mnd // D10
 		Resync:         10 * time.Second,
+		SettleAfter:    DefaultSettleAfter,
 	}
 }
 

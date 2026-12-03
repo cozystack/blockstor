@@ -321,8 +321,11 @@ func (c *Coordinator) ownKey(ctx context.Context, dev reservation.Device, space 
 
 	// Listed is not enough: the key may belong to a nexus this node no
 	// longer uses (D44).
+	// On a multipath map a path without the key yet (ErrPartial) is no
+	// loss: the commands go through a path that holds it, and this
+	// node's registrar adds the key to the path (D52).
 	err = dev.Register(key, key)
-	if err != nil {
+	if err != nil && !errors.Is(err, reservation.ErrPartial) {
 		return 0, fmt.Errorf("%w: %s is not registered through this node's device: %w", errOwnKey,
 			reservation.FormatKey(key), err)
 	}
@@ -708,10 +711,8 @@ func (c *Coordinator) fence(ctx context.Context, dev reservation.Device, own uin
 			errPreempt, m.Node, other)
 	}
 
-	c.cfg.Log.Info("fencing a node of the shared space", "space", c.cfg.SpaceID, "node", m.Node, "evidence", m.Evidence)
-
-	err := c.preemptPrefix(dev, own, m.Node)
-	if err != nil {
+	settled, err := c.settled(dev, own, m)
+	if err != nil || !settled {
 		return err
 	}
 
@@ -726,6 +727,56 @@ func (c *Coordinator) fence(ctx context.Context, dev reservation.Device, own uin
 		"its volumes of this space may now be attached on other nodes", m.Node, m.Evidence))
 
 	return nil
+}
+
+// settled is the preempt of a fenced member's keys and the wait after it
+// (D52): a register the node sent before it read the fence, on a path
+// that came back, can land after the preempt. Once the keys were found
+// gone, the coordinator waits SettleAfter and reads them again; a key of
+// the node that came back is preempted again and the wait starts over.
+// Only then is the fence recorded and the node's volumes released.
+func (c *Coordinator) settled(dev reservation.Device, own uint64, m crdv1alpha1.SharedSpaceMember) (bool, error) {
+	key := naming.Key(m.Node)
+	cur, waiting := c.settling[key]
+	waiting = waiting && cur.epoch == m.KeyEpoch
+
+	if !waiting {
+		c.cfg.Log.Info("fencing a node of the shared space", "space", c.cfg.SpaceID, "node", m.Node, "evidence", m.Evidence)
+	}
+
+	keys, err := dev.ReadKeys()
+	if err != nil {
+		return false, fmt.Errorf("read the keys: %w", err)
+	}
+
+	back := len(prefixKeys(keys, m.Node)) > 0
+	if waiting && !back && c.clock().Sub(cur.at) < c.cfg.Timings.settleAfter() {
+		return false, nil
+	}
+
+	err = c.preemptPrefix(dev, own, m.Node)
+	if err != nil {
+		return false, err
+	}
+
+	if waiting && !back {
+		delete(c.settling, key)
+
+		return true, nil
+	}
+
+	if waiting {
+		c.cfg.Log.Info("a fenced node's key came back while the fence settled; preempted again",
+			"space", c.cfg.SpaceID, "node", m.Node)
+	}
+
+	if c.settling == nil {
+		c.settling = map[string]settle{}
+	}
+
+	c.settling[key] = settle{at: c.clock(), epoch: m.KeyEpoch}
+
+	return false, nil
 }
 
 // preemptPrefix removes every key of node's prefix. A preempt counts only

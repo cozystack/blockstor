@@ -119,6 +119,17 @@ type Coordinator struct {
 	unsupportedDevice bool
 	// senseProbes counts the probes in a row that met reservation.ErrSense.
 	senseProbes int
+	// settling holds, per node, when its keys were last found preempted
+	// at which epoch, until the fence is recorded (D52).
+	settling map[string]settle
+	// now replaces time.Now in tests.
+	now func() time.Time
+}
+
+// settle is a verified preempt waiting to be recorded.
+type settle struct {
+	at    time.Time
+	epoch int64
 }
 
 // SteppedDown reports whether the term ended because this node was unfit
@@ -480,4 +491,12 @@ func (c *Coordinator) setCondition(ctx context.Context, kind string, status meta
 	if err != nil {
 		c.cfg.Log.Info("set condition", "space", c.cfg.SpaceID, "condition", kind, "err", err)
 	}
+}
+
+func (c *Coordinator) clock() time.Time {
+	if c.now != nil {
+		return c.now()
+	}
+
+	return time.Now()
 }

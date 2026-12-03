@@ -54,6 +54,16 @@ type prWorld struct {
 	cli    client.Client
 	target *reservation.FakeTarget
 	coord  *Coordinator
+	// now is the coordinator's clock.
+	now time.Time
+}
+
+// settle lets the settle interval of a fence pass (D52) and runs a pass.
+func (w *prWorld) settle(t *testing.T) {
+	t.Helper()
+
+	w.now = w.now.Add(DefaultSettleAfter + time.Second)
+	mustPass(t, w)
 }
 
 func pool(node string) *crdv1alpha1.StoragePool {
@@ -106,7 +116,10 @@ func newPRWorld(t *testing.T, mutate func(*crdv1alpha1.SharedSpace), objs ...cli
 		BackupDir: t.TempDir(), Timings: timings, Log: logr.Discard(), Reservations: target.Opener(self),
 	}, deadline)
 
-	return &prWorld{cli: cli, target: target, coord: coord}
+	w := &prWorld{cli: cli, target: target, coord: coord, now: time.Now()}
+	coord.now = func() time.Time { return w.now }
+
+	return w
 }
 
 // pass runs the reservation part of one coordinator pass.
@@ -389,6 +402,7 @@ func TestAVerifiedFenceIsKept(t *testing.T) {
 	w := enabled(t)
 	w.fenceMember(t, peer)
 	mustPass(t, w)
+	w.settle(t)
 
 	if !attach.Preempted(ptr(getSpace(t, w.cli)), peer) {
 		t.Fatal("the fence was not verified")
@@ -752,6 +766,7 @@ func TestOnlyTheDecidedFenceIsCarriedOut(t *testing.T) {
 
 	w.fenceMember(t, peer)
 	mustPass(t, w)
+	w.settle(t)
 
 	e := w.observed(t, peer)
 	if e.State != crdv1alpha1.SharedSpaceNodeFenced || !e.Preempted || e.KeyEpoch != 1 || e.Reason != "the test says so" {
@@ -766,6 +781,110 @@ func TestOnlyTheDecidedFenceIsCarriedOut(t *testing.T) {
 	dev, _ := w.target.Opener(peer).Open("")
 	if !errors.Is(dev.Register(reservation.Key(peer, 1), reservation.Key(peer, 1)), reservation.ErrConflict) {
 		t.Fatal("the fenced node's registration check must fail")
+	}
+}
+
+// D52: a coordinator on a multipath map with a path that came back
+// without the key keeps coordinating: its commands go through a path
+// that holds the key, and its registrar adds the key to the other.
+func TestACoordinatorWithAReturningPathKeepsTheReservation(t *testing.T) {
+	t.Parallel()
+
+	w := newPRWorld(t, nil)
+	w.target.Multipath = map[string][]string{self: {"sdc", "sdd"}}
+	mustPass(t, w)
+	w.registerNode(t, self)
+	mustPass(t, w)
+
+	if w.state(t) != crdv1alpha1.SharedSpaceReservationsEnabled {
+		t.Fatalf("want Enabled, got %q", w.state(t))
+	}
+
+	w.target.ReloginPath(self, "sdc")
+	w.target.Restart() // the reservation is gone and must be taken again
+	w.registerNode(t, self)
+	w.target.ReloginPath(self, "sdc")
+	mustPass(t, w)
+
+	if !w.target.Reserved() || w.coord.unfit(t.Context()) != "" {
+		t.Fatal("the coordinator must keep the reservation through the path that holds its key")
+	}
+}
+
+// D52: a verified preempt is recorded only after SettleAfter: a register
+// that a node on a multipath map sent before it read the fence can land
+// after the preempt. A key of the node that came back meanwhile, or is
+// found by the read at the end, is preempted again and the wait starts
+// over.
+func TestAFenceSettlesBeforeItIsRecorded(t *testing.T) {
+	t.Parallel()
+
+	w := enabled(t)
+	kb := reservation.Key(peer, 1)
+	w.fenceMember(t, peer)
+	mustPass(t, w)
+
+	if w.target.CanWrite(peer) || w.observed(t, peer).Preempted {
+		t.Fatal("the keys must be preempted at once and the fence not recorded yet")
+	}
+
+	// A path register lands within the interval.
+	w.now = w.now.Add(DefaultSettleAfter / 2)
+	w.target.RegisterAs(peer+"/sdd", kb)
+	mustPass(t, w)
+
+	if slices.Contains(w.target.Keys(), kb) || w.observed(t, peer).Preempted {
+		t.Fatal("a key back within the interval must be preempted again, the fence not recorded")
+	}
+
+	// The wait started over: half the interval later it is not over.
+	w.now = w.now.Add(DefaultSettleAfter/2 + time.Second)
+	mustPass(t, w)
+
+	if w.observed(t, peer).Preempted {
+		t.Fatal("the interval must start over after a key came back")
+	}
+
+	// One that lands right before the end is found by the read then.
+	w.target.RegisterAs(peer+"/sde", kb)
+	w.settle(t)
+
+	if slices.Contains(w.target.Keys(), kb) || w.observed(t, peer).Preempted {
+		t.Fatal("the read at the end must preempt a key that came back")
+	}
+
+	w.settle(t)
+
+	if !w.observed(t, peer).Preempted || w.target.CanWrite(peer) {
+		t.Fatal("the fence must be recorded once the keys stayed gone")
+	}
+
+	// A node whose keys were gone already settles all the same.
+	gone := enabled(t)
+
+	dev, err := gone.target.Opener(peer).Open("")
+	if err == nil {
+		err = dev.Register(kb, 0)
+	}
+
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	gone.fenceMember(t, peer)
+	mustPass(t, gone)
+
+	if gone.observed(t, peer).Preempted {
+		t.Fatal("a fence must settle even when no key was there to preempt")
+	}
+
+	// A fence at another epoch settles anew, whatever waited before.
+	gone.setMember(t, peer, func(m *crdv1alpha1.SharedSpaceMember) { m.KeyEpoch = 2 })
+	gone.now = gone.now.Add(DefaultSettleAfter + time.Second)
+	mustPass(t, gone)
+
+	if gone.observed(t, peer).Preempted {
+		t.Fatal("a fence at a new epoch must settle from its own preempt")
 	}
 }
 
@@ -786,6 +905,7 @@ func TestAFenceTakesEveryKeyOfThePrefix(t *testing.T) {
 
 	w.fenceMember(t, peer)
 	mustPass(t, w)
+	w.settle(t)
 
 	keys := w.target.Keys()
 	if slices.Contains(keys, reservation.Key(peer, 1)) || slices.Contains(keys, reservation.Key(peer, 9)) ||
@@ -886,17 +1006,24 @@ func TestAPreemptCountsOnlyWhenTheKeysAreReadGone(t *testing.T) {
 			w.coord.cfg.Reservations = wrapOpener{w.target.Opener(self), tc.wrap}
 
 			err := w.pass(t)
-			if done := w.observed(t, peer).Preempted; done != tc.done || (err == nil) != tc.done {
-				t.Fatalf("preempted %v err %v, want done %v", done, err, tc.done)
+			if (err == nil) != tc.done || w.observed(t, peer).Preempted {
+				t.Fatalf("err %v, want done %v and nothing recorded before the fence settled", err, tc.done)
 			}
 
 			if tc.done {
+				w.settle(t)
+
+				if !w.observed(t, peer).Preempted {
+					t.Fatal("the fence must be recorded once it settled")
+				}
+
 				return
 			}
 
 			// The next pass on a working path completes the fence.
 			w.coord.cfg.Reservations = w.target.Opener(self)
 			mustPass(t, w)
+			w.settle(t)
 
 			if !w.observed(t, peer).Preempted || w.target.CanWrite(peer) {
 				t.Fatal("the fence must be completed by the next pass")
@@ -1200,9 +1327,13 @@ func TestTheNextCoordinatorFencesThePreviousOne(t *testing.T) {
 
 	w.fenceMember(t, peer)
 
-	err = w.coord.fencePrevious(t.Context(), peer, []string{"/dev/sdb"})
-	if err != nil {
-		t.Fatal(err)
+	for range 2 {
+		err = w.coord.fencePrevious(t.Context(), peer, []string{"/dev/sdb"})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		w.now = w.now.Add(DefaultSettleAfter + time.Second)
 	}
 
 	if e := w.observed(t, peer); !e.Preempted || w.target.CanWrite(peer) {
