@@ -365,6 +365,7 @@ linstor resource list
 
 A volume has one row per node that has attached it at some point. Rows of nodes that do not have the volume mapped carry `INACTIVE`. The state is `Created`, as for any storage-only resource, and the usage column shows `InUse` while the device is open. `linstor volume list` shows the device path, `/dev/<vg>/<resource>_00000`, on an attached node.
 
+- `linstor resource unmake-available` is accepted while the device is still open on that node; the node unmaps the LV once its consumer has closed it.
 - A move to another node waits until the old node has unmapped the LV. While the old node still has the device open, the attach on the new node is refused with `FAIL_IN_USE`, unless the request is a second RWX consumer (a live migration). At most two nodes have a volume attached at once.
 - A node that is not `ONLINE` and still has a volume attached blocks every attach of that volume elsewhere until it is fenced: the Kubernetes Node gets the `node.kubernetes.io/out-of-service` taint, or `linstor node lost <node>` is run. There is no automatic failover: a LUN has no quorum to stop a writer that is only cut off.
 - Resize waits until every node with the volume attached has refreshed its mapping.

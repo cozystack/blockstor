@@ -239,21 +239,18 @@ func blockedByUnfenced(cur *v1alpha1.SharedVolumeAttach, target string, reports 
 }
 
 // UnmakeAvailable is the write an unmake-available or resource deactivate
-// on node makes: the node moves from nodes to releasing (8.1). On a node
-// that holds the device open and is online it is refused; on an offline
-// node the write is made and the entry keeps blocking until the node
-// confirms or is fenced.
-func UnmakeAvailable(vol *v1alpha1.SharedVolume, node string, reports Reports) (Change, error) {
+// on node makes: the node moves from nodes to releasing (8.1). It is never
+// refused (D40). The report's inUse may be up to one satellite poll old,
+// and linstor-csi takes a refusal for success and never asks again, so a
+// refused release after the consumer left would be lost. A node in
+// releasing whose device is still open keeps its mapping until its holder
+// closes it, then lets go (Decide); an offline node's entry keeps blocking
+// until the node confirms or is fenced.
+func UnmakeAvailable(vol *v1alpha1.SharedVolume, node string, _ Reports) (Change, error) {
 	cur := &vol.Spec.Attach
-	same := Change{Attach: *cur.DeepCopy()}
 
 	if !InNodes(cur, node) {
-		return same, nil
-	}
-
-	rep, _ := reports.Lookup(node)
-	if rep.Online && rep.InUse {
-		return same, fmt.Errorf("%w on node %s", ErrInUse, node)
+		return Change{Attach: *cur.DeepCopy()}, nil
 	}
 
 	return Change{Attach: release(cur, node), Changed: true}, nil
