@@ -44,6 +44,7 @@ import (
 	"github.com/cozystack/blockstor/pkg/qsd/client"
 	"github.com/cozystack/blockstor/pkg/qsd/daemon"
 	"github.com/cozystack/blockstor/pkg/qsd/dm"
+	"github.com/cozystack/blockstor/pkg/qsd/hostdev"
 	"github.com/cozystack/blockstor/pkg/qsd/owner"
 	"github.com/cozystack/blockstor/pkg/qsd/peers"
 	"github.com/cozystack/blockstor/pkg/qsd/permit"
@@ -82,7 +83,15 @@ func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
 	logger.Info("blockstor-qsd starting", "blockstor_version", version.Version, "state_dir", *stateDir)
 
-	err := run(*stateDir, logger)
+	// udev leaves the devices of qcow2 volumes alone (9.2, R1). Without
+	// the rules a standby device is read on every uevent and hands the
+	// image back and forth; the pod still runs, and says so loudly.
+	err := hostdev.InstallUdevRules(hostdev.DefaultUdevRulesDir)
+	if err != nil {
+		logger.Error("udev reads the devices of qcow2 volumes: install the rules", "err", err)
+	}
+
+	err = run(*stateDir, logger)
 	if err != nil {
 		logger.Error("blockstor-qsd stopped", "err", err)
 		os.Exit(1)

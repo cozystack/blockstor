@@ -23,11 +23,13 @@ import (
 	"encoding/hex"
 	"regexp"
 	"strings"
+
+	"github.com/cozystack/blockstor/pkg/qsd/hostdev"
 )
 
 // DefaultPrefix starts the VDUSE name of every blockstor thin volume, so
 // that devices of other users of VDUSE on the host are never touched.
-const DefaultPrefix = "bsq-"
+const DefaultPrefix = hostdev.VDUSEPrefix
 
 // MaxNameLen bounds a VDUSE name built by VDUSEName. The kernel takes
 // 255 bytes (vdpa.MaxNameLen); the tighter bound comes from the QMP

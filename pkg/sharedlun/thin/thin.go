@@ -32,6 +32,7 @@ import (
 	"time"
 
 	"github.com/cozystack/blockstor/pkg/qsd/daemon"
+	"github.com/cozystack/blockstor/pkg/qsd/hostdev"
 	"github.com/cozystack/blockstor/pkg/qsd/supervisor"
 	"github.com/cozystack/blockstor/pkg/sharedlun/vg"
 )
@@ -40,7 +41,7 @@ import (
 // request and the allocation reach the API through this poll (5.3).
 const Poll = time.Second
 
-const devPrefix = "bs-"
+const devPrefix = hostdev.DMPrefix
 
 // DMName is the consumer device of a volume, bs-<definition>_<number>.
 func DMName(rdName string, vn int32) string { return devPrefix + vg.LVName(rdName, vn) }

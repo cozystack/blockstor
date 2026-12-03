@@ -20,11 +20,13 @@ package lvm
 
 import (
 	"context"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/cockroachdb/errors"
 
+	"github.com/cozystack/blockstor/pkg/qsd/hostdev"
 	"github.com/cozystack/blockstor/pkg/storage"
 )
 
@@ -107,10 +109,41 @@ const activationUdevless = `activation { udev_sync=0 udev_rules=0 }`
 // with upstream's defensive scan-rejection rules.
 func Args(extra ...string) []string {
 	out := make([]string, 0, 2+len(extra))
-	out = append(out, "--config", ConfigFilter)
+	out = append(out, "--config", hostFilter())
 	out = append(out, extra...)
 
 	return out
+}
+
+// hostFilter is ConfigFilter on this host: on a node that serves qcow2
+// volumes it also rejects their devices (docs/shared-lun-qcow2.md 9.2,
+// R1). A scan of a standby node's device is a request that takes the
+// image from the node that runs the VM; a stand without the rejects
+// saw 433 such takeovers in 169 s. The devices are looked up on every
+// call, because they come and go with attachments; a node without
+// them gets ConfigFilter unchanged.
+func hostFilter() string {
+	mappers, _ := filepath.Glob("/dev/mapper/" + hostdev.DMPrefix + "*")
+
+	return FilterFor(hostdev.Disks(""), len(mappers) > 0)
+}
+
+// FilterFor is ConfigFilter with the devices of qcow2 volumes rejected:
+// the consumer devices when mappers is set, and each VDUSE disk with
+// its partitions, by kernel name. A VDUSE disk is a /dev/vdX like a
+// host's own virtio disk, so only the disks of volumes are named, never
+// /dev/vd as a whole.
+func FilterFor(disks []string, mappers bool) string {
+	if len(disks) == 0 && !mappers {
+		return ConfigFilter
+	}
+
+	rejects := []string{`'r|` + hostdev.MapperPattern + `|'`}
+	for _, disk := range disks {
+		rejects = append(rejects, `'r|^/dev/`+disk+`[0-9]*$|'`)
+	}
+
+	return strings.Replace(ConfigFilter, "] }", ","+strings.Join(rejects, ",")+"] }", 1)
 }
 
 // ArgsUdevless is Args for write commands (lvcreate, lvextend) that
@@ -121,7 +154,7 @@ func Args(extra ...string) []string {
 // second `--config activation{…}` on top of this (Bug 305).
 func ArgsUdevless(extra ...string) []string {
 	out := make([]string, 0, 2+len(extra))
-	out = append(out, "--config", ConfigFilter+" "+activationUdevless)
+	out = append(out, "--config", hostFilter()+" "+activationUdevless)
 	out = append(out, extra...)
 
 	return out

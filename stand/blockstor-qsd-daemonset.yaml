@@ -19,6 +19,11 @@
 #   - hostPath /var/lib/kubelet, read-only: the backing files of the
 #     kubelet's loop devices, which the arming rule of a standby device
 #     does not count as openers (9.2).
+#   - hostPath /run/udev/rules.d: the pod installs 11-blockstor-qsd.rules,
+#     which keeps udev from reading the devices of qcow2 volumes; a read
+#     of a standby device takes the image from the VM (9.2, R1).
+#   - hostPath /sys/kernel/debug, read-only: the flushes that wait on an
+#     armed device, which /sys/block/<disk>/inflight leaves out (R3).
 #   - no memory limit: a limit on the pod lets the kernel kill any
 #     daemon in it.
 #   - the node needs the modules vdpa, vduse and virtio_vdpa, loaded
@@ -94,9 +99,17 @@ spec:
             # arming rule of a standby device does not count as openers
             # (docs/shared-lun-qcow2.md 9.2).
             - {name: kubelet, mountPath: /var/lib/kubelet, readOnly: true, mountPropagation: HostToContainer}
+            # udev's runtime rules: the pod installs the rules that keep
+            # udev from reading the devices of qcow2 volumes (9.2, R1).
+            - {name: udev-rules, mountPath: /run/udev/rules.d}
+            # debugfs: the flushes waiting on an armed device, which
+            # /sys/block/<disk>/inflight does not count (9.2, R3).
+            - {name: debugfs, mountPath: /sys/kernel/debug, readOnly: true}
           resources:
             requests: {cpu: 50m, memory: 128Mi}
       volumes:
         - {name: dev, hostPath: {path: /dev, type: Directory}}
         - {name: state, hostPath: {path: /run/blockstor/qsd, type: DirectoryOrCreate}}
         - {name: kubelet, hostPath: {path: /var/lib/kubelet, type: Directory}}
+        - {name: udev-rules, hostPath: {path: /run/udev/rules.d, type: DirectoryOrCreate}}
+        - {name: debugfs, hostPath: {path: /sys/kernel/debug, type: Directory}}
