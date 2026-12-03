@@ -239,9 +239,9 @@ func blockedByUnfenced(cur *v1alpha1.SharedVolumeAttach, target string, reports 
 
 		rep, _ := reports.Lookup(node)
 		if !rep.Online {
-			return fmt.Errorf("%w: node %s (on a shared space with persistent reservations, taint it "+
-				"node.kubernetes.io/out-of-service or run node lost; on one without, only node lost "+
-				"overrules it, at the operator's risk)", ErrNotFenced, node)
+			return fmt.Errorf("%w: node %s (taint it node.kubernetes.io/out-of-service once it is powered "+
+				"off, or run node lost; on a space with persistent reservations its key is preempted first, "+
+				"on one without the statement is trusted as given)", ErrNotFenced, node)
 		}
 	}
 

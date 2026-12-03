@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"slices"
 
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -220,13 +221,50 @@ func (r *SharedVolumeReconciler) ReconcileSharedVolume(ctx context.Context, req 
 	return reconcile.Result{}, nil
 }
 
+// OutOfServiceTaint is the taint Kubernetes defines as a statement that a
+// node is shut down. medik8s (Self Node Remediation, Fence Agents
+// Remediation) sets it after the node was power-fenced or rebooted.
+const OutOfServiceTaint = coordinator.OutOfServiceTaint
+
+// OutOfServiceReconciler takes the out-of-service taint as fence evidence
+// on the shared spaces without persistent reservations (docs/shared-lun.md
+// 9.2): the node is overruled in their volumes and cleared from their
+// coordinator.node, on the word of whoever set the taint, since nothing in
+// the storage stops the node there. Spaces with reservations are left to
+// the coordinator, which preempts the node's key first.
+type OutOfServiceReconciler struct {
+	ctrl.Client
+
+	Store store.Store
+}
+
+// Reconcile implements reconcile.Reconciler for core Nodes.
+func (r *OutOfServiceReconciler) Reconcile(ctx context.Context, req reconcile.Request) (reconcile.Result, error) {
+	var node corev1.Node
+
+	err := r.Get(ctx, req.NamespacedName, &node)
+	if err != nil {
+		return reconcile.Result{}, ctrl.IgnoreNotFound(err)
+	}
+
+	if !slices.ContainsFunc(node.Spec.Taints, func(t corev1.Taint) bool { return t.Key == OutOfServiceTaint }) {
+		return reconcile.Result{}, nil
+	}
+
+	err = store.ForgetSharedNode(ctx, r.Store, node.Name)
+	if err != nil {
+		return reconcile.Result{}, fmt.Errorf("overrule %s in the shared spaces without reservations: %w", node.Name, err)
+	}
+
+	return reconcile.Result{}, nil
+}
+
 // FenceReconciler is the controller's part of a fence on a space with
 // persistent reservations (docs/shared-lun.md D45): once the coordinator
 // marked a node's entry preempted, after reading back that the key is gone
 // from the LUN, it overrules the node in the API, so its volumes may be
 // attached elsewhere. Satellites cannot write SharedVolume specs, so the
-// coordinator does not do it itself. The out-of-service taint is read by
-// the coordinator, not here: without reservations it is no evidence.
+// coordinator does not do it itself.
 type FenceReconciler struct {
 	ctrl.Client
 
@@ -256,9 +294,9 @@ func (r *FenceReconciler) Reconcile(ctx context.Context, req reconcile.Request) 
 	return reconcile.Result{}, nil
 }
 
-// SetupWithManager registers the three loops: replicas (and their
-// definitions, for a resize) to SharedVolumes, SharedVolume finalizers,
-// and the fences verified on the LUN.
+// SetupWithManager registers the loops: replicas (and their definitions,
+// for a resize) to SharedVolumes, SharedVolume finalizers, the fences
+// verified on the LUN, and the out-of-service taint.
 func (r *SharedVolumeReconciler) SetupWithManager(mgr ctrlmgr.Manager, st store.Store) error {
 	err := ctrlbuilder.ControllerManagedBy(mgr).
 		For(&blockstoriov1alpha1.Resource{}).
@@ -283,6 +321,14 @@ func (r *SharedVolumeReconciler) SetupWithManager(mgr ctrlmgr.Manager, st store.
 		Complete(&FenceReconciler{Client: r.Client, Store: st})
 	if err != nil {
 		return fmt.Errorf("set up shared-lun-fence: %w", err)
+	}
+
+	err = ctrlbuilder.ControllerManagedBy(mgr).
+		For(&corev1.Node{}).
+		Named("shared-lun-out-of-service").
+		Complete(&OutOfServiceReconciler{Client: r.Client, Store: st})
+	if err != nil {
+		return fmt.Errorf("set up shared-lun-out-of-service: %w", err)
 	}
 
 	return nil

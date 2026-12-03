@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -197,6 +198,54 @@ func TestSharedVolumeFinalizerWaitsForTheCoordinator(t *testing.T) {
 			err = cli.Get(t.Context(), client.ObjectKey{Name: vol.Name}, vol)
 			if gone := apierrors.IsNotFound(err); gone != removed {
 				t.Fatalf("gone %v, removed %v (%v)", gone, removed, err)
+			}
+		})
+	}
+}
+
+// 9.2 (owner's decision of 2026-12-03): the out-of-service taint is fence
+// evidence on a space without reservations, trusted as given; on a space
+// with them it is left to the coordinator, which preempts first.
+func TestOutOfServiceTaintOverrulesWithoutReservations(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		enforced, tainted, cleared bool
+	}{
+		"no reservations, tainted":     {tainted: true, cleared: true},
+		"no reservations, not tainted": {},
+		"reservations, tainted":        {enforced: true, tainted: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "n1"}}
+			if tc.tainted {
+				node.Spec.Taints = []corev1.Taint{{Key: controllerpkg.OutOfServiceTaint, Effect: corev1.TaintEffectNoExecute}}
+			}
+
+			space := &blockstoriov1alpha1.SharedSpace{
+				ObjectMeta: metav1.ObjectMeta{Name: "san-a"},
+				Spec:       blockstoriov1alpha1.SharedSpaceSpec{VGName: "san_a"},
+				Status: blockstoriov1alpha1.SharedSpaceStatus{
+					Coordinator: blockstoriov1alpha1.SharedSpaceCoordinator{Node: "n1"},
+				},
+			}
+			if tc.enforced {
+				space.Status.Reservations.State = blockstoriov1alpha1.SharedSpaceReservationsEnabled
+			}
+
+			cli := sharedFixture(t, node, space)
+			r := &controllerpkg.OutOfServiceReconciler{Client: cli, Store: storek8s.New(cli)}
+
+			_, err := r.Reconcile(t.Context(), reconcile.Request{NamespacedName: client.ObjectKey{Name: "n1"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			_ = cli.Get(t.Context(), client.ObjectKey{Name: "san-a"}, space)
+			if cleared := space.Status.Coordinator.Node == ""; cleared != tc.cleared {
+				t.Fatalf("coordinator.node %q, want cleared %v", space.Status.Coordinator.Node, tc.cleared)
 			}
 		})
 	}

@@ -259,12 +259,10 @@ func TestSharedAttachMove(t *testing.T) {
 	})
 }
 
-// docs/shared-lun.md 9.2, D22, D45: an attached node that goes offline
-// blocks a new attach until it is fenced. The out-of-service taint alone
-// does not fence it; on a space with reservations the fence is the
-// coordinator's verified preempt, which the controller then writes into
-// the volumes.
-func TestSharedAttachWaitsForFence(t *testing.T) {
+// docs/shared-lun.md 9.2: on a space without reservations the
+// out-of-service taint fences an offline node that holds a volume, so the
+// volume may be attached elsewhere.
+func TestSharedAttachTaintFencesWithoutReservations(t *testing.T) {
 	e := startAttachEnv(t)
 	w1, w2 := harness.NodeWorker1, harness.NodeWorker2
 	ctx := t.Context()
@@ -294,19 +292,45 @@ func TestSharedAttachWaitsForFence(t *testing.T) {
 		t.Fatalf("taint worker-1: %v", err)
 	}
 
-	time.Sleep(time.Second)
+	attachEventually(t, attachWithin, "worker-1 is fenced by the taint", func() bool {
+		cur := e.attach(t)
 
-	if cur := e.attach(t); !slices.Equal(cur.Nodes, []string{w1}) || len(cur.Fenced) != 0 {
-		t.Fatalf("the taint alone overruled worker-1: %+v", cur)
+		return len(cur.Nodes) == 0 && len(cur.Fenced) == 1 && cur.Fenced[0].Node == w1
+	})
+
+	code, body = e.makeAvailable(t, w2)
+	if code != http.StatusOK {
+		t.Fatalf("make-available after the fence: %d %s", code, body)
 	}
+}
 
-	// The coordinator preempted worker-1's key and verified it.
+// docs/shared-lun.md 9.2, D22, D45: on a space with reservations an
+// attached node that goes offline blocks a new attach until it is fenced.
+// The out-of-service taint alone does not fence it there; the fence is the
+// coordinator's verified preempt, which the controller then writes into
+// the volumes.
+func TestSharedAttachWaitsForFence(t *testing.T) {
+	e := startAttachEnv(t)
+	w1, w2 := harness.NodeWorker1, harness.NodeWorker2
+	ctx := t.Context()
+
+	go e.makeAvailable(t, w1)
+
+	attachEventually(t, attachWithin, "worker-1 is granted", func() bool {
+		return slices.Equal(e.attach(t).Nodes, []string{w1})
+	})
+
+	e.report(t, w1, blockstoriov1alpha1.ResourceSharedStateActive, 1)
+	e.stack.Satellite.SimulateNodeOffline(w1)
+	waitForNodeConnectionStatus(t, e.stack, w1, blockstoriov1alpha1.NodeConnectionStatusOffline)
+
+	// The space fences with a reservation: worker-1 is still registered.
 	space := &blockstoriov1alpha1.SharedSpace{
 		ObjectMeta: metav1.ObjectMeta{Name: "san-a"},
 		Spec:       blockstoriov1alpha1.SharedSpaceSpec{VGName: "san_a"},
 	}
 
-	err = e.cli.Create(ctx, space)
+	err := e.cli.Create(ctx, space)
 	if err != nil {
 		t.Fatalf("create the space: %v", err)
 	}
@@ -314,10 +338,39 @@ func TestSharedAttachWaitsForFence(t *testing.T) {
 	space.Status.Reservations = blockstoriov1alpha1.SharedSpaceReservations{
 		State: blockstoriov1alpha1.SharedSpaceReservationsEnabled,
 		Nodes: []blockstoriov1alpha1.SharedSpaceNodeReservation{
-			{Node: w1, State: blockstoriov1alpha1.SharedSpaceNodeFenced, KeyEpoch: 1},
+			{Node: w1, State: blockstoriov1alpha1.SharedSpaceNodeRegistered, KeyEpoch: 1},
 			{Node: w2, State: blockstoriov1alpha1.SharedSpaceNodeRegistered, KeyEpoch: 1},
 		},
 	}
+
+	err = e.cli.Status().Update(ctx, space)
+	if err != nil {
+		t.Fatalf("enable the reservation: %v", err)
+	}
+
+	code, body := e.makeAvailable(t, w2)
+	if code != http.StatusConflict || !strings.Contains(body, "fence") {
+		t.Fatalf("make-available before the fence: %d %s", code, body)
+	}
+
+	err = e.cli.Create(ctx, &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: w1},
+		Spec: corev1.NodeSpec{Taints: []corev1.Taint{{
+			Key: "node.kubernetes.io/out-of-service", Value: "nodeshutdown", Effect: corev1.TaintEffectNoExecute,
+		}}},
+	})
+	if err != nil {
+		t.Fatalf("taint worker-1: %v", err)
+	}
+
+	time.Sleep(time.Second)
+
+	if cur := e.attach(t); !slices.Equal(cur.Nodes, []string{w1}) || len(cur.Fenced) != 0 {
+		t.Fatalf("the taint alone overruled worker-1 on a space with reservations: %+v", cur)
+	}
+
+	// The coordinator recorded the fence; the preempt is not verified yet.
+	space.Status.Reservations.Nodes[0].State = blockstoriov1alpha1.SharedSpaceNodeFenced
 
 	err = e.cli.Status().Update(ctx, space)
 	if err != nil {
