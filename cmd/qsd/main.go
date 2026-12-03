@@ -101,6 +101,8 @@ func run(stateDir string, logger *slog.Logger) error {
 	}
 
 	exec := storage.RealExec{}
+	// The kubelet's directory is mounted at its own path, for the
+	// backing files of its loop devices (9.2).
 	bus := &vdpa.Bus{Exec: exec}
 	layout := daemon.Layout{Root: stateDir}
 	sup := &supervisor.Supervisor{

@@ -181,6 +181,8 @@ func (*node) SetMaxSectorsKiB(string, int64) error { return nil }
 
 func (*node) DeviceBytes(string) (int64, error) { return 4 * gib, nil }
 
+func (*node) Loops(string) (int, error) { return 0, nil }
+
 func (n *node) Create(_ context.Context, dmName, table string) error {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -546,8 +548,51 @@ func TestLive(t *testing.T) {
 
 	close(gate)
 
-	if err := r.cli.Live(ctx); err != nil {
-		t.Fatalf("live after the hang: %v", err)
+	// The observation returns, and the watcher marks itself idle.
+	deadline = time.Now().Add(2 * time.Second)
+	for err := r.cli.Live(ctx); err != nil; err = r.cli.Live(ctx) {
+		if time.Now().After(deadline) {
+			t.Fatalf("live after the hang: %v", err)
+		}
+
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// 9.2: ?standby=true gives a served volume up and keeps the device;
+// a later PUT takes the image back behind the same device.
+func TestStandby(t *testing.T) {
+	t.Parallel()
+
+	r := serve(t, server.Health{})
+	ctx := t.Context()
+
+	if err := r.perms.Grant(name); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := r.cli.Put(ctx, &r.spec); err != nil {
+		t.Fatal(err)
+	}
+
+	path, err := r.cli.Standby(ctx, &r.spec)
+	if err != nil || path != "/dev/mapper/"+r.spec.DMName {
+		t.Fatalf("standby: %q %v", path, err)
+	}
+
+	list, err := r.cli.List(ctx)
+	if err != nil || len(list) != 1 || list[0].Kind != supervisor.KindStandby ||
+		list[0].Standby != supervisor.StandbyArmed || list[0].Running {
+		t.Fatalf("list %+v %v", list, err)
+	}
+
+	if _, err := r.cli.Put(ctx, &r.spec); err != nil {
+		t.Fatal(err)
+	}
+
+	want := []string{"attach image", "dm create", "quit", "attach image"}
+	if got := r.node.seen(); !slices.Equal(got, want) {
+		t.Fatalf("events %v, want %v", got, want)
 	}
 }
 

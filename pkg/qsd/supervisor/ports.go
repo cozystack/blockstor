@@ -106,6 +106,9 @@ type Host interface {
 	// DeviceBytes is the size of a block device or file, without an
 	// LVM call.
 	DeviceBytes(path string) (int64, error)
+	// Loops counts the loop devices backed by the block device path:
+	// the kubelet's, which keep a mapped block volume open (9.2).
+	Loops(path string) (int, error)
 }
 
 // Mapper drives the consumer's device-mapper device (pkg/qsd/dm).
@@ -226,6 +229,13 @@ func (h SysHost) MaxSectorsKiB(disk string) (int64, error) {
 // SetMaxSectorsKiB implements Host.
 func (h SysHost) SetMaxSectorsKiB(disk string, kib int64) error {
 	return errors.WithStack(h.Bus.SetMaxSectorsKiB(disk, kib))
+}
+
+// Loops implements Host.
+func (h SysHost) Loops(path string) (int, error) {
+	n, err := h.Bus.LoopsBackedBy(path)
+
+	return n, errors.WithStack(err)
 }
 
 // DeviceBytes implements Host: the end of the device, which for a block

@@ -79,6 +79,9 @@ type Bus struct {
 	SysRoot string
 	// DevRoot replaces "/dev".
 	DevRoot string
+	// HostRoot is where the host's files outside /dev and /sys are
+	// visible, for the backing files of loop devices; "/" when empty.
+	HostRoot string
 	// Poll is the interval of WaitBlockDevice; zero means 50 ms.
 	Poll time.Duration
 }

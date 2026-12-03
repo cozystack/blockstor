@@ -1,0 +1,293 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/*
+Copyright 2026 Cozystack contributors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package supervisor
+
+import (
+	"context"
+	"time"
+
+	"github.com/cockroachdb/errors"
+
+	"github.com/cozystack/blockstor/pkg/qsd/dm"
+)
+
+// standby records spec as a standby device and brings it there. A
+// volume this node serves is given up: the kind is on disk before the
+// daemon is asked to quit, the growth suspend is lifted so that what it
+// held waits in the virtqueue instead, and the answer comes once no
+// daemon has the image open (9.2, step 3).
+func (v *volume) standby(ctx context.Context, spec *VolumeSpec) result {
+	err := v.own(ctx)
+	if err != nil {
+		return result{err: v.note(err)}
+	}
+
+	if v.rec.Teardown {
+		return result{err: ErrTearingDown}
+	}
+
+	if v.known && spec.Size < v.rec.Spec.Size {
+		return result{err: errors.Wrapf(ErrShrink, "%d to %d", v.rec.Spec.Size, spec.Size)}
+	}
+
+	next := Record{Spec: *spec, Standby: v.rec.Standby}
+
+	switch {
+	case !v.known && v.sup.ArmAtStart:
+		next.Standby = StandbyArmed
+	case !v.known:
+		next.Standby = StandbyRefusing
+	case v.rec.Standby == "":
+		// Given up: whatever comes next on this device asks for the
+		// image back.
+		next.Standby = StandbyArmed
+	}
+
+	giving := v.known && v.rec.Standby == ""
+
+	err = v.sup.Store.Put(&next)
+	if err != nil {
+		return result{err: err}
+	}
+
+	v.rec, v.known = next, true
+
+	if giving {
+		err = v.giveUp(ctx)
+		if err != nil {
+			return result{err: v.note(err)}
+		}
+	}
+
+	err = v.convergeStandby(ctx)
+	if err != nil {
+		return result{err: v.note(err)}
+	}
+
+	_ = v.note(nil)
+
+	return result{path: v.rec.Spec.DevicePath()}
+}
+
+// giveUp closes the image and keeps the device: the watcher stops, the
+// daemon quits or is killed, and a growth suspend is lifted.
+func (v *volume) giveUp(ctx context.Context) error {
+	v.stopWatcher()
+	v.quit(ctx)
+	v.ready, v.watcher = false, nil
+
+	spec := &v.rec.Spec
+
+	st, err := v.sup.Store.Watch(spec.Name)
+	if err != nil {
+		return err
+	}
+
+	if st.Suspended {
+		st.Suspended = false
+
+		err = v.sup.Store.SaveWatch(spec.Name, &st)
+		if err != nil {
+			return err
+		}
+	}
+
+	info, err := v.sup.DM.Info(ctx, spec.DMName)
+	if errors.Is(err, dm.ErrNotFound) {
+		return nil
+	}
+
+	if err != nil || !info.Suspended {
+		return errors.WithStack(err)
+	}
+
+	return errors.WithStack(v.sup.DM.Resume(ctx, spec.DMName))
+}
+
+// convergeStandby brings a standby device one step towards its state.
+// The device is created behind a drain daemon, which answers the
+// driver's bind and the kernel's partition scan; an armed device that
+// exists gets no daemon at all, because a drain daemon would fail the
+// requests that wait in it.
+func (v *volume) convergeStandby(ctx context.Context) error {
+	if !v.ready {
+		err := v.mapStandby(ctx)
+		if err != nil {
+			return err
+		}
+
+		v.ready = true
+	}
+
+	switch v.rec.Standby {
+	case StandbyRefusing:
+		if v.handle == nil {
+			err := v.startDrain(ctx)
+			if err != nil {
+				return err
+			}
+		}
+
+		v.startArming(ctx)
+	case StandbyArmed:
+		v.stopArming()
+
+		if v.handle != nil {
+			// Arming: the drain daemon quits, the kernel device stays.
+			v.quit(ctx)
+		}
+	}
+
+	return nil
+}
+
+// mapStandby makes the kernel device exist and puts the consumer's
+// device over it.
+func (v *volume) mapStandby(ctx context.Context) error {
+	spec := &v.rec.Spec
+
+	exists, err := v.sup.Host.VDUSEExists(spec.Name)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+
+	if !exists && v.handle == nil {
+		err = v.startDrain(ctx)
+		if err != nil {
+			return err
+		}
+	}
+
+	if v.disk == "" {
+		v.disk, err = v.sup.Host.Disk(spec.Name)
+		if err != nil {
+			return errors.WithStack(err)
+		}
+	}
+
+	err = v.limitRequests()
+	if err != nil {
+		return err
+	}
+
+	return v.mapConsumer(ctx, false)
+}
+
+// arm turns a refusing device into an armed one: the kind is recorded,
+// then the drain daemon quits.
+func (v *volume) arm(ctx context.Context) error {
+	if !v.known || v.rec.Teardown || v.rec.Standby != StandbyRefusing {
+		return nil
+	}
+
+	next := v.rec
+	next.Standby = StandbyArmed
+
+	err := v.sup.Store.Put(&next)
+	if err != nil {
+		return err
+	}
+
+	v.rec = next
+
+	return v.note(v.convergeStandby(ctx))
+}
+
+// startArming runs the arming rule for a refusing device, once.
+func (v *volume) startArming(ctx context.Context) {
+	if v.stopA != nil {
+		return
+	}
+
+	mctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	dmName, path := v.rec.Spec.DMName, v.rec.Spec.DevicePath()
+
+	go func() {
+		defer close(done)
+
+		if v.sup.waitForOpener(mctx, dmName, path) {
+			v.post(request{op: opArm})
+		}
+	}()
+
+	v.stopA = func() {
+		cancel()
+		<-done
+	}
+}
+
+func (v *volume) stopArming() {
+	if v.stopA != nil {
+		v.stopA()
+	}
+
+	v.stopA = nil
+}
+
+// waitForOpener is the arming rule of 9.2: it returns true once an
+// opener other than the kubelet's loop devices has held the device for
+// ArmAfter without a break, and false when ctx ends. A count of loop
+// devices that cannot be read counts as an opener: arming too early
+// costs a stall of the source, arming too late a paused VM.
+func (s *Supervisor) waitForOpener(ctx context.Context, dmName, path string) bool {
+	ticker := time.NewTicker(s.armPoll())
+	defer ticker.Stop()
+
+	var since time.Time
+
+	for {
+		select {
+		case <-ctx.Done():
+			return false
+		case now := <-ticker.C:
+			if !s.opened(ctx, dmName, path) {
+				since = time.Time{}
+
+				continue
+			}
+
+			if since.IsZero() {
+				since = now
+			}
+
+			if now.Sub(since) >= s.armAfter() {
+				return true
+			}
+		}
+	}
+}
+
+// opened reports whether something other than a loop device has the
+// device open.
+func (s *Supervisor) opened(ctx context.Context, dmName, path string) bool {
+	info, err := s.DM.Info(ctx, dmName)
+	if err != nil || info.OpenCount == 0 {
+		return false
+	}
+
+	loops, err := s.Host.Loops(path)
+	if err != nil {
+		s.logf("count the loop devices", "device", path, "err", err)
+
+		return true
+	}
+
+	return info.OpenCount > loops
+}

@@ -16,6 +16,9 @@
 #     time, each pausing only for its own handover; it is ready once
 #     it serves them all, and only then is the old pod deleted (5.6).
 #     POD_UID keeps a pod's generation across its container restarts.
+#   - hostPath /var/lib/kubelet, read-only: the backing files of the
+#     kubelet's loop devices, which the arming rule of a standby device
+#     does not count as openers (9.2).
 #   - no memory limit: a limit on the pod lets the kernel kill any
 #     daemon in it.
 #   - the node needs the modules vdpa, vduse and virtio_vdpa, loaded
@@ -87,8 +90,13 @@ spec:
           volumeMounts:
             - {name: dev, mountPath: /dev}
             - {name: state, mountPath: /run/blockstor/qsd}
+            # The backing files of the kubelet's loop devices, which the
+            # arming rule of a standby device does not count as openers
+            # (docs/shared-lun-qcow2.md 9.2).
+            - {name: kubelet, mountPath: /var/lib/kubelet, readOnly: true, mountPropagation: HostToContainer}
           resources:
             requests: {cpu: 50m, memory: 128Mi}
       volumes:
         - {name: dev, hostPath: {path: /dev, type: Directory}}
         - {name: state, hostPath: {path: /run/blockstor/qsd, type: DirectoryOrCreate}}
+        - {name: kubelet, hostPath: {path: /var/lib/kubelet, type: Directory}}

@@ -158,6 +158,9 @@ type Image struct {
 	VirtualBytes int64  `json:"virtualBytes"`
 }
 
+// queryTrue switches a query flag on.
+const queryTrue = "true"
+
 // Handler returns the API's routes.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
@@ -189,7 +192,9 @@ func (s *Server) list(w http.ResponseWriter, r *http.Request) {
 }
 
 // put serves the volume of the spec, or grows it, and answers with the
-// consumer's device once it exists. A repeat answers the same.
+// consumer's device once it exists. With ?standby=true it asks for a
+// standby device instead, or gives the image up (9.2). A repeat answers
+// the same.
 func (s *Server) put(w http.ResponseWriter, r *http.Request) {
 	var spec supervisor.VolumeSpec
 
@@ -208,7 +213,12 @@ func (s *Server) put(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), wait)
 	defer cancel()
 
-	path, err := s.Supervisor.Put(ctx, &spec)
+	serve := s.Supervisor.Put
+	if r.URL.Query().Get("standby") == queryTrue {
+		serve = s.Supervisor.Standby
+	}
+
+	path, err := serve(ctx, &spec)
 	if err != nil {
 		fail(w, code(err), err)
 
@@ -224,7 +234,7 @@ func (s *Server) remove(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
 
 	var err error
-	if r.URL.Query().Get("kill") == "true" {
+	if r.URL.Query().Get("kill") == queryTrue {
 		err = s.Supervisor.Kill(r.Context(), name)
 	} else {
 		err = s.Supervisor.Stop(r.Context(), name)

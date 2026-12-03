@@ -81,6 +81,18 @@ func (c *Client) Put(ctx context.Context, spec *supervisor.VolumeSpec) (string, 
 	return out.DevicePath, err
 }
 
+// Standby asks for a standby device of spec, or gives up the image of a
+// volume the pod serves, keeping the device (docs/shared-lun-qcow2.md
+// 9.2). It returns the consumer's device path once no daemon of the pod
+// has the image open.
+func (c *Client) Standby(ctx context.Context, spec *supervisor.VolumeSpec) (string, error) {
+	var out server.Volume
+
+	err := c.call(ctx, http.MethodPut, "/v1/daemons/"+url.PathEscape(spec.Name)+"?standby=true", spec, &out)
+
+	return out.DevicePath, err
+}
+
 // Stop tears the volume down in order: the image is flushed and closed.
 // A volume the pod does not serve is not an error.
 func (c *Client) Stop(ctx context.Context, name string) error {

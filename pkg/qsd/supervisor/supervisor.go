@@ -48,6 +48,16 @@ import (
 // call, a device-size read and a suspend take.
 const DefaultStall = 30 * time.Second
 
+// DefaultArmPoll is how often the open count of a refusing standby
+// device is read, and DefaultArmAfter how long an opener other than the
+// kubelet's loop devices must hold it before the device is armed
+// (docs/shared-lun-qcow2.md 9.2). KubeVirt's check and a udev probe
+// open and close within milliseconds; QEMU opens and stays.
+const (
+	DefaultArmPoll  = 20 * time.Millisecond
+	DefaultArmAfter = 100 * time.Millisecond
+)
+
 // DefaultRetry is how often a volume that could not be brought to what
 // was asked for is tried again, and the shortest time between two
 // starts of a daemon that keeps dying.
@@ -83,12 +93,16 @@ var (
 	// ErrRetired: the supervisor hands its volumes to a newer one and
 	// takes no new volume.
 	ErrRetired = errors.New("qsd: the supervisor is handing its volumes over")
+
+	// errGone: the actor ended before it took the request.
+	errGone = errors.New("qsd: the volume's actor ended")
 )
 
 // Volume kinds as GET /v1/daemons shows them.
 const (
 	KindImage    = "image"
 	KindTeardown = "teardown"
+	KindStandby  = "standby"
 )
 
 // BlockedImageFull is Status.Blocked of a volume suspended at the final
@@ -130,6 +144,11 @@ type Supervisor struct {
 	// OnRetire records the retirement durably; it is called before the
 	// first volume is handed out.
 	OnRetire func() error
+	// ArmAtStart creates every standby device armed, with no refusing
+	// state and no arming rule: the fallback of 9.2 (QN8).
+	ArmAtStart bool
+	// ArmPoll and ArmAfter override DefaultArmPoll and DefaultArmAfter.
+	ArmPoll, ArmAfter time.Duration
 
 	// handing makes the handovers this supervisor asks for one at a
 	// time, so that each volume pauses alone.
@@ -180,12 +199,25 @@ func (s *Supervisor) Put(ctx context.Context, spec *VolumeSpec) (string, error) 
 		return "", err
 	}
 
-	vol, err := s.volume(spec.Name, true)
+	res := s.ask(ctx, spec.Name, request{op: opPut, spec: spec})
+
+	return res.path, res.err
+}
+
+// Standby asks for a standby device of spec (9.2): the consumer's device
+// without the image, for a node that is attached to a volume another
+// node has. A new device refuses requests until it is armed. On a
+// volume this node serves it is the giving up of 9.2, step 3: the kind
+// is recorded first, the image daemon quits and the device stays, armed,
+// with its requests waiting. It answers with the device path once no
+// daemon has the image open. No permit is needed.
+func (s *Supervisor) Standby(ctx context.Context, spec *VolumeSpec) (string, error) {
+	err := spec.Validate(s.Layout)
 	if err != nil {
 		return "", err
 	}
 
-	res := vol.call(ctx, request{op: opPut, spec: spec})
+	res := s.ask(ctx, spec.Name, request{op: opStandby, spec: spec})
 
 	return res.path, res.err
 }
@@ -202,7 +234,7 @@ func (s *Supervisor) Stop(ctx context.Context, name string) error {
 		return err
 	}
 
-	return vol.call(ctx, request{op: opStop}).err
+	return gone(vol.call(ctx, request{op: opStop}).err)
 }
 
 // Kill takes the image away at once: SIGKILL to the daemon, a drain
@@ -219,7 +251,7 @@ func (s *Supervisor) Kill(ctx context.Context, name string) error {
 		return err
 	}
 
-	return vol.call(ctx, request{op: opKill}).err
+	return gone(vol.call(ctx, request{op: opKill}).err)
 }
 
 // Shutdown quits every daemon in parallel and waits: a planned restart
@@ -284,7 +316,17 @@ func (s *Supervisor) HandOut(ctx context.Context, name string, from int64) error
 		return err
 	}
 
-	return vol.call(ctx, request{op: opHandOut}).err
+	return gone(vol.call(ctx, request{op: opHandOut}).err)
+}
+
+// gone maps the end of an actor to success: a volume no longer served
+// needs no stop, kill or handover.
+func gone(err error) error {
+	if errors.Is(err, errGone) {
+		return nil
+	}
+
+	return err
 }
 
 // Ready reports whether this supervisor serves every volume it knows:
@@ -349,6 +391,23 @@ func (s *Supervisor) Statuses(ctx context.Context) []Status {
 	slices.SortFunc(out, func(a, b Status) int { return strings.Compare(a.Name, b.Name) })
 
 	return out
+}
+
+// ask runs req on the actor of name, creating one if needed. An actor
+// that ended between the lookup and the call (its volume was stopped or
+// handed out) is replaced by a new one.
+func (s *Supervisor) ask(ctx context.Context, name string, req request) result {
+	for {
+		vol, err := s.volume(name, true)
+		if err != nil {
+			return result{err: err}
+		}
+
+		res := vol.call(ctx, req)
+		if !errors.Is(res.err, errGone) {
+			return res
+		}
+	}
 }
 
 func (s *Supervisor) retire() error {
@@ -443,7 +502,7 @@ func (s *Supervisor) volume(name string, create bool) (*volume, error) {
 
 // spawn starts the actor of rec; called with mu held.
 func (s *Supervisor) spawn(rec *Record) *volume {
-	vol := &volume{sup: s, rec: *rec, known: rec.Spec.Size > 0, reqs: make(chan request)}
+	vol := &volume{sup: s, rec: *rec, known: rec.Spec.Size > 0, reqs: make(chan request), gone: make(chan struct{})}
 	s.volumes[rec.Spec.Name] = vol
 	vol.publish()
 
@@ -455,9 +514,29 @@ func (s *Supervisor) spawn(rec *Record) *volume {
 			delete(s.volumes, rec.Spec.Name)
 		}
 		s.mu.Unlock()
+
+		// After the removal, so that a caller that sees it finds a
+		// new actor.
+		close(vol.gone)
 	})
 
 	return vol
+}
+
+func (s *Supervisor) armPoll() time.Duration {
+	if s.ArmPoll > 0 {
+		return s.ArmPoll
+	}
+
+	return DefaultArmPoll
+}
+
+func (s *Supervisor) armAfter() time.Duration {
+	if s.ArmAfter > 0 {
+		return s.ArmAfter
+	}
+
+	return DefaultArmAfter
 }
 
 func (s *Supervisor) retry() time.Duration {
@@ -477,10 +556,15 @@ func (s *Supervisor) logf(msg string, args ...any) {
 // Status is a volume as GET /v1/daemons shows it.
 type Status struct {
 	Name string `json:"name"`
-	// Kind is KindImage or KindTeardown.
-	Kind     string `json:"kind"`
-	Running  bool   `json:"running"`
-	Restarts int    `json:"restarts"`
+	// Kind is KindImage, KindStandby or KindTeardown.
+	Kind string `json:"kind"`
+	// Standby is the state of a standby device.
+	Standby Standby `json:"standby,omitempty"`
+	// Waiting: requests wait on an armed device, which asks for the
+	// image (9.2, step 1).
+	Waiting  bool `json:"waiting,omitempty"`
+	Running  bool `json:"running"`
+	Restarts int  `json:"restarts"`
 	// DevicePath is the consumer's device once it exists.
 	DevicePath string `json:"devicePath,omitempty"`
 	Disk       string `json:"disk,omitempty"`
@@ -510,6 +594,8 @@ const (
 	opKill
 	opShutdown
 	opHandOut
+	opStandby
+	opArm
 )
 
 type request struct {
@@ -530,6 +616,7 @@ type result struct {
 type volume struct {
 	sup   *Supervisor
 	reqs  chan request
+	gone  chan struct{} // closed once the actor ended and left the map
 	rec   Record
 	known bool // rec.Spec came from the satellite or the store
 
@@ -541,6 +628,7 @@ type volume struct {
 	restarts int
 	watcher  *Watcher
 	stopW    func()
+	stopA    func() // ends the arming monitor
 	done     bool
 
 	// mu guards what the status reads from other goroutines: the
@@ -575,7 +663,12 @@ func (v *volume) publish() {
 
 // post queues a request without waiting for the answer.
 func (v *volume) post(req request) {
-	go func() { v.reqs <- req }()
+	go func() {
+		select {
+		case v.reqs <- req:
+		case <-v.gone:
+		}
+	}()
 }
 
 // call runs a request on the actor and waits for its answer.
@@ -584,6 +677,8 @@ func (v *volume) call(ctx context.Context, req request) result {
 
 	select {
 	case v.reqs <- req:
+	case <-v.gone:
+		return result{err: errGone}
 	case <-ctx.Done():
 		return result{err: errors.WithStack(ctx.Err())}
 	case <-v.sup.ctx.Done():
@@ -601,6 +696,7 @@ func (v *volume) call(ctx context.Context, req request) result {
 func (v *volume) run(ctx context.Context) {
 	defer v.disown()
 	defer v.stopWatcher()
+	defer v.stopArming()
 
 	for !v.done {
 		var exited <-chan struct{}
@@ -654,6 +750,10 @@ func (v *volume) handleRequest(ctx context.Context, req *request) result {
 		v.handOut(ctx)
 
 		return result{}
+	case opStandby:
+		return v.standby(ctx, req.spec)
+	case opArm:
+		return result{err: v.arm(ctx)}
 	}
 
 	return result{}
@@ -663,6 +763,10 @@ func (v *volume) handleRequest(ctx context.Context, req *request) result {
 func (v *volume) wantsRetry() bool {
 	if !v.known {
 		return false
+	}
+
+	if v.rec.Standby == StandbyArmed {
+		return !v.ready
 	}
 
 	return v.rec.Teardown || v.handle == nil || !v.ready
@@ -691,7 +795,15 @@ func (v *volume) put(ctx context.Context, spec *VolumeSpec) result {
 	}
 
 	changed := v.known && next.Spec != v.rec.Spec
+	taking := v.known && v.rec.Standby != ""
 	v.rec, v.known = next, true
+
+	if taking {
+		// The node takes the image (9.2, step 5): the device stays, and
+		// the image daemon goes behind it with the growth loop.
+		v.stopArming()
+		v.ready = false
+	}
 
 	if changed && v.handle != nil {
 		// A larger virtual size or a new policy: the watcher stops
@@ -731,6 +843,16 @@ func (v *volume) converge(ctx context.Context) error {
 
 	if v.rec.Teardown {
 		return v.note(v.teardown(ctx))
+	}
+
+	if v.rec.Standby != "" {
+		return v.note(v.convergeStandby(ctx))
+	}
+
+	if v.handle != nil && isDrain(v.handle) {
+		// A refusing standby that is to serve: the drain daemon never
+		// opened the image and goes first.
+		v.quit(ctx)
 	}
 
 	if v.handle == nil {
@@ -1104,6 +1226,8 @@ func (v *volume) release(ctx context.Context) error {
 }
 
 func (v *volume) forget() error {
+	v.stopArming()
+
 	err := v.sup.Store.Remove(v.rec.Spec.Name)
 	if err != nil {
 		return err
@@ -1128,6 +1252,8 @@ func (v *volume) kill(ctx context.Context) error {
 	if !v.known {
 		return nil
 	}
+
+	v.stopArming()
 
 	if !v.rec.Teardown {
 		next := v.rec
@@ -1390,7 +1516,8 @@ func (v *volume) status(ctx context.Context) Status {
 	snap := v.snap
 	spec, rec, handle, disk, w := snap.rec.Spec, snap.rec, snap.handle, snap.disk, snap.watcher
 	st := Status{
-		Name: spec.Name, Kind: KindImage, Restarts: snap.restarts, Disk: disk, Blocked: v.blocked,
+		Name: spec.Name, Standby: rec.Standby, Restarts: snap.restarts, Disk: disk,
+		Blocked: v.blocked,
 	}
 
 	if v.lastErr != nil {
@@ -1398,9 +1525,7 @@ func (v *volume) status(ctx context.Context) Status {
 	}
 	v.mu.Unlock()
 
-	if rec.Teardown {
-		st.Kind = KindTeardown
-	}
+	st.Kind = rec.kind()
 
 	if handle != nil {
 		select {
@@ -1440,6 +1565,8 @@ func (v *volume) status(ctx context.Context) Status {
 	if disk != "" {
 		st.Inflight, _ = v.sup.Host.Inflight(disk)
 	}
+
+	st.Waiting = rec.Standby == StandbyArmed && st.Inflight > 0
 
 	return st
 }

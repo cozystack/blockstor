@@ -31,6 +31,8 @@ type world struct {
 	maxKiB    map[string]int64
 	lvBytes   map[string]int64 // image path -> size
 	dms       map[string]*fakeDM
+	loops     map[string]int // device path -> loop devices on it
+	loopsErr  error
 
 	// daemons
 	attached []daemon.Spec
@@ -60,7 +62,7 @@ func newWorld() *world {
 	return &world{
 		vduse: map[string]bool{}, disks: map[string]string{}, diskBytes: map[string]int64{},
 		inflight: map[string]int64{}, maxKiB: map[string]int64{}, lvBytes: map[string]int64{},
-		dms: map[string]*fakeDM{},
+		dms: map[string]*fakeDM{}, loops: map[string]int{},
 	}
 }
 
@@ -300,6 +302,13 @@ func (w *world) DeviceBytes(path string) (int64, error) {
 	}
 
 	return size, nil
+}
+
+func (w *world) Loops(path string) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	return w.loops[path], w.loopsErr
 }
 
 // --- Mapper ---

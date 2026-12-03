@@ -111,13 +111,43 @@ func (v *VolumeSpec) requestLimitKiB() (int64, error) {
 	return kib, nil
 }
 
+// Standby is the state of a standby device (docs/shared-lun-qcow2.md
+// 9.2): the device of a node that is attached to a volume another node
+// has. Empty means the node has the volume and serves the image.
+type Standby string
+
+const (
+	// StandbyRefusing: a drain daemon behind the device fails every
+	// request; the image is not open.
+	StandbyRefusing Standby = "refusing"
+	// StandbyArmed: no daemon behind the device; a request waits in the
+	// virtqueue and asks for the image.
+	StandbyArmed Standby = "armed"
+)
+
 // Record is a volume as the store keeps it.
 type Record struct {
 	Spec VolumeSpec `json:"spec"`
+	// Standby is set while the node does not have the image. It is
+	// written before the image daemon is asked to quit, so that a
+	// restart does not open the image again (9.2, step 3).
+	Standby Standby `json:"standby,omitempty"`
 	// Teardown is set before an image daemon is killed: a supervisor
 	// that restarts then finds a volume to tear down behind a drain
 	// daemon, not one to serve (5.3, 8.4).
 	Teardown bool `json:"teardown,omitempty"`
+}
+
+// kind is the volume's kind as the status shows it.
+func (r *Record) kind() string {
+	switch {
+	case r.Teardown:
+		return KindTeardown
+	case r.Standby != "":
+		return KindStandby
+	default:
+		return KindImage
+	}
 }
 
 // Store keeps the desired volumes and their watch state in the state

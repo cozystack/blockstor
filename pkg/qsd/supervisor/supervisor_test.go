@@ -31,6 +31,8 @@ type rig struct {
 	sup  *supervisor.Supervisor
 	stop context.CancelFunc
 	spec supervisor.VolumeSpec
+	// armAtStart is the fallback of 9.2 for the next boot.
+	armAtStart bool
 }
 
 func newRig(t *testing.T) *rig {
@@ -62,6 +64,7 @@ func (r *rig) boot() {
 		Daemons: r.w, Host: r.w, DM: r.w,
 		Layout: daemon.Layout{Root: "/run/blockstor/qsd"},
 		Retry:  5 * time.Millisecond, Poll: time.Hour, FastPoll: time.Hour,
+		ArmPoll: 2 * time.Millisecond, ArmAfter: 30 * time.Millisecond, ArmAtStart: r.armAtStart,
 	}
 	r.sup = sup
 
@@ -594,4 +597,32 @@ func TestLiveFindsAHungWatcher(t *testing.T) {
 
 	close(gate)
 	eventually(t, "live again", func() bool { return r.sup.Live(context.Background()) == nil })
+}
+
+// A call that meets an actor whose volume was just stopped, after its
+// loop ended and before it left the map, does not wait for an answer
+// that never comes: a stop of a gone volume succeeds, a put gets a new
+// actor.
+func TestCallOnAnEndedActor(t *testing.T) {
+	r := newRig(t)
+	r.grant()
+
+	for range 200 {
+		if _, err := r.sup.Put(context.Background(), &r.spec); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := r.sup.Stop(context.Background(), name); err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		err := r.sup.Stop(ctx, name)
+
+		cancel()
+
+		if err != nil {
+			t.Fatalf("a stop of a stopped volume: %v", err)
+		}
+	}
 }
