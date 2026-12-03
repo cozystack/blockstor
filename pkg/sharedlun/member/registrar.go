@@ -26,7 +26,10 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
@@ -157,7 +160,12 @@ func (r *Runner) registerFresh(ctx context.Context, space *crdv1alpha1.SharedSpa
 	// After the target lost its state, the coordinator's node registers
 	// first, so the reservation is held again before the others' keys
 	// let them write (M1 of review r2).
-	if waitForCoordinator(space, r.Node) {
+	wait, err := r.waitForCoordinator(ctx, space)
+	if err != nil {
+		return err
+	}
+
+	if wait {
 		r.Log.Info("waiting for the coordinator's node to register again first", "space", space.Name,
 			"coordinator", space.Status.Coordinator.Node)
 
@@ -174,7 +182,7 @@ func (r *Runner) registerFresh(ctx context.Context, space *crdv1alpha1.SharedSpa
 		}
 	}
 
-	err := registerKey(dev, r.Node, member.KeyEpoch)
+	err = registerKey(dev, r.Node, member.KeyEpoch)
 	if errors.Is(err, reservation.ErrRefused) {
 		return r.writeEntry(ctx, space.Name, member, crdv1alpha1.SharedSpaceNodeUnregistered,
 			coordinator.ReasonNoPersistence+"the register (with APTPL set) was refused: "+err.Error())
@@ -206,18 +214,75 @@ func (r *Runner) registerFresh(ctx context.Context, space *crdv1alpha1.SharedSpa
 
 // waitForCoordinator: on a space whose reservation is held, another
 // node coordinates and has reported its own key lost, and has not
-// registered again yet. A coordinator that is gone keeps its last entry
-// and holds nobody back.
-func waitForCoordinator(space *crdv1alpha1.SharedSpace, node string) bool {
+// registered again yet. A coordinator that is gone holds nobody back (M1
+// of review r3): its member is fenced, there is evidence against it, its
+// blockstor Node is not ONLINE, or its Lease expired. The node then
+// registers, and the next registered node stands for the Lease.
+func (r *Runner) waitForCoordinator(ctx context.Context, space *crdv1alpha1.SharedSpace) (bool, error) {
 	coord := space.Status.Coordinator.Node
-	if coord == "" || strings.EqualFold(coord, node) ||
+	if coord == "" || strings.EqualFold(coord, r.Node) ||
 		space.Status.Reservations.State != crdv1alpha1.SharedSpaceReservationsEnabled {
-		return false
+		return false, nil
 	}
 
 	seen, ok := attach.Observed(space, coord)
+	if !ok || seen.State != crdv1alpha1.SharedSpaceNodeUnregistered || seen.Reason != reservation.ReasonRegistrationLost {
+		return false, nil
+	}
 
-	return ok && seen.State == crdv1alpha1.SharedSpaceNodeUnregistered && seen.Reason == reservation.ReasonRegistrationLost
+	if m, ok := attach.Member(space, coord); ok && m.Fenced {
+		return false, nil
+	}
+
+	evidence, err := coordinator.Evidence(ctx, r.reader(), coord)
+	if err != nil {
+		return true, err //nolint:wrapcheck // wrapped where it was read
+	}
+
+	if evidence != "" {
+		return false, nil
+	}
+
+	var coordNode crdv1alpha1.Node
+
+	err = r.reader().Get(ctx, client.ObjectKey{Name: naming.Key(coord)}, &coordNode)
+	if err != nil {
+		return true, fmt.Errorf("read the Node %s: %w", coord, err)
+	}
+
+	if coordNode.Status.ConnectionStatus != crdv1alpha1.NodeConnectionStatusOnline {
+		return false, nil
+	}
+
+	return r.leaseHeld(ctx, space.Name, coord)
+}
+
+// leaseHeld reports whether coord holds the space's coordinator Lease
+// and has renewed it within its duration. Without a Lease client it
+// answers true.
+func (r *Runner) leaseHeld(ctx context.Context, spaceID, coord string) (bool, error) {
+	if r.Leases == nil {
+		return true, nil
+	}
+
+	lease, err := r.Leases.Leases(r.Namespace).Get(ctx, coordinator.LeaseName(spaceID), metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return false, nil
+	}
+
+	if err != nil {
+		return true, fmt.Errorf("read the Lease of %s: %w", spaceID, err)
+	}
+
+	spec := lease.Spec
+	if spec.HolderIdentity == nil || !naming.Same(*spec.HolderIdentity, coord) || spec.RenewTime == nil ||
+		spec.LeaseDurationSeconds == nil {
+		return false, nil
+	}
+
+	expiry := spec.RenewTime.Add(time.Duration(*spec.LeaseDurationSeconds) * time.Second)
+
+	return time.Now().Before(expiry), nil
 }
 
 // killMappings kills every active LV of the space on this node (D23's

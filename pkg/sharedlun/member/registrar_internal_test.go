@@ -24,8 +24,13 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-logr/logr"
+	coordinationv1 "k8s.io/api/coordination/v1"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	kubefake "k8s.io/client-go/kubernetes/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
@@ -406,21 +411,6 @@ func TestAFreshRegistrationKillsTheMappingsFirst(t *testing.T) {
 		t.Fatal("the open LV's table must be wiped before the registration")
 	}
 
-	// After a target state loss the coordinator's node registers first.
-	other := newRegWorld(t, 2, func(s *crdv1alpha1.SharedSpace) {
-		s.Status.Coordinator.Node = "node-a"
-		s.Status.Reservations.Nodes[0] = crdv1alpha1.SharedSpaceNodeReservation{
-			Node: "node-a", State: crdv1alpha1.SharedSpaceNodeUnregistered, KeyEpoch: 1,
-			Reason: reservation.ReasonRegistrationLost,
-		}
-	})
-	other.runner.Swept.Mark("san-a")
-
-	err = other.register(t)
-	if err != nil || isRegistered(other.target) {
-		t.Fatalf("the node must wait for the coordinator's node: %v", err)
-	}
-
 	enabling := newRegWorld(t, 1, func(s *crdv1alpha1.SharedSpace) {
 		s.Status.Reservations.State = crdv1alpha1.SharedSpaceReservationsEnabling
 	})
@@ -434,6 +424,99 @@ func TestAFreshRegistrationKillsTheMappingsFirst(t *testing.T) {
 
 	if !enabling.active(t, "pvc-2_00000") || !isRegistered(enabling.target) {
 		t.Fatal("while enabling, the node registers and keeps its mappings")
+	}
+}
+
+// M1 of review r2, r3: after a target state loss the coordinator's node
+// registers first, unless that coordinator is gone: its member fenced,
+// evidence against it, its Node not ONLINE, or its Lease not held.
+func TestOnlyALiveCoordinatorIsWaitedFor(t *testing.T) {
+	t.Parallel()
+
+	fresh := metav1.NewMicroTime(time.Now())
+	stale := metav1.NewMicroTime(time.Now().Add(-time.Hour))
+
+	for name, tc := range map[string]struct {
+		fenced  bool
+		taint   bool
+		gone    bool
+		offline bool
+		renewed *metav1.MicroTime
+		holder  string
+		wait    bool
+	}{
+		"alive":           {renewed: &fresh, holder: "node-a", wait: true},
+		"fenced":          {fenced: true, renewed: &fresh, holder: "node-a"},
+		"tainted":         {taint: true, renewed: &fresh, holder: "node-a"},
+		"node lost":       {gone: true, renewed: &fresh, holder: "node-a"},
+		"offline":         {offline: true, renewed: &fresh, holder: "node-a"},
+		"lease expired":   {renewed: &stale, holder: "node-a"},
+		"lease elsewhere": {renewed: &fresh, holder: "node-c"},
+		"no lease":        {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			w := newRegWorld(t, 2, func(s *crdv1alpha1.SharedSpace) {
+				s.Status.Coordinator.Node = "node-a"
+				s.Spec.Members[0].Fenced = tc.fenced
+				s.Status.Reservations.Nodes[0] = crdv1alpha1.SharedSpaceNodeReservation{
+					Node: "node-a", State: crdv1alpha1.SharedSpaceNodeUnregistered, KeyEpoch: 1,
+					Reason: reservation.ReasonRegistrationLost,
+				}
+			})
+			w.runner.Swept.Mark("san-a")
+
+			kn := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a"}}
+			if tc.taint {
+				kn.Spec.Taints = []corev1.Taint{{Key: coordinator.OutOfServiceTaint, Effect: corev1.TaintEffectNoExecute}}
+			}
+
+			objs := []client.Object{kn}
+
+			if !tc.gone {
+				status := crdv1alpha1.NodeConnectionStatusOnline
+				if tc.offline {
+					status = "OFFLINE"
+				}
+
+				objs = append(objs, &crdv1alpha1.Node{
+					ObjectMeta: metav1.ObjectMeta{Name: "node-a"},
+					Status:     crdv1alpha1.NodeStatus{ConnectionStatus: status},
+				})
+			}
+
+			for _, obj := range objs {
+				if err := w.cli.Create(t.Context(), obj); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			leases := kubefake.NewClientset()
+			if tc.renewed != nil {
+				duration := int32(15)
+				_, err := leases.CoordinationV1().Leases("ns").Create(t.Context(), &coordinationv1.Lease{
+					ObjectMeta: metav1.ObjectMeta{Name: coordinator.LeaseName("san-a"), Namespace: "ns"},
+					Spec: coordinationv1.LeaseSpec{
+						HolderIdentity: &tc.holder, RenewTime: tc.renewed, LeaseDurationSeconds: &duration,
+					},
+				}, metav1.CreateOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			w.runner.Leases, w.runner.Namespace = leases.CoordinationV1(), "ns"
+
+			err := w.register(t)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if waited := !isRegistered(w.target); waited != tc.wait {
+				t.Fatalf("waited %v, want %v", waited, tc.wait)
+			}
+		})
 	}
 }
 

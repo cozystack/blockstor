@@ -781,8 +781,13 @@ func (c *Coordinator) observe(ctx context.Context, next crdv1alpha1.SharedSpaceN
 // node is dead (9.2): the out-of-service taint on its Kubernetes Node, or
 // blockstor's Node object gone. Deleting the Kubernetes Node is not one.
 func (c *Coordinator) evidence(ctx context.Context, node string) (string, error) {
-	reader := c.reader()
+	return Evidence(ctx, c.reader(), node)
+}
 
+// Evidence is the statement that node is dead, read through reader: the
+// out-of-service taint on its Kubernetes Node, or its blockstor Node
+// object gone (9.2); "" when there is none.
+func Evidence(ctx context.Context, reader client.Reader, node string) (string, error) {
 	var kn corev1.Node
 
 	err := reader.Get(ctx, client.ObjectKey{Name: node}, &kn)
