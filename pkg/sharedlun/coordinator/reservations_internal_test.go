@@ -749,10 +749,31 @@ func TestWithoutItsKeyTheCoordinatorDoesNothing(t *testing.T) {
 	t.Parallel()
 
 	w := enabled(t)
-	w.target.Relogin(self)
 	w.fenceMember(t, peer)
 
-	if !errors.Is(w.pass(t), errOwnKey) || !w.target.CanWrite(peer) {
+	// The key re-listed under a port this node no longer uses is not
+	// told apart by a read; the target refuses the preempt from the new
+	// port, so nothing is fenced either.
+	w.target.Relogin(self)
+
+	if w.pass(t) == nil || !w.target.CanWrite(peer) {
+		t.Fatal("a coordinator whose key stayed with an old port must not fence")
+	}
+
+	w2 := enabled(t)
+	w2.fenceMember(t, peer)
+
+	other, err := w2.target.Opener(peer).Open("/dev/sdb")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = other.PreemptAbort(reservation.Key(peer, 1), reservation.Key(self, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !errors.Is(w2.pass(t), errOwnKey) || !w2.target.CanWrite(peer) {
 		t.Fatal("a coordinator without its key must not act")
 	}
 }

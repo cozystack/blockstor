@@ -136,7 +136,7 @@ func (r *Runner) register(ctx context.Context, spaceID string) error {
 	return r.registerFresh(ctx, space, dev, member, devs)
 }
 
-// registerFresh registers the key of the member's epoch through this path.
+// registerFresh registers the key of the member's epoch on the device.
 func (r *Runner) registerFresh(ctx context.Context, space *crdv1alpha1.SharedSpace, dev reservation.Device,
 	member crdv1alpha1.SharedSpaceMember, devs []string,
 ) error {
@@ -234,45 +234,57 @@ func (r *Runner) ownMember(ctx context.Context, spaceID string) (*crdv1alpha1.Sh
 	return &space, member, nil
 }
 
-// check is the registration check: a register of the key over itself,
-// with the ignore-existing flag never set, is refused unless this path
-// registered it. A key found gone is never replaced here: the node writes
+// check is the registration check: a read of the keys on the device,
+// never a reservation command, so it changes nothing on the LUN whatever
+// the device is (a dm-multipath map rolls a failed register back on all
+// its paths). A key found gone is never replaced here: the node writes
 // RegistrationLost, and the controller gives it a new epoch.
 func (r *Runner) check(ctx context.Context, spaceID string, dev reservation.Device,
 	member crdv1alpha1.SharedSpaceMember, key uint64,
 ) error {
-	err := dev.Register(key, key)
-	if err == nil {
-		return nil
-	}
-
-	if !errors.Is(err, reservation.ErrConflict) {
+	listed, err := reservation.Listed(dev, key)
+	if err != nil {
 		return fmt.Errorf("check the registration of %s: %w", reservation.FormatKey(key), err)
 	}
 
-	r.Log.Info("the reservation key is no longer registered through this path", "space", spaceID,
+	if listed {
+		return nil
+	}
+
+	r.Log.Info("the reservation key is no longer registered on the LUN", "space", spaceID,
 		"key", reservation.FormatKey(key))
 
 	return r.writeEntry(ctx, spaceID, member, crdv1alpha1.SharedSpaceNodeUnregistered, reservation.ReasonRegistrationLost)
 }
 
-// registerKey registers the key of epoch through this path. A key of an
-// earlier epoch this path still holds is replaced, so no stale key of
-// this node is left behind; the key already registered is accepted.
+// registerKey registers the key of epoch on the device. A key already
+// listed is accepted without a command. A key of an earlier epoch that
+// this initiator still holds is replaced, so no stale key of this node is
+// left behind; only keys the device lists are tried.
 func registerKey(dev reservation.Device, node string, epoch int64) error {
 	key := reservation.Key(node, epoch)
 
-	err := dev.Register(0, key)
+	keys, err := dev.ReadKeys()
+	if err != nil {
+		return err //nolint:wrapcheck // wrapped by the caller
+	}
+
+	if slices.Contains(keys, key) {
+		return nil
+	}
+
+	err = dev.Register(0, key)
 	if err == nil || !errors.Is(err, reservation.ErrConflict) {
 		return err //nolint:wrapcheck // wrapped by the caller
 	}
 
-	if dev.Register(key, key) == nil {
-		return nil
-	}
+	for _, old := range keys {
+		if old == key || reservation.KeyHash(old) != reservation.NodeHash(node) || !reservation.Ours(old) ||
+			reservation.KeyEpoch(old) >= epoch {
+			continue
+		}
 
-	for old := epoch - 1; old >= 1 && old+8 >= epoch; old-- {
-		if dev.Register(reservation.Key(node, old), key) == nil {
+		if dev.Register(old, key) == nil {
 			return nil
 		}
 	}

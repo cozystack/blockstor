@@ -242,7 +242,8 @@ func TestALostKeyIsReportedNotReplaced(t *testing.T) {
 		t.Fatalf("a registered key must pass the check: %v %+v", err, w.entry(t))
 	}
 
-	w.target.Relogin(node) // a new session: the key stays with the old port
+	w.target.Log = nil
+	w.target.Restart() // a target without persistence lost every key
 
 	err = w.register(t)
 	if err != nil {
@@ -252,6 +253,14 @@ func TestALostKeyIsReportedNotReplaced(t *testing.T) {
 	e := w.entry(t)
 	if e.State != crdv1alpha1.SharedSpaceNodeUnregistered || e.Reason != reservation.ReasonRegistrationLost || e.KeyEpoch != 1 {
 		t.Fatalf("want Unregistered with the reason at the same epoch, got %+v", e)
+	}
+
+	// The check only reads: on a dm-multipath map a failed register
+	// would be rolled back on every path.
+	for _, entry := range w.target.Log {
+		if !strings.Contains(entry, " read-") {
+			t.Fatalf("the check sent %q", entry)
+		}
 	}
 
 	// Still at the same epoch: it does not register again by itself.
