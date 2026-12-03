@@ -41,6 +41,13 @@ const thickVolume = "pvc-t-00000"
 func seedThickDefinition(t *testing.T) *store.InMemory {
 	t.Helper()
 
+	return seedSharedVolume(t, crdv1alpha1.SharedVolumeFormatRaw)
+}
+
+// seedSharedVolume is seedThickDefinition with the volume in format.
+func seedSharedVolume(t *testing.T, format crdv1alpha1.SharedVolumeFormat) *store.InMemory {
+	t.Helper()
+
 	st := store.NewInMemory()
 	ctx := t.Context()
 
@@ -69,7 +76,7 @@ func seedThickDefinition(t *testing.T) *store.InMemory {
 	must(t, st.SharedVolumes().Create(ctx, &crdv1alpha1.SharedVolume{
 		ObjectMeta: metav1.ObjectMeta{Name: thickVolume},
 		Spec: crdv1alpha1.SharedVolumeSpec{
-			SharedSpaceID: "san-a", ResourceDefinition: "pvc-t", Format: crdv1alpha1.SharedVolumeFormatRaw,
+			SharedSpaceID: "san-a", ResourceDefinition: "pvc-t", Format: format,
 			VirtualSizeKib: 4096, PhysicalSizeKib: 4096,
 		},
 		Status: crdv1alpha1.SharedVolumeStatus{Phase: crdv1alpha1.SharedVolumePhaseReady},
@@ -86,12 +93,12 @@ func must(t *testing.T, err error) {
 	}
 }
 
-func startSharedServer(t *testing.T, st store.Store, second SharedSecondConsumers) string {
+func startSharedServer(t *testing.T, st store.Store) string {
 	t.Helper()
 
 	base, stop := startServerCustom(t, &Server{
 		Addr: pickFreeAddr(t), Store: st, Client: newFakeRESTClient(t), Namespace: testRESTNamespace,
-		SharedAttachWait: 600 * time.Millisecond, SharedSecondConsumers: second,
+		SharedAttachWait: 600 * time.Millisecond,
 	})
 	t.Cleanup(stop)
 
@@ -152,7 +159,7 @@ func makeAvailable(t *testing.T, base, node, body string) (int, string) {
 // the call answers once the node reports its device under the new epoch.
 func TestSharedMakeAvailableFirstAttach(t *testing.T) {
 	st := seedThickDefinition(t)
-	base := startSharedServer(t, st, SharedSecondConsumers{})
+	base := startSharedServer(t, st)
 
 	// The satellite of n1, played here: it reports Active with a device
 	// once it sees itself in nodes.
@@ -197,7 +204,7 @@ func TestSharedMakeAvailableFirstAttach(t *testing.T) {
 // after that.
 func TestSharedMakeAvailableMovesFromIdleNode(t *testing.T) {
 	st := seedThickDefinition(t)
-	base := startSharedServer(t, st, SharedSecondConsumers{})
+	base := startSharedServer(t, st)
 
 	code, body := makeAvailable(t, base, "n1", "")
 	if code != http.StatusOK || !strings.Contains(body, "no device yet") {
@@ -226,11 +233,10 @@ func TestSharedMakeAvailableMovesFromIdleNode(t *testing.T) {
 }
 
 // 8.1, "active elsewhere and in use": FAIL_IN_USE without
-// auto_manage_dual_primary; with it, refused while a second consumer is
-// not served. Nothing is written either way.
+// auto_manage_dual_primary, and nothing is written.
 func TestSharedMakeAvailableInUseElsewhere(t *testing.T) {
 	st := seedThickDefinition(t)
-	base := startSharedServer(t, st, SharedSecondConsumers{})
+	base := startSharedServer(t, st)
 
 	makeAvailable(t, base, "n1", "")
 	reportAs(t, st, "n1", crdv1alpha1.ResourceSharedStateActive, 1, true)
@@ -240,9 +246,84 @@ func TestSharedMakeAvailableInUseElsewhere(t *testing.T) {
 		t.Fatalf("without dual primary: %d %s", code, body)
 	}
 
-	code, body = makeAvailable(t, base, "n2", `{"auto_manage_dual_primary":true}`)
+	if cur := attachOf(t, st); cur.Epoch != 1 || !slices.Equal(cur.Nodes, []string{"n1"}) {
+		t.Fatalf("a refusal wrote %+v", cur)
+	}
+}
+
+// 8.3, 8.2: with auto_manage_dual_primary a raw volume in use on n1 gets a
+// second consumer on n2; a third node is FAIL_EXISTS_LIVE_MIGRATE; the
+// first lets go once its device is closed, and the volume stays on n2.
+func TestSharedSecondConsumerRaw(t *testing.T) {
+	st := seedThickDefinition(t)
+	base := startSharedServer(t, st)
+	dual := `{"auto_manage_dual_primary":true}`
+
+	n3, err := st.Nodes().Get(t.Context(), "n3")
+	must(t, err)
+
+	n3.Props[apiv1.SharedSpaceNodeProp("san-a")] = "true"
+	must(t, st.Nodes().Update(t.Context(), &n3))
+
+	makeAvailable(t, base, "n1", "")
+	reportAs(t, st, "n1", crdv1alpha1.ResourceSharedStateActive, 1, true)
+
+	code, body := makeAvailable(t, base, "n2", dual)
+	if code != http.StatusOK {
+		t.Fatalf("second consumer: %d %s", code, body)
+	}
+
+	cur := attachOf(t, st)
+	if cur.Epoch != 2 || !slices.Equal(cur.Nodes, []string{"n1", "n2"}) || len(cur.Releasing) != 0 {
+		t.Fatalf("attach %+v", cur)
+	}
+
+	reportAs(t, st, "n2", crdv1alpha1.ResourceSharedStateActive, 2, true)
+
+	// A repeat for one of the two is accepted and changes nothing.
+	code, _ = makeAvailable(t, base, "n2", dual)
+	if again := attachOf(t, st); code != http.StatusOK || again.Epoch != 2 {
+		t.Fatalf("repeat: %d %+v", code, again)
+	}
+
+	code, body = makeAvailable(t, base, "n3", dual)
+	if code != http.StatusConflict || !strings.Contains(body, "multiple nodes") {
+		t.Fatalf("third node: %d %s", code, body)
+	}
+
+	unmake := base + "/v1/resource-definitions/pvc-t/resources/n1/unmake-available"
+
+	code, body = sharedCall(t, http.MethodPost, unmake, "")
+	if code != http.StatusConflict {
+		t.Fatalf("unmake of an open source: %d %s", code, body)
+	}
+
+	reportAs(t, st, "n1", crdv1alpha1.ResourceSharedStateActive, 2, false)
+
+	code, body = sharedCall(t, http.MethodPost, unmake, "")
+	if code != http.StatusOK {
+		t.Fatalf("unmake of the closed source: %d %s", code, body)
+	}
+
+	cur = attachOf(t, st)
+	if cur.Epoch != 3 || !slices.Equal(cur.Nodes, []string{"n2"}) ||
+		!slices.Equal(cur.Releasing, []crdv1alpha1.SharedVolumeRelease{{Node: "n1", SinceEpoch: 3}}) {
+		t.Fatalf("attach after the handover: %+v", cur)
+	}
+}
+
+// 8.4: a qcow2 volume has one image writer, so its second consumer is
+// refused with FAIL_INVLD_LAYER_STACK until forwarding is served.
+func TestSharedSecondConsumerQcow2Refused(t *testing.T) {
+	st := seedSharedVolume(t, crdv1alpha1.SharedVolumeFormatQcow2)
+	base := startSharedServer(t, st)
+
+	makeAvailable(t, base, "n1", "")
+	reportAs(t, st, "n1", crdv1alpha1.ResourceSharedStateActive, 1, true)
+
+	code, body := makeAvailable(t, base, "n2", `{"auto_manage_dual_primary":true}`)
 	if code != http.StatusBadRequest || !strings.Contains(body, "second consumer") {
-		t.Fatalf("with dual primary: %d %s", code, body)
+		t.Fatalf("got %d %s", code, body)
 	}
 
 	if cur := attachOf(t, st); cur.Epoch != 1 || !slices.Equal(cur.Nodes, []string{"n1"}) {
@@ -254,7 +335,7 @@ func TestSharedMakeAvailableInUseElsewhere(t *testing.T) {
 // activation until it is fenced; the fence write unblocks it.
 func TestSharedMakeAvailableWaitsForFence(t *testing.T) {
 	st := seedThickDefinition(t)
-	base := startSharedServer(t, st, SharedSecondConsumers{})
+	base := startSharedServer(t, st)
 
 	makeAvailable(t, base, "n1", "")
 	reportAs(t, st, "n1", crdv1alpha1.ResourceSharedStateActive, 1, false)
@@ -281,7 +362,7 @@ func TestSharedMakeAvailableWaitsForFence(t *testing.T) {
 // D26: a node that is not a member of the space gets no replica.
 func TestSharedMakeAvailableOutsideTheSpace(t *testing.T) {
 	st := seedThickDefinition(t)
-	base := startSharedServer(t, st, SharedSecondConsumers{})
+	base := startSharedServer(t, st)
 
 	code, body := makeAvailable(t, base, "n3", "")
 	if code != http.StatusBadRequest || !strings.Contains(body, "shared space") {
@@ -298,7 +379,7 @@ func TestSharedMakeAvailableOutsideTheSpace(t *testing.T) {
 // and deactivate are the same gate (6.1).
 func TestSharedUnmakeAvailableAndDeactivate(t *testing.T) {
 	st := seedThickDefinition(t)
-	base := startSharedServer(t, st, SharedSecondConsumers{})
+	base := startSharedServer(t, st)
 
 	code, _ := sharedCall(t, http.MethodPost, base+"/v1/resource-definitions/pvc-t/resources/n1/activate", "")
 	if cur := attachOf(t, st); code != http.StatusOK || !slices.Equal(cur.Nodes, []string{"n1"}) {

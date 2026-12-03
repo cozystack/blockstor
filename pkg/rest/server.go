@@ -186,12 +186,6 @@ type Server struct {
 	// DefaultSharedAttachWait.
 	SharedAttachWait time.Duration
 
-	// SharedSecondConsumers says which formats of a shared volume serve
-	// a second consumer while the first is in use (8.3, 8.4); the
-	// DualPrimary field is the call's and is ignored here. The zero
-	// value refuses the second consumer for every format.
-	SharedSecondConsumers SharedSecondConsumers
-
 	// idleTimeout overrides restIdleTimeout so a test can watch idle
 	// connections being closed without waiting two minutes. Zero is
 	// restIdleTimeout.

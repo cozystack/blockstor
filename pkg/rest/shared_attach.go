@@ -46,11 +46,6 @@ const causeInUse = "Resource is mounted/in use."
 //nolint:gochecknoglobals // tunable; tests shorten it
 var sharedAttachPoll = 200 * time.Millisecond
 
-// SharedSecondConsumers says which formats serve a second consumer of a
-// shared volume while the first is in use (8.3, 8.4). The zero value
-// serves none: the "in use elsewhere" row is refused.
-type SharedSecondConsumers = attach.Options
-
 func (s *Server) sharedAttachWait() time.Duration {
 	if s.SharedAttachWait > 0 {
 		return s.SharedAttachWait
@@ -65,8 +60,9 @@ func (s *Server) sharedAttachWait() time.Duration {
 // was answered.
 func (s *Server) sharedMakeAvailable(w http.ResponseWriter, r *http.Request, rdName, node string, dualPrimary bool) bool {
 	ctx := r.Context()
-	opts := s.SharedSecondConsumers
-	opts.DualPrimary = dualPrimary
+	// A second consumer of a raw volume is served (8.3); of a qcow2
+	// volume, it needs the forwarding of 8.4, which is not there yet.
+	opts := attach.Options{DualPrimary: dualPrimary, SecondConsumerRaw: true}
 
 	deadline := time.Now().Add(s.sharedAttachWait())
 

@@ -400,3 +400,17 @@ func TestSweep(t *testing.T) {
 		t.Fatalf("an orphan mapping survived: %v %v", err, e.lvm.Commands())
 	}
 }
+
+// 8.3: the second consumer of a raw volume maps while the first, also in
+// attach.nodes, has it mapped and open.
+func TestSyncSecondConsumerRaw(t *testing.T) {
+	t.Parallel()
+
+	e := newEnv(t, crdv1alpha1.SharedVolumeAttach{Epoch: 4, Nodes: []string{other, self}}, nil)
+	e.setReport(t, other, crdv1alpha1.ResourceSharedStatus{ObservedEpoch: 3, State: crdv1alpha1.ResourceSharedStateActive})
+
+	_, err := e.sync(t)
+	if err != nil || !called(e.lvm, "lvchange -ay") {
+		t.Fatalf("the second consumer did not map: %v %v", err, e.lvm.Commands())
+	}
+}
