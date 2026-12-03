@@ -23,6 +23,7 @@ func TestSiblingSharedReportWakes(t *testing.T) {
 
 	for name, change := range map[string]func(s *blockstoriov1alpha1.ResourceSharedStatus){
 		"waiting":     func(s *blockstoriov1alpha1.ResourceSharedStatus) { s.Waiting = true },
+		"holder":      func(s *blockstoriov1alpha1.ResourceSharedStatus) { s.Holder = "WriteReleased" },
 		"released":    func(s *blockstoriov1alpha1.ResourceSharedStatus) { s.ImageOpenEpoch = nil },
 		"reopened":    func(s *blockstoriov1alpha1.ResourceSharedStatus) { s.ImageOpenEpoch = at(4) },
 		"epoch":       func(s *blockstoriov1alpha1.ResourceSharedStatus) { s.ObservedEpoch = 4 },

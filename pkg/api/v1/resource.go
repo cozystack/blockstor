@@ -565,4 +565,5 @@ type SharedAttachment struct {
 	RequestedPhysicalSizeKib int64
 	ForwardEndpoint          string
 	Waiting                  bool
+	Holder                   string
 }

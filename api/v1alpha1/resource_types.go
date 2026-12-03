@@ -423,6 +423,29 @@ const (
 	ResourceSharedStateDeactivating ResourceSharedState = "Deactivating"
 )
 
+// ResourceSharedHolder is what the processes that hold a node's device
+// of a qcow2 volume hold on it, by QEMU's image locks
+// (docs/shared-lun-qcow2.md 9.2, QN8).
+// +kubebuilder:validation:Enum=NoHolder;WriteLocked;WriteReleased;Unlocked;NoLocksSeen
+type ResourceSharedHolder string
+
+const (
+	// ResourceSharedHolderNone: no process holds the device.
+	ResourceSharedHolderNone ResourceSharedHolder = "NoHolder"
+	// ResourceSharedHolderWriteLocked: a holder has QEMU's write lock:
+	// a QEMU that runs the guest.
+	ResourceSharedHolderWriteLocked ResourceSharedHolder = "WriteLocked"
+	// ResourceSharedHolderWriteReleased: the holder dropped the write
+	// lock and keeps the device open: a migration source that flushed.
+	ResourceSharedHolderWriteReleased ResourceSharedHolder = "WriteReleased"
+	// ResourceSharedHolderUnlocked: held without the write lock: an
+	// incoming migration target before the switchover, or a probe.
+	ResourceSharedHolderUnlocked ResourceSharedHolder = "Unlocked"
+	// ResourceSharedHolderNoLocks: held for a while and never locked:
+	// QEMU with locking=off, or a consumer that is not QEMU.
+	ResourceSharedHolderNoLocks ResourceSharedHolder = "NoLocksSeen"
+)
+
 // ResourceSharedStatus is a node's confirmation about its attachment of a
 // volume in a shared pool. It never shows less than the truth: intent is
 // written before the act, release after it.
@@ -485,6 +508,16 @@ type ResourceSharedStatus struct {
 	// once the writer reports that it gave the image up.
 	// +optional
 	Waiting bool `json:"waiting,omitempty"`
+
+	// holder is, for qcow2, what the holders of this node's device hold
+	// on it by QEMU's image locks (docs/shared-lun-qcow2.md 9.2, QN8).
+	// Requests waiting on a node ask for the image only while its holder
+	// has the write lock, unless the writer's holder takes no locks or
+	// nothing holds the writer's device; a writer whose holder dropped
+	// the write lock gives the image up. Empty when the node's qsd pod
+	// does not read the locks.
+	// +optional
+	Holder ResourceSharedHolder `json:"holder,omitempty"`
 
 	// forwardEndpoint is, for the qcow2 writer, the address a migration
 	// target reads and writes through.

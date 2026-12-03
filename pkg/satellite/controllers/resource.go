@@ -606,7 +606,7 @@ func siblingChangeAffectsApply(oldR, newR *blockstoriov1alpha1.Resource) bool {
 func sameSharedHandover(left, right []blockstoriov1alpha1.ResourceSharedStatus) bool {
 	return slices.EqualFunc(left, right, func(a, b blockstoriov1alpha1.ResourceSharedStatus) bool {
 		return a.VolumeNumber == b.VolumeNumber && a.ObservedEpoch == b.ObservedEpoch && a.State == b.State &&
-			a.Waiting == b.Waiting && int64PtrEqual(a.ImageOpenEpoch, b.ImageOpenEpoch)
+			a.Waiting == b.Waiting && a.Holder == b.Holder && int64PtrEqual(a.ImageOpenEpoch, b.ImageOpenEpoch)
 	})
 }
 

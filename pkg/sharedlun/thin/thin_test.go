@@ -23,7 +23,9 @@ import (
 	"errors"
 	"slices"
 	"testing"
+	"time"
 
+	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	"github.com/cozystack/blockstor/pkg/qsd/daemon"
 	"github.com/cozystack/blockstor/pkg/qsd/permit"
 	"github.com/cozystack/blockstor/pkg/qsd/supervisor"
@@ -65,6 +67,12 @@ func (p *pod) Stop(_ context.Context, name string) error {
 
 func (p *pod) Kill(_ context.Context, name string) error {
 	p.log = append(p.log, "kill"+p.held(name))
+
+	return p.fail
+}
+
+func (p *pod) Refuse(_ context.Context, name string) error {
+	p.log = append(p.log, "refuse "+name)
 
 	return p.fail
 }
@@ -248,5 +256,27 @@ func TestObserveAndDevice(t *testing.T) {
 
 	if usage, _ := exp.Observe(t.Context(), "pvc-1", 0); usage.Requested != 0 {
 		t.Fatalf("usage %+v", usage)
+	}
+}
+
+// QN8: the pod's holder state and waiting time reach the satellite, and
+// Refuse goes to the volume's device.
+func TestObserveHolderAndRefuse(t *testing.T) {
+	t.Parallel()
+
+	exp, p := setup(t)
+	since := time.Unix(1700000000, 0)
+	p.status[name] = supervisor.Status{
+		Name: name, Kind: supervisor.KindStandby, Waiting: true, WaitingSince: &since,
+		Holder: supervisor.HolderWriteReleased,
+	}
+
+	usage, err := exp.Observe(t.Context(), "pvc-1", 0)
+	if err != nil || usage.Holder != crdv1alpha1.ResourceSharedHolderWriteReleased || !usage.WaitingSince.Equal(since) {
+		t.Fatalf("usage %+v %v", usage, err)
+	}
+
+	if err := exp.Refuse(t.Context(), "pvc-1", 0); err != nil || p.log[len(p.log)-1] != "refuse "+name {
+		t.Fatalf("refuse: %v %v", err, p.log)
 	}
 }

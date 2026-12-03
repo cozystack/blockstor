@@ -31,6 +31,7 @@ import (
 	"slices"
 	"time"
 
+	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	"github.com/cozystack/blockstor/pkg/qsd/daemon"
 	"github.com/cozystack/blockstor/pkg/qsd/hostdev"
 	"github.com/cozystack/blockstor/pkg/qsd/supervisor"
@@ -60,6 +61,7 @@ type QSD interface {
 	Standby(ctx context.Context, spec *supervisor.VolumeSpec) (string, error)
 	Stop(ctx context.Context, name string) error
 	Kill(ctx context.Context, name string) error
+	Refuse(ctx context.Context, name string) error
 	List(ctx context.Context) ([]supervisor.Status, error)
 }
 
@@ -104,6 +106,11 @@ type Usage struct {
 	Standby bool
 	// Waiting: requests wait on the standby device for the image (9.2).
 	Waiting bool
+	// WaitingSince is when they started to wait; zero while none do.
+	WaitingSince time.Time
+	// Holder is what the holders of the consumer's device hold on it
+	// by QEMU's image locks (QN8); empty when the pod does not say.
+	Holder crdv1alpha1.ResourceSharedHolder
 }
 
 // Exporter drives this node's qcow2 volumes.
@@ -178,7 +185,27 @@ func (e *Exporter) Observe(ctx context.Context, rdName string, vn int32) (Usage,
 		usage.Requested = st.Requested
 	}
 
+	if st.WaitingSince != nil {
+		usage.WaitingSince = *st.WaitingSince
+	}
+
+	usage.Holder = crdv1alpha1.ResourceSharedHolder(st.Holder)
+
 	return usage, nil
+}
+
+// Refuse turns the volume's armed standby device back to refusing: what
+// waits on it fails (9.2). The bound on a request that waits without a
+// holder that may write.
+func (e *Exporter) Refuse(ctx context.Context, rdName string, vn int32) error {
+	name := VDUSEName(rdName, vn)
+
+	err := e.QSD.Refuse(ctx, name)
+	if err != nil {
+		return fmt.Errorf("refuse on %s: %w", name, err)
+	}
+
+	return nil
 }
 
 // Device reports whether the consumer device exists and is open.

@@ -887,6 +887,22 @@ spec:
                       format: int64
                       minimum: 0
                       type: integer
+                    holder:
+                      description: |-
+                        holder is, for qcow2, what the holders of this node's device hold
+                        on it by QEMU's image locks (docs/shared-lun-qcow2.md 9.2, QN8).
+                        Requests waiting on a node ask for the image only while its holder
+                        has the write lock, unless the writer's holder takes no locks or
+                        nothing holds the writer's device; a writer whose holder dropped
+                        the write lock gives the image up. Empty when the node's qsd pod
+                        does not read the locks.
+                      enum:
+                      - NoHolder
+                      - WriteLocked
+                      - WriteReleased
+                      - Unlocked
+                      - NoLocksSeen
+                      type: string
                     imageOpenEpoch:
                       description: |-
                         imageOpenEpoch is, for qcow2, the epoch under which this node's
