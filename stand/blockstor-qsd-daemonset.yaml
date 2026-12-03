@@ -1,0 +1,73 @@
+# blockstor-qsd DaemonSet: the storage daemons of qcow2 volumes on
+# shared LUNs (docs/shared-lun-qcow2.md 5.2). One qemu-storage-daemon
+# per attached volume, exported to the host through VDUSE and the
+# vDPA bus, behind a device-mapper device the consumer opens. The
+# satellite of the same node drives it over the unix socket and the
+# permit files in /run/blockstor/qsd.
+#
+#   - hostNetwork: the vdpa netlink family is reachable only from the
+#     host network namespace.
+#   - privileged, hostPath /dev: /dev/vduse/control, the LVs, dm.
+#   - hostPath /run/blockstor/qsd: socket, recorded specs, permits and
+#     each daemon's TMPDIR. /run on purpose: the reconnect state must
+#     survive a pod restart and must not survive a reboot.
+#   - OnDelete: a replacement pauses every qcow2 volume of the node
+#     until the new pod has reattached; it happens only when an
+#     operator deletes the pod (5.6).
+#   - no memory limit: a limit on the pod lets the kernel kill any
+#     daemon in it.
+#   - the node needs the modules vdpa, vduse and virtio_vdpa, loaded
+#     through the machine configuration (5.7); GET /v1/health on the
+#     socket says which are missing.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: blockstor-qsd
+  namespace: blockstor-system
+automountServiceAccountToken: false
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: blockstor-qsd
+  namespace: blockstor-system
+  labels: {app: blockstor-qsd}
+spec:
+  selector: {matchLabels: {app: blockstor-qsd}}
+  updateStrategy:
+    type: OnDelete
+  template:
+    metadata: {labels: {app: blockstor-qsd}}
+    spec:
+      serviceAccountName: blockstor-qsd
+      automountServiceAccountToken: false
+      priorityClassName: system-node-critical
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      tolerations:
+        - operator: Exists
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - {key: node-role.kubernetes.io/control-plane, operator: DoesNotExist}
+      # SIGTERM quits every daemon in parallel within 45 s, so that
+      # what was in flight is written and the images are closed.
+      terminationGracePeriodSeconds: 60
+      containers:
+        - name: qsd
+          image: __REGISTRY__/blockstor-qsd:dev
+          imagePullPolicy: IfNotPresent
+          args:
+            - --state-dir=/run/blockstor/qsd
+          securityContext:
+            privileged: true
+          volumeMounts:
+            - {name: dev, mountPath: /dev}
+            - {name: state, mountPath: /run/blockstor/qsd}
+          resources:
+            requests: {cpu: 50m, memory: 128Mi}
+      volumes:
+        - {name: dev, hostPath: {path: /dev, type: Directory}}
+        - {name: state, hostPath: {path: /run/blockstor/qsd, type: DirectoryOrCreate}}

@@ -56,7 +56,8 @@ RUN if [ -d .git ]; then GIT_HASH=$(git rev-parse HEAD 2>/dev/null || echo "${GI
              -X github.com/cozystack/blockstor/pkg/version.LinstorBuildTime=${BUILD_TIME}"; \
     CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -a -ldflags "${LDFLAGS}" -o controller ./cmd/controller && \
     CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -a -ldflags "${LDFLAGS}" -o apiserver  ./cmd/apiserver && \
-    CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -a -ldflags "${LDFLAGS}" -o satellite  ./cmd/satellite
+    CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -a -ldflags "${LDFLAGS}" -o satellite  ./cmd/satellite && \
+    CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -a -ldflags "${LDFLAGS}" -o qsd        ./cmd/qsd
 
 # The satellite needs to shell out to drbdadm/lvs/zfs/cryptsetup, none
 # of which are in distroless:static. We use debian-slim for it (and let
@@ -78,6 +79,23 @@ WORKDIR /
 COPY --from=builder /workspace/apiserver .
 USER 65532:65532
 ENTRYPOINT ["/apiserver"]
+
+# The blockstor-qsd pod serves qcow2 volumes on shared LUNs
+# (docs/shared-lun-qcow2.md 5.2): the supervisor runs one
+# qemu-storage-daemon per attached volume and puts it behind a
+# device-mapper device. qemu-system-common ships qemu-storage-daemon,
+# qemu-utils ships qemu-img for the format step, iproute2 the vdpa tool
+# and dmsetup the consumer's device. The satellite image gains nothing.
+# This stage stays before the satellite's, so that a build without
+# --target still ends with the satellite.
+FROM debian:trixie-slim AS qsd
+RUN apt-get update -qq && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        qemu-system-common qemu-utils iproute2 dmsetup && \
+    rm -rf /var/lib/apt/lists/*
+WORKDIR /
+COPY --from=builder /workspace/qsd /usr/local/bin/qsd
+ENTRYPOINT ["/usr/local/bin/qsd"]
 
 FROM debian:trixie-slim AS satellite
 # drbd-utils comes from LINBIT's public repository, the one the LINSTOR
