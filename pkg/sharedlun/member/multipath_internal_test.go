@@ -23,9 +23,11 @@ import (
 	"testing"
 	"time"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	"github.com/cozystack/blockstor/pkg/sharedlun/internal/lagcache"
 	"github.com/cozystack/blockstor/pkg/sharedlun/reservation"
 )
 
@@ -61,6 +63,83 @@ func newMultipathWorld(t *testing.T) *regWorld {
 	w.mapLV(t, lvName, false)
 
 	return w
+}
+
+// lagging gives the runner a cache that lags behind the API server, and
+// the API server as its direct reader.
+func (w *regWorld) lagging(t *testing.T) *lagcache.Client {
+	t.Helper()
+
+	lag := lagcache.New(w.cli)
+	w.runner.Client, w.runner.Reader = lag, w.cli
+
+	return lag
+}
+
+// setDevice writes node-b's device report in the API server.
+func (w *regWorld) setDevice(t *testing.T, device crdv1alpha1.SharedSpaceNodeDevice) {
+	t.Helper()
+
+	var spc crdv1alpha1.SharedSpace
+
+	err := w.cli.Get(t.Context(), client.ObjectKey{Name: "san-a"}, &spc)
+	if err == nil {
+		for i := range spc.Status.Reservations.Nodes {
+			if spc.Status.Reservations.Nodes[i].Node == node {
+				spc.Status.Reservations.Nodes[i].Device = device
+			}
+		}
+
+		err = w.cli.Status().Update(t.Context(), &spc)
+	}
+
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// m1 of review r6: the device report is compared on a direct read and
+// kept from the stored entry, so a stale cache neither skips the report
+// nor writes an old one back.
+func TestTheDeviceReportIsNotTakenFromTheCache(t *testing.T) {
+	t.Parallel()
+
+	spc := &crdv1alpha1.SharedSpace{ObjectMeta: metav1.ObjectMeta{Name: "san-a"}}
+
+	// The cache still says Multipath; the API server says SinglePath.
+	w := newMultipathWorld(t)
+	lag := w.lagging(t)
+
+	err := lag.Freeze(t.Context(), spc)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	w.setDevice(t, crdv1alpha1.SharedSpaceNodeSinglePath)
+
+	err = w.register(t)
+	if err != nil || w.entry(t).Device != crdv1alpha1.SharedSpaceNodeMultipath {
+		t.Fatalf("the report must be compared on a direct read: %v %+v", err, w.entry(t))
+	}
+
+	// The cache says SinglePath; the API server says Multipath: a state
+	// change keeps the stored report.
+	lag.Thaw()
+	w.setDevice(t, crdv1alpha1.SharedSpaceNodeSinglePath)
+
+	err = lag.Freeze(t.Context(), spc)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	w.setDevice(t, crdv1alpha1.SharedSpaceNodeMultipath)
+
+	member := crdv1alpha1.SharedSpaceMember{Node: node, KeyEpoch: 1}
+
+	err = w.runner.writeEntry(t.Context(), "san-a", member, crdv1alpha1.SharedSpaceNodeUnregistered, "test")
+	if err != nil || w.entry(t).Device != crdv1alpha1.SharedSpaceNodeMultipath {
+		t.Fatalf("a state change must keep the stored report: %v %+v", err, w.entry(t))
+	}
 }
 
 func (w *regWorld) pathKey(path string) bool {
@@ -119,6 +198,10 @@ func TestAFencedMemberRegistersNoPath(t *testing.T) {
 	w := newMultipathWorld(t)
 	w.target.ReloginPath(node, "sdd")
 
+	// The cache lags: only the direct read sees the fence (m2 of review
+	// r6).
+	lag := w.lagging(t)
+
 	// The fence lands between the pass's first read and the read before
 	// the path is registered.
 	fenced := false
@@ -131,7 +214,11 @@ func TestAFencedMemberRegistersNoPath(t *testing.T) {
 
 		var spc crdv1alpha1.SharedSpace
 
-		err := w.cli.Get(t.Context(), client.ObjectKey{Name: "san-a"}, &spc)
+		err := lag.Freeze(t.Context(), &crdv1alpha1.SharedSpace{ObjectMeta: metav1.ObjectMeta{Name: "san-a"}})
+		if err == nil {
+			err = w.cli.Get(t.Context(), client.ObjectKey{Name: "san-a"}, &spc)
+		}
+
 		if err == nil {
 			spc.Spec.Members[1].Fenced, spc.Spec.Members[1].Evidence = true, "tainted"
 			err = w.cli.Update(t.Context(), &spc)

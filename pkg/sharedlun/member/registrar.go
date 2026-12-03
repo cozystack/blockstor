@@ -833,13 +833,18 @@ func (r *Runner) writeEntry(ctx context.Context, spaceID string, member crdv1alp
 			return
 		}
 
+		// The device report as stored, not as cached (m1 of review r6).
+		next.Device = nodes[i].Device
+
 		next.Node = nodes[i].Node
 		nodes[i] = next
 	})
 }
 
 // reportKind writes in the node's entry, when there is one, how the node
-// reaches the LUN (D52).
+// reaches the LUN (D52). It compares against a direct read and writes
+// only that field, so a stale cache neither skips nor undoes the report
+// (m1 of review r6).
 func (r *Runner) reportKind(ctx context.Context, spaceID string, dev reservation.Device) {
 	kind := crdv1alpha1.SharedSpaceNodeSinglePath
 	if _, isMP := dev.(reservation.Multipath); isMP {
@@ -848,7 +853,7 @@ func (r *Runner) reportKind(ctx context.Context, spaceID string, dev reservation
 
 	var space crdv1alpha1.SharedSpace
 
-	err := r.Client.Get(ctx, client.ObjectKey{Name: spaceID}, &space)
+	err := r.reader().Get(ctx, client.ObjectKey{Name: spaceID}, &space)
 	if err != nil {
 		return
 	}

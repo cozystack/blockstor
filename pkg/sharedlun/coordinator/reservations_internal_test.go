@@ -41,6 +41,7 @@ import (
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/naming"
 	"github.com/cozystack/blockstor/pkg/sharedlun/attach"
+	"github.com/cozystack/blockstor/pkg/sharedlun/internal/lagcache"
 	"github.com/cozystack/blockstor/pkg/sharedlun/reservation"
 	"github.com/cozystack/blockstor/pkg/sharedlun/vg"
 )
@@ -858,6 +859,42 @@ func TestASinglePathFenceIsRecordedAtOnce(t *testing.T) {
 
 	if !mp.observed(t, peer).Preempted {
 		t.Fatal("the fence must be recorded once it settled")
+	}
+}
+
+// m1, m2 of review r6: the wait is decided on a direct read of the
+// device report: a cache that still says SinglePath does not shorten
+// the fence of a node that reported Multipath since.
+func TestTheSettleIsDecidedOnADirectRead(t *testing.T) {
+	t.Parallel()
+
+	w := enabled(t)
+	w.setDevice(t, peer, crdv1alpha1.SharedSpaceNodeSinglePath)
+	w.fenceMember(t, peer)
+
+	lag := lagcache.New(w.cli)
+	w.coord.cfg.Client, w.coord.cfg.Reader = lag, w.cli
+
+	err := lag.Freeze(t.Context(), &crdv1alpha1.SharedSpace{ObjectMeta: metav1.ObjectMeta{Name: spaceID}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	w.setDevice(t, peer, crdv1alpha1.SharedSpaceNodeMultipath)
+
+	var cached crdv1alpha1.SharedSpace
+
+	err = lag.Get(t.Context(), client.ObjectKey{Name: spaceID}, &cached)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_ = w.coord.reservations(t.Context(), &cached, []string{"/dev/sdb"})
+
+	lag.Thaw()
+
+	if w.observed(t, peer).Preempted {
+		t.Fatal("a fence of a node the API server reports on a multipath map must settle")
 	}
 }
 

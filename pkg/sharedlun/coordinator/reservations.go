@@ -711,7 +711,16 @@ func (c *Coordinator) fence(ctx context.Context, dev reservation.Device, own uin
 			errPreempt, m.Node, other)
 	}
 
-	settled, err := c.settled(dev, own, m, settleFor(space, m.Node, c.cfg.Timings.settleAfter()))
+	// The device report decides the wait; it is read directly, so a stale
+	// cache cannot shorten it (m1 of review r6).
+	var fresh crdv1alpha1.SharedSpace
+
+	err := c.reader().Get(ctx, client.ObjectKey{Name: c.cfg.SpaceID}, &fresh)
+	if err != nil {
+		return fmt.Errorf("read the shared space: %w", err)
+	}
+
+	settled, err := c.settled(dev, own, m, settleFor(&fresh, m.Node, c.cfg.Timings.settleAfter()))
 	if err != nil || !settled {
 		return err
 	}
