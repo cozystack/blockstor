@@ -210,6 +210,78 @@ func TestMultipathdKeysAreFound(t *testing.T) {
 	}
 }
 
+// m4 of review r6: symbolic links in the host's /etc are followed as the
+// host follows them, an absolute target being a host path; one that
+// leaves /etc, which the satellite does not see, refuses instead of
+// reading as absent.
+func TestMultipathdKeysFollowTheHostsLinks(t *testing.T) {
+	t.Parallel()
+
+	key := "defaults {\n reservation_key 0x1\n}\n"
+
+	for name, tc := range map[string]struct {
+		files map[string]string
+		links map[string]string // link -> target, both relative to etc
+		want  string
+	}{
+		"multipath.conf linked absolutely within /etc": {
+			files: map[string]string{"static/multipath.conf": key},
+			links: map[string]string{"multipath.conf": "/etc/static/multipath.conf"},
+			want:  ReasonMultipathdKeys,
+		},
+		"a conf.d file linked relatively": {
+			files: map[string]string{"shared/pr.conf": key},
+			links: map[string]string{"multipath/conf.d/pr.conf": "../../shared/pr.conf"},
+			want:  ReasonMultipathdKeys,
+		},
+		"a conf.d file linked absolutely": {
+			files: map[string]string{"shared/pr.conf": key},
+			links: map[string]string{"multipath/conf.d/pr.conf": "/etc/shared/pr.conf"},
+			want:  ReasonMultipathdKeys,
+		},
+		"the multipath directory linked": {
+			files: map[string]string{"mp/prkeys": "0x1 36001405abc\n"},
+			links: map[string]string{"multipath": "/etc/mp"},
+			want:  ReasonMultipathdKeys,
+		},
+		"a link out of /etc": {
+			links: map[string]string{"multipath.conf": "/usr/lib/multipath/multipath.conf"},
+			want:  ReasonMultipathConfigUnreadable,
+		},
+		"a relative link out of /etc": {
+			links: map[string]string{"multipath.conf": "../usr/multipath.conf"},
+			want:  ReasonMultipathConfigUnreadable,
+		},
+		"a loop": {
+			links: map[string]string{"multipath.conf": "/etc/a", "a": "/etc/multipath.conf"},
+			want:  ReasonMultipathConfigUnreadable,
+		},
+		"a link to nothing within /etc": {
+			links: map[string]string{"multipath.conf": "/etc/gone.conf"},
+		},
+	} {
+		etc := t.TempDir()
+
+		for path, content := range tc.files {
+			writeFile(t, filepath.Join(etc, path), content)
+		}
+
+		for link, target := range tc.links {
+			mkdir(t, filepath.Dir(filepath.Join(etc, link)))
+
+			err := os.Symlink(target, filepath.Join(etc, link))
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		err := MultipathdKeys(etc)
+		if got := DeviceReason(err); got != tc.want || (tc.want == "" && err != nil) {
+			t.Errorf("%s: want %q, got %v", name, tc.want, err)
+		}
+	}
+}
+
 func mkdir(t *testing.T, path string) {
 	t.Helper()
 

@@ -77,7 +77,10 @@ const HostEtc = "/host/etc"
 // multipathDir is multipathd's directory on the host: the default
 // config_dir (multipathDir/conf.d) and prkeys_file (multipathDir/prkeys)
 // are in it.
-const multipathDir = "/etc/multipath"
+const multipathDir = hostEtcRoot + "/multipath"
+
+// hostEtcRoot is the host's /etc, mounted at HostEtc.
+const hostEtcRoot = "/etc"
 
 // ErrDeviceMapper: reservation commands are not issued through this
 // device. An error that matches it carries the reason of the node's
@@ -205,7 +208,10 @@ func MultipathdKeys(etc string) error {
 		return &deviceError{reason: ReasonHostEtcNotMounted, detail: fmt.Sprintf("%s: %v", etc, err)}
 	}
 
-	main := filepath.Join(etc, "multipath.conf")
+	main, err := hostFile(etc, hostEtcRoot+"/multipath.conf")
+	if err != nil {
+		return err
+	}
 
 	settings, err := readSettings(main)
 	if err != nil {
@@ -222,7 +228,7 @@ func MultipathdKeys(etc string) error {
 		return err
 	}
 
-	confs, err := confFiles(confDir)
+	confs, err := confFiles(etc, confDir)
 	if err != nil {
 		return err
 	}
@@ -290,12 +296,64 @@ func onHost(etc, value, fallback string) (string, error) {
 		return "", &deviceError{reason: ReasonMultipathConfigElsewhere, detail: value}
 	}
 
-	return filepath.Join(etc, strings.TrimPrefix(clean, "/etc")), nil
+	return hostFile(etc, clean)
 }
 
-// confFiles lists the *.conf files of dir; a dir that is not there has
-// none.
-func confFiles(dir string) ([]string, error) {
+// symlinkHops bounds the symbolic links followed for one path.
+const symlinkHops = 16
+
+// hostFile returns where the host's path, under /etc, is seen below etc
+// (the host's /etc as mounted). Symbolic links are followed as the host
+// follows them: an absolute target is a path on the host, not in the
+// container, and a relative one is taken from the link's directory. A
+// link that leads out of /etc, which is not mounted, refuses: what
+// multipathd reads there is unknown. A path that does not exist is
+// returned as it is, and reads as absent.
+func hostFile(etc, path string) (string, error) {
+	hops := 0
+	rest := strings.Split(strings.TrimPrefix(filepath.Clean(path), hostEtcRoot+"/"), "/")
+	host := hostEtcRoot
+
+	for len(rest) > 0 {
+		next := filepath.Join(host, rest[0])
+		local := filepath.Join(etc, strings.TrimPrefix(next, hostEtcRoot))
+
+		info, err := os.Lstat(local)
+		if err != nil || info.Mode()&os.ModeSymlink == 0 {
+			host, rest = next, rest[1:]
+
+			continue
+		}
+
+		hops++
+
+		target, err := os.Readlink(local)
+		if err != nil || hops > symlinkHops {
+			return "", &deviceError{reason: ReasonMultipathConfigUnreadable, detail: fmt.Sprintf("%s: %v", next, err)}
+		}
+
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(host, target)
+		}
+
+		target = filepath.Clean(target)
+		if !strings.HasPrefix(target, hostEtcRoot+"/") {
+			return "", &deviceError{
+				reason: ReasonMultipathConfigUnreadable,
+				detail: fmt.Sprintf("%s links to %s, outside the host's /etc that the satellite sees", next, target),
+			}
+		}
+
+		rest = append(strings.Split(strings.TrimPrefix(target, hostEtcRoot+"/"), "/"), rest[1:]...)
+		host = hostEtcRoot
+	}
+
+	return filepath.Join(etc, strings.TrimPrefix(host, hostEtcRoot)), nil
+}
+
+// confFiles lists the *.conf files of the host's dir, as seen below etc;
+// a dir that is not there has none.
+func confFiles(etc, dir string) ([]string, error) {
 	entries, err := os.ReadDir(dir)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -308,9 +366,16 @@ func confFiles(dir string) ([]string, error) {
 	var confs []string
 
 	for _, entry := range entries {
-		if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".conf") {
-			confs = append(confs, filepath.Join(dir, entry.Name()))
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".conf") {
+			continue
 		}
+
+		conf, err := hostFile(etc, hostEtcRoot+strings.TrimPrefix(filepath.Join(dir, entry.Name()), etc))
+		if err != nil {
+			return nil, err
+		}
+
+		confs = append(confs, conf)
 	}
 
 	return confs, nil
