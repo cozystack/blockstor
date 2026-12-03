@@ -222,15 +222,7 @@ func SharedSpaceCapacity(ctx context.Context, st store.Store, pools []apiv1.Stor
 		return nil, fmt.Errorf("list shared volumes: %w", err)
 	}
 
-	pending := map[string]int64{}
-
-	for i := range vols {
-		vol := &vols[i]
-		if vol.DeletionTimestamp.IsZero() && !naming.Same(vol.Spec.ResourceDefinition, definition) &&
-			(vol.Status.Phase == "" || vol.Status.Phase == crdv1alpha1.SharedVolumePhaseCreating) {
-			pending[vol.Spec.SharedSpaceID] += vol.Spec.PhysicalSizeKib
-		}
-	}
+	pending, growing := spaceDemand(vols, definition)
 
 	byID := make(map[string]*crdv1alpha1.SharedSpace, len(spaces))
 	for i := range spaces {
@@ -246,8 +238,49 @@ func SharedSpaceCapacity(ctx context.Context, st store.Store, pools []apiv1.Stor
 		}
 
 		out[i].TotalCapacity = space.Status.TotalCapacity
-		out[i].FreeCapacity = max(space.Status.FreeCapacity-pending[space.Name], 0)
+		out[i].FreeCapacity = max(space.Status.FreeCapacity-pending[space.Name]-growthReserve(space, growing[space.Name]), 0)
 	}
 
 	return out, nil
 }
+
+// spaceDemand returns, by space, the size of the volumes asked for and
+// not created yet, except those of definition, and whether a qcow2
+// volume below its cap may still grow.
+func spaceDemand(vols []crdv1alpha1.SharedVolume, definition string) (map[string]int64, map[string]bool) {
+	pending := map[string]int64{}
+	growing := map[string]bool{}
+
+	for i := range vols {
+		vol := &vols[i]
+		if !vol.DeletionTimestamp.IsZero() {
+			continue
+		}
+
+		if !naming.Same(vol.Spec.ResourceDefinition, definition) &&
+			(vol.Status.Phase == "" || vol.Status.Phase == crdv1alpha1.SharedVolumePhaseCreating) {
+			pending[vol.Spec.SharedSpaceID] += vol.Spec.PhysicalSizeKib
+		}
+
+		if vol.Spec.Format == crdv1alpha1.SharedVolumeFormatQcow2 && vol.Status.PhysicalSizeKib < vol.Spec.MaxPhysicalSizeKib {
+			growing[vol.Spec.SharedSpaceID] = true
+		}
+	}
+
+	return pending, growing
+}
+
+// growthReserve is the share of the space's volume group that new
+// volumes of either kind may not take while qcow2 volumes below their
+// cap exist (docs/shared-lun-qcow2.md 10, QN5). Off, 0, by default: like
+// LVM_THIN, the pool is governed by the oversubscription ratios alone.
+func growthReserve(space *crdv1alpha1.SharedSpace, growing bool) int64 {
+	pct := int64(space.Spec.Qcow2.GrowthReservePercent)
+	if !growing || pct <= 0 {
+		return 0
+	}
+
+	return space.Status.TotalCapacity * pct / percent
+}
+
+const percent = 100

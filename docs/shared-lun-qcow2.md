@@ -757,7 +757,7 @@ The virtual sizes of a qcow2 pool may exceed the VG. The existing oversubscripti
 
 A full VG does not corrupt anything, and it does pause every growing volume at once. Two pools draw from one VG, and a large raw volume can take the space that existing qcow2 volumes were going to grow into.
 
-**Decision (QN5, replaces Q17): as in LINSTOR, a qcow2 pool is governed by the oversubscription ratios alone, exactly like `LVM_THIN`.** `MaxOversubscriptionRatio`, `MaxFreeCapacityOversubscriptionRatio` and `MaxTotalCapacityOversubscriptionRatio` apply to `SHARED_LVM_QCOW2` through the same thin lists as to `LVM_THIN` (`pkg/rest/oversubscription.go`, `isThinProvider`; `pkg/placer/oversub.go`, `isThinForOversub`; both pinned by a test). An operator who wants growth to win over new volumes sets `growthReservePercent`, 0 (off) by default: the placer and the create path then treat that share of the VG as unavailable for new volumes of either pool as long as qcow2 volumes below their cap exist, and extensions use everything. The field is in the API; the placer does not read it yet (13). The space also reports a condition `GrowthStarved` when free space is below the sum of the open growth requests, and the coordinator emits an Event for each failed extension. Metrics per volume: virtual, LV size, allocated, cap, suspended seconds.
+**Decision (QN5, replaces Q17): as in LINSTOR, a qcow2 pool is governed by the oversubscription ratios alone, exactly like `LVM_THIN`.** `MaxOversubscriptionRatio`, `MaxFreeCapacityOversubscriptionRatio` and `MaxTotalCapacityOversubscriptionRatio` apply to `SHARED_LVM_QCOW2` through the same thin lists as to `LVM_THIN` (`pkg/rest/oversubscription.go`, `isThinProvider`; `pkg/placer/oversub.go`, `isThinForOversub`; both pinned by a test). An operator who wants growth to win over new volumes sets `growthReservePercent`, 0 (off) by default: the capacity every placement, size query and advice reads (`placer.SharedSpaceCapacity`) then leaves that share of the VG out for new volumes of either pool as long as a qcow2 volume below its cap exists in the space, and extensions use everything. The space also reports a condition `GrowthStarved` when free space is below the sum of the open growth requests, and the coordinator emits an Event for each failed extension. Metrics per volume: virtual, LV size, allocated, cap, suspended seconds.
 
 ## 11. On the wire
 
@@ -844,7 +844,6 @@ Section 6.2. Decided on X11's numbers.
 | Automatic leak repair | `qemu-img check -r leaks` at the first attach after an unclean close |
 | Per-volume upgrade handover between two QSD pods | 5.6, if X1 calls for it |
 | Discard of an LV's extents on delete | for LUNs that are thin themselves; `lvremove` with discards can outlast the coordinator's command timeout |
-| `growthReservePercent` in the placer and the create path | the field is in the API, off by default (QN5); nothing reads it yet |
 | A watchdog on the supervisor | closes the stuck-supervisor case of 7.4 |
 
 ## 14. What changes in the code already written

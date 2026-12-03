@@ -328,6 +328,63 @@ func TestSharedSpaceCapacity(t *testing.T) {
 	}
 }
 
+// QN5: growthReservePercent keeps the last N % of the VG from new
+// volumes of either kind while a qcow2 volume below its cap exists; it
+// has no effect at 0 or when every qcow2 volume reached its cap.
+func TestSharedSpaceGrowthReserve(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		pct           int32
+		physical, max int64
+		free          int64
+	}{
+		"off by default":           {0, 100, 500, 300},
+		"a qcow2 volume can grow":  {10, 100, 500, 200},
+		"every volume at its cap":  {10, 500, 500, 300},
+		"reserve larger than free": {50, 100, 500, 0},
+	} {
+		st := store.NewInMemory()
+		ctx := t.Context()
+
+		space := &crdv1alpha1.SharedSpace{
+			ObjectMeta: metav1.ObjectMeta{Name: "san-a"}, Spec: crdv1alpha1.SharedSpaceSpec{VGName: "san_a"},
+			Status: crdv1alpha1.SharedSpaceStatus{TotalCapacity: 1000, FreeCapacity: 300},
+		}
+		space.Spec.Qcow2.GrowthReservePercent = tc.pct
+
+		if err := st.SharedSpaces().Create(ctx, space); err != nil {
+			t.Fatal(err)
+		}
+
+		err := st.SharedVolumes().Create(ctx, &crdv1alpha1.SharedVolume{
+			ObjectMeta: metav1.ObjectMeta{Name: store.SharedVolumeName("pvc-q", 0)},
+			Spec: crdv1alpha1.SharedVolumeSpec{
+				SharedSpaceID: "san-a", ResourceDefinition: "pvc-q", Format: crdv1alpha1.SharedVolumeFormatQcow2,
+				VirtualSizeKib: tc.max, PhysicalSizeKib: tc.physical, MaxPhysicalSizeKib: tc.max,
+			},
+			Status: crdv1alpha1.SharedVolumeStatus{Phase: crdv1alpha1.SharedVolumePhaseReady, PhysicalSizeKib: tc.physical},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		pools := []apiv1.StoragePool{
+			{NodeName: "n1", StoragePoolName: "san", ProviderKind: apiv1.StoragePoolKindSharedLVM, SharedSpaceID: "san-a"},
+			{NodeName: "n1", StoragePoolName: "q", ProviderKind: apiv1.StoragePoolKindSharedLVMQcow2, SharedSpaceID: "san-a"},
+		}
+
+		got, err := placer.SharedSpaceCapacity(ctx, st, pools, "pvc-new")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if got[0].FreeCapacity != tc.free || got[1].FreeCapacity != tc.free {
+			t.Errorf("%s: free %d and %d, want %d", name, got[0].FreeCapacity, got[1].FreeCapacity, tc.free)
+		}
+	}
+}
+
 // The placer's capacity gate reads the space, not a node's older row.
 func TestPlaceReadsTheSharedSpaceCapacity(t *testing.T) {
 	t.Parallel()
