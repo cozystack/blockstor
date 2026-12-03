@@ -254,51 +254,12 @@ type fakeDevice struct {
 func (d *fakeDevice) Close() error { return nil }
 
 func (d *fakeDevice) Register(oldKey, newKey uint64) error {
-	if hook := d.t.BeforeRegister; hook != nil {
-		d.t.mu.Lock()
-		port := d.t.port(d.name())
-		d.t.mu.Unlock()
+	return d.register("register", oldKey, newKey)
+}
 
-		hook(port, oldKey, newKey)
-	}
-
-	port, err := d.begin("register", oldKey, newKey)
-	defer d.t.mu.Unlock()
-
-	if err != nil {
-		return err
-	}
-
-	if d.t.RefuseRegister {
-		return fmt.Errorf("%w: fake target", ErrRefused)
-	}
-
-	if d.t.TransientRegister {
-		return fmt.Errorf("%w: fake target", ErrTransient)
-	}
-
-	if d.t.FailRegister != nil {
-		return d.t.FailRegister
-	}
-
-	cur, registered := d.t.regs[port]
-
-	switch {
-	case !registered && oldKey != 0:
-		return ErrConflict
-	case registered && cur != oldKey:
-		return ErrConflict
-	case newKey == 0:
-		delete(d.t.regs, port)
-
-		if len(d.t.regs) == 0 {
-			d.t.reserved = false
-		}
-	default:
-		d.t.regs[port] = newKey
-	}
-
-	return nil
+// RegisterNoRetry is Register logged as "register-once" (D52).
+func (d *fakeDevice) RegisterNoRetry(oldKey, newKey uint64) error {
+	return d.register("register-once", oldKey, newKey)
 }
 
 func (d *fakeDevice) Reserve(key uint64) error {
@@ -392,6 +353,54 @@ func (d *fakeDevice) Capabilities() (Capabilities, error) {
 	}
 
 	return d.t.Caps, nil
+}
+
+func (d *fakeDevice) register(command string, oldKey, newKey uint64) error {
+	if hook := d.t.BeforeRegister; hook != nil {
+		d.t.mu.Lock()
+		port := d.t.port(d.name())
+		d.t.mu.Unlock()
+
+		hook(port, oldKey, newKey)
+	}
+
+	port, err := d.begin(command, oldKey, newKey)
+	defer d.t.mu.Unlock()
+
+	if err != nil {
+		return err
+	}
+
+	if d.t.RefuseRegister {
+		return fmt.Errorf("%w: fake target", ErrRefused)
+	}
+
+	if d.t.TransientRegister {
+		return fmt.Errorf("%w: fake target", ErrTransient)
+	}
+
+	if d.t.FailRegister != nil {
+		return d.t.FailRegister
+	}
+
+	cur, registered := d.t.regs[port]
+
+	switch {
+	case !registered && oldKey != 0:
+		return ErrConflict
+	case registered && cur != oldKey:
+		return ErrConflict
+	case newKey == 0:
+		delete(d.t.regs, port)
+
+		if len(d.t.regs) == 0 {
+			d.t.reserved = false
+		}
+	default:
+		d.t.regs[port] = newKey
+	}
+
+	return nil
 }
 
 // name is the device's port name before any re-login.

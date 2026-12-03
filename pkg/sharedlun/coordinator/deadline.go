@@ -65,16 +65,17 @@ type Timings struct {
 }
 
 // DefaultSettleAfter is longer than the time a node may take from its
-// direct read of its member to a path register landing on the target:
-// member.PathAddDeadline (5 s), plus the SCSI layer's command timeout
-// (sd's 30 s), plus one 10-second pass of the satellite, which also runs
-// at once on a reservation conflict in the kernel log.
+// direct read of its member to a path register landing on the target
+// with no transport outage: member.PathAddDeadline (5 s), plus the
+// register's own timeout (reservation.PathRegisterTimeout, 5 s) and a
+// 10 s error handler, plus one 10-second pass of the satellite, which
+// also runs at once on a reservation conflict in the kernel log.
 const DefaultSettleAfter = 45 * time.Second
 
 // DefaultSettleUnknown is the settle of a fence of a node whose command
 // bound is not known (no report, or a path whose transport is neither
-// iSCSI nor FC): iSCSI's default recovery_tmo of 120 s, the command and
-// error-handler timeouts and SettleMargin, rounded up.
+// iSCSI nor FC): iSCSI's default recovery_tmo of 120 s, the register's
+// and the error handler's timeouts and SettleMargin, rounded up.
 const DefaultSettleUnknown = 180 * time.Second
 
 // SettleMargin is added to a node's reported command bound: the node's

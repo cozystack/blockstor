@@ -19,14 +19,72 @@ limitations under the License.
 package reservation
 
 import (
+	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 )
 
+// M1 of review r7: the register of a path add is PERSISTENT RESERVE OUT,
+// REGISTER, with the old and the new key and APTPL set as the kernel's
+// generic register sets it, sent to the device once with
+// PathRegisterTimeout.
+func TestTheNoRetryRegisterIsAPersistentReserveOut(t *testing.T) {
+	t.Parallel()
+
+	var (
+		gotCDB, gotParams []byte
+		gotToDevice       bool
+		gotTimeout        time.Duration
+		answer            byte
+	)
+
+	run := func(cdb, buf []byte, toDevice bool, timeout time.Duration) (byte, []byte, int, error) {
+		gotCDB, gotParams, gotToDevice, gotTimeout = cdb, buf, toDevice, timeout
+
+		return answer, nil, 0, nil
+	}
+
+	err := registerNoRetry(run, 0, 0xB5000000AA000001)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	wantCDB := []byte{0x5F, 0x00, 0, 0, 0, 0, 0, 0, 24, 0}
+	if !bytes.Equal(gotCDB, wantCDB) {
+		t.Errorf("CDB % x, want % x", gotCDB, wantCDB)
+	}
+
+	wantParams := make([]byte, 24)
+	copy(wantParams[8:16], []byte{0xB5, 0, 0, 0, 0xAA, 0, 0, 1})
+	wantParams[20] = 0x01
+
+	if !bytes.Equal(gotParams, wantParams) {
+		t.Errorf("parameters % x, want % x", gotParams, wantParams)
+	}
+
+	if !gotToDevice || gotTimeout != PathRegisterTimeout || PathRegisterTimeout != 5*time.Second {
+		t.Errorf("want data to the device with a 5 s timeout, got %v %v", gotToDevice, gotTimeout)
+	}
+
+	_ = registerNoRetry(run, 0xB5000000AA000001, 0)
+	if !bytes.Equal(gotParams[0:8], []byte{0xB5, 0, 0, 0, 0xAA, 0, 0, 1}) || !bytes.Equal(gotParams[8:16], make([]byte, 8)) {
+		t.Errorf("the old key goes first: % x", gotParams)
+	}
+
+	answer = 0x18
+
+	err = registerNoRetry(run, 0, 1)
+	if !errors.Is(err, ErrConflict) {
+		t.Errorf("RESERVATION CONFLICT must be ErrConflict, got %v", err)
+	}
+}
+
 // sysPath lays out a SCSI disk name whose device sits under parent (a
-// path below /sys/devices), with its command and error-handler timeouts.
+// path below /sys/devices), with its command timeout, which the bound
+// does not use, and its error-handler timeout.
 func sysPath(t *testing.T, sys, name, parent, timeout, handler string) {
 	t.Helper()
 
@@ -41,9 +99,10 @@ func sysPath(t *testing.T, sys, name, parent, timeout, handler string) {
 	}
 }
 
-// M1 of review r6: the bound of a command on a path is the transport's
-// recovery time plus the command and error-handler timeouts; a map's is
-// the largest of its paths', unknown when any is.
+// M1 of reviews r6 and r7: the bound of the register that adds a path is
+// one recovery of the transport plus PathRegisterTimeout plus the error
+// handler's timeout, not the disk's own command timeout; a map's is the
+// largest of its paths', unknown when any is.
 func TestThePathCommandBoundIsReadFromSysfs(t *testing.T) {
 	t.Parallel()
 
@@ -64,9 +123,9 @@ func TestThePathCommandBoundIsReadFromSysfs(t *testing.T) {
 	sysPath(t, sys, "sdf", "pci0000:00/virtio1/host5/target5:0:0/5:0:0:1", "30\n", "10\n")
 
 	for name, want := range map[string]time.Duration{
-		"sdc": 160 * time.Second, // iSCSI: 120 + 30 + 10
-		"sdd": 45 * time.Second,  // FC with fast_io_fail_tmo: 5 + 30 + 10
-		"sde": 100 * time.Second, // FC without it: 60 + 30 + 10
+		"sdc": 135 * time.Second, // iSCSI: 120 + 5 + 10
+		"sdd": 20 * time.Second,  // FC with fast_io_fail_tmo: 5 + 5 + 10
+		"sde": 75 * time.Second,  // FC without it: 60 + 5 + 10
 	} {
 		got, err := PathCommandBound(sysBlock, name)
 		if err != nil || got != want {
@@ -79,7 +138,7 @@ func TestThePathCommandBoundIsReadFromSysfs(t *testing.T) {
 		t.Error("a transport that is neither iSCSI nor FC has no known bound")
 	}
 
-	if got := MapCommandBound(sysBlock, []string{"sdc", "sdd", "sde"}); got != 160*time.Second {
+	if got := MapCommandBound(sysBlock, []string{"sdc", "sdd", "sde"}); got != 135*time.Second {
 		t.Errorf("a map's bound is its longest path's, got %v", got)
 	}
 

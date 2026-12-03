@@ -53,6 +53,31 @@ type Multipath interface {
 	CommandBound() time.Duration
 }
 
+// NoRetryRegisterer is a path that can send REGISTER once, without the
+// SCSI midlayer's retries, with PathRegisterTimeout (D52).
+type NoRetryRegisterer interface {
+	RegisterNoRetry(oldKey, newKey uint64) error
+}
+
+// errNoRetryRegister: the path's device cannot send a register without
+// retries, so a path is not added behind a live registration.
+var errNoRetryRegister = errors.New("the path cannot send a register without retries")
+
+// RegisterNoRetry registers through the path once (NoRetryRegisterer).
+func (p Path) RegisterNoRetry(oldKey, newKey uint64) error {
+	registerer, ok := p.Device.(NoRetryRegisterer)
+	if !ok {
+		return fmt.Errorf("%s: %w", p.Name, errNoRetryRegister)
+	}
+
+	err := registerer.RegisterNoRetry(oldKey, newKey)
+	if err != nil {
+		return fmt.Errorf("%s: %w", p.Name, err)
+	}
+
+	return nil
+}
+
 // NewMultipath is the Device over the live paths of a map, with the
 // map's command bound (zero for unknown). At least one path is needed.
 func NewMultipath(paths []Path, bound time.Duration) (Multipath, error) {

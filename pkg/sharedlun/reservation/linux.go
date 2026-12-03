@@ -26,6 +26,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -44,6 +45,7 @@ const (
 	// sgIO is the SG_IO ioctl; sgDxferFromDev its read direction.
 	sgIO           = 0x2285
 	sgDxferFromDev = -3
+	sgDxferToDev   = -2
 	sgTimeoutMs    = 10000
 	senseBufLen    = 32
 
@@ -234,6 +236,15 @@ func (d *blockDevice) Capabilities() (Capabilities, error) {
 	return d.scsi().Capabilities()
 }
 
+// RegisterNoRetry sends REGISTER as PERSISTENT RESERVE OUT through SG_IO,
+// which the SCSI midlayer runs once, with PathRegisterTimeout (D52, M1 of
+// review r7). The generic register ioctl is retried up to the disk's
+// max_retries on a disrupted transport, each retry able to wait out a
+// new recovery of the session.
+func (d *blockDevice) RegisterNoRetry(oldKey, newKey uint64) error {
+	return registerNoRetry(d.sgio, oldKey, newKey)
+}
+
 // ioctl runs one reservation ioctl. A positive return is the pr_status
 // of the command.
 func (d *blockDevice) ioctl(req uintptr, arg unsafe.Pointer) error {
@@ -244,25 +255,32 @@ func (d *blockDevice) ioctl(req uintptr, arg unsafe.Pointer) error {
 }
 
 func (d *blockDevice) scsi() scsiReader {
-	return scsiReader{run: d.sgio}
+	return scsiReader{run: func(cdb, buf []byte) (byte, []byte, int, error) {
+		return d.sgio(cdb, buf, false, sgTimeoutMs*time.Millisecond)
+	}}
 }
 
-// sgio runs a PERSISTENT RESERVE IN through SG_IO. EINVAL and EOPNOTSUPP
-// say the device cannot pass SCSI commands; ENOTTY is also what a
-// device-mapper map without a usable table answers, so it is transient,
-// and so are EAGAIN and EBUSY.
-func (d *blockDevice) sgio(cdb, buf []byte) (byte, []byte, int, error) {
+// sgio runs one SCSI command through SG_IO. EINVAL and EOPNOTSUPP say the
+// device cannot pass SCSI commands; ENOTTY is also what a device-mapper
+// map without a usable table answers, so it is transient, and so are
+// EAGAIN and EBUSY.
+func (d *blockDevice) sgio(cdb, buf []byte, toDevice bool, timeout time.Duration) (byte, []byte, int, error) {
+	direction := int32(sgDxferFromDev)
+	if toDevice {
+		direction = sgDxferToDev
+	}
+
 	sense := make([]byte, senseBufLen)
 	hdr := sgIOHdr{
 		InterfaceID:    'S',
-		DxferDirection: sgDxferFromDev,
+		DxferDirection: direction,
 		CmdLen:         uint8(len(cdb)), //nolint:gosec // a 10-byte CDB
 		MxSbLen:        senseBufLen,
 		DxferLen:       uint32(len(buf)), //nolint:gosec // bounded by prinAllocation
 		Dxferp:         uintptr(unsafe.Pointer(&buf[0])),
 		Cmdp:           uintptr(unsafe.Pointer(&cdb[0])),
 		Sbp:            uintptr(unsafe.Pointer(&sense[0])),
-		Timeout:        sgTimeoutMs,
+		Timeout:        uint32(timeout.Milliseconds()), //nolint:gosec // seconds
 	}
 
 	_, _, errno := unix.Syscall(unix.SYS_IOCTL, d.f.Fd(), sgIO, uintptr(unsafe.Pointer(&hdr)))

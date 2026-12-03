@@ -20,6 +20,8 @@ package member
 
 import (
 	"errors"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -188,6 +190,13 @@ func TestAPathThatCameBackIsRegistered(t *testing.T) {
 
 	if !w.pathKey("sdd") || w.entry(t).State != crdv1alpha1.SharedSpaceNodeRegistered || !w.active(t, lvName) {
 		t.Fatalf("want the path registered and the node untouched, got %+v", w.entry(t))
+	}
+
+	// M1 of review r7: the add is the register without retries.
+	if !slices.ContainsFunc(w.target.Log, func(e string) bool {
+		return strings.HasPrefix(e, node+"/sdd register-once ")
+	}) {
+		t.Fatalf("the path must be added with the register without retries: %q", w.target.Log)
 	}
 }
 

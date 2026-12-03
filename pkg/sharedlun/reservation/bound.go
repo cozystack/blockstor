@@ -32,12 +32,13 @@ import (
 // Channel; how long it keeps a command is not known.
 var errNoTransport = errors.New("the path's transport is neither iSCSI nor Fibre Channel")
 
-// PathCommandBound is how long a command sent to the SCSI disk name can
-// still reach the target after it was issued (M1 of review r6). sd's
-// timer runs only while the command is dispatched: while the transport
-// recovers, a queued command is held, and a dispatched one has its
-// timer reset. So the bound is the transport's recovery time plus the
-// command timeout plus the error handler's:
+// PathCommandBound is how long the register that adds the key to the
+// SCSI disk name (RegisterNoRetry) can still reach the target after it
+// was issued (M1 of reviews r6 and r7). The command's timer runs only
+// while it is dispatched: while the transport recovers, a queued command
+// is held, and a dispatched one has its timer reset. SG_IO runs it once,
+// so the bound is one recovery of the transport plus PathRegisterTimeout
+// plus the error handler's timeout:
 //   - iSCSI: the session's recovery_tmo (the time a session may stay
 //     down before its commands are failed);
 //   - Fibre Channel: the remote port's fast_io_fail_tmo, or its
@@ -46,11 +47,6 @@ var errNoTransport = errors.New("the path's transport is neither iSCSI nor Fibre
 // sysBlock is /sys/block; the classes are read next to it.
 func PathCommandBound(sysBlock, name string) (time.Duration, error) {
 	device := filepath.Join(sysBlock, name, "device")
-
-	timeout, err := readSeconds(filepath.Join(device, "timeout"))
-	if err != nil {
-		return 0, err
-	}
 
 	handler, err := readSeconds(filepath.Join(device, "eh_timeout"))
 	if err != nil {
@@ -62,7 +58,7 @@ func PathCommandBound(sysBlock, name string) (time.Duration, error) {
 		return 0, fmt.Errorf("%s: %w", name, err)
 	}
 
-	return recovery + timeout + handler, nil
+	return recovery + PathRegisterTimeout + handler, nil
 }
 
 // MapCommandBound is the largest PathCommandBound of paths; zero when any

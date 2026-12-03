@@ -22,7 +22,67 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"time"
 )
+
+// PERSISTENT RESERVE OUT (SPC-4 6.17), service action REGISTER, as the
+// path add of D52 sends it through SG_IO.
+const (
+	opPersistentReserveOut = 0x5F
+	proutCDBLen            = 10
+	saRegister             = 0x00
+	// proutParamLen is the basic parameter list: the reservation key,
+	// the service action reservation key, four obsolete bytes, the flags
+	// and three more bytes.
+	proutParamLen    = 24
+	proutLenOffset   = 5
+	proutSAKeyOffset = 8
+	proutFlagsOffset = 20
+	// bitAPTPL asks for persistence through power loss, as the kernel's
+	// generic register does (sd_pr_register).
+	bitAPTPL = 0x01
+)
+
+// PathRegisterTimeout is the timeout of the register that adds the key to
+// a path (D52, M1 of review r7). SG_IO runs the command once: the SCSI
+// midlayer does not retry it, so it lives one transport recovery plus
+// this plus the error handler, which is what PathCommandBound measures.
+const PathRegisterTimeout = 5 * time.Second
+
+// sgCommand runs one SCSI command through SG_IO with the CDB, the data
+// buffer, its direction (toDevice) and the command's timeout, and answers
+// the SCSI status, the sense data and how many bytes were not moved.
+type sgCommand func(cdb, buf []byte, toDevice bool, timeout time.Duration) (
+	status byte, sense []byte, resid int, err error)
+
+// proutRegister is the CDB and the parameter list of PERSISTENT RESERVE
+// OUT, REGISTER, with APTPL set.
+func proutRegister(oldKey, newKey uint64) ([]byte, []byte) {
+	cdb := make([]byte, proutCDBLen)
+	cdb[0] = opPersistentReserveOut
+	cdb[1] = saRegister
+	binary.BigEndian.PutUint32(cdb[proutLenOffset:proutLenOffset+4], proutParamLen)
+
+	params := make([]byte, proutParamLen)
+	binary.BigEndian.PutUint64(params[0:keyLen], oldKey)
+	binary.BigEndian.PutUint64(params[proutSAKeyOffset:proutSAKeyOffset+keyLen], newKey)
+	params[proutFlagsOffset] = bitAPTPL
+
+	return cdb, params
+}
+
+// registerNoRetry sends REGISTER through run once, with
+// PathRegisterTimeout.
+func registerNoRetry(run sgCommand, oldKey, newKey uint64) error {
+	cdb, params := proutRegister(oldKey, newKey)
+
+	status, sense, _, err := run(cdb, params, true, PathRegisterTimeout)
+	if err != nil {
+		return err
+	}
+
+	return scsiError(status, sense)
+}
 
 // PERSISTENT RESERVE IN (SPC-4 6.16): the command and the three service
 // actions read here.

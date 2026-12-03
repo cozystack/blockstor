@@ -703,7 +703,9 @@ func (r *Runner) addPaths(ctx context.Context, spaceID string, mpath reservation
 func (r *Runner) addPath(ctx context.Context, space *crdv1alpha1.SharedSpace, path, holder reservation.Path,
 	key uint64, devs []string,
 ) (bool, error) {
-	err := path.Register(0, key)
+	// Once, without the midlayer's retries, so the register lives no
+	// longer than the bound the coordinator settles for (M1 of review r7).
+	err := path.RegisterNoRetry(0, key)
 	if err != nil {
 		return false, fmt.Errorf("register %s on path %s: %w", reservation.FormatKey(key), path.Name, err)
 	}
