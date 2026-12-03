@@ -149,7 +149,9 @@ type Supervisor struct {
 	// first volume is handed out.
 	OnRetire func() error
 	// ArmAtStart creates every standby device armed, with no refusing
-	// state and no arming rule: the fallback of 9.2 (QN8).
+	// state and no arming rule: the fallback of 9.2. Every request that
+	// waits then asks for the image, as before QN8: the holder state is
+	// not kept.
 	ArmAtStart bool
 	// ArmPoll and ArmAfter override DefaultArmPoll and DefaultArmAfter,
 	// DisarmAfter DefaultDisarmAfter.
@@ -157,14 +159,18 @@ type Supervisor struct {
 	// Locks reads who holds the consumers' devices and QEMU's image
 	// locks on them (9.2, QN8); nil leaves Status.Holder empty.
 	Locks Locks
-	// HolderPoll, HolderScan and LocklessAfter override
-	// DefaultHolderPoll, DefaultHolderScan and DefaultLocklessAfter.
-	HolderPoll, HolderScan, LocklessAfter time.Duration
+	// HolderPoll, HolderScan, LocklessAfter and HolderConfirm override
+	// DefaultHolderPoll, DefaultHolderScan, DefaultLocklessAfter and
+	// DefaultHolderConfirm.
+	HolderPoll, HolderScan, LocklessAfter, HolderConfirm time.Duration
 
 	// feed counts the changes the satellite waits for (Changes).
 	feed changes
 	// marks are the holder state and the waiting time of each volume.
 	marks marks
+	// health is whether the locks and the flushes can be read.
+	health  lockHealth
+	flushes flushHealth
 
 	// handing makes the handovers this supervisor asks for one at a
 	// time, so that each volume pauses alone.
@@ -197,7 +203,7 @@ func (s *Supervisor) Start(ctx context.Context) error {
 	s.volumes = map[string]*volume{}
 	s.retired = s.Retired
 
-	if s.Locks != nil {
+	if s.readsLocks() {
 		go s.watchHolders(ctx)
 	}
 
@@ -1593,6 +1599,8 @@ func (s *Supervisor) waiting(ctx context.Context, spec *VolumeSpec, disk string,
 	requests := inflight
 
 	flushes, err := s.Host.Flushes(disk)
+	s.noteFlushes(err)
+
 	if err == nil {
 		requests += flushes
 	}
@@ -1664,6 +1672,10 @@ func (v *volume) status(ctx context.Context) Status {
 // markStatus adds the holder state and the waiting time to st.
 func (s *Supervisor) markStatus(st *Status) {
 	holder, since := s.marks.get(st.Name)
+	if holder == "" && s.readsLocks() {
+		holder = HolderPending
+	}
+
 	st.Holder = holder
 
 	if st.Waiting && !since.IsZero() {

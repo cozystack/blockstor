@@ -174,6 +174,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/ready", s.ready)
 	mux.HandleFunc("GET /v1/live", s.live)
 	mux.HandleFunc("GET /v1/changes", s.changes)
+	mux.HandleFunc("GET /v1/visibility", s.visibility)
 
 	return mux
 }
@@ -304,6 +305,12 @@ var errNotReady = errors.New("volumes are still served by an older pod")
 // LiveWait bounds how long the liveness answer waits for the
 // supervisor's state.
 const LiveWait = 2 * time.Second
+
+// visibility answers whether this pod sees QEMU's locks and counts
+// flushes (9.2, R3, QN8): what the satellite reports on the node.
+func (s *Server) visibility(w http.ResponseWriter, _ *http.Request) {
+	answer(w, http.StatusOK, s.Supervisor.Visibility())
+}
 
 // ChangesWait bounds one long poll of GET /v1/changes.
 const ChangesWait = 25 * time.Second

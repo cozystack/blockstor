@@ -17,6 +17,7 @@ package holders
 
 import (
 	"bufio"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -36,13 +37,20 @@ const eof = -1
 
 // Lock is one lock a file descriptor holds.
 type Lock struct {
-	// Class is OFDLCK, POSIX or FLOCK.
+	// Class is the kernel's: OFDLCK, POSIX, FLOCK, ACCESS, LEASE, DELEG...
 	Class string
 	// Type is READ or WRITE.
 	Type string
 	// Start and End are the locked bytes, both included; End is -1 for
 	// a lock to the end of the file.
 	Start, End int64
+}
+
+// QEMU reports whether the lock is of a class QEMU's file-posix driver
+// takes: OFD locks, or POSIX locks where OFD locks are not available.
+// Any other class (flock, leases, delegations) is not QEMU's.
+func (l Lock) QEMU() bool {
+	return l.Class == "OFDLCK" || l.Class == "POSIX"
 }
 
 // Covers reports whether the lock holds byte off.
@@ -56,18 +64,41 @@ type FD struct {
 	FD    int
 	Comm  string
 	Locks []Lock
+	// Unreadable: the descriptor's fdinfo could not be read, so its
+	// locks are unknown, not absent.
+	Unreadable bool
 }
 
 // WriteLocked reports whether the descriptor holds QEMU's write
 // permission lock.
 func (f *FD) WriteLocked() bool {
 	for _, l := range f.Locks {
-		if l.Class != "FLOCK" && l.Covers(QEMUWriteByte) {
+		if l.QEMU() && l.Covers(QEMUWriteByte) {
 			return true
 		}
 	}
 
 	return false
+}
+
+// Locked reports whether the descriptor holds any lock of QEMU's.
+func (f *FD) Locked() bool {
+	for _, l := range f.Locks {
+		if l.QEMU() {
+			return true
+		}
+	}
+
+	return false
+}
+
+// Scanned is the result of a walk of every process.
+type Scanned struct {
+	// FDs are, by device number, the descriptors open on the devices.
+	FDs map[uint64][]FD
+	// Unreadable: a process's descriptors could not be read (no
+	// CAP_SYS_PTRACE, an LSM): what it holds is unknown.
+	Unreadable bool
 }
 
 // Proc reads a procfs mounted at Root, "/proc" when empty. It has to be
@@ -91,15 +122,42 @@ func Rdev(path string) (uint64, error) {
 	return rdevOf(st), nil
 }
 
-// Scan walks every process and returns, by device number, the
-// descriptors open on the devices of rdevs.
-func (p Proc) Scan(rdevs map[uint64]bool) (map[uint64][]FD, error) {
-	entries, err := os.ReadDir(p.root())
+// ErrNotHostPID is the answer of HostPID in a PID namespace other than
+// the host's: the holders of a device in another pod are not visible.
+var ErrNotHostPID = errors.New("holders: not in the host's PID namespace (hostPID)")
+
+// hostPIDNS is the initial PID namespace, the host's: its inode is
+// fixed (PROC_PID_INIT_INO, include/linux/proc_ns.h).
+const hostPIDNS = "pid:[4026531836]"
+
+// HostPID checks that the reader runs in the host's PID namespace. A pod
+// without hostPID sees only its own processes, and every device would
+// look unheld.
+func (p Proc) HostPID() error {
+	self, err := os.Readlink(filepath.Join(p.root(), "self", "ns", "pid"))
 	if err != nil {
-		return nil, errors.WithStack(err)
+		return errors.WithStack(err)
 	}
 
-	out := map[uint64][]FD{}
+	if self != hostPIDNS {
+		return errors.Wrapf(ErrNotHostPID, "in %s", self)
+	}
+
+	return nil
+}
+
+// Scan walks every process and returns the descriptors open on the
+// devices of rdevs. With no devices it walks nothing.
+func (p Proc) Scan(rdevs map[uint64]bool) (Scanned, error) {
+	out := Scanned{FDs: map[uint64][]FD{}}
+	if len(rdevs) == 0 {
+		return out, nil
+	}
+
+	entries, err := os.ReadDir(p.root())
+	if err != nil {
+		return out, errors.WithStack(err)
+	}
 
 	for _, entry := range entries {
 		pid, err := strconv.Atoi(entry.Name())
@@ -107,7 +165,9 @@ func (p Proc) Scan(rdevs map[uint64]bool) (map[uint64][]FD, error) {
 			continue
 		}
 
-		p.scanProcess(pid, rdevs, out)
+		if !p.scanProcess(pid, rdevs, out.FDs) {
+			out.Unreadable = true
+		}
 	}
 
 	return out, nil
@@ -116,27 +176,42 @@ func (p Proc) Scan(rdevs map[uint64]bool) (map[uint64][]FD, error) {
 // Refresh reads the locks of known descriptors again and leaves out
 // those that are closed or now point elsewhere. It is the cheap poll
 // between two Scans: the locks of a migration change on descriptors
-// opened long before.
+// opened long before. A descriptor that cannot be read is kept, marked
+// Unreadable.
 func (p Proc) Refresh(rdev uint64, known []FD) []FD {
 	out := make([]FD, 0, len(known))
 
 	for _, held := range known {
-		got, ok := deviceOf(filepath.Join(p.root(), strconv.Itoa(held.PID), "fd", strconv.Itoa(held.FD)))
-		if !ok || got != rdev {
+		got, err := deviceOf(filepath.Join(p.root(), strconv.Itoa(held.PID), "fd", strconv.Itoa(held.FD)))
+		if gone(err) || (err == nil && got != rdev) {
 			continue
 		}
 
-		locks, err := p.locks(held.PID, held.FD)
-		if err != nil {
-			continue
+		held.Locks, held.Unreadable = nil, err != nil
+		if err == nil {
+			held.Locks, err = p.locks(held.PID, held.FD)
+			if gone(err) {
+				continue
+			}
+
+			held.Unreadable = err != nil
 		}
 
-		held.Locks = locks
 		out = append(out, held)
 	}
 
 	return out
 }
+
+// gone reports whether err says the process or the descriptor no longer
+// exists, as opposed to it not being readable.
+func gone(err error) bool {
+	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ESRCH) || errors.Is(err, errNotDevice)
+}
+
+// errNotDevice: the descriptor is open on something other than a block
+// device.
+var errNotDevice = errors.New("holders: not a block device")
 
 func (p Proc) root() string {
 	if p.Root == "" {
@@ -146,13 +221,18 @@ func (p Proc) root() string {
 	return p.Root
 }
 
-func (p Proc) scanProcess(pid int, rdevs map[uint64]bool, out map[uint64][]FD) {
+// scanProcess adds the descriptors of pid on the devices of rdevs to
+// out. It reports false when the process's descriptors, or one of them,
+// could not be read: it may hold a device unseen.
+func (p Proc) scanProcess(pid int, rdevs map[uint64]bool, out map[uint64][]FD) bool {
 	dir := filepath.Join(p.root(), strconv.Itoa(pid), "fd")
 
 	fds, err := os.ReadDir(dir)
 	if err != nil {
-		return
+		return gone(err)
 	}
+
+	readable := true
 
 	var comm string
 
@@ -162,8 +242,14 @@ func (p Proc) scanProcess(pid int, rdevs map[uint64]bool, out map[uint64][]FD) {
 			continue
 		}
 
-		rdev, ok := deviceOf(filepath.Join(dir, entry.Name()))
-		if !ok || !rdevs[rdev] {
+		rdev, err := deviceOf(filepath.Join(dir, entry.Name()))
+		if err != nil {
+			readable = readable && gone(err)
+
+			continue
+		}
+
+		if !rdevs[rdev] {
 			continue
 		}
 
@@ -171,23 +257,29 @@ func (p Proc) scanProcess(pid int, rdevs map[uint64]bool, out map[uint64][]FD) {
 			comm = p.comm(pid)
 		}
 
-		locks, _ := p.locks(pid, num)
-		out[rdev] = append(out[rdev], FD{PID: pid, FD: num, Comm: comm, Locks: locks})
+		locks, err := p.locks(pid, num)
+		if gone(err) {
+			continue
+		}
+
+		out[rdev] = append(out[rdev], FD{PID: pid, FD: num, Comm: comm, Locks: locks, Unreadable: err != nil})
 	}
+
+	return readable
 }
 
-func deviceOf(link string) (uint64, bool) {
+func deviceOf(link string) (uint64, error) {
 	info, err := os.Stat(link)
-	if err != nil || info.Mode()&os.ModeDevice == 0 || info.Mode()&os.ModeCharDevice != 0 {
-		return 0, false
+	if err != nil {
+		return 0, errors.WithStack(err)
 	}
 
 	st, ok := info.Sys().(*syscall.Stat_t)
-	if !ok {
-		return 0, false
+	if !ok || info.Mode()&os.ModeDevice == 0 || info.Mode()&os.ModeCharDevice != 0 {
+		return 0, errNotDevice
 	}
 
-	return rdevOf(st), true
+	return rdevOf(st), nil
 }
 
 func (p Proc) comm(pid int) string {

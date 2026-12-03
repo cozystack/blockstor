@@ -3,6 +3,7 @@
 package holders_test
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -42,14 +43,17 @@ func TestWriteLocked(t *testing.T) {
 		locks []holders.Lock
 		want  bool
 	}{
-		"running guest":       {[]holders.Lock{lock("OFDLCK", 100, 101), lock("OFDLCK", 201, 201)}, true},
-		"write byte alone":    {[]holders.Lock{lock("OFDLCK", 101, 101)}, true},
-		"posix fallback":      {[]holders.Lock{lock("POSIX", 100, 101)}, true},
-		"to the end":          {[]holders.Lock{lock("OFDLCK", 0, -1)}, true},
-		"read only":           {[]holders.Lock{lock("OFDLCK", 100, 100)}, false},
-		"shared bytes only":   {[]holders.Lock{lock("OFDLCK", 201, 201)}, false},
-		"flock is not qemu's": {[]holders.Lock{lock("FLOCK", 0, -1)}, false},
-		"none":                {nil, false},
+		"running guest":         {[]holders.Lock{lock("OFDLCK", 100, 101), lock("OFDLCK", 201, 201)}, true},
+		"write byte alone":      {[]holders.Lock{lock("OFDLCK", 101, 101)}, true},
+		"posix fallback":        {[]holders.Lock{lock("POSIX", 100, 101)}, true},
+		"to the end":            {[]holders.Lock{lock("OFDLCK", 0, -1)}, true},
+		"read only":             {[]holders.Lock{lock("OFDLCK", 100, 100)}, false},
+		"shared bytes only":     {[]holders.Lock{lock("OFDLCK", 201, 201)}, false},
+		"flock is not qemu's":   {[]holders.Lock{lock("FLOCK", 0, -1)}, false},
+		"a lease is not qemu's": {[]holders.Lock{lock("LEASE", 0, -1)}, false},
+		"a delegation":          {[]holders.Lock{lock("DELEG", 0, -1)}, false},
+		"mandatory access":      {[]holders.Lock{lock("ACCESS", 0, -1)}, false},
+		"none":                  {nil, false},
 	} {
 		fd := holders.FD{PID: 1, FD: 3, Comm: "qemu-kvm", Locks: tc.locks}
 		if got := fd.WriteLocked(); got != tc.want {
@@ -125,8 +129,8 @@ func TestScanAndRefresh(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	fds := got[rdev]
-	if len(got) != 1 || len(fds) != 2 || fds[0].Comm != "qemu-kvm" || !fds[0].WriteLocked() || fds[1].WriteLocked() {
+	fds := got.FDs[rdev]
+	if got.Unreadable || len(got.FDs) != 1 || len(fds) != 2 || fds[0].Comm != "qemu-kvm" || !fds[0].WriteLocked() || fds[1].WriteLocked() {
 		t.Fatalf("scan %+v", got)
 	}
 
@@ -142,5 +146,151 @@ func TestScanAndRefresh(t *testing.T) {
 	again := proc.Refresh(rdev, fds)
 	if len(again) != 1 || again[0].PID != 10 || again[0].WriteLocked() {
 		t.Fatalf("refresh %+v", again)
+	}
+}
+
+// sample is a whole fdinfo of a QEMU's descriptor on its data disk, in
+// the kernel's format (fs/proc/fd.c seq_show, fs/locks.c
+// lock_get_status: an OFD lock prints pid -1), with the locks X9 saw a
+// running QEMU hold: READ 100-101 and READ 201-201.
+const sample = "pos:\t0\nflags:\t02140002\nmnt_id:\t1530\nino:\t1066\n" +
+	"lock:\t1: OFDLCK  ADVISORY  READ  -1 00:5f:1066 100 101\n" +
+	"lock:\t2: OFDLCK  ADVISORY  READ  -1 00:5f:1066 201 201\n"
+
+func TestRealFdinfoSample(t *testing.T) {
+	t.Parallel()
+
+	dev := blockDevice(t)
+
+	rdev, err := holders.Rdev(dev)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	root := t.TempDir()
+	process(t, root, 20, 14, "qemu-kvm", dev, sample)
+
+	got, err := holders.Proc{Root: root}.Scan(map[uint64]bool{rdev: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fds := got.FDs[rdev]
+	if len(fds) != 1 || len(fds[0].Locks) != 2 || !fds[0].WriteLocked() || !fds[0].Locked() {
+		t.Fatalf("scan %+v", got)
+	}
+}
+
+// M2: what cannot be read is unknown, not absent.
+func TestReadErrors(t *testing.T) {
+	t.Parallel()
+
+	if os.Geteuid() == 0 {
+		t.Skip("root reads what the modes refuse")
+	}
+
+	dev := blockDevice(t)
+
+	rdev, err := holders.Rdev(dev)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	root := t.TempDir()
+	process(t, root, 30, 5, "qemu-kvm", dev, sample)
+	process(t, root, 31, 6, "other", dev, sample)
+
+	proc := holders.Proc{Root: root}
+	want := map[uint64]bool{rdev: true}
+
+	// fdinfo that cannot be read: the descriptor stays, marked.
+	info := filepath.Join(root, "30", "fdinfo", "5")
+	if err := os.Chmod(info, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := proc.Scan(want)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fds := got.FDs[rdev]
+	if len(fds) != 2 || !fds[0].Unreadable || fds[0].WriteLocked() || fds[1].Unreadable {
+		t.Fatalf("scan with unreadable fdinfo %+v", got)
+	}
+
+	if again := proc.Refresh(rdev, fds); len(again) != 2 || !again[0].Unreadable {
+		t.Fatalf("refresh with unreadable fdinfo %+v", again)
+	}
+
+	// A process whose descriptors cannot be listed: the walk says so.
+	dir := filepath.Join(root, "31", "fd")
+	if err := os.Chmod(dir, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
+
+	got, err = proc.Scan(want)
+	if err != nil || !got.Unreadable {
+		t.Fatalf("scan with an unreadable process %+v %v", got, err)
+	}
+
+	// A process or descriptor that is gone is not an error.
+	if err := os.Chmod(info, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Remove(filepath.Join(root, "30", "fdinfo", "5")); err != nil {
+		t.Fatal(err)
+	}
+
+	if again := proc.Refresh(rdev, fds[:1]); len(again) != 0 {
+		t.Fatalf("a closed descriptor stayed %+v", again)
+	}
+}
+
+// M1: with nothing to look for, nothing is walked.
+func TestScanWithoutDevices(t *testing.T) {
+	t.Parallel()
+
+	got, err := holders.Proc{Root: filepath.Join(t.TempDir(), "absent")}.Scan(nil)
+	if err != nil || len(got.FDs) != 0 || got.Unreadable {
+		t.Fatalf("%+v %v", got, err)
+	}
+}
+
+func TestHostPID(t *testing.T) {
+	t.Parallel()
+
+	ns := func(t *testing.T, root, pid, target string) {
+		t.Helper()
+
+		dir := filepath.Join(root, pid, "ns")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := os.Symlink(target, filepath.Join(dir, "pid")); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	host := t.TempDir()
+	ns(t, host, "self", "pid:[4026531836]")
+
+	if err := (holders.Proc{Root: host}).HostPID(); err != nil {
+		t.Fatalf("host: %v", err)
+	}
+
+	pod := t.TempDir()
+	ns(t, pod, "self", "pid:[4026532999]")
+
+	if err := (holders.Proc{Root: pod}).HostPID(); !errors.Is(err, holders.ErrNotHostPID) {
+		t.Fatalf("a pod's namespace passed: %v", err)
+	}
+
+	if err := (holders.Proc{Root: t.TempDir()}).HostPID(); err == nil {
+		t.Fatal("an unreadable namespace passed")
 	}
 }

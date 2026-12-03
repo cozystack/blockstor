@@ -7,7 +7,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cockroachdb/errors"
+
 	"github.com/cozystack/blockstor/pkg/qsd/holders"
+	"github.com/cozystack/blockstor/pkg/qsd/vdpa"
 )
 
 // Holder is what the processes that hold a volume's consumer device
@@ -35,12 +38,20 @@ const (
 	// consumer that is not QEMU. The locks say nothing there, and the
 	// takeover falls back to the waiting requests alone.
 	HolderNoLocks Holder = "NoLocksSeen"
+	// HolderUnknown: the holders or their locks could not be read: the
+	// pod is not in the host's PID namespace, lacks CAP_SYS_PTRACE, or
+	// a read failed. Never taken for "no locks".
+	HolderUnknown Holder = "Unknown"
+	// HolderPending: the locks are read, but not yet for this device.
+	HolderPending Holder = "Pending"
 )
 
 // Locks reads the holders of devices and their locks (pkg/qsd/holders).
 type Locks interface {
 	Rdev(path string) (uint64, error)
-	Scan(rdevs map[uint64]bool) (map[uint64][]holders.FD, error)
+	// HostPID fails when the holders of other pods are not visible.
+	HostPID() error
+	Scan(rdevs map[uint64]bool) (holders.Scanned, error)
 	Refresh(rdev uint64, known []holders.FD) []holders.FD
 }
 
@@ -54,33 +65,49 @@ func (ProcLocks) Rdev(path string) (uint64, error) {
 	return holders.Rdev(path) //nolint:wrapcheck // holders wraps it
 }
 
-// Defaults of the holder watch: the locks of known holders are read
-// every DefaultHolderPoll, all processes walked every DefaultHolderScan;
-// a device held this long without any lock is taken for locking=off.
+// Defaults of the holder watch. The locks of known holders are read
+// every DefaultHolderPoll; every process is walked when a standby
+// device's open count changes, when a known holder goes or loses its
+// write lock, and every DefaultHolderScan otherwise. A device held this
+// long without any lock is taken for locking=off. A state that leaves
+// WriteLocked is published only once it held DefaultHolderConfirm: QEMU
+// swaps its descriptor when its permissions change, and a gap between
+// the two must not look like the end of a guest.
 const (
 	DefaultHolderPoll    = 20 * time.Millisecond
-	DefaultHolderScan    = 250 * time.Millisecond
+	DefaultHolderScan    = 5 * time.Second
 	DefaultLocklessAfter = 5 * time.Second
+	DefaultHolderConfirm = 60 * time.Millisecond
 )
 
 // holderTrack is the history of one device's holders: the state needs
 // more than the locks of the moment.
 type holderTrack struct {
 	rdev     uint64
+	dmName   string
+	open     int
 	fds      []holders.FD
 	since    time.Time
 	anyLock  bool
 	hadWrite bool
 	state    Holder
+	// leaving is when the state first read as something other than
+	// WriteLocked while WriteLocked is published.
+	leaving time.Time
 }
 
-// observe folds the holders of now into the track and returns the state.
-func (h *holderTrack) observe(now time.Time, fds []holders.FD, lockless time.Duration) Holder {
-	h.fds = fds
-	if len(fds) == 0 {
-		*h = holderTrack{rdev: h.rdev, state: HolderNone}
+// classify is the state of the holders of now, without confirmation.
+func (h *holderTrack) classify(now time.Time, fds []holders.FD, unknown bool, lockless time.Duration) Holder {
+	for i := range fds {
+		unknown = unknown || fds[i].Unreadable
+	}
 
-		return h.state
+	if unknown {
+		return HolderUnknown
+	}
+
+	if len(fds) == 0 {
+		return HolderNone
 	}
 
 	if h.since.IsZero() {
@@ -91,31 +118,57 @@ func (h *holderTrack) observe(now time.Time, fds []holders.FD, lockless time.Dur
 
 	for i := range fds {
 		write = write || fds[i].WriteLocked()
-		h.anyLock = h.anyLock || len(fds[i].Locks) > 0
+		h.anyLock = h.anyLock || fds[i].Locked()
 	}
 
 	h.hadWrite = h.hadWrite || write
 
 	switch {
 	case write:
-		h.state = HolderWriteLocked
+		return HolderWriteLocked
 	case h.hadWrite:
-		h.state = HolderWriteReleased
+		return HolderWriteReleased
 	case !h.anyLock && now.Sub(h.since) >= lockless:
-		h.state = HolderNoLocks
+		return HolderNoLocks
 	default:
-		h.state = HolderUnlocked
+		return HolderUnlocked
+	}
+}
+
+// observe folds the holders of now into the track and returns the state
+// to publish. unknown says the walk could not read every process.
+func (h *holderTrack) observe(now time.Time, fds []holders.FD, unknown bool, lockless, confirm time.Duration) Holder {
+	h.fds = fds
+	next := h.classify(now, fds, unknown, lockless)
+
+	if h.state == HolderWriteLocked && next != HolderWriteLocked {
+		if h.leaving.IsZero() {
+			h.leaving = now
+		}
+
+		if now.Sub(h.leaving) < confirm {
+			return h.state
+		}
+	}
+
+	h.leaving = time.Time{}
+	h.state = next
+
+	if next == HolderNone {
+		h.since, h.anyLock, h.hadWrite = time.Time{}, false, false
 	}
 
 	return h.state
 }
 
 // marks is what the satellite reads beside a volume's record: the state
-// of its holders and since when requests wait on it.
+// of its holders and since when requests wait on it; and the open count
+// of standby devices, which the arming watch reads anyway.
 type marks struct {
 	mu      sync.Mutex
 	holder  map[string]Holder
 	waiting map[string]time.Time
+	open    map[string]int
 }
 
 func (m *marks) setHolder(name string, state Holder) bool {
@@ -133,6 +186,13 @@ func (m *marks) setHolder(name string, state Holder) bool {
 	m.holder[name] = state
 
 	return true
+}
+
+func (m *marks) dropHolder(name string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	delete(m.holder, name)
 }
 
 func (m *marks) setWaiting(name string, waiting bool, now time.Time) {
@@ -154,11 +214,50 @@ func (m *marks) setWaiting(name string, waiting bool, now time.Time) {
 	}
 }
 
+func (m *marks) setOpen(dmName string, count int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if m.open == nil {
+		m.open = map[string]int{}
+	}
+
+	m.open[dmName] = count
+}
+
+func (m *marks) openCount(dmName string) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	return m.open[dmName]
+}
+
 func (m *marks) get(name string) (Holder, time.Time) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	return m.holder[name], m.waiting[name]
+}
+
+// LockHealth is whether this pod can read the holders' locks at all.
+type LockHealth struct {
+	// Visible: the holders of other pods and their locks can be read.
+	Visible bool `json:"visible"`
+	// Reason says why not.
+	Reason string `json:"reason,omitempty"`
+	// Unknown counts the volumes whose holder state is Unknown now.
+	Unknown int `json:"unknown"`
+	// Unreadable counts the walks and reads that failed since start.
+	Unreadable int64 `json:"unreadable"`
+}
+
+// lockHealth is LockHealth as the holder watch keeps it.
+type lockHealth struct {
+	mu         sync.Mutex
+	checked    bool
+	visible    error
+	unknown    map[string]bool
+	unreadable int64
 }
 
 func (s *Supervisor) holderPoll() time.Duration {
@@ -185,13 +284,34 @@ func (s *Supervisor) locklessAfter() time.Duration {
 	return DefaultLocklessAfter
 }
 
-// devices returns the consumer's device path of every volume that has
-// one, by name.
-func (s *Supervisor) devices() map[string]string {
+func (s *Supervisor) holderConfirm() time.Duration {
+	if s.HolderConfirm > 0 {
+		return s.HolderConfirm
+	}
+
+	return DefaultHolderConfirm
+}
+
+// readsLocks reports whether the holder state is kept at all: not
+// without Locks, and not with ArmAtStart, where every waiting request
+// asks for the image as before QN8 (9.2).
+func (s *Supervisor) readsLocks() bool {
+	return s.Locks != nil && !s.ArmAtStart
+}
+
+// device is what the holder watch needs of a volume's consumer device.
+type device struct {
+	path   string
+	dmName string
+}
+
+// devices returns the consumer's device of every volume that has one,
+// by name.
+func (s *Supervisor) devices() map[string]device {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	out := make(map[string]string, len(s.volumes))
+	out := make(map[string]device, len(s.volumes))
 
 	for name, vol := range s.volumes {
 		vol.mu.Lock()
@@ -199,11 +319,18 @@ func (s *Supervisor) devices() map[string]string {
 		vol.mu.Unlock()
 
 		if rec.Spec.DMName != "" && !rec.Teardown {
-			out[name] = rec.Spec.DevicePath()
+			out[name] = device{path: rec.Spec.DevicePath(), dmName: rec.Spec.DMName}
 		}
 	}
 
 	return out
+}
+
+// holderWatch is the state of watchHolders between its passes.
+type holderWatch struct {
+	tracks     map[string]*holderTrack
+	lastScan   time.Time
+	unreadable bool
 }
 
 // watchHolders keeps the holder state of every volume until ctx ends,
@@ -212,19 +339,10 @@ func (s *Supervisor) watchHolders(ctx context.Context) {
 	ticker := time.NewTicker(s.holderPoll())
 	defer ticker.Stop()
 
-	tracks := map[string]*holderTrack{}
-
-	var lastScan time.Time
+	watch := &holderWatch{tracks: map[string]*holderTrack{}}
 
 	for {
-		now := time.Now()
-		full := now.Sub(lastScan) >= s.holderScan()
-
-		if full {
-			lastScan = now
-		}
-
-		s.observeHolders(now, tracks, full)
+		s.observeHolders(time.Now(), watch)
 
 		select {
 		case <-ctx.Done():
@@ -234,67 +352,305 @@ func (s *Supervisor) watchHolders(ctx context.Context) {
 	}
 }
 
-// observeHolders is one pass of watchHolders: with full, every process
-// is walked; otherwise only the locks of known holders are read again.
-func (s *Supervisor) observeHolders(now time.Time, tracks map[string]*holderTrack, full bool) {
+// observeHolders is one pass of watchHolders.
+func (s *Supervisor) observeHolders(now time.Time, watch *holderWatch) {
 	devices := s.devices()
+	full := now.Sub(watch.lastScan) >= s.holderScan()
 
-	for name := range tracks {
+	if full {
+		s.checkVisible()
+	}
+
+	for name := range watch.tracks {
 		if _, ok := devices[name]; !ok {
-			delete(tracks, name)
+			delete(watch.tracks, name)
+			s.marks.dropHolder(name)
+			s.setUnknown(name, false)
 		}
 	}
 
 	rdevs := map[uint64]bool{}
 
-	for name, path := range devices {
-		track := tracks[name]
-		if track == nil {
-			track = &holderTrack{}
-			tracks[name] = track
+	for name, dev := range devices {
+		if s.trackDevice(watch, name, dev) {
 			full = true
 		}
 
-		rdev, err := s.Locks.Rdev(path)
-		if err != nil {
-			track.rdev = 0
-
-			continue
+		track := watch.tracks[name]
+		if track.rdev != 0 {
+			rdevs[track.rdev] = true
 		}
 
-		if track.rdev != rdev {
-			*track = holderTrack{rdev: rdev}
+		// A state that leaves WriteLocked is confirmed by walks: a
+		// descriptor QEMU swapped in is found only by one.
+		if !track.leaving.IsZero() {
 			full = true
 		}
-
-		rdevs[rdev] = true
 	}
 
-	var found map[uint64][]holders.FD
+	if len(rdevs) == 0 {
+		return
+	}
+
+	fresh := map[string][]holders.FD{}
+
+	if !full {
+		for name, track := range watch.tracks {
+			fds := s.Locks.Refresh(track.rdev, track.fds)
+			if lost(track.fds, fds) {
+				full = true
+
+				break
+			}
+
+			fresh[name] = fds
+		}
+	}
 
 	if full {
-		var err error
-
-		found, err = s.Locks.Scan(rdevs)
-		if err != nil {
-			s.logf("walk the processes for the holders of the devices", "err", err)
-
-			return
-		}
+		s.scan(now, watch, rdevs, fresh)
 	}
 
-	for name, track := range tracks {
-		fds := found[track.rdev]
-		if !full {
-			fds = s.Locks.Refresh(track.rdev, track.fds)
-		}
+	s.publish(now, watch, fresh)
+}
 
+// trackDevice brings the track of name up to its device and reports
+// whether every process has to be walked for it: a new device, a new
+// device number, or a new open count of a standby device.
+func (s *Supervisor) trackDevice(watch *holderWatch, name string, dev device) bool {
+	track := watch.tracks[name]
+	full := false
+
+	if track == nil {
+		track = &holderTrack{}
+		watch.tracks[name] = track
+		full = true
+	}
+
+	rdev, err := s.Locks.Rdev(dev.path)
+	if err != nil {
+		rdev = 0
+	}
+
+	if track.rdev != rdev || track.dmName != dev.dmName {
+		*track = holderTrack{rdev: rdev, dmName: dev.dmName, state: track.state}
+		full = true
+	}
+
+	if open := s.marks.openCount(dev.dmName); open != track.open {
+		track.open = open
+		full = true
+	}
+
+	return full
+}
+
+// scan walks every process and fills fresh. A walk that fails makes
+// every state Unknown.
+func (s *Supervisor) scan(now time.Time, watch *holderWatch, rdevs map[uint64]bool,
+	fresh map[string][]holders.FD,
+) {
+	watch.lastScan = now
+
+	found, err := s.Locks.Scan(rdevs)
+	if err != nil {
+		s.logf("walk the processes for the holders of the devices", "err", err)
+
+		found.Unreadable = true
+	}
+
+	watch.unreadable = found.Unreadable
+	if found.Unreadable {
+		s.countUnreadable()
+	}
+
+	for name, track := range watch.tracks {
+		fresh[name] = found.FDs[track.rdev]
+	}
+}
+
+// publish folds fresh into the tracks and tells the satellite of every
+// state that changed.
+func (s *Supervisor) publish(now time.Time, watch *holderWatch, fresh map[string][]holders.FD) {
+	visible := s.locksVisible()
+
+	for name, track := range watch.tracks {
+		fds := fresh[name]
 		if track.rdev == 0 {
 			fds = nil
 		}
 
-		if s.marks.setHolder(name, track.observe(now, fds, s.locklessAfter())) {
+		unknown := !visible || watch.unreadable
+		state := track.observe(now, fds, unknown, s.locklessAfter(), s.holderConfirm())
+		s.setUnknown(name, state == HolderUnknown)
+
+		if s.marks.setHolder(name, state) {
 			s.changed()
 		}
 	}
+}
+
+// lost reports whether a refresh lost a known descriptor, or one lost
+// its write lock: a descriptor swap or a closing holder, which the next
+// full walk tells apart.
+func lost(before, after []holders.FD) bool {
+	if len(after) < len(before) {
+		return true
+	}
+
+	for i := range before {
+		if !before[i].WriteLocked() {
+			continue
+		}
+
+		for j := range after {
+			if after[j].PID == before[i].PID && after[j].FD == before[i].FD && !after[j].WriteLocked() {
+				return true
+			}
+		}
+	}
+
+	return false
+}
+
+// checkVisible checks, at start and on every safety walk, that the
+// holders of other pods can be seen at all, and logs a change of it.
+func (s *Supervisor) checkVisible() {
+	err := s.Locks.HostPID()
+
+	s.health.mu.Lock()
+	was, checked := s.health.visible, s.health.checked
+	s.health.visible, s.health.checked = err, true
+	s.health.mu.Unlock()
+
+	switch {
+	case err != nil && (!checked || was == nil):
+		s.logf("QEMU's locks are not visible: every holder state is Unknown (hostPID, CAP_SYS_PTRACE)", "err", err)
+	case err == nil && was != nil:
+		s.logf("QEMU's locks are visible again")
+	}
+}
+
+func (s *Supervisor) locksVisible() bool {
+	s.health.mu.Lock()
+	defer s.health.mu.Unlock()
+
+	return s.health.checked && s.health.visible == nil
+}
+
+func (s *Supervisor) countUnreadable() {
+	s.health.mu.Lock()
+	defer s.health.mu.Unlock()
+
+	s.health.unreadable++
+}
+
+// setUnknown records whether the holder state of name is Unknown, and
+// logs when it becomes so.
+func (s *Supervisor) setUnknown(name string, unknown bool) {
+	s.health.mu.Lock()
+	defer s.health.mu.Unlock()
+
+	if s.health.unknown == nil {
+		s.health.unknown = map[string]bool{}
+	}
+
+	if unknown == s.health.unknown[name] {
+		return
+	}
+
+	if unknown {
+		s.health.unknown[name] = true
+
+		if s.Log != nil {
+			s.Log.Warn("the holders of a device cannot be read: its holder state is Unknown", "volume", name)
+		}
+
+		return
+	}
+
+	delete(s.health.unknown, name)
+}
+
+// LockHealth reports whether the holders' locks can be read on this
+// node (GET /v1/health).
+func (s *Supervisor) LockHealth() LockHealth {
+	if !s.readsLocks() {
+		return LockHealth{Visible: false, Reason: "the pod does not read QEMU's locks", Unknown: 0, Unreadable: 0}
+	}
+
+	s.health.mu.Lock()
+	defer s.health.mu.Unlock()
+
+	out := LockHealth{
+		Visible: s.health.checked && s.health.visible == nil, Reason: "",
+		Unknown: len(s.health.unknown), Unreadable: s.health.unreadable,
+	}
+
+	switch {
+	case !s.health.checked:
+		out.Reason = "not checked yet"
+	case s.health.visible != nil:
+		out.Reason = s.health.visible.Error()
+	}
+
+	return out
+}
+
+// FlushHealth is whether flushes that wait on a standby device are
+// counted (9.2, R3): from debugfs, which has to be mounted into the pod.
+type FlushHealth struct {
+	// Counted: the last read of a disk's flushes worked, or none was
+	// needed yet.
+	Counted bool `json:"counted"`
+	// Reason says why not.
+	Reason string `json:"reason,omitempty"`
+}
+
+// flushHealth is FlushHealth as the arming watch keeps it.
+type flushHealth struct {
+	mu  sync.Mutex
+	err error
+}
+
+// noteFlushes records the result of a read of a disk's flushes, and
+// logs when they stop or start being counted.
+func (s *Supervisor) noteFlushes(err error) {
+	if err != nil && !errors.Is(err, vdpa.ErrNoDebugfs) {
+		return
+	}
+
+	s.flushes.mu.Lock()
+	was := s.flushes.err
+	s.flushes.err = err
+	s.flushes.mu.Unlock()
+
+	switch {
+	case err != nil && was == nil:
+		s.logf("flushes on standby devices are not counted: a flush alone waits on an armed device (R3)", "err", err)
+	case err == nil && was != nil:
+		s.logf("flushes on standby devices are counted again")
+	}
+}
+
+// Visibility is what GET /v1/visibility answers: whether this pod sees
+// the signals the takeover rests on.
+type Visibility struct {
+	Locks   LockHealth  `json:"locks"`
+	Flushes FlushHealth `json:"flushes"`
+}
+
+// Visibility reports whether this pod sees QEMU's locks and counts
+// flushes.
+func (s *Supervisor) Visibility() Visibility {
+	s.flushes.mu.Lock()
+	flushes := FlushHealth{Counted: s.flushes.err == nil, Reason: ""}
+
+	if s.flushes.err != nil {
+		flushes.Reason = s.flushes.err.Error()
+	}
+
+	s.flushes.mu.Unlock()
+
+	return Visibility{Locks: s.LockHealth(), Flushes: flushes}
 }

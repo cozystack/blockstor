@@ -33,12 +33,17 @@ type world struct {
 	flushes   map[string]int64
 	noDebugfs bool
 	// holders are the processes that hold the consumer's device.
-	holders  []holders.FD
-	maxKiB   map[string]int64
-	lvBytes  map[string]int64 // image path -> size
-	dms      map[string]*fakeDM
-	loops    map[string]int // device path -> loop devices on it
-	loopsErr error
+	holders []holders.FD
+	// scans counts the walks of every process; walkUnreadable makes a
+	// walk say a process could not be read, hostPIDErr is HostPID's.
+	scans          int
+	walkUnreadable bool
+	hostPIDErr     error
+	maxKiB         map[string]int64
+	lvBytes        map[string]int64 // image path -> size
+	dms            map[string]*fakeDM
+	loops          map[string]int // device path -> loop devices on it
+	loopsErr       error
 
 	// daemons
 	attached []daemon.Spec
@@ -445,13 +450,22 @@ func (w *world) Rdev(path string) (uint64, error) {
 	return holderRdev, nil
 }
 
-func (w *world) Scan(rdevs map[uint64]bool) (map[uint64][]holders.FD, error) {
+func (w *world) HostPID() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	out := map[uint64][]holders.FD{}
+	return w.hostPIDErr
+}
+
+func (w *world) Scan(rdevs map[uint64]bool) (holders.Scanned, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	w.scans++
+
+	out := holders.Scanned{FDs: map[uint64][]holders.FD{}, Unreadable: w.walkUnreadable}
 	if rdevs[holderRdev] {
-		out[holderRdev] = slices.Clone(w.holders)
+		out.FDs[holderRdev] = slices.Clone(w.holders)
 	}
 
 	return out, nil
@@ -470,6 +484,20 @@ func (w *world) Refresh(_ uint64, known []holders.FD) []holders.FD {
 	}
 
 	return out
+}
+
+func (w *world) scanCount() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	return w.scans
+}
+
+func (w *world) setLockErrors(walk bool, hostPID error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	w.walkUnreadable, w.hostPIDErr = walk, hostPID
 }
 
 // live reports whether a daemon of name runs; called with mu held.

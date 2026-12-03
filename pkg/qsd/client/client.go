@@ -110,6 +110,16 @@ func (c *Client) Refuse(ctx context.Context, name string) error {
 	return c.call(ctx, http.MethodPost, "/v1/daemons/"+url.PathEscape(name)+"/refuse", nil, nil)
 }
 
+// Visibility returns whether the pod sees QEMU's locks and counts
+// flushes.
+func (c *Client) Visibility(ctx context.Context) (supervisor.Visibility, error) {
+	var out supervisor.Visibility
+
+	err := c.call(ctx, http.MethodGet, "/v1/visibility", nil, &out)
+
+	return out, err
+}
+
 // List returns the volumes the pod serves.
 func (c *Client) List(ctx context.Context) ([]supervisor.Status, error) {
 	var out []supervisor.Status

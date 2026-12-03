@@ -402,7 +402,14 @@ func (s *Supervisor) waitForOpener(ctx context.Context, dmName, path string, rul
 // device open.
 func (s *Supervisor) opened(ctx context.Context, dmName, path string) bool {
 	info, err := s.DM.Info(ctx, dmName)
-	if err != nil || info.OpenCount == 0 {
+	if err != nil {
+		return false
+	}
+
+	// The holder watch walks the processes again when this changes.
+	s.marks.setOpen(dmName, info.OpenCount)
+
+	if info.OpenCount == 0 {
 		return false
 	}
 
