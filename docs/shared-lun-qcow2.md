@@ -290,7 +290,7 @@ The price is a process per volume. Its memory is not measured (X5): QEMU's qcow2
 **Decision (Q5): the daemons live in their own DaemonSet, `blockstor-qsd`, with a supervisor as the container's main process.**
 
 - Privileged; hostPath `/dev` (for `/dev/vduse/control` and the LVs) and `/run/blockstor/qsd` (shared with the satellite: sockets, specs, each daemon's `TMPDIR`); host network, because the `vdpa` netlink family is reachable only from the host network namespace (measured).
-- `updateStrategy: OnDelete`, priority class `system-node-critical`, no memory limit (a limit on the pod would let the kernel kill any daemon in it), `terminationGracePeriodSeconds: 60`.
+- `updateStrategy: RollingUpdate` with `maxSurge: 1` and `maxUnavailable: 0` (5.6), priority class `system-node-critical`, no memory limit (a limit on the pod would let the kernel kill any daemon in it), `terminationGracePeriodSeconds: 60`.
 - Its own image: Debian's `qemu-system-common` and `qemu-utils` (`qemu-storage-daemon` and `qemu-img` 10.0), `iproute2` for `vdpa`, `dmsetup`, and the `qsd` binary. The satellite image gains nothing.
 - `/run` is right for the state: the reconnect file `vduse-blk-<name>` must survive a pod restart and must not survive a reboot, after which the kernel devices are gone. After a reboot nothing of a volume is open on the node.
 
@@ -351,16 +351,35 @@ The daemons are children of the supervisor in one container. When the supervisor
 
 ### 5.6 Upgrading the QSD image
 
-**Decision (Q8): the image is upgraded by replacing the pod, node by node, with the volumes attached.** The DaemonSet is `OnDelete`: nothing restarts until an operator, or the rollout of a dev pre-release, deletes the pod of one node. Then: SIGTERM, a clean `quit` of every daemon, the new pod, every daemon started from its recorded spec under the new QEMU, every export reattached. The devices stay, the consumers keep their file descriptors, and what they see is a pause of all qcow2 volumes on that node. The pause is the pod replacement time; with the image pulled beforehand the target is under 10 s for 50 volumes. That is a target, not a measurement (X1).
+**Decision (QN3, replaces the pod-replacement upgrade of Q8): the new pod takes the volumes over from the old one, one volume at a time.** The DaemonSet is `RollingUpdate` with `maxSurge: 1` and `maxUnavailable: 0`. On each node the new pod starts beside the old one, and two supervisors share the state directory for a while:
 
-A pause has a limit that comes from the consumers: a guest disk on virtio-scsi has a 30 s command timeout by default (Linux SCSI; a virtio-blk guest disk and a host filesystem have none). The design target for every planned pause in this document is therefore well under 30 s, and X1 runs with a virtio-scsi guest.
+1. The new supervisor gets a generation, larger than every generation given before on the node and kept across restarts of its container (`pkg/qsd/peers`, a file per pod UID under `/run/blockstor/qsd/sup`). It listens on a socket of its own and moves the satellite's socket name onto it with one rename, so the satellite's calls go to the new pod from then on.
+2. For each recorded volume it takes the volume's ownership (below). The old supervisor holds it, so the new one asks the old one over its socket to hand the volume over and names its generation; volumes only ever move to a newer generation.
+3. The old supervisor stops the volume's watcher (its state is on disk), sends `quit` to the daemon, which drains what is in flight, flushes and closes the image, and leaves the VDUSE device and the device-mapper device in place. A daemon that does not quit is killed. Only when no daemon of the old pod has the image open does it give the ownership up and answer.
+4. The new supervisor takes the ownership, reads the volume's record again as the old one left it, and starts a daemon on the existing device by the revive path of 5.4, with the permit checked as for every start. Requests that arrived meanwhile waited in the device and are served now.
+5. Handovers run one at a time, so each volume pauses only for its own quit and start. The new pod is ready once it serves every recorded volume; only then does the DaemonSet delete the old pod, which by then serves nothing.
 
-An operator who wants no pause on a node drains its VMs with live migration first; that is a choice, not a requirement.
+From its first handover on, the old supervisor takes no new volume and leaves a marker, so that a restart of its container serves nothing. An old pod that restarts while a newer one runs is retired as well. Both rules keep volumes from moving back to the older pod, which the DaemonSet is about to delete.
 
-| Alternative | Why not now |
+**Decision (QN3): the ownership of a volume among the supervisors of a node is an exclusive `flock` on `/run/blockstor/qsd/owner/<name>`, separate from the permit.** A daemon starts on an image only while the supervisor holds both: the permit, the satellite's grant under the volume lock (Q18), and the ownership. The permit is not used as the token between supervisors because only the satellite may write it. If the supervisors removed and recreated it to pass a volume on, a satellite that revokes the permit at the same moment, to stop the volume or to give it to another node, could see its revoke undone by the supervisor that recreates the file, and a daemon would open an image the node no longer holds the lock for. A lock of the kernel has neither problem: one open file holds it at a time, so two supervisors never serve one volume, and it goes with the process, so a crash leaves no stale owner behind.
+
+What fails during a handover, and what follows:
+
+| Failure | What happens |
 |---|---|
-| `RollingUpdate` | a chart upgrade would pause every node's volumes on its own schedule |
-| Two pods side by side (`maxSurge: 1`), the new supervisor taking the volumes over one at a time: `quit` in the old, start in the new | turns one node-wide pause into a sub-second pause per volume. It needs a handover protocol between two supervisors on one state directory. Worth building only if X1 shows the node-wide pause is too long; listed as a follow-up |
+| the old pod dies before or during the quit | its daemons die with its container and the kernel frees its locks; the new supervisor takes the volume and revives it on the device (5.4); clusters may leak as for any kill (4.3) |
+| the new pod dies after the old one gave a volume up | the volume has no daemon, its requests wait in the device; the new pod's container restarts with the same generation and revives it; the old pod keeps the volumes it still holds |
+| the new pod gives up waiting for a slow quit | it asks again later; the old supervisor keeps the ownership until its daemon is gone, so the new one cannot start a second daemon on the image |
+| the new pod never becomes ready (a bad image) | the rollout stops on that node with `maxUnavailable: 0`; the volumes handed over so far are with the new pod, the rest stay with the old one; a rollback starts a newer pod that takes them all |
+
+A pause has a limit that comes from the consumers: a guest disk on virtio-scsi has a 30 s command timeout by default (Linux SCSI; a virtio-blk guest disk and a host filesystem have none). A handover pauses one volume for one `quit` and one start, which the design expects to be well under a second (X14). Replacing a pod without a surge, by deleting it, still works: every qcow2 volume of the node pauses for the replacement, as Q7 describes, and X1 measures that case.
+
+| Alternative | Why not |
+|---|---|
+| `OnDelete` and a pod replacement with the volumes attached (the earlier Q8) | a node-wide pause of every qcow2 volume for each QEMU update, bounded by the 30 s guest timeout only by estimate |
+| The permit as the token between supervisors | a satellite's revoke can be undone by a supervisor that recreates the file (above) |
+| The old pod exits by itself once it holds nothing | the kubelet restarts an exited container, and the old pod would come back; the DaemonSet deleting it after the new one is ready is the end that does not race |
+| Handovers in parallel | one volume pausing at a time keeps the pause of each short and the load of the starts small |
 | Upgrade only with the node drained | makes every QEMU security update a node drain |
 
 ### 5.7 Kernel
@@ -866,7 +885,7 @@ Section 6.2. Decided on X11's numbers.
 | `pkg/qsd/server/server.go:199-207` | four routes | the routes of 5.3 |
 | `cmd/qsd/main.go:72-129` | exits on SIGTERM; comment says daemons outlive it | `quit` every daemon on SIGTERM; comment corrected |
 | `pkg/qsd/dm` | used by tests only | used by the supervisor; request-size limit before create; `--noudevsync`; suspends that do not wait for each other |
-| new | | `Dockerfile.qsd`, the DaemonSet manifest, the cap function |
+| new | | `Dockerfile.qsd`, the DaemonSet manifest, the cap function; `pkg/qsd/owner` (the per-volume ownership lock) and `pkg/qsd/peers` (pod generations, sockets, retirement), with `POST /v1/handover/{name}` and `GET /v1/ready` on the socket and a `--probe=ready` mode for the readiness probe (5.6) |
 
 ## 15. What is not verified
 
@@ -874,7 +893,8 @@ Each experiment is a throwaway run on the stand, with the shared LUN the stand h
 
 | # | Question | Rests on today | If the answer is no |
 |---|---|---|---|
-| X1 | Delete the QSD pod of a node with 20 and 50 attached volumes under write load: how long is the pause, does every export reattach, does a virtio-scsi guest see a timeout, is a control message that arrives while no daemon runs answered afterwards; how long is one attach against the 10 s bound | one reattach of one daemon on a file | build the per-volume handover of 5.6 before the image is ever upgraded in place |
+| X1 | Delete the QSD pod of a node with 20 and 50 attached volumes under write load: how long is the pause, does every export reattach, does a virtio-scsi guest see a timeout, is a control message that arrives while no daemon runs answered afterwards; how long is one attach against the 10 s bound | one reattach of one daemon on a file | the crash and the replacement without a surge are the cases this pause covers (5.5, 5.6); raise the concurrency of the starts |
+| X14 | A surge rollout of the QSD DaemonSet on a node with 20 and 50 attached volumes under `fio --verify` and in a virtio-scsi guest: the pause of each volume from its `quit` to the first request served by the new daemon, the length of the whole rollout on the node, no I/O error, no verify error; the same with the old pod killed and with the new pod killed during the rollout | unit tests with two supervisors and a fake kernel (`pkg/qsd/supervisor/handover_test.go`) | a per-volume pause near the guest timeout: hand over a volume only while its device has no request waiting, or drain VMs first |
 | X2 | `fio` on the LUN: write-through against write cache against a raw LV; `aio=native` against `io_uring`; with and without an iothread | nothing | the fallback of Q11; tune the spec |
 | X3 | The extension round trip under the highest write rate the LUN gives; how many extensions per second the coordinator serves with 10 and 50 volumes growing; how often a volume pauses at the default marks | estimate | raise `extendBelowMiB` and the horizon |
 | X4 | Suspend at the second mark under a mounted filesystem with a full page cache, and under a VM: how much reaches the LV after the event | arithmetic over queue limits | raise `suspendBelowMiB`; lower queue depth |
@@ -900,7 +920,7 @@ Also from knowledge and not re-read: that a container's processes all end with i
 - The step policy as a table: no history, idle then burst, steady rate, rate above the maximum, at the cap, equal minimum and maximum (fixed step); requests are rounded to extents and never decrease.
 - The watcher against a fake QMP server: first mark requests and arms the second; second mark suspends; a larger device releases and arms the first; recorded state survives a restart; a device suspended before a restart stays suspended.
 - The spec: the command line of each graph kind; `backing: null`, `cache.direct`, `writethrough` present and not overridable; a policy whose in-flight bound exceeds its margin is refused.
-- The supervisor: restart on exit; no start, restart or start from the recorded set of a daemon on an image without its permit; a permit removed during a start: the request to stand by is answered only when no daemon has the image; no start on a device with waiting requests while the LV is short, a growth request instead; a daemon that exits after `quit` is not brought back, with and without a restart of the supervisor in between; a kind change is on disk before `quit` is sent; SIGTERM quits every daemon; a kill ends in a drain daemon and an error table; `msg_timeout` is 0 on every device it creates.
+- The supervisor: two supervisors on one state directory: handovers one at a time, quit before the new start, the old pod dying mid-handover, the new pod dying after a volume was handed out, a slow quit, a record changed by the old pod, volumes moving only to a newer generation; the ownership lock held by one at a time; restart on exit; no start, restart or start from the recorded set of a daemon on an image without its permit; a permit removed during a start: the request to stand by is answered only when no daemon has the image; no start on a device with waiting requests while the LV is short, a growth request instead; a daemon that exits after `quit` is not brought back, with and without a restart of the supervisor in between; a kind change is on disk before `quit` is sent; SIGTERM quits every daemon; a kill ends in a drain daemon and an error table; `msg_timeout` is 0 on every device it creates.
 - The socket API: every route of 5.3, including a repeated `PUT`.
 - A standby device: starts behind a drain daemon and never opens the image; arms by the rule of 9.2, without a change of the device-mapper table; a waiting request on an armed device is reported; `image` to `standby` quits the daemon and keeps the device; the device's page cache is dropped when the node gets the image.
 - The attacher for qcow2 with a fake supervisor and a fake lock: the order lock, activation, permit, supervisor call on the way in, and permit removed, daemon gone, deactivated, released on the way out, with a crash injected between every two steps; a member that is not the writer stands by, holds no lock and has no active LV; a fenced node means, for every volume of the space: permit removed, kill, no `quit`, and no registration.
@@ -916,7 +936,7 @@ Also from knowledge and not re-read: that a container's processes all end with i
 - `shared-qcow2-lifecycle.sh`: create through linstor-csi, write, checksum, move to another node, read back, grow, delete; no LV, device or daemon left anywhere.
 - `shared-qcow2-growth.sh`: write a volume to its cap at full speed with no I/O error; the same with the coordinator's satellite killed mid-way, with its node powered off and later tainted, and with the API server stopped: the writer pauses and continues.
 - `shared-qcow2-qsd-crash.sh`: write a pattern without any flush from the consumer, SIGKILL the daemon while it is acknowledged and unflushed, let it reattach, read the pattern back; the same under a filesystem. A verify over flushed data alone would pass without write-through.
-- `shared-qcow2-qsd-upgrade.sh`: delete the QSD pod under `fio --verify` on every volume of the node; no error; the pause is recorded.
+- `shared-qcow2-qsd-upgrade.sh`: a surge rollout of the QSD DaemonSet under `fio --verify` on every volume of the node, then the same with the old and with the new pod killed mid-way, then a pod deleted without a surge; no error; the pause of each volume and of the node is recorded (X14, X1).
 - `shared-qcow2-lock.sh`: cut a node with an open volume off the API and delete its node object; attach elsewhere is refused for as long as it holds the lock; fence it the way the provider allows; the attach succeeds; on the old node every qcow2 volume of the space is cleaned up, also one that nobody took, and that one passes `qemu-img check` and attaches again; the node's key is not registered again by anything.
 - `shared-qcow2-migrate.sh` (stage 5, including a migration of a volume held at its second mark): the run of 9.6 as a script: a VM writing verified data into unallocated regions, migrated back and forth, then `qemu-img check` and a comparison of the data; the same with a cancelled migration and with the source killed at each step.
 - A replay file `tests/operator-harness/replay/shared-qcow2-lifecycle.yaml` with `vd_size_kib`, `resource_absent`, `rd_absent` and `no_orphans`, and a cli-matrix cell for `sp c lvmthin --shared-space`.
@@ -943,10 +963,10 @@ Stages 1 to 4 are the fixed scope. Stage 2 can start before phase 1 is merged, b
 | Q2 | Volume | one LV, one qcow2, no backing file; opened with an explicit driver and `backing: null` |
 | Q3 | The cap | fully allocated size computed in Go, plus `max(1 %, suspendBelowMiB)`; not stored in LVM metadata |
 | Q4 | Daemon granularity | one process per attached volume; a per-node daemon cannot kill one volume without flushing it |
-| Q5 | Where the daemons run | DaemonSet `blockstor-qsd`, `OnDelete`, supervisor as the main process |
+| Q5 | Where the daemons run | DaemonSet `blockstor-qsd`, supervisor as the main process; updated by QN3 |
 | Q6 | Who owns the local data path | the supervisor: daemons, vDPA, device-mapper, thresholds, suspend. The satellite: LVM and the API |
 | Q7 | Supervisor and daemons die together | accepted; a planned stop quits every daemon cleanly, the next start is concurrent |
-| Q8 | Upgrading the QSD image | replace the pod with volumes attached: a node-wide pause, no detach |
+| Q8 | Upgrading the QSD image | replaced by QN3 |
 | Q9 | The consumer's device | `dm-linear` over the VDUSE disk |
 | Q10 | KubeVirt VMs | the same block device through CSI, opened raw; vhost-vdpa is a follow-up |
 | Q11 | Cache modes | `cache.direct=on` and `writethrough=on`, fixed |
@@ -959,13 +979,13 @@ Stages 1 to 4 are the fixed scope. Stage 2 can start before phase 1 is merged, b
 | Q18 | Who enforces rule 2 where images are opened | a permit file per volume, written by the satellite under the lock and checked by the supervisor before every start |
 | QN1 | API surface | `SharedSpace.spec.qcow2` with six fields in place of `spec.thin`, defaulted and checked by CEL; `Resource.status.shared[].allocatedKib`; the conditions `ImageFull`, `GrowthStarved` and `Contended` (4.1) |
 | QN2 | Default growth policy | oVirt's: a fixed 2560 MiB step asked for below 2048 MiB free (vdsm `volume_utilization_chunk_mb`, `volume_utilization_percent`, commit a90335c); `suspendBelowMiB` 1024; the rate is an opt-in by widening the step range (7.2) |
+| QN3 | Upgrading the QSD image | a surge rollout, `maxSurge: 1`, `maxUnavailable: 0`: the new pod takes the volumes over one at a time, the old one quits each daemon and leaves the devices; the ownership between supervisors is a per-volume `flock`, separate from the satellite's permit; volumes move only to a newer pod generation; the new pod is ready when it holds them all (5.6) |
 | QN5 | A filling VG | as in LINSTOR: the oversubscription ratios alone, as for `LVM_THIN`; `growthReservePercent` optional, 0 by default (10) |
 
 **Needs owner**
 
 | # | Question | Proposed |
 |---|---|---|
-| QN3 | Upgrading the QSD image pauses every qcow2 volume of a node for the pod replacement, target under 10 s; the per-volume handover is built only if X1 says the pause is too long (5.6) | accept the pause for the first release |
 | QN4 | Live migration of qcow2 volumes is the last stage and is dropped if X9 fails. It stalls the target guest once, for one takeover after the switchover: 1 to 2.5 s by estimate plus the lock's release and acquire, not measured (9.3). Until then VMs that must migrate live use the raw pool | yes |
 | QN6 | A stuck supervisor is the one case where a full LV is an I/O error and not a pause (7.4). Closing it needs a watchdog on the supervisor inside the pod | not in this phase |
 | QN7 | Two nodes on a qcow2 volume are not concurrent sharing: one node at a time does I/O and the other waits (9.5) | accept, as a known delta; the raw pool is the one that shares |
