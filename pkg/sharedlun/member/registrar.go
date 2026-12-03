@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -33,6 +34,7 @@ import (
 	"github.com/cozystack/blockstor/pkg/sharedlun/attach"
 	"github.com/cozystack/blockstor/pkg/sharedlun/coordinator"
 	"github.com/cozystack/blockstor/pkg/sharedlun/reservation"
+	"github.com/cozystack/blockstor/pkg/sharedlun/vg"
 )
 
 // Reasons this node writes into its own entry.
@@ -147,6 +149,16 @@ func (r *Runner) registerFresh(ctx context.Context, space *crdv1alpha1.SharedSpa
 ) error {
 	key := reservation.Key(r.Node, member.KeyEpoch)
 
+	// After the target lost its state, the coordinator's node registers
+	// first, so the reservation is held again before the others' keys
+	// let them write (M1 of review r2).
+	if waitForCoordinator(space, r.Node) {
+		r.Log.Info("waiting for the coordinator's node to register again first", "space", space.Name,
+			"coordinator", space.Status.Coordinator.Node)
+
+		return nil
+	}
+
 	// A node without its key could not write while the reservation is
 	// held; whatever it still maps was cut off and is killed before it
 	// can write again.
@@ -187,6 +199,22 @@ func (r *Runner) registerFresh(ctx context.Context, space *crdv1alpha1.SharedSpa
 	return r.writeEntry(ctx, space.Name, member, crdv1alpha1.SharedSpaceNodeRegistered, "")
 }
 
+// waitForCoordinator: on a space whose reservation is held, another
+// node coordinates and has reported its own key lost, and has not
+// registered again yet. A coordinator that is gone keeps its last entry
+// and holds nobody back.
+func waitForCoordinator(space *crdv1alpha1.SharedSpace, node string) bool {
+	coord := space.Status.Coordinator.Node
+	if coord == "" || strings.EqualFold(coord, node) ||
+		space.Status.Reservations.State != crdv1alpha1.SharedSpaceReservationsEnabled {
+		return false
+	}
+
+	seen, ok := attach.Observed(space, coord)
+
+	return ok && seen.State == crdv1alpha1.SharedSpaceNodeUnregistered && seen.Reason == reservation.ReasonRegistrationLost
+}
+
 // killMappings kills every active LV of the space on this node (D23's
 // kill, for all of them). space nil kills nothing.
 func (r *Runner) killMappings(ctx context.Context, space *crdv1alpha1.SharedSpace, devs []string) error {
@@ -208,7 +236,17 @@ func (r *Runner) killMappings(ctx context.Context, space *crdv1alpha1.SharedSpac
 
 		r.Log.Info("killing a mapping before this node registers its key", "space", space.Name, "lv", lvs[i].Name)
 
+		// An open LV (a VM paused on its I/O errors keeps it open)
+		// cannot be deactivated, but its mapping is the error target
+		// once the kill got that far, which is all the registration
+		// needs (M1 of review r2); D23 retries the deactivation.
 		err = r.LVM.LVKill(ctx, space.Spec.VGName, devs, lvs[i].Name)
+		if errors.Is(err, vg.ErrKilledButActive) {
+			r.Log.Info("the mapping is killed but stays active while open", "space", space.Name, "lv", lvs[i].Name)
+
+			continue
+		}
+
 		if err != nil {
 			errs = append(errs, fmt.Errorf("kill %s/%s: %w", space.Spec.VGName, lvs[i].Name, err))
 		}

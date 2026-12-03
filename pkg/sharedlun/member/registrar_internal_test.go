@@ -21,6 +21,7 @@ package member
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 
@@ -365,13 +366,14 @@ func TestAFreshRegistrationKillsTheMappingsFirst(t *testing.T) {
 
 	w := newRegWorld(t, 2, nil)
 	w.runner.Swept.Mark("san-a")
-	w.mapLV(t, "pvc-1_00000", true)
+	w.mapLV(t, "pvc-1_00000", false)
+	w.lvm.Fail = map[string]bool{"dmsetup": true}
 
 	if w.register(t) == nil || isRegistered(w.target) {
-		t.Fatal("a mapping that cannot be killed must keep the node unregistered")
+		t.Fatal("a mapping whose table cannot be replaced must keep the node unregistered")
 	}
 
-	w.mapLV(t, "pvc-1_00000", false)
+	w.lvm.Fail = nil
 
 	err := w.register(t)
 	if err != nil {
@@ -380,6 +382,36 @@ func TestAFreshRegistrationKillsTheMappingsFirst(t *testing.T) {
 
 	if w.active(t, "pvc-1_00000") || !isRegistered(w.target) {
 		t.Fatal("want the mapping killed, then the key registered")
+	}
+
+	// M1 of review r2: an open LV (a paused VM) cannot be deactivated,
+	// but its table is the error target; the node registers.
+	open := newRegWorld(t, 2, nil)
+	open.runner.Swept.Mark("san-a")
+	open.mapLV(t, "pvc-3_00000", true)
+
+	err = open.register(t)
+	if err != nil || !isRegistered(open.target) {
+		t.Fatalf("an open LV with its table wiped must not block the registration: %v", err)
+	}
+
+	if !slices.Contains(open.lvm.Commands(), "dmsetup wipe_table pvc-3_00000") {
+		t.Fatal("the open LV's table must be wiped before the registration")
+	}
+
+	// After a target state loss the coordinator's node registers first.
+	other := newRegWorld(t, 2, func(s *crdv1alpha1.SharedSpace) {
+		s.Status.Coordinator.Node = "node-a"
+		s.Status.Reservations.Nodes[0] = crdv1alpha1.SharedSpaceNodeReservation{
+			Node: "node-a", State: crdv1alpha1.SharedSpaceNodeUnregistered, KeyEpoch: 1,
+			Reason: reservation.ReasonRegistrationLost,
+		}
+	})
+	other.runner.Swept.Mark("san-a")
+
+	err = other.register(t)
+	if err != nil || isRegistered(other.target) {
+		t.Fatalf("the node must wait for the coordinator's node: %v", err)
 	}
 
 	enabling := newRegWorld(t, 1, func(s *crdv1alpha1.SharedSpace) {

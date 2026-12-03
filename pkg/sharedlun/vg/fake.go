@@ -291,7 +291,7 @@ func (f *Fake) LVKill(_ context.Context, _ string, _ []string, name string) erro
 
 	if lv, ok := f.lvs[name]; ok && err == nil {
 		if lv.Open {
-			return fmt.Errorf("lvchange -an %s: the LV is open: %w", name, ErrFake)
+			return fmt.Errorf("%w: lvchange -an %s: the LV is open: %w", ErrKilledButActive, name, ErrFake)
 		}
 
 		lv.Active = false

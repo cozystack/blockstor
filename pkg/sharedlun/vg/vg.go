@@ -154,7 +154,7 @@ type Activator interface {
 	// LVKill replaces this node's mapping with the error target, so no
 	// further I/O reaches the LUN even while the device is open, then
 	// deactivates the LV; the deactivation fails while it is still open
-	// (D23).
+	// (D23), with ErrKilledButActive: the mapping is killed all the same.
 	LVKill(ctx context.Context, vgName string, devs []string, name string) error
 	// Wipe erases the signatures on an active LV's device.
 	Wipe(ctx context.Context, device string) error
@@ -404,8 +404,18 @@ func (c *Commands) LVKill(ctx context.Context, vgName string, devs []string, nam
 		return fmt.Errorf("dmsetup wipe_table %s/%s: %w", vgName, name, err)
 	}
 
-	return c.LVDeactivate(ctx, vgName, devs, name)
+	err = c.LVDeactivate(ctx, vgName, devs, name)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrKilledButActive, err)
+	}
+
+	return nil
 }
+
+// ErrKilledButActive: the LV's mapping is the error target, so nothing
+// it is asked to write reaches the LUN, but the LV stays active because
+// its device is open (a paused VM keeps it).
+var ErrKilledButActive = errors.New("the mapping is the error target but the LV stays active while open")
 
 // DMName is the device-mapper name LVM gives an LV.
 func DMName(vgName, lvName string) string {
