@@ -45,6 +45,7 @@ import (
 	"github.com/cozystack/blockstor/pkg/apihealth"
 	"github.com/cozystack/blockstor/pkg/passphrase"
 	"github.com/cozystack/blockstor/pkg/rest"
+	"github.com/cozystack/blockstor/pkg/store"
 	storek8s "github.com/cozystack/blockstor/pkg/store/k8s"
 	"github.com/cozystack/blockstor/pkg/version"
 	// +kubebuilder:scaffold:imports
@@ -291,6 +292,7 @@ func main() {
 		setupLog.Error(err, "Failed to register runnable", "runnable", "auto-snapshot")
 		os.Exit(1)
 	}
+	setupSharedVolumes(mgr, st)
 	if err := (&controller.AutoEvictReconciler{
 		Client: mgr.GetClient(),
 	}).RegisterWithManager(mgr); err != nil {
@@ -387,6 +389,16 @@ func waitForCacheSync(ctx context.Context, mgr manager.Manager, ready *readyStat
 // wins, then $POD_NAMESPACE (the standard downward-API env var),
 // then the kustomize default `blockstor-system`. Centralised so
 // the flag's help text and the runtime default never drift.
+// setupSharedVolumes registers the shared-LUN controllers
+// (docs/shared-lun.md 5.3, 9.2), or exits.
+func setupSharedVolumes(mgr ctrl.Manager, st store.Store) {
+	err := (&controller.SharedVolumeReconciler{Client: mgr.GetClient()}).SetupWithManager(mgr, st)
+	if err != nil {
+		setupLog.Error(err, "Failed to create controller", "controller", "shared-volume")
+		os.Exit(1)
+	}
+}
+
 func resolveControllerNamespace(flagValue string) string {
 	if flagValue != "" {
 		return flagValue
