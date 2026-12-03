@@ -109,6 +109,8 @@ type Host interface {
 	// Loops counts the loop devices backed by the block device path:
 	// the kubelet's, which keep a mapped block volume open (9.2).
 	Loops(path string) (int, error)
+	// FlushBuffers drops the page cache of the block device path.
+	FlushBuffers(path string) error
 }
 
 // Mapper drives the consumer's device-mapper device (pkg/qsd/dm).
@@ -229,6 +231,11 @@ func (h SysHost) MaxSectorsKiB(disk string) (int64, error) {
 // SetMaxSectorsKiB implements Host.
 func (h SysHost) SetMaxSectorsKiB(disk string, kib int64) error {
 	return errors.WithStack(h.Bus.SetMaxSectorsKiB(disk, kib))
+}
+
+// FlushBuffers implements Host.
+func (SysHost) FlushBuffers(path string) error {
+	return errors.WithStack(vdpa.FlushBuffers(path))
 }
 
 // Loops implements Host.

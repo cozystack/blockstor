@@ -311,6 +311,15 @@ func (w *world) Loops(path string) (int, error) {
 	return w.loops[path], w.loopsErr
 }
 
+func (w *world) FlushBuffers(path string) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	w.log("flush " + path)
+
+	return nil
+}
+
 // --- Mapper ---
 
 func (w *world) Create(_ context.Context, name, table string) error {

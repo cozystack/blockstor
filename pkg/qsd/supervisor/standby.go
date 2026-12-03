@@ -25,6 +25,7 @@ import (
 	"github.com/cockroachdb/errors"
 
 	"github.com/cozystack/blockstor/pkg/qsd/dm"
+	"github.com/cozystack/blockstor/pkg/qsd/vdpa"
 )
 
 // standby records spec as a standby device and brings it there. A
@@ -187,6 +188,35 @@ func (v *volume) mapStandby(ctx context.Context) error {
 	}
 
 	return v.mapConsumer(ctx, false)
+}
+
+// flushBuffers drops the page cache of the consumer's device and of the
+// VDUSE disk before the node gets the image (9.2, step 5): blocks this
+// node cached while it last had the image are stale once another node
+// wrote it. A request that reads while the image daemon starts waits
+// for it and does not fill the cache from before.
+func (v *volume) flushBuffers(ctx context.Context) error {
+	spec := &v.rec.Spec
+
+	_, err := v.sup.DM.Info(ctx, spec.DMName)
+	if err == nil {
+		err = v.sup.Host.FlushBuffers(spec.DevicePath())
+	}
+
+	if err != nil && !errors.Is(err, dm.ErrNotFound) {
+		return errors.WithStack(err)
+	}
+
+	disk, err := v.sup.Host.Disk(spec.Name)
+	if err == nil {
+		err = v.sup.Host.FlushBuffers(disk)
+	}
+
+	if err != nil && !errors.Is(err, vdpa.ErrNoDisk) {
+		return errors.WithStack(err)
+	}
+
+	return nil
 }
 
 // arm turns a refusing device into an armed one: the kind is recorded,

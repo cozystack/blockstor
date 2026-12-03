@@ -156,6 +156,14 @@ func TestStandbyTakesTheImage(t *testing.T) {
 	if len(r.w.doubleOpen) > 0 {
 		t.Fatalf("double open: %v", r.w.doubleOpen)
 	}
+
+	// The page cache of both devices is dropped before the image daemon
+	// starts on them.
+	calls := strings.Join(r.w.callLog(), "|")
+	if !strings.Contains(calls, "flush "+devicePath+"|flush /dev/vdz|") ||
+		strings.Index(calls, "flush /dev/vdz") > strings.LastIndex(calls, "attach image") {
+		t.Fatalf("calls = %s", calls)
+	}
 }
 
 // 9.2, step 3: the kind is on disk before the daemon is asked to quit,

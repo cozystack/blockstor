@@ -803,6 +803,11 @@ func (v *volume) put(ctx context.Context, spec *VolumeSpec) result {
 		// the image daemon goes behind it with the growth loop.
 		v.stopArming()
 		v.ready = false
+
+		err = v.flushBuffers(ctx)
+		if err != nil {
+			return result{err: v.note(err)}
+		}
 	}
 
 	if changed && v.handle != nil {

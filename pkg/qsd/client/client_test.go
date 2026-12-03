@@ -183,6 +183,8 @@ func (*node) DeviceBytes(string) (int64, error) { return 4 * gib, nil }
 
 func (*node) Loops(string) (int, error) { return 0, nil }
 
+func (*node) FlushBuffers(string) error { return nil }
+
 func (n *node) Create(_ context.Context, dmName, table string) error {
 	n.mu.Lock()
 	defer n.mu.Unlock()
