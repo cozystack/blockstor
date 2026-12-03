@@ -372,6 +372,7 @@ func crdToWireStoragePool(crd *crdv1alpha1.StoragePool) apiv1.StoragePool {
 		State:            state,
 		Reports:          reports,
 		PoolMissing:      crd.Status.PoolMissing,
+		Deleting:         !crd.DeletionTimestamp.IsZero(),
 	}
 }
 

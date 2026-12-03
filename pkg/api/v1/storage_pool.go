@@ -61,6 +61,12 @@ type StoragePool struct {
 	// the upstream wire; we tag it `json:"-"` to keep responses byte-
 	// compatible. Mirrors the CRD's Status.PoolMissing.
 	PoolMissing bool `json:"-"`
+
+	// Deleting is an internal carrier, not on the wire: the pool's
+	// object is terminating and waits for its satellite's finalizer.
+	// Such a pool no longer counts as the node's pool of a shared space
+	// (docs/shared-lun.md D26).
+	Deleting bool `json:"-"`
 }
 
 // APICallRc is the upstream `ApiCallRc` envelope. We define a minimal subset

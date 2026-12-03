@@ -245,7 +245,9 @@ func ensureSharedSpace(ctx context.Context, shared SharedStore, node, spaceID, v
 }
 
 // UnregisterSharedPool removes the property of D26 from a node whose last
-// pool of the space was deleted.
+// pool of the space was deleted. A pool whose object is still terminating,
+// held by its satellite's finalizer, is already deleted for this count:
+// the REST delete calls here right after asking for the deletion.
 func UnregisterSharedPool(ctx context.Context, st Store, node, spaceID string) error {
 	if spaceID == "" {
 		return nil
@@ -258,7 +260,7 @@ func UnregisterSharedPool(ctx context.Context, st Store, node, spaceID string) e
 
 	for i := range pools {
 		if naming.Same(pools[i].NodeName, node) && apiv1.IsSharedPoolKind(pools[i].ProviderKind) &&
-			pools[i].SharedSpaceID == spaceID {
+			pools[i].SharedSpaceID == spaceID && !pools[i].Deleting {
 			return nil
 		}
 	}
