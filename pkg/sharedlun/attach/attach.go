@@ -433,56 +433,105 @@ func dropFenced(next *v1alpha1.SharedVolumeAttach, reports Reports) bool {
 }
 
 // MayStillWrite reports whether node may still write to the LUN of space
-// on a space that fences with a persistent reservation: its entry is not
-// Unregistered, and not Fenced with the preempt verified. On a space
-// without reservations it answers false: nothing but the API stops a
-// node there.
+// on a space that fences with a persistent reservation: a member that is
+// not fenced with the preempt verified, and whose key is registered or
+// was reported lost from its path (it may still be listed under another
+// path until the coordinator preempted it). On a space without
+// reservations it answers false: nothing but the API stops a node there.
 func MayStillWrite(space *v1alpha1.SharedSpace, node string) bool {
 	if !Enforced(space) {
 		return false
 	}
 
-	for _, entry := range space.Status.Reservations.Nodes {
-		if !strings.EqualFold(entry.Node, node) {
-			continue
-		}
-
-		switch entry.State {
-		case v1alpha1.SharedSpaceNodeRegistered:
-			return true
-		case v1alpha1.SharedSpaceNodeFenced:
-			return !entry.Preempted
-		case v1alpha1.SharedSpaceNodeUnregistered:
-			// A key reported lost may still be listed under another
-			// path until the coordinator preempted it.
-			return entry.Reason == reservation.ReasonRegistrationLost
-		}
+	member, ok := Member(space, node)
+	if !ok {
+		return false // a node without a member entry never registers (D51)
 	}
 
-	return false
+	if member.Fenced {
+		return !Preempted(space, node)
+	}
+
+	seen, ok := Observed(space, node)
+	if !ok {
+		return false
+	}
+
+	switch seen.State {
+	case v1alpha1.SharedSpaceNodeRegistered, v1alpha1.SharedSpaceNodeFenced:
+		return true
+	case v1alpha1.SharedSpaceNodeUnregistered:
+		return seen.Reason == reservation.ReasonRegistrationLost
+	default:
+		return true
+	}
 }
 
 // Registered is the gate of D50: on a space with persistent reservations a
-// node may be given a volume only while its entry is Registered. A space
-// without reservations lets every node through.
+// node may be given a volume only while it is a member that is not fenced
+// and its key of the member's epoch is registered. A space without
+// reservations lets every node through.
 func Registered(space *v1alpha1.SharedSpace, node string) error {
 	if !Enforced(space) {
 		return nil
 	}
 
-	for _, entry := range space.Status.Reservations.Nodes {
-		if !strings.EqualFold(entry.Node, node) {
-			continue
-		}
-
-		if entry.State == v1alpha1.SharedSpaceNodeRegistered {
-			return nil
-		}
-
-		return fmt.Errorf("%w: node %s is %s on shared space %s", ErrNotRegistered, node, entry.State, space.Name)
+	member, ok := Member(space, node)
+	if !ok {
+		return fmt.Errorf("%w: node %s is no member of shared space %s yet", ErrNotRegistered, node, space.Name)
 	}
 
-	return fmt.Errorf("%w: node %s has no entry on shared space %s yet", ErrNotRegistered, node, space.Name)
+	if member.Fenced {
+		return fmt.Errorf("%w: node %s is fenced on shared space %s (%s)", ErrNotRegistered, node, space.Name, member.Evidence)
+	}
+
+	seen, ok := Observed(space, node)
+	if !ok || seen.KeyEpoch != member.KeyEpoch {
+		return fmt.Errorf("%w: node %s has not registered its key of epoch %d on shared space %s yet",
+			ErrNotRegistered, node, member.KeyEpoch, space.Name)
+	}
+
+	if seen.State != v1alpha1.SharedSpaceNodeRegistered {
+		return fmt.Errorf("%w: node %s is %s on shared space %s", ErrNotRegistered, node, seen.State, space.Name)
+	}
+
+	return nil
+}
+
+// Member is node's fence decision in space.spec.members (D51).
+func Member(space *v1alpha1.SharedSpace, node string) (v1alpha1.SharedSpaceMember, bool) {
+	for _, m := range space.Spec.Members {
+		if strings.EqualFold(m.Node, node) {
+			return m, true
+		}
+	}
+
+	return v1alpha1.SharedSpaceMember{}, false
+}
+
+// Observed is what is observed of node's key in space.status.
+func Observed(space *v1alpha1.SharedSpace, node string) (v1alpha1.SharedSpaceNodeReservation, bool) {
+	for _, e := range space.Status.Reservations.Nodes {
+		if strings.EqualFold(e.Node, node) {
+			return e, true
+		}
+	}
+
+	return v1alpha1.SharedSpaceNodeReservation{}, false
+}
+
+// Preempted reports a completed fence: node's member entry is fenced, and
+// the coordinator verified the preempt of its keys at the member's epoch
+// (D45). Only then may its volumes go to another node.
+func Preempted(space *v1alpha1.SharedSpace, node string) bool {
+	member, ok := Member(space, node)
+	if !ok || !member.Fenced {
+		return false
+	}
+
+	seen, ok := Observed(space, node)
+
+	return ok && seen.State == v1alpha1.SharedSpaceNodeFenced && seen.Preempted && seen.KeyEpoch == member.KeyEpoch
 }
 
 // Enforced reports whether space fences with a persistent reservation.

@@ -1,0 +1,266 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/*
+Copyright 2026 Cozystack contributors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller_test
+
+import (
+	"testing"
+
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+
+	blockstoriov1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	controllerpkg "github.com/cozystack/blockstor/internal/controller"
+	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
+	"github.com/cozystack/blockstor/pkg/sharedlun/reservation"
+	storek8s "github.com/cozystack/blockstor/pkg/store/k8s"
+)
+
+// fenceCase is one run of the fence reconciler over space san-a, whose
+// pool sits on n1 (sharedFixture).
+type fenceCase struct {
+	state     blockstoriov1alpha1.SharedSpaceReservationsState
+	members   []blockstoriov1alpha1.SharedSpaceMember
+	observed  []blockstoriov1alpha1.SharedSpaceNodeReservation
+	tainted   bool
+	nodeGone  bool
+	k8sGone   bool
+	offline   bool
+	volume    *blockstoriov1alpha1.SharedVolume
+	coordNode string
+}
+
+func (tc *fenceCase) run(t *testing.T) (client.Client, *blockstoriov1alpha1.SharedSpace) {
+	t.Helper()
+
+	space := &blockstoriov1alpha1.SharedSpace{
+		ObjectMeta: metav1.ObjectMeta{Name: "san-a"},
+		Spec:       blockstoriov1alpha1.SharedSpaceSpec{VGName: "san_a", Members: tc.members},
+		Status: blockstoriov1alpha1.SharedSpaceStatus{
+			Coordinator:  blockstoriov1alpha1.SharedSpaceCoordinator{Node: tc.coordNode},
+			Reservations: blockstoriov1alpha1.SharedSpaceReservations{State: tc.state, Nodes: tc.observed},
+		},
+	}
+
+	objs := []client.Object{space}
+
+	if !tc.k8sGone {
+		kn := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "n1"}}
+		if tc.tainted {
+			kn.Spec.Taints = []corev1.Taint{{Key: controllerpkg.OutOfServiceTaint, Effect: corev1.TaintEffectNoExecute}}
+		}
+
+		objs = append(objs, kn)
+	}
+
+	if !tc.nodeGone {
+		status := blockstoriov1alpha1.NodeConnectionStatusOnline
+		if tc.offline {
+			status = blockstoriov1alpha1.NodeConnectionStatusOffline
+		}
+
+		objs = append(objs, &blockstoriov1alpha1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "n1"},
+			Status:     blockstoriov1alpha1.NodeStatus{ConnectionStatus: status},
+		})
+	}
+
+	if tc.volume != nil {
+		objs = append(objs, tc.volume)
+	}
+
+	cli := sharedFixture(t, objs...)
+	r := &controllerpkg.FenceReconciler{Client: cli, Store: storek8s.New(cli)}
+
+	_, err := r.Reconcile(t.Context(), reconcile.Request{NamespacedName: client.ObjectKey{Name: "san-a"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = cli.Get(t.Context(), client.ObjectKey{Name: "san-a"}, space)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return cli, space
+}
+
+func member(epoch int64, fenced bool) []blockstoriov1alpha1.SharedSpaceMember {
+	m := blockstoriov1alpha1.SharedSpaceMember{Node: "n1", KeyEpoch: epoch, Fenced: fenced}
+	if fenced {
+		m.Evidence = "an earlier statement"
+	}
+
+	return []blockstoriov1alpha1.SharedSpaceMember{m}
+}
+
+func seen(state blockstoriov1alpha1.SharedSpaceNodeReservationState, epoch int64, preempted bool,
+	reason string,
+) []blockstoriov1alpha1.SharedSpaceNodeReservation {
+	return []blockstoriov1alpha1.SharedSpaceNodeReservation{{Node: "n1", State: state, KeyEpoch: epoch, Preempted: preempted, Reason: reason}}
+}
+
+// D51: the controller alone keeps the fence decision. It creates a member
+// for every node with a pool, fences on evidence only where reservations
+// run or are being enabled, raises the epoch after a lost registration,
+// and admits a fenced node again only when it is back and clean.
+func TestFenceDecision(t *testing.T) {
+	t.Parallel()
+
+	enabled, enabling := blockstoriov1alpha1.SharedSpaceReservationsEnabled, blockstoriov1alpha1.SharedSpaceReservationsEnabling
+	registered := seen(blockstoriov1alpha1.SharedSpaceNodeRegistered, 1, false, "")
+	verified := seen(blockstoriov1alpha1.SharedSpaceNodeFenced, 1, true, "")
+	named := sharedVolumeNaming("n1")
+
+	for name, tc := range map[string]struct {
+		fenceCase
+
+		wantEpoch  int64
+		wantFenced bool
+	}{
+		"a pool makes a member":                  {fenceCase: fenceCase{state: enabled}, wantEpoch: 1},
+		"taint fences where reservations run":    {fenceCase: fenceCase{state: enabled, members: member(1, false), tainted: true}, wantEpoch: 1, wantFenced: true},
+		"taint fences while enabling":            {fenceCase: fenceCase{state: enabling, members: member(1, false), tainted: true}, wantEpoch: 1, wantFenced: true},
+		"no fence decision without reservations": {fenceCase: fenceCase{state: blockstoriov1alpha1.SharedSpaceReservationsUnsupported, members: member(1, false), tainted: true}, wantEpoch: 1},
+		"blockstor Node gone fences":             {fenceCase: fenceCase{state: enabled, members: member(1, false), nodeGone: true}, wantEpoch: 1, wantFenced: true},
+		"Kubernetes Node gone is no evidence":    {fenceCase: fenceCase{state: enabled, members: member(1, false), k8sGone: true}, wantEpoch: 1},
+		"registration lost: next epoch": {fenceCase: fenceCase{
+			state: enabled, members: member(1, false),
+			observed: seen(blockstoriov1alpha1.SharedSpaceNodeUnregistered, 1, false, reservation.ReasonRegistrationLost),
+		}, wantEpoch: 2},
+		"registered: nothing changes": {fenceCase: fenceCase{state: enabled, members: member(1, false), observed: registered}, wantEpoch: 1},
+		"back and clean: admitted":    {fenceCase: fenceCase{state: enabled, members: member(1, true), observed: verified}, wantEpoch: 2},
+		"back but not preempted":      {fenceCase: fenceCase{state: enabled, members: member(1, true)}, wantEpoch: 1, wantFenced: true},
+		"back, still tainted":         {fenceCase: fenceCase{state: enabled, members: member(1, true), observed: verified, tainted: true}, wantEpoch: 1, wantFenced: true},
+		"back, offline":               {fenceCase: fenceCase{state: enabled, members: member(1, true), observed: verified, offline: true}, wantEpoch: 1, wantFenced: true},
+		"back, named by a volume":     {fenceCase: fenceCase{state: enabled, members: member(1, true), observed: verified, volume: named}, wantEpoch: 1, wantFenced: true},
+		"back, still the coordinator": {fenceCase: fenceCase{state: enabled, members: member(1, true), observed: verified, coordNode: "n1"}, wantEpoch: 1, wantFenced: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			_, space := tc.run(t)
+			if len(space.Spec.Members) != 1 {
+				t.Fatalf("members %+v", space.Spec.Members)
+			}
+
+			got := space.Spec.Members[0]
+			if got.Node != "n1" || got.KeyEpoch != tc.wantEpoch || got.Fenced != tc.wantFenced {
+				t.Fatalf("member %+v, want epoch %d fenced %v", got, tc.wantEpoch, tc.wantFenced)
+			}
+
+			if got.Fenced && got.Evidence == "" {
+				t.Fatalf("a fence without its evidence: %+v", got)
+			}
+		})
+	}
+}
+
+// D45, B3 of the review: a fenced node's volumes are released only once
+// the coordinator verified the preempt of its keys at the member's epoch.
+func TestFenceReleasesOnlyAfterThePreempt(t *testing.T) {
+	t.Parallel()
+
+	enabled := blockstoriov1alpha1.SharedSpaceReservationsEnabled
+
+	for name, tc := range map[string]struct {
+		fenceCase
+
+		released bool
+	}{
+		"verified":                    {fenceCase{state: enabled, members: member(1, true), observed: seen(blockstoriov1alpha1.SharedSpaceNodeFenced, 1, true, ""), offline: true}, true},
+		"decided only":                {fenceCase{state: enabled, members: member(1, true), observed: seen(blockstoriov1alpha1.SharedSpaceNodeFenced, 1, false, ""), offline: true}, false},
+		"verified for an older epoch": {fenceCase{state: enabled, members: member(2, true), observed: seen(blockstoriov1alpha1.SharedSpaceNodeFenced, 1, true, ""), offline: true}, false},
+		"node lost, no coordinator":   {fenceCase{state: enabled, members: member(1, false), observed: seen(blockstoriov1alpha1.SharedSpaceNodeRegistered, 1, false, ""), nodeGone: true}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			tc.volume = sharedVolumeNaming("n1")
+			tc.coordNode = "n1"
+
+			cli, space := tc.run(t)
+
+			var vol blockstoriov1alpha1.SharedVolume
+
+			err := cli.Get(t.Context(), client.ObjectKeyFromObject(tc.volume), &vol)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if released := len(vol.Spec.Attach.Nodes) == 0; released != tc.released {
+				t.Fatalf("attach %+v, want released %v", vol.Spec.Attach, tc.released)
+			}
+
+			if cleared := space.Status.Coordinator.Node == ""; cleared != tc.released {
+				t.Fatalf("coordinator.node %q, want cleared %v", space.Status.Coordinator.Node, tc.released)
+			}
+		})
+	}
+}
+
+// M7 of the review, D26, D50: the node property that linstor-csi turns
+// into the node's topology reads false while the node cannot be given a
+// volume of a space that fences with a reservation.
+func TestFencePublishesTheTopologyKey(t *testing.T) {
+	t.Parallel()
+
+	enabled := blockstoriov1alpha1.SharedSpaceReservationsEnabled
+
+	for name, tc := range map[string]struct {
+		fenceCase
+
+		want string
+	}{
+		"registered":      {fenceCase{state: enabled, members: member(1, false), observed: seen(blockstoriov1alpha1.SharedSpaceNodeRegistered, 1, false, "")}, "true"},
+		"not registered":  {fenceCase{state: enabled, members: member(1, false)}, "false"},
+		"fenced":          {fenceCase{state: enabled, members: member(1, true), observed: seen(blockstoriov1alpha1.SharedSpaceNodeFenced, 1, false, ""), tainted: true}, "false"},
+		"no reservations": {fenceCase{state: blockstoriov1alpha1.SharedSpaceReservationsUnsupported}, "true"},
+		"still enabling":  {fenceCase{state: blockstoriov1alpha1.SharedSpaceReservationsEnabling}, "true"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			cli, _ := tc.run(t)
+
+			var node blockstoriov1alpha1.Node
+
+			err := cli.Get(t.Context(), client.ObjectKey{Name: "n1"}, &node)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if got := node.Spec.Props[apiv1.SharedSpaceNodeProp("san-a")]; got != tc.want {
+				t.Fatalf("property %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// sharedVolumeNaming is a volume of san-a attached on node.
+func sharedVolumeNaming(node string) *blockstoriov1alpha1.SharedVolume {
+	return &blockstoriov1alpha1.SharedVolume{
+		ObjectMeta: metav1.ObjectMeta{Name: "pvc-1-0"},
+		Spec: blockstoriov1alpha1.SharedVolumeSpec{
+			SharedSpaceID: "san-a", ResourceDefinition: "pvc-1", Format: "raw", VirtualSizeKib: 1024, PhysicalSizeKib: 1024,
+			Attach: blockstoriov1alpha1.SharedVolumeAttach{Epoch: 1, Nodes: []string{node}},
+		},
+	}
+}

@@ -259,41 +259,6 @@ func (r *OutOfServiceReconciler) Reconcile(ctx context.Context, req reconcile.Re
 	return reconcile.Result{}, nil
 }
 
-// FenceReconciler is the controller's part of a fence on a space with
-// persistent reservations (docs/shared-lun.md D45): once the coordinator
-// marked a node's entry preempted, after reading back that the key is gone
-// from the LUN, it overrules the node in the API, so its volumes may be
-// attached elsewhere. Satellites cannot write SharedVolume specs, so the
-// coordinator does not do it itself.
-type FenceReconciler struct {
-	ctrl.Client
-
-	Store store.Store
-}
-
-// Reconcile implements reconcile.Reconciler for SharedSpaces.
-func (r *FenceReconciler) Reconcile(ctx context.Context, req reconcile.Request) (reconcile.Result, error) {
-	var space blockstoriov1alpha1.SharedSpace
-
-	err := r.Get(ctx, req.NamespacedName, &space)
-	if err != nil {
-		return reconcile.Result{}, ctrl.IgnoreNotFound(err)
-	}
-
-	for _, e := range space.Status.Reservations.Nodes {
-		if e.State != blockstoriov1alpha1.SharedSpaceNodeFenced || !e.Preempted {
-			continue
-		}
-
-		err = store.ForgetSharedNodeIn(ctx, r.Store, e.Node, space.Name)
-		if err != nil {
-			return reconcile.Result{}, fmt.Errorf("overrule %s in shared space %s: %w", e.Node, space.Name, err)
-		}
-	}
-
-	return reconcile.Result{}, nil
-}
-
 // SetupWithManager registers the loops: replicas (and their definitions,
 // for a resize) to SharedVolumes, SharedVolume finalizers, the fences
 // verified on the LUN, and the out-of-service taint.
@@ -317,6 +282,10 @@ func (r *SharedVolumeReconciler) SetupWithManager(mgr ctrlmgr.Manager, st store.
 
 	err = ctrlbuilder.ControllerManagedBy(mgr).
 		For(&blockstoriov1alpha1.SharedSpace{}).
+		Watches(&corev1.Node{}, handler.EnqueueRequestsFromMapFunc(r.allSpaces)).
+		Watches(&blockstoriov1alpha1.Node{}, handler.EnqueueRequestsFromMapFunc(r.allSpaces)).
+		Watches(&blockstoriov1alpha1.StoragePool{}, handler.EnqueueRequestsFromMapFunc(r.allSpaces)).
+		Watches(&blockstoriov1alpha1.SharedVolume{}, handler.EnqueueRequestsFromMapFunc(r.allSpaces)).
 		Named("shared-lun-fence").
 		Complete(&FenceReconciler{Client: r.Client, Store: st})
 	if err != nil {
@@ -332,6 +301,24 @@ func (r *SharedVolumeReconciler) SetupWithManager(mgr ctrlmgr.Manager, st store.
 	}
 
 	return nil
+}
+
+// allSpaces maps any change the fence decision reads (a Node, a pool, a
+// volume) to every shared space; there are few.
+func (r *SharedVolumeReconciler) allSpaces(ctx context.Context, _ ctrl.Object) []reconcile.Request {
+	var list blockstoriov1alpha1.SharedSpaceList
+
+	err := r.List(ctx, &list)
+	if err != nil {
+		return nil
+	}
+
+	out := make([]reconcile.Request, 0, len(list.Items))
+	for i := range list.Items {
+		out = append(out, reconcile.Request{NamespacedName: ctrl.ObjectKeyFromObject(&list.Items[i])})
+	}
+
+	return out
 }
 
 // replicasOfDefinition maps a definition to its replicas, so a resize

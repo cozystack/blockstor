@@ -324,36 +324,14 @@ func TestSharedAttachWaitsForFence(t *testing.T) {
 	e.stack.Satellite.SimulateNodeOffline(w1)
 	waitForNodeConnectionStatus(t, e.stack, w1, blockstoriov1alpha1.NodeConnectionStatusOffline)
 
-	// The space fences with a reservation: worker-1 is still registered.
-	space := &blockstoriov1alpha1.SharedSpace{
-		ObjectMeta: metav1.ObjectMeta{Name: "san-a"},
-		Spec:       blockstoriov1alpha1.SharedSpaceSpec{VGName: "san_a"},
-	}
-
-	err := e.cli.Create(ctx, space)
-	if err != nil {
-		t.Fatalf("create the space: %v", err)
-	}
-
-	space.Status.Reservations = blockstoriov1alpha1.SharedSpaceReservations{
-		State: blockstoriov1alpha1.SharedSpaceReservationsEnabled,
-		Nodes: []blockstoriov1alpha1.SharedSpaceNodeReservation{
-			{Node: w1, State: blockstoriov1alpha1.SharedSpaceNodeRegistered, KeyEpoch: 1},
-			{Node: w2, State: blockstoriov1alpha1.SharedSpaceNodeRegistered, KeyEpoch: 1},
-		},
-	}
-
-	err = e.cli.Status().Update(ctx, space)
-	if err != nil {
-		t.Fatalf("enable the reservation: %v", err)
-	}
+	e.enableReservations(t)
 
 	code, body := e.makeAvailable(t, w2)
 	if code != http.StatusConflict || !strings.Contains(body, "fence") {
 		t.Fatalf("make-available before the fence: %d %s", code, body)
 	}
 
-	err = e.cli.Create(ctx, &corev1.Node{
+	err := e.cli.Create(ctx, &corev1.Node{
 		ObjectMeta: metav1.ObjectMeta{Name: w1},
 		Spec: corev1.NodeSpec{Taints: []corev1.Taint{{
 			Key: "node.kubernetes.io/out-of-service", Value: "nodeshutdown", Effect: corev1.TaintEffectNoExecute,
@@ -363,32 +341,25 @@ func TestSharedAttachWaitsForFence(t *testing.T) {
 		t.Fatalf("taint worker-1: %v", err)
 	}
 
+	attachEventually(t, attachWithin, "the controller decides to fence worker-1", func() bool {
+		return e.member(t, w1).Fenced
+	})
+
 	time.Sleep(time.Second)
 
 	if cur := e.attach(t); !slices.Equal(cur.Nodes, []string{w1}) || len(cur.Fenced) != 0 {
-		t.Fatalf("the taint alone overruled worker-1 on a space with reservations: %+v", cur)
+		t.Fatalf("the decision alone overruled worker-1 on a space with reservations: %+v", cur)
 	}
 
 	// The coordinator recorded the fence; the preempt is not verified yet.
-	space.Status.Reservations.Nodes[0].State = blockstoriov1alpha1.SharedSpaceNodeFenced
-
-	err = e.cli.Status().Update(ctx, space)
-	if err != nil {
-		t.Fatalf("record the fence decision: %v", err)
-	}
-
+	e.observe(t, w1, blockstoriov1alpha1.SharedSpaceNodeFenced, false)
 	time.Sleep(time.Second)
 
 	if cur := e.attach(t); !slices.Equal(cur.Nodes, []string{w1}) {
 		t.Fatalf("a fence not yet verified overruled worker-1: %+v", cur)
 	}
 
-	space.Status.Reservations.Nodes[0].Preempted = true
-
-	err = e.cli.Status().Update(ctx, space)
-	if err != nil {
-		t.Fatalf("record the preempt: %v", err)
-	}
+	e.observe(t, w1, blockstoriov1alpha1.SharedSpaceNodeFenced, true)
 
 	attachEventually(t, attachWithin, "worker-1 is fenced", func() bool {
 		cur := e.attach(t)
@@ -403,6 +374,149 @@ func TestSharedAttachWaitsForFence(t *testing.T) {
 
 	if cur := e.attach(t); !slices.Equal(cur.Nodes, []string{w2}) {
 		t.Fatalf("attach after the fence: %+v", cur)
+	}
+}
+
+// B3 of review r1, D45: `node lost` on a space with reservations releases
+// nothing by itself. The replica it deletes does not count as released
+// while the node may still write, and with no coordinator to preempt the
+// node's key, the volume stays where it was.
+func TestSharedAttachNodeLostWaitsForThePreempt(t *testing.T) {
+	e := startAttachEnv(t)
+	w1, w2 := harness.NodeWorker1, harness.NodeWorker2
+
+	go e.makeAvailable(t, w1)
+
+	attachEventually(t, attachWithin, "worker-1 is granted", func() bool {
+		return slices.Equal(e.attach(t).Nodes, []string{w1})
+	})
+
+	e.report(t, w1, blockstoriov1alpha1.ResourceSharedStateActive, 1)
+
+	// worker-2 has its row already, so the definition keeps a replica in
+	// the shared pool after node lost removes worker-1's.
+	err := e.cli.Create(t.Context(), &blockstoriov1alpha1.Resource{
+		ObjectMeta: metav1.ObjectMeta{Name: attachRD + "." + w2},
+		Spec: blockstoriov1alpha1.ResourceSpec{
+			ResourceDefinitionName: attachRD, NodeName: w2, StoragePool: "san",
+			Props: map[string]string{"StorPoolName": "san"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("create the replica on worker-2: %v", err)
+	}
+
+	e.enableReservations(t)
+	e.stack.Satellite.SimulateNodeOffline(w1)
+	waitForNodeConnectionStatus(t, e.stack, w1, blockstoriov1alpha1.NodeConnectionStatusOffline)
+
+	cli := &harness.CLI{URL: e.stack.RestURL}
+	harness.AssertNotRefused(t, "node lost "+w1, cli.JSON(t, "node", "lost", w1))
+
+	attachEventually(t, attachWithin, "the controller decides to fence worker-1", func() bool {
+		return e.member(t, w1).Fenced
+	})
+
+	time.Sleep(2 * time.Second)
+	code, body := e.makeAvailable(t, w2)
+	if code == http.StatusOK {
+		t.Fatalf("make-available after node lost, before any preempt: %d %s", code, body)
+	}
+
+	if cur := e.attach(t); slices.Contains(cur.Nodes, w2) {
+		t.Fatalf("worker-2 was given the volume before the preempt: %+v", cur)
+	}
+
+	e.observe(t, w1, blockstoriov1alpha1.SharedSpaceNodeFenced, true)
+
+	attachEventually(t, attachWithin, "worker-2 is granted after the preempt", func() bool {
+		code, _ = e.makeAvailable(t, w2)
+
+		return code == http.StatusOK
+	})
+}
+
+// enableReservations creates space san-a as a coordinator would leave it
+// once its reservation is held, with worker-1 and worker-2 registered at
+// the epoch the controller gives them.
+func (e *attachEnv) enableReservations(t *testing.T) {
+	t.Helper()
+
+	err := e.cli.Create(t.Context(), &blockstoriov1alpha1.SharedSpace{
+		ObjectMeta: metav1.ObjectMeta{Name: "san-a"},
+		Spec:       blockstoriov1alpha1.SharedSpaceSpec{VGName: "san_a"},
+	})
+	if err != nil {
+		t.Fatalf("create the space: %v", err)
+	}
+
+	attachEventually(t, attachWithin, "the controller makes the members", func() bool {
+		return e.member(t, harness.NodeWorker1).KeyEpoch == 1 && e.member(t, harness.NodeWorker2).KeyEpoch == 1
+	})
+
+	e.observe(t, harness.NodeWorker1, blockstoriov1alpha1.SharedSpaceNodeRegistered, false)
+	e.observe(t, harness.NodeWorker2, blockstoriov1alpha1.SharedSpaceNodeRegistered, false)
+
+	// A registered node is offered to linstor-csi again (D26, D50).
+	attachEventually(t, attachWithin, "the registered nodes publish the space", func() bool {
+		for _, node := range []string{harness.NodeWorker1, harness.NodeWorker2} {
+			var n blockstoriov1alpha1.Node
+
+			if e.cli.Get(t.Context(), client.ObjectKey{Name: node}, &n) != nil ||
+				n.Spec.Props[apiv1.SharedSpaceNodeProp("san-a")] != "true" {
+				return false
+			}
+		}
+
+		return true
+	})
+}
+
+// member is node's member entry of san-a.
+func (e *attachEnv) member(t *testing.T, node string) blockstoriov1alpha1.SharedSpaceMember {
+	t.Helper()
+
+	var space blockstoriov1alpha1.SharedSpace
+
+	if e.cli.Get(t.Context(), client.ObjectKey{Name: "san-a"}, &space) != nil {
+		return blockstoriov1alpha1.SharedSpaceMember{}
+	}
+
+	for _, m := range space.Spec.Members {
+		if m.Node == node {
+			return m
+		}
+	}
+
+	return blockstoriov1alpha1.SharedSpaceMember{}
+}
+
+// observe writes what a satellite or the coordinator observed of node's
+// key at its member epoch, and marks the reservation held.
+func (e *attachEnv) observe(t *testing.T, node string, state blockstoriov1alpha1.SharedSpaceNodeReservationState, preempted bool) {
+	t.Helper()
+
+	epoch := e.member(t, node).KeyEpoch
+
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var space blockstoriov1alpha1.SharedSpace
+
+		err := e.cli.Get(t.Context(), client.ObjectKey{Name: "san-a"}, &space)
+		if err != nil {
+			return err
+		}
+
+		r := &space.Status.Reservations
+		r.State = blockstoriov1alpha1.SharedSpaceReservationsEnabled
+		r.Nodes = slices.DeleteFunc(r.Nodes, func(n blockstoriov1alpha1.SharedSpaceNodeReservation) bool { return n.Node == node })
+		r.Nodes = append(r.Nodes, blockstoriov1alpha1.SharedSpaceNodeReservation{
+			Node: node, State: state, KeyEpoch: epoch, Preempted: preempted,
+		})
+
+		return e.cli.Status().Update(t.Context(), &space)
+	})
+	if err != nil {
+		t.Fatalf("observe %s %s: %v", node, state, err)
 	}
 }
 

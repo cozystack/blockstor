@@ -526,31 +526,65 @@ func TestMayStillWrite(t *testing.T) {
 	t.Parallel()
 
 	entry := func(state v1alpha1.SharedSpaceNodeReservationState, preempted bool, reason string) *v1alpha1.SharedSpace {
-		return &v1alpha1.SharedSpace{Status: v1alpha1.SharedSpaceStatus{
-			Reservations: v1alpha1.SharedSpaceReservations{
-				State: v1alpha1.SharedSpaceReservationsEnabled,
-				Nodes: []v1alpha1.SharedSpaceNodeReservation{
-					{Node: "a", State: state, KeyEpoch: 1, Preempted: preempted, Reason: reason},
-				},
-			},
-		}}
+		return reserved(v1alpha1.SharedSpaceMember{Node: "a", KeyEpoch: 1, Fenced: state == v1alpha1.SharedSpaceNodeFenced},
+			v1alpha1.SharedSpaceNodeReservation{Node: "a", State: state, KeyEpoch: 1, Preempted: preempted, Reason: reason})
 	}
+
+	staleProof := reserved(v1alpha1.SharedSpaceMember{Node: "a", KeyEpoch: 2, Fenced: true},
+		v1alpha1.SharedSpaceNodeReservation{Node: "a", State: v1alpha1.SharedSpaceNodeFenced, KeyEpoch: 1, Preempted: true})
+	noMember := entry(v1alpha1.SharedSpaceNodeRegistered, false, "")
+	noMember.Spec.Members = nil
 
 	for name, tc := range map[string]struct {
 		space *v1alpha1.SharedSpace
 		want  bool
 	}{
-		"registered":            {entry(v1alpha1.SharedSpaceNodeRegistered, false, ""), true},
-		"fence decided":         {entry(v1alpha1.SharedSpaceNodeFenced, false, "taint"), true},
-		"fence verified":        {entry(v1alpha1.SharedSpaceNodeFenced, true, "taint"), false},
-		"never registered":      {entry(v1alpha1.SharedSpaceNodeUnregistered, false, ""), false},
-		"key reported lost":     {entry(v1alpha1.SharedSpaceNodeUnregistered, false, reservation.ReasonRegistrationLost), true},
-		"no reservations":       {&v1alpha1.SharedSpace{}, false},
-		"disabled with entries": {disable(entry(v1alpha1.SharedSpaceNodeRegistered, false, "")), false},
+		"registered":                  {entry(v1alpha1.SharedSpaceNodeRegistered, false, ""), true},
+		"fence decided":               {entry(v1alpha1.SharedSpaceNodeFenced, false, "taint"), true},
+		"fence verified":              {entry(v1alpha1.SharedSpaceNodeFenced, true, "taint"), false},
+		"verified for an older epoch": {staleProof, true},
+		"never registered":            {entry(v1alpha1.SharedSpaceNodeUnregistered, false, ""), false},
+		"key reported lost":           {entry(v1alpha1.SharedSpaceNodeUnregistered, false, reservation.ReasonRegistrationLost), true},
+		"no member":                   {noMember, false},
+		"no reservations":             {&v1alpha1.SharedSpace{}, false},
+		"disabled with entries":       {disable(entry(v1alpha1.SharedSpaceNodeRegistered, false, "")), false},
 	} {
 		if got := attach.MayStillWrite(tc.space, "A"); got != tc.want {
 			t.Errorf("%s: got %v, want %v", name, got, tc.want)
 		}
+	}
+}
+
+// D50, D51: a volume goes only to a member that is not fenced and whose
+// key of the member's epoch is registered.
+func TestRegistered(t *testing.T) {
+	t.Parallel()
+
+	registered := v1alpha1.SharedSpaceNodeReservation{Node: "a", State: v1alpha1.SharedSpaceNodeRegistered, KeyEpoch: 2}
+
+	for name, tc := range map[string]struct {
+		space *v1alpha1.SharedSpace
+		ok    bool
+	}{
+		"registered at the member's epoch": {reserved(v1alpha1.SharedSpaceMember{Node: "a", KeyEpoch: 2}, registered), true},
+		"registered at an older epoch":     {reserved(v1alpha1.SharedSpaceMember{Node: "a", KeyEpoch: 3}, registered), false},
+		"fenced, still registered":         {reserved(v1alpha1.SharedSpaceMember{Node: "a", KeyEpoch: 2, Fenced: true}, registered), false},
+		"no member, registered":            {reserved(v1alpha1.SharedSpaceMember{Node: "b", KeyEpoch: 2}, registered), false},
+		"no reservations":                  {&v1alpha1.SharedSpace{}, true},
+	} {
+		if err := attach.Registered(tc.space, "A"); (err == nil) != tc.ok {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+func reserved(member v1alpha1.SharedSpaceMember, seen v1alpha1.SharedSpaceNodeReservation) *v1alpha1.SharedSpace {
+	return &v1alpha1.SharedSpace{
+		Spec: v1alpha1.SharedSpaceSpec{Members: []v1alpha1.SharedSpaceMember{member}},
+		Status: v1alpha1.SharedSpaceStatus{Reservations: v1alpha1.SharedSpaceReservations{
+			State: v1alpha1.SharedSpaceReservationsEnabled,
+			Nodes: []v1alpha1.SharedSpaceNodeReservation{seen},
+		}},
 	}
 }
 

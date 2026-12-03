@@ -364,6 +364,7 @@ func TestSharedMakeAvailableNeedsARegisteredKey(t *testing.T) {
 	base := startSharedServer(t, st)
 
 	space := &crdv1alpha1.SharedSpace{ObjectMeta: metav1.ObjectMeta{Name: "san-a"}}
+	space.Spec.Members = []crdv1alpha1.SharedSpaceMember{{Node: "n1", KeyEpoch: 1}, {Node: "n2", KeyEpoch: 2}}
 	space.Status.Reservations = crdv1alpha1.SharedSpaceReservations{
 		State: crdv1alpha1.SharedSpaceReservationsEnabled,
 		Nodes: []crdv1alpha1.SharedSpaceNodeReservation{

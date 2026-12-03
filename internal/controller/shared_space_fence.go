@@ -1,0 +1,336 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/*
+Copyright 2026 Cozystack contributors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"sort"
+
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/client-go/util/retry"
+	ctrl "sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+
+	blockstoriov1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
+	"github.com/cozystack/blockstor/pkg/naming"
+	"github.com/cozystack/blockstor/pkg/sharedlun/attach"
+	"github.com/cozystack/blockstor/pkg/sharedlun/reservation"
+	"github.com/cozystack/blockstor/pkg/store"
+)
+
+// Evidence texts recorded in a fenced member (9.2).
+const (
+	evidenceTaint    = "its Kubernetes Node carries the " + OutOfServiceTaint + " taint"
+	evidenceNodeGone = "its blockstor Node object is gone (node lost or node delete --force)"
+)
+
+// FenceReconciler keeps the fence decision of a shared space with
+// persistent reservations (docs/shared-lun.md 9.4, D45, D46, D49, D51).
+// Only the controller writes spec.members: satellites, the coordinator
+// among them, cannot write a SharedSpace spec, so a satellite can neither
+// let a fenced node back nor lose a fence by rewriting its status.
+//
+//   - Every node with a pool of the space gets a member entry at epoch 1;
+//     entries are never removed.
+//   - On a space that runs or is enabling reservations, evidence that a
+//     member is dead (the out-of-service taint, or its blockstor Node gone;
+//     deleting the Kubernetes Node is not evidence) fences it.
+//   - Once the coordinator verified the preempt of a fenced member's keys,
+//     the member is overruled in the volumes of the space, so they may be
+//     attached elsewhere.
+//   - A member whose satellite reported its key lost from its path gets the
+//     next epoch; its old key is then stale and preempted.
+//   - A fenced member that is back, online, without evidence and named by
+//     no volume and not as coordinator is admitted again under the next
+//     epoch.
+//   - The node property of D26 reads false on a node that cannot be given
+//     a volume of the space (D50), so linstor-csi does not offer it.
+type FenceReconciler struct {
+	ctrl.Client
+
+	Store store.Store
+}
+
+// Reconcile implements reconcile.Reconciler for SharedSpaces.
+func (r *FenceReconciler) Reconcile(ctx context.Context, req reconcile.Request) (reconcile.Result, error) {
+	var space blockstoriov1alpha1.SharedSpace
+
+	err := r.Get(ctx, req.NamespacedName, &space)
+	if err != nil {
+		return reconcile.Result{}, ctrl.IgnoreNotFound(err)
+	}
+
+	pools, err := r.poolNodes(ctx, space.Name)
+	if err != nil {
+		return reconcile.Result{}, err
+	}
+
+	named, err := r.namedNodes(ctx, space.Name)
+	if err != nil {
+		return reconcile.Result{}, err
+	}
+
+	err = r.decide(ctx, space.Name, pools, named)
+	if err != nil {
+		return reconcile.Result{}, err
+	}
+
+	err = r.Get(ctx, req.NamespacedName, &space)
+	if err != nil {
+		return reconcile.Result{}, ctrl.IgnoreNotFound(err)
+	}
+
+	for _, m := range space.Spec.Members {
+		if !attach.Preempted(&space, m.Node) {
+			continue
+		}
+
+		err = store.ForgetSharedNodeIn(ctx, r.Store, m.Node, space.Name)
+		if err != nil {
+			return reconcile.Result{}, fmt.Errorf("overrule %s in shared space %s: %w", m.Node, space.Name, err)
+		}
+	}
+
+	return reconcile.Result{}, r.publish(ctx, &space, pools)
+}
+
+// decide rewrites spec.members from the pools, the evidence and what the
+// satellites and the coordinator observed.
+func (r *FenceReconciler) decide(ctx context.Context, spaceID string, pools []string, named map[string]bool) error {
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var space blockstoriov1alpha1.SharedSpace
+
+		err := r.Get(ctx, ctrl.ObjectKey{Name: spaceID}, &space)
+		if err != nil {
+			return err
+		}
+
+		next, err := r.members(ctx, &space, pools, named)
+		if err != nil {
+			return err
+		}
+
+		if slices.Equal(next, space.Spec.Members) {
+			return nil
+		}
+
+		space.Spec.Members = next
+
+		return r.Update(ctx, &space)
+	})
+	if err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("update the members of shared space %s: %w", spaceID, err)
+	}
+
+	return nil
+}
+
+// members is the next spec.members of space.
+func (r *FenceReconciler) members(ctx context.Context, space *blockstoriov1alpha1.SharedSpace, pools []string,
+	named map[string]bool,
+) ([]blockstoriov1alpha1.SharedSpaceMember, error) {
+	next := slices.Clone(space.Spec.Members)
+
+	for _, node := range pools {
+		if !slices.ContainsFunc(next, func(m blockstoriov1alpha1.SharedSpaceMember) bool { return naming.Same(m.Node, node) }) {
+			next = append(next, blockstoriov1alpha1.SharedSpaceMember{Node: node, KeyEpoch: 1})
+		}
+	}
+
+	fencing := space.Spec.Reservations != blockstoriov1alpha1.SharedSpaceReservationsDisabled &&
+		(space.Status.Reservations.State == blockstoriov1alpha1.SharedSpaceReservationsEnabled ||
+			space.Status.Reservations.State == blockstoriov1alpha1.SharedSpaceReservationsEnabling)
+
+	for i := range next {
+		m := &next[i]
+
+		evidence, online, err := r.evidence(ctx, m.Node)
+		if err != nil {
+			return nil, err
+		}
+
+		step(space, m, fencing, evidence, online && !named[naming.Key(m.Node)])
+	}
+
+	sort.Slice(next, func(i, j int) bool { return next[i].Node < next[j].Node })
+
+	return next, nil
+}
+
+// step moves member m by one decision: fenced on evidence where the space
+// fences, the next epoch after a lost registration, or admitted again at
+// the next epoch once nothing speaks against the node; idle says it is
+// online and named by no volume.
+func step(space *blockstoriov1alpha1.SharedSpace, m *blockstoriov1alpha1.SharedSpaceMember, fencing bool,
+	evidence string, idle bool,
+) {
+	switch {
+	case !m.Fenced && fencing && evidence != "":
+		m.Fenced, m.Evidence = true, evidence
+	case !m.Fenced && registrationLost(space, m):
+		m.KeyEpoch++
+	case m.Fenced && evidence == "" && idle && !naming.Same(space.Status.Coordinator.Node, m.Node) &&
+		(!attach.Enforced(space) || attach.Preempted(space, m.Node)):
+		m.Fenced, m.Evidence = false, ""
+		m.KeyEpoch++
+	}
+
+	m.KeyEpoch = min(m.KeyEpoch, reservation.MaxEpoch)
+}
+
+// registrationLost: the member's satellite reported its key of the
+// member's epoch gone from its path (D44); the next epoch lets it register
+// again, and its old key is then stale.
+func registrationLost(space *blockstoriov1alpha1.SharedSpace, m *blockstoriov1alpha1.SharedSpaceMember) bool {
+	seen, ok := attach.Observed(space, m.Node)
+
+	return ok && seen.KeyEpoch == m.KeyEpoch && seen.State == blockstoriov1alpha1.SharedSpaceNodeUnregistered &&
+		seen.Reason == reservation.ReasonRegistrationLost
+}
+
+// evidence is the statement that node is dead, if any, and whether its
+// blockstor Node is online.
+func (r *FenceReconciler) evidence(ctx context.Context, node string) (string, bool, error) {
+	var kn corev1.Node
+
+	err := r.Get(ctx, ctrl.ObjectKey{Name: node}, &kn)
+	if err != nil && !apierrors.IsNotFound(err) {
+		return "", false, fmt.Errorf("read the Kubernetes Node %s: %w", node, err)
+	}
+
+	tainted := err == nil && slices.ContainsFunc(kn.Spec.Taints, func(t corev1.Taint) bool { return t.Key == OutOfServiceTaint })
+
+	var bn blockstoriov1alpha1.Node
+
+	err = r.Get(ctx, ctrl.ObjectKey{Name: naming.Key(node)}, &bn)
+	if apierrors.IsNotFound(err) {
+		return evidenceNodeGone, false, nil
+	}
+
+	if err != nil {
+		return "", false, fmt.Errorf("read the Node %s: %w", node, err)
+	}
+
+	online := bn.Status.ConnectionStatus == blockstoriov1alpha1.NodeConnectionStatusOnline
+
+	if tainted {
+		return evidenceTaint, online, nil
+	}
+
+	return "", online, nil
+}
+
+// poolNodes are the nodes with a live pool of the space.
+func (r *FenceReconciler) poolNodes(ctx context.Context, spaceID string) ([]string, error) {
+	var list blockstoriov1alpha1.StoragePoolList
+
+	err := r.List(ctx, &list)
+	if err != nil {
+		return nil, fmt.Errorf("list storage pools: %w", err)
+	}
+
+	var out []string
+
+	for i := range list.Items {
+		pool := &list.Items[i]
+		if pool.Spec.SharedSpaceID == spaceID && apiv1.IsSharedPoolKind(pool.Spec.ProviderKind) &&
+			pool.DeletionTimestamp.IsZero() && !slices.ContainsFunc(out, func(n string) bool { return naming.Same(n, pool.Spec.NodeName) }) {
+			out = append(out, pool.Spec.NodeName)
+		}
+	}
+
+	return out, nil
+}
+
+// namedNodes are the nodes a volume of the space still names in its
+// attach lists or as creatingNode, by naming.Key.
+func (r *FenceReconciler) namedNodes(ctx context.Context, spaceID string) (map[string]bool, error) {
+	var list blockstoriov1alpha1.SharedVolumeList
+
+	err := r.List(ctx, &list)
+	if err != nil {
+		return nil, fmt.Errorf("list shared volumes: %w", err)
+	}
+
+	out := map[string]bool{}
+
+	for i := range list.Items {
+		vol := &list.Items[i]
+		if vol.Spec.SharedSpaceID != spaceID {
+			continue
+		}
+
+		for _, n := range vol.Spec.Attach.Nodes {
+			out[naming.Key(n)] = true
+		}
+
+		for _, rel := range vol.Spec.Attach.Releasing {
+			out[naming.Key(rel.Node)] = true
+		}
+
+		for _, f := range vol.Spec.Attach.Fenced {
+			out[naming.Key(f.Node)] = true
+		}
+
+		if vol.Status.CreatingNode != "" {
+			out[naming.Key(vol.Status.CreatingNode)] = true
+		}
+	}
+
+	return out, nil
+}
+
+// publish writes the node property of D26 for every node with a pool of
+// the space: true, or false while the space fences with a reservation and
+// the node cannot be given a volume (D50). linstor-csi reads it into the
+// node's topology when its node plugin registers.
+func (r *FenceReconciler) publish(ctx context.Context, space *blockstoriov1alpha1.SharedSpace, pools []string) error {
+	prop := apiv1.SharedSpaceNodeProp(space.Name)
+
+	for _, node := range pools {
+		want := "true"
+		if attach.Registered(space, node) != nil {
+			want = "false"
+		}
+
+		current, err := r.Store.Nodes().Get(ctx, node)
+		if errors.Is(err, store.ErrNotFound) || (err == nil && current.Props[prop] == want) {
+			continue
+		}
+
+		if err == nil {
+			err = r.Store.Nodes().PatchProps(ctx, node, func(props map[string]string) error {
+				props[prop] = want
+
+				return nil
+			})
+		}
+
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return fmt.Errorf("set %s on node %s: %w", prop, node, err)
+		}
+	}
+
+	return nil
+}
