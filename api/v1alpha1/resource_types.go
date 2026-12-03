@@ -427,6 +427,12 @@ const (
 // volume in a shared pool. It never shows less than the truth: intent is
 // written before the act, release after it.
 type ResourceSharedStatus struct {
+	// volumeNumber is the volume of the definition the report is about;
+	// each volume is its own SharedVolume and its own LV.
+	// +kubebuilder:validation:Minimum=0
+	// +required
+	VolumeNumber int32 `json:"volumeNumber"`
+
 	// observedEpoch is the attach epoch this report was made under.
 	// +kubebuilder:validation:Minimum=0
 	// +optional
@@ -480,12 +486,16 @@ type ResourceStatus struct {
 	// +optional
 	InUse bool `json:"inUse,omitempty"`
 
-	// shared is the node's report about its attachment of a volume in a
-	// pool of a shared kind (SHARED_LVM, SHARED_LVM_THIN). Each epoch in it
-	// names the SharedVolume.spec.attach epoch the report answers; a
-	// report for an older epoch confirms nothing (docs/shared-lun.md, 6.1).
+	// shared is the node's report about its attachment of each volume in
+	// a pool of a shared kind (SHARED_LVM, SHARED_LVM_THIN), one entry per
+	// volume number. Each epoch in an entry names the epoch of that
+	// volume's SharedVolume.spec.attach the report answers; a report for
+	// an older epoch confirms nothing (docs/shared-lun.md, 6.1).
+	// +listType=map
+	// +listMapKey=volumeNumber
+	// +kubebuilder:validation:MaxItems=128
 	// +optional
-	Shared *ResourceSharedStatus `json:"shared,omitempty"`
+	Shared []ResourceSharedStatus `json:"shared,omitempty"`
 
 	// drbdState is the current resource-level DRBD state reported by
 	// `drbdsetup events2` — `UpToDate`, `Outdated`, `Connected`,

@@ -1266,8 +1266,10 @@ func (in *ResourceStatus) DeepCopyInto(out *ResourceStatus) {
 	*out = *in
 	if in.Shared != nil {
 		in, out := &in.Shared, &out.Shared
-		*out = new(ResourceSharedStatus)
-		(*in).DeepCopyInto(*out)
+		*out = make([]ResourceSharedStatus, len(*in))
+		for i := range *in {
+			(*in)[i].DeepCopyInto(&(*out)[i])
+		}
 	}
 	if in.DRBDNodeID != nil {
 		in, out := &in.DRBDNodeID, &out.DRBDNodeID

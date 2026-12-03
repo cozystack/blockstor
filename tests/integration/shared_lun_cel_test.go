@@ -433,3 +433,33 @@ func TestSharedStoragePoolKindCEL(t *testing.T) {
 		expectRefusal(t, env.Client.Update(ctx, pool), "cannot change to or from SHARED_LVM")
 	})
 }
+
+// Resource.status.shared holds one report per volume, keyed by its
+// volume number.
+func TestResourceSharedStatusPerVolume(t *testing.T) {
+	env := harness.Start(t)
+	ctx := t.Context()
+
+	res := &blockstoriov1alpha1.Resource{
+		ObjectMeta: metav1.ObjectMeta{Name: "pvc-shared.node-a"},
+		Spec:       blockstoriov1alpha1.ResourceSpec{ResourceDefinitionName: "pvc-shared", NodeName: "node-a"},
+	}
+
+	err := env.Client.Create(ctx, res)
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+
+	res.Status.Shared = []blockstoriov1alpha1.ResourceSharedStatus{
+		{VolumeNumber: 0, ObservedEpoch: 3, State: blockstoriov1alpha1.ResourceSharedStateActive},
+		{VolumeNumber: 1, ObservedEpoch: 1, State: blockstoriov1alpha1.ResourceSharedStateInactive},
+	}
+
+	err = env.Client.Status().Update(ctx, res)
+	if err != nil {
+		t.Fatalf("two volumes: %v", err)
+	}
+
+	res.Status.Shared = append(res.Status.Shared, blockstoriov1alpha1.ResourceSharedStatus{VolumeNumber: 1})
+	expectRefusal(t, env.Client.Status().Update(ctx, res), "Duplicate value")
+}
