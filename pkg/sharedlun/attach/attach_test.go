@@ -1,0 +1,483 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/*
+Copyright 2026 Cozystack contributors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package attach_test
+
+import (
+	"errors"
+	"slices"
+	"testing"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	"github.com/cozystack/blockstor/api/v1alpha1"
+	"github.com/cozystack/blockstor/pkg/sharedlun/attach"
+	"github.com/cozystack/blockstor/pkg/validate"
+)
+
+func volume(format v1alpha1.SharedVolumeFormat, cur v1alpha1.SharedVolumeAttach) *v1alpha1.SharedVolume {
+	return &v1alpha1.SharedVolume{
+		ObjectMeta: metav1.ObjectMeta{Name: "pvc-1-00000"},
+		Spec:       v1alpha1.SharedVolumeSpec{Format: format, Attach: cur},
+		Status:     v1alpha1.SharedVolumeStatus{Phase: v1alpha1.SharedVolumePhaseReady},
+	}
+}
+
+// online is a node with a Resource that reports state at epoch.
+func online(node string, state v1alpha1.ResourceSharedState, epoch int64, inUse bool) attach.Report {
+	return attach.Report{
+		Node: node, Online: true, Present: true, NodeExists: true, InUse: inUse,
+		Shared: &v1alpha1.ResourceSharedStatus{State: state, ObservedEpoch: epoch},
+	}
+}
+
+func reports(list ...attach.Report) attach.Reports {
+	out := attach.Reports{}
+	for _, r := range list {
+		out[r.Node] = r
+	}
+
+	return out
+}
+
+// mustValid checks a change against the rules the CRD's CEL enforces, so a
+// write the gate makes is never one the API server would refuse.
+func mustValid(t *testing.T, vol *v1alpha1.SharedVolume, change attach.Change) {
+	t.Helper()
+
+	if !change.Changed {
+		return
+	}
+
+	err := validate.SharedVolumeAttachChange(vol.Spec.Format, &vol.Spec.Attach, &change.Attach)
+	if err != nil {
+		t.Fatalf("the gate wrote what CEL refuses: %v\nbefore %+v\nafter  %+v", err, vol.Spec.Attach, change.Attach)
+	}
+}
+
+// The rows of the table in 8.1 and the transitions of 8.2, raw and qcow2.
+func TestMakeAvailable(t *testing.T) {
+	t.Parallel()
+
+	type row struct {
+		name    string
+		format  v1alpha1.SharedVolumeFormat
+		cur     v1alpha1.SharedVolumeAttach
+		reports attach.Reports
+		opts    attach.Options
+		want    v1alpha1.SharedVolumeAttach
+		changed bool
+		err     error
+	}
+
+	raw, qcow2 := v1alpha1.SharedVolumeFormatRaw, v1alpha1.SharedVolumeFormatQcow2
+	dual := attach.Options{DualPrimary: true, SecondConsumerRaw: true}
+
+	rows := []row{
+		{
+			name: "first attach", format: raw,
+			cur: v1alpha1.SharedVolumeAttach{Epoch: 0}, reports: reports(),
+			want: v1alpha1.SharedVolumeAttach{Epoch: 1, Nodes: []string{"b"}}, changed: true,
+		},
+		{
+			name: "first attach qcow2 names the writer", format: qcow2,
+			cur: v1alpha1.SharedVolumeAttach{Epoch: 3}, reports: reports(),
+			want: v1alpha1.SharedVolumeAttach{Epoch: 4, Nodes: []string{"b"}, WriterNode: "b"}, changed: true,
+		},
+		{
+			name: "repeat", format: raw,
+			cur:     v1alpha1.SharedVolumeAttach{Epoch: 2, Nodes: []string{"b"}},
+			reports: reports(online("b", v1alpha1.ResourceSharedStateActive, 2, true)),
+			want:    v1alpha1.SharedVolumeAttach{Epoch: 2, Nodes: []string{"b"}},
+		},
+		{
+			name: "move from idle a", format: raw,
+			cur:     v1alpha1.SharedVolumeAttach{Epoch: 2, Nodes: []string{"a"}},
+			reports: reports(online("a", v1alpha1.ResourceSharedStateActive, 2, false)),
+			want: v1alpha1.SharedVolumeAttach{
+				Epoch: 3, Nodes: []string{"b"},
+				Releasing: []v1alpha1.SharedVolumeRelease{{Node: "a", SinceEpoch: 3}},
+			},
+			changed: true,
+		},
+		{
+			name: "move qcow2 hands the writer over", format: qcow2,
+			cur:     v1alpha1.SharedVolumeAttach{Epoch: 2, Nodes: []string{"a"}, WriterNode: "a"},
+			reports: reports(online("a", v1alpha1.ResourceSharedStateActive, 2, false)),
+			want: v1alpha1.SharedVolumeAttach{
+				Epoch: 3, Nodes: []string{"b"}, WriterNode: "b",
+				Releasing: []v1alpha1.SharedVolumeRelease{{Node: "a", SinceEpoch: 3}},
+			},
+			changed: true,
+		},
+		{
+			name: "a idle but its report is older than the epoch", format: raw,
+			cur:     v1alpha1.SharedVolumeAttach{Epoch: 2, Nodes: []string{"a"}},
+			reports: reports(online("a", v1alpha1.ResourceSharedStateInactive, 1, false)),
+			want:    v1alpha1.SharedVolumeAttach{Epoch: 2, Nodes: []string{"a"}},
+			err:     attach.ErrInUse,
+		},
+		{
+			name: "in use elsewhere without dual primary", format: raw,
+			cur:     v1alpha1.SharedVolumeAttach{Epoch: 2, Nodes: []string{"a"}},
+			reports: reports(online("a", v1alpha1.ResourceSharedStateActive, 2, true)),
+			want:    v1alpha1.SharedVolumeAttach{Epoch: 2, Nodes: []string{"a"}},
+			err:     attach.ErrInUse,
+		},
+		{
+			name: "in use elsewhere with dual primary, second consumer not served", format: raw,
+			cur:     v1alpha1.SharedVolumeAttach{Epoch: 2, Nodes: []string{"a"}},
+			reports: reports(online("a", v1alpha1.ResourceSharedStateActive, 2, true)),
+			opts:    attach.Options{DualPrimary: true},
+			want:    v1alpha1.SharedVolumeAttach{Epoch: 2, Nodes: []string{"a"}},
+			err:     attach.ErrSecondConsumer,
+		},
+		{
+			name: "second consumer of a raw volume", format: raw,
+			cur:     v1alpha1.SharedVolumeAttach{Epoch: 2, Nodes: []string{"a"}},
+			reports: reports(online("a", v1alpha1.ResourceSharedStateActive, 2, true)),
+			opts:    dual,
+			want:    v1alpha1.SharedVolumeAttach{Epoch: 3, Nodes: []string{"a", "b"}},
+			changed: true,
+		},
+		{
+			name: "second consumer of a qcow2 volume is refused", format: qcow2,
+			cur:     v1alpha1.SharedVolumeAttach{Epoch: 2, Nodes: []string{"a"}, WriterNode: "a"},
+			reports: reports(online("a", v1alpha1.ResourceSharedStateActive, 2, true)),
+			opts:    dual,
+			want:    v1alpha1.SharedVolumeAttach{Epoch: 2, Nodes: []string{"a"}, WriterNode: "a"},
+			err:     attach.ErrSecondConsumer,
+		},
+		{
+			name: "two nodes already active", format: raw,
+			cur: v1alpha1.SharedVolumeAttach{Epoch: 3, Nodes: []string{"a", "c"}},
+			reports: reports(online("a", v1alpha1.ResourceSharedStateActive, 3, true),
+				online("c", v1alpha1.ResourceSharedStateActive, 3, true)),
+			opts: dual,
+			want: v1alpha1.SharedVolumeAttach{Epoch: 3, Nodes: []string{"a", "c"}},
+			err:  attach.ErrTwoActive,
+		},
+		{
+			name: "a repeat for one of two", format: raw,
+			cur: v1alpha1.SharedVolumeAttach{Epoch: 3, Nodes: []string{"a", "b"}},
+			reports: reports(online("a", v1alpha1.ResourceSharedStateActive, 3, true),
+				online("b", v1alpha1.ResourceSharedStateActive, 3, true)),
+			opts: dual,
+			want: v1alpha1.SharedVolumeAttach{Epoch: 3, Nodes: []string{"a", "b"}},
+		},
+		{
+			name: "active node offline", format: raw,
+			cur:     v1alpha1.SharedVolumeAttach{Epoch: 2, Nodes: []string{"a"}},
+			reports: reports(attach.Report{Node: "a", Present: true, NodeExists: true}),
+			want:    v1alpha1.SharedVolumeAttach{Epoch: 2, Nodes: []string{"a"}},
+			err:     attach.ErrNotFenced,
+		},
+		{
+			name: "releasing node offline", format: raw,
+			cur: v1alpha1.SharedVolumeAttach{
+				Epoch: 3, Releasing: []v1alpha1.SharedVolumeRelease{{Node: "a", SinceEpoch: 3}},
+			},
+			reports: reports(attach.Report{Node: "a", Present: true, NodeExists: true}),
+			want: v1alpha1.SharedVolumeAttach{
+				Epoch: 3, Releasing: []v1alpha1.SharedVolumeRelease{{Node: "a", SinceEpoch: 3}},
+			},
+			err: attach.ErrNotFenced,
+		},
+		{
+			name: "nothing active, an online node still releasing: granted, the node waits", format: raw,
+			cur: v1alpha1.SharedVolumeAttach{
+				Epoch: 3, Releasing: []v1alpha1.SharedVolumeRelease{{Node: "a", SinceEpoch: 3}},
+			},
+			reports: reports(online("a", v1alpha1.ResourceSharedStateActive, 3, false)),
+			want: v1alpha1.SharedVolumeAttach{
+				Epoch: 4, Nodes: []string{"b"},
+				Releasing: []v1alpha1.SharedVolumeRelease{{Node: "a", SinceEpoch: 3}},
+			},
+			changed: true,
+		},
+		{
+			name: "the node itself is still releasing", format: raw,
+			cur: v1alpha1.SharedVolumeAttach{
+				Epoch: 3, Releasing: []v1alpha1.SharedVolumeRelease{{Node: "b", SinceEpoch: 3}},
+			},
+			reports: reports(online("b", v1alpha1.ResourceSharedStateActive, 3, false)),
+			want: v1alpha1.SharedVolumeAttach{
+				Epoch: 3, Releasing: []v1alpha1.SharedVolumeRelease{{Node: "b", SinceEpoch: 3}},
+			},
+			err: attach.ErrStillReleasing,
+		},
+		{
+			name: "after a fence", format: raw,
+			cur: v1alpha1.SharedVolumeAttach{
+				Epoch: 4, Fenced: []v1alpha1.SharedVolumeFence{{Node: "a", Epoch: 4}},
+			},
+			reports: reports(attach.Report{Node: "a", Present: true, NodeExists: true}),
+			want: v1alpha1.SharedVolumeAttach{
+				Epoch: 5, Nodes: []string{"b"}, Fenced: []v1alpha1.SharedVolumeFence{{Node: "a", Epoch: 4}},
+			},
+			changed: true,
+		},
+	}
+
+	for _, tc := range rows {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			vol := volume(tc.format, tc.cur)
+			got, err := attach.MakeAvailable(vol, "b", tc.reports, tc.opts)
+
+			if !errors.Is(err, tc.err) {
+				t.Fatalf("err %v, want %v", err, tc.err)
+			}
+
+			if got.Changed != tc.changed || !attachEqual(&got.Attach, &tc.want) {
+				t.Fatalf("got %+v changed=%v, want %+v changed=%v", got.Attach, got.Changed, tc.want, tc.changed)
+			}
+
+			mustValid(t, vol, got)
+		})
+	}
+}
+
+func TestMakeAvailableNotReady(t *testing.T) {
+	t.Parallel()
+
+	vol := volume(v1alpha1.SharedVolumeFormatRaw, v1alpha1.SharedVolumeAttach{})
+	vol.Status.Phase = v1alpha1.SharedVolumePhaseCreating
+
+	_, err := attach.MakeAvailable(vol, "b", reports(), attach.Options{})
+	if !errors.Is(err, attach.ErrNotReady) {
+		t.Fatalf("err %v, want ErrNotReady", err)
+	}
+}
+
+func TestUnmakeAvailable(t *testing.T) {
+	t.Parallel()
+
+	raw := v1alpha1.SharedVolumeFormatRaw
+
+	t.Run("in use", func(t *testing.T) {
+		t.Parallel()
+
+		vol := volume(raw, v1alpha1.SharedVolumeAttach{Epoch: 2, Nodes: []string{"a"}})
+
+		_, err := attach.UnmakeAvailable(vol, "a", reports(online("a", v1alpha1.ResourceSharedStateActive, 2, true)))
+		if !errors.Is(err, attach.ErrInUse) {
+			t.Fatalf("err %v, want ErrInUse", err)
+		}
+	})
+
+	t.Run("idle", func(t *testing.T) {
+		t.Parallel()
+
+		vol := volume(raw, v1alpha1.SharedVolumeAttach{Epoch: 2, Nodes: []string{"a"}})
+
+		got, err := attach.UnmakeAvailable(vol, "a", reports(online("a", v1alpha1.ResourceSharedStateActive, 2, false)))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		want := v1alpha1.SharedVolumeAttach{Epoch: 3, Releasing: []v1alpha1.SharedVolumeRelease{{Node: "a", SinceEpoch: 3}}}
+		if !got.Changed || !attachEqual(&got.Attach, &want) {
+			t.Fatalf("got %+v", got)
+		}
+
+		mustValid(t, vol, got)
+	})
+
+	t.Run("offline in use: the write is made and keeps blocking", func(t *testing.T) {
+		t.Parallel()
+
+		vol := volume(raw, v1alpha1.SharedVolumeAttach{Epoch: 2, Nodes: []string{"a"}})
+		rep := online("a", v1alpha1.ResourceSharedStateActive, 2, true)
+		rep.Online = false
+
+		got, err := attach.UnmakeAvailable(vol, "a", reports(rep))
+		if err != nil || !got.Changed || !attach.Releasing(&got.Attach, "a") {
+			t.Fatalf("got %+v err %v", got, err)
+		}
+	})
+
+	t.Run("the first of two lets go: the other one stays, qcow2 writer moves", func(t *testing.T) {
+		t.Parallel()
+
+		vol := volume(v1alpha1.SharedVolumeFormatQcow2,
+			v1alpha1.SharedVolumeAttach{Epoch: 5, Nodes: []string{"a", "b"}, WriterNode: "a"})
+
+		got, err := attach.UnmakeAvailable(vol, "a", reports(online("a", v1alpha1.ResourceSharedStateActive, 5, false)))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if got.Attach.WriterNode != "b" || !slices.Equal(got.Attach.Nodes, []string{"b"}) {
+			t.Fatalf("got %+v", got.Attach)
+		}
+
+		mustValid(t, vol, got)
+	})
+
+	t.Run("not active: nothing", func(t *testing.T) {
+		t.Parallel()
+
+		vol := volume(raw, v1alpha1.SharedVolumeAttach{Epoch: 2})
+
+		got, err := attach.UnmakeAvailable(vol, "a", reports())
+		if err != nil || got.Changed {
+			t.Fatalf("got %+v err %v", got, err)
+		}
+	})
+}
+
+func TestFence(t *testing.T) {
+	t.Parallel()
+
+	vol := volume(v1alpha1.SharedVolumeFormatQcow2, v1alpha1.SharedVolumeAttach{
+		Epoch: 6, Nodes: []string{"a", "b"}, WriterNode: "a",
+	})
+
+	got := attach.Fence(&vol.Spec.Attach, "A")
+	if !got.Changed || got.Attach.Epoch != 7 || attach.InNodes(&got.Attach, "a") || !attach.Fenced(&got.Attach, "a") ||
+		got.Attach.WriterNode != "b" {
+		t.Fatalf("got %+v", got.Attach)
+	}
+
+	mustValid(t, vol, got)
+
+	again := attach.Fence(&got.Attach, "a")
+	if again.Changed {
+		t.Fatalf("a second fence changed %+v", again.Attach)
+	}
+
+	releasing := volume(v1alpha1.SharedVolumeFormatRaw, v1alpha1.SharedVolumeAttach{
+		Epoch: 3, Releasing: []v1alpha1.SharedVolumeRelease{{Node: "a", SinceEpoch: 3}},
+	})
+
+	got = attach.Fence(&releasing.Spec.Attach, "a")
+	if !got.Changed || len(got.Attach.Releasing) != 0 || !attach.Fenced(&got.Attach, "a") {
+		t.Fatalf("got %+v", got.Attach)
+	}
+
+	mustValid(t, releasing, got)
+}
+
+func TestSettle(t *testing.T) {
+	t.Parallel()
+
+	raw := v1alpha1.SharedVolumeFormatRaw
+	released := func(node string, epoch int64) attach.Report {
+		rep := online(node, v1alpha1.ResourceSharedStateInactive, epoch, false)
+		rep.Shared.ReleasedEpoch = epoch
+
+		return rep
+	}
+
+	t.Run("a confirmation at the epoch drains releasing", func(t *testing.T) {
+		t.Parallel()
+
+		vol := volume(raw, v1alpha1.SharedVolumeAttach{
+			Epoch: 3, Nodes: []string{"b"}, Releasing: []v1alpha1.SharedVolumeRelease{{Node: "a", SinceEpoch: 3}},
+		})
+
+		got := attach.Settle(&vol.Spec.Attach, reports(released("a", 3), online("b", "", 3, false)))
+		if !got.Changed || len(got.Attach.Releasing) != 0 || got.Attach.Epoch != 4 {
+			t.Fatalf("got %+v", got)
+		}
+
+		mustValid(t, vol, got)
+	})
+
+	t.Run("a stale confirmation does not", func(t *testing.T) {
+		t.Parallel()
+
+		vol := volume(raw, v1alpha1.SharedVolumeAttach{
+			Epoch: 3, Nodes: []string{"b"}, Releasing: []v1alpha1.SharedVolumeRelease{{Node: "a", SinceEpoch: 3}},
+		})
+
+		// a let go of an earlier attachment at epoch 1; its report says
+		// nothing about epoch 3.
+		got := attach.Settle(&vol.Spec.Attach, reports(released("a", 1), online("b", "", 3, false)))
+		if got.Changed {
+			t.Fatalf("a stale report drained releasing: %+v", got.Attach)
+		}
+	})
+
+	t.Run("a deleted attachment is released", func(t *testing.T) {
+		t.Parallel()
+
+		vol := volume(raw, v1alpha1.SharedVolumeAttach{Epoch: 3, Nodes: []string{"a"}})
+		rep := online("a", v1alpha1.ResourceSharedStateActive, 3, false)
+		rep.Deleting = true
+
+		got := attach.Settle(&vol.Spec.Attach, reports(rep))
+		if !got.Changed || attach.InNodes(&got.Attach, "a") || !attach.Releasing(&got.Attach, "a") {
+			t.Fatalf("got %+v", got.Attach)
+		}
+
+		mustValid(t, vol, got)
+
+		// The release made in this write is not drained by a report
+		// that predates it.
+		rep.Shared.ReleasedEpoch = 3
+		if again := attach.Settle(&got.Attach, reports(rep)); again.Changed {
+			t.Fatalf("drained on an older report: %+v", again.Attach)
+		}
+	})
+
+	t.Run("fenced entries", func(t *testing.T) {
+		t.Parallel()
+
+		cur := v1alpha1.SharedVolumeAttach{Epoch: 5, Fenced: []v1alpha1.SharedVolumeFence{{Node: "a", Epoch: 4}}}
+
+		if got := attach.Settle(&cur, reports(released("a", 3))); got.Changed {
+			t.Fatalf("dropped on a report older than the fence: %+v", got.Attach)
+		}
+
+		if got := attach.Settle(&cur, reports(released("a", 5))); !got.Changed || len(got.Attach.Fenced) != 0 {
+			t.Fatalf("kept after the node confirmed: %+v", got.Attach)
+		}
+
+		// The Resource is gone and the Node is not known to be: kept.
+		if got := attach.Settle(&cur, reports()); got.Changed {
+			t.Fatalf("dropped without the Node gone: %+v", got.Attach)
+		}
+
+		gone := attach.Reports{"a": {Node: "a"}}
+		if got := attach.Settle(&cur, gone); !got.Changed || len(got.Attach.Fenced) != 0 {
+			t.Fatalf("kept after Node and Resource went: %+v", got.Attach)
+		}
+	})
+}
+
+func TestInactive(t *testing.T) {
+	t.Parallel()
+
+	vols := []v1alpha1.SharedVolume{
+		*volume(v1alpha1.SharedVolumeFormatRaw, v1alpha1.SharedVolumeAttach{Nodes: []string{"a"}}),
+		*volume(v1alpha1.SharedVolumeFormatRaw, v1alpha1.SharedVolumeAttach{}),
+	}
+
+	if attach.Inactive(vols, "A") || !attach.Inactive(vols, "b") {
+		t.Fatal("INACTIVE is set exactly on the nodes in no volume's nodes")
+	}
+}
+
+func attachEqual(left, right *v1alpha1.SharedVolumeAttach) bool {
+	return left.Epoch == right.Epoch && left.WriterNode == right.WriterNode &&
+		slices.Equal(left.Nodes, right.Nodes) && slices.Equal(left.Releasing, right.Releasing) &&
+		slices.Equal(left.Fenced, right.Fenced)
+}

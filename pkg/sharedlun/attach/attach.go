@@ -1,0 +1,500 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/*
+Copyright 2026 Cozystack contributors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+// Package attach is the gate of a shared volume (docs/shared-lun.md 6.1,
+// 8.1, 8.2 and 9.2): which write to SharedVolume.spec.attach a
+// make-available, an unmake-available, a confirmation or a fencing
+// statement makes, and what a node may do with the LV under a given
+// attach value. It holds no I/O: the REST server, the native CLI, the
+// controller and the satellite call it with what they read, so every
+// door leads to the same rules.
+package attach
+
+import (
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+
+	"github.com/cozystack/blockstor/api/v1alpha1"
+)
+
+// Report is what one node's attachment of a definition says about one
+// volume, together with what the API knows about the node.
+type Report struct {
+	// Node is the node's name.
+	Node string
+	// Online is true when the node's satellite is ONLINE. Anything else,
+	// an unknown state included, is not online (rule 4).
+	Online bool
+	// Present is true when the node has a Resource of the definition.
+	Present bool
+	// Deleting is true when that Resource is being deleted.
+	Deleting bool
+	// NodeExists is false once blockstor's Node object of that name is
+	// gone.
+	NodeExists bool
+	// InUse is the Resource's status.inUse: the open count of the node's
+	// device.
+	InUse bool
+	// Shared is the node's report about this volume; nil when it has
+	// written none.
+	Shared *v1alpha1.ResourceSharedStatus
+}
+
+// Reports are the reports of a definition's attachments of one volume,
+// by node. A node without an entry has no Resource of the definition and
+// is not online; its Node object is taken to exist.
+type Reports map[string]Report
+
+// Lookup returns the report of node, matching names without regard to
+// case, as node names are matched everywhere (pkg/naming).
+func (r Reports) Lookup(node string) (Report, bool) {
+	if rep, ok := r[node]; ok {
+		return rep, true
+	}
+
+	for name, rep := range r {
+		if strings.EqualFold(name, node) {
+			return rep, true
+		}
+	}
+
+	// No Resource of the definition on the node. Whether the node
+	// itself exists is not known here, so it is taken to exist: a
+	// fenced entry is dropped only on a positive report that it is gone.
+	return Report{Node: node, NodeExists: true}, false
+}
+
+// Refusal kinds: what the REST layer answers for each.
+var (
+	// ErrInUse: the volume is in use on another node and the call does
+	// not ask for a second consumer, or the node itself still holds the
+	// device open (FAIL_IN_USE).
+	ErrInUse = errors.New("the volume is in use")
+	// ErrNotFenced: a node that has the volume, or is letting go of it,
+	// is not ONLINE. Nothing is attached elsewhere until it is fenced
+	// (9.2, D22).
+	ErrNotFenced = errors.New("a node that may still map the volume is not online and not fenced")
+	// ErrTwoActive: two nodes are already active (FAIL_EXISTS_LIVE_MIGRATE).
+	ErrTwoActive = errors.New("the volume is already active on two nodes")
+	// ErrSecondConsumer: a second consumer is not served for this volume
+	// (FAIL_INVLD_LAYER_STACK).
+	ErrSecondConsumer = errors.New("a second consumer of this volume is not served")
+	// ErrStillReleasing: the node is still letting go of the volume after
+	// an earlier detach; the call is retried once it has.
+	ErrStillReleasing = errors.New("the node is still letting go of the volume")
+	// ErrNotReady: the LV does not exist yet.
+	ErrNotReady = errors.New("the volume is not created yet")
+)
+
+// Options are what a deployment allows beyond one active node.
+type Options struct {
+	// DualPrimary is the call's auto_manage_dual_primary: a second
+	// consumer while the first is in use (8.1).
+	DualPrimary bool
+	// SecondConsumerRaw serves the second consumer of a raw volume
+	// (stage 4).
+	SecondConsumerRaw bool
+	// SecondConsumerQcow2 serves the second consumer of a qcow2 volume
+	// (stage 6, 8.4).
+	SecondConsumerQcow2 bool
+}
+
+// Change is the outcome of a call: the attach value to write, and
+// whether it differs from the current one.
+type Change struct {
+	Attach  v1alpha1.SharedVolumeAttach
+	Changed bool
+}
+
+// MakeAvailable is the write a make-available or resource activate on
+// node makes to vol (8.1, 8.2). It never writes on a refusal.
+func MakeAvailable(vol *v1alpha1.SharedVolume, node string, reports Reports, opts Options) (Change, error) {
+	cur := &vol.Spec.Attach
+	same := Change{Attach: *cur.DeepCopy()}
+
+	if vol.Status.Phase != v1alpha1.SharedVolumePhaseReady || !vol.DeletionTimestamp.IsZero() {
+		return same, fmt.Errorf("%w: shared volume %s is %q", ErrNotReady, vol.Name, vol.Status.Phase)
+	}
+
+	err := blockedByUnfenced(cur, node, reports)
+	if err != nil {
+		return same, err
+	}
+
+	if InNodes(cur, node) {
+		return same, nil
+	}
+
+	if Releasing(cur, node) {
+		return same, fmt.Errorf("%w: node %s", ErrStillReleasing, node)
+	}
+
+	next := cur.DeepCopy()
+	next.Epoch = cur.Epoch + 1
+	qcow2 := vol.Spec.Format == v1alpha1.SharedVolumeFormatQcow2
+
+	switch len(cur.Nodes) {
+	case 0:
+		next.Nodes = []string{node}
+	case 1:
+		other := cur.Nodes[0]
+		if !otherInUse(cur, reports, other) {
+			// A move: the idle node lets go, the new one waits for it.
+			next.Nodes = []string{node}
+			next.Releasing = append(withoutRelease(next.Releasing, other),
+				v1alpha1.SharedVolumeRelease{Node: other, SinceEpoch: next.Epoch})
+
+			break
+		}
+
+		err = secondConsumer(vol, other, opts)
+		if err != nil {
+			return same, err
+		}
+
+		next.Nodes = []string{other, node}
+	default:
+		return same, fmt.Errorf("%w: nodes %v", ErrTwoActive, cur.Nodes)
+	}
+
+	if len(next.Releasing) > MaxReleasing {
+		return same, fmt.Errorf("%w: %d nodes are letting go", ErrStillReleasing, len(next.Releasing))
+	}
+
+	if qcow2 && (next.WriterNode == "" || !slices.Contains(next.Nodes, next.WriterNode)) {
+		next.WriterNode = node
+	}
+
+	return Change{Attach: *next, Changed: true}, nil
+}
+
+// MaxReleasing bounds attach.releasing, as the CRD does.
+const MaxReleasing = 2
+
+// secondConsumer decides the "in use elsewhere" row of 8.1.
+func secondConsumer(vol *v1alpha1.SharedVolume, other string, opts Options) error {
+	if !opts.DualPrimary {
+		return fmt.Errorf("%w on node %s", ErrInUse, other)
+	}
+
+	served := opts.SecondConsumerRaw
+	if vol.Spec.Format == v1alpha1.SharedVolumeFormatQcow2 {
+		served = opts.SecondConsumerQcow2
+	}
+
+	if !served {
+		return fmt.Errorf("%w: shared volume %s (%s) is in use on node %s", ErrSecondConsumer, vol.Name,
+			vol.Spec.Format, other)
+	}
+
+	return nil
+}
+
+// otherInUse reports whether node, active on the volume, may have the
+// device open: it says so, or it has not yet reported Active under the
+// current epoch. A report under an older epoch confirms nothing (6.1).
+func otherInUse(cur *v1alpha1.SharedVolumeAttach, reports Reports, node string) bool {
+	rep, ok := reports.Lookup(node)
+	if !ok || rep.InUse || rep.Shared == nil {
+		return true
+	}
+
+	return rep.Shared.ObservedEpoch < cur.Epoch || rep.Shared.State == v1alpha1.ResourceSharedStateActivating ||
+		rep.Shared.State == v1alpha1.ResourceSharedStateDeactivating
+}
+
+// blockedByUnfenced is D22: a node other than target that is in nodes or
+// releasing and is not online blocks every new activation.
+func blockedByUnfenced(cur *v1alpha1.SharedVolumeAttach, target string, reports Reports) error {
+	for _, node := range Holders(cur) {
+		if strings.EqualFold(node, target) {
+			continue
+		}
+
+		rep, _ := reports.Lookup(node)
+		if !rep.Online {
+			return fmt.Errorf("%w: node %s (fence it: taint it node.kubernetes.io/out-of-service, "+
+				"or run node lost)", ErrNotFenced, node)
+		}
+	}
+
+	return nil
+}
+
+// UnmakeAvailable is the write an unmake-available or resource deactivate
+// on node makes: the node moves from nodes to releasing (8.1). On a node
+// that holds the device open and is online it is refused; on an offline
+// node the write is made and the entry keeps blocking until the node
+// confirms or is fenced.
+func UnmakeAvailable(vol *v1alpha1.SharedVolume, node string, reports Reports) (Change, error) {
+	cur := &vol.Spec.Attach
+	same := Change{Attach: *cur.DeepCopy()}
+
+	if !InNodes(cur, node) {
+		return same, nil
+	}
+
+	rep, _ := reports.Lookup(node)
+	if rep.Online && rep.InUse {
+		return same, fmt.Errorf("%w on node %s", ErrInUse, node)
+	}
+
+	return Change{Attach: release(cur, node), Changed: true}, nil
+}
+
+// release moves node from nodes to releasing, at the next epoch.
+func release(cur *v1alpha1.SharedVolumeAttach, node string) v1alpha1.SharedVolumeAttach {
+	node = spelled(cur, node)
+	next := cur.DeepCopy()
+	next.Epoch = cur.Epoch + 1
+	next.Nodes = without(cur.Nodes, node)
+	next.Releasing = append(withoutRelease(next.Releasing, node),
+		v1alpha1.SharedVolumeRelease{Node: node, SinceEpoch: next.Epoch})
+
+	if strings.EqualFold(next.WriterNode, node) {
+		next.WriterNode = ""
+		if len(next.Nodes) == 1 {
+			next.WriterNode = next.Nodes[0]
+		}
+	}
+
+	return *next
+}
+
+// Fence is the write that acting on fence evidence about node makes (9.2):
+// the node leaves nodes and releasing and enters fenced at the new epoch.
+// From then on it is overruled whatever happens to the evidence. The
+// remaining node, if any, becomes the writer of a qcow2 volume.
+func Fence(cur *v1alpha1.SharedVolumeAttach, node string) Change {
+	if !InNodes(cur, node) && !Releasing(cur, node) {
+		return Change{Attach: *cur.DeepCopy()}
+	}
+
+	node = spelled(cur, node)
+	next := cur.DeepCopy()
+	next.Epoch = cur.Epoch + 1
+	next.Nodes = without(cur.Nodes, node)
+	next.Releasing = withoutRelease(next.Releasing, node)
+	next.Fenced = append(withoutFence(next.Fenced, node), v1alpha1.SharedVolumeFence{Node: node, Epoch: next.Epoch})
+
+	if strings.EqualFold(next.WriterNode, node) {
+		next.WriterNode = ""
+		if len(next.Nodes) == 1 {
+			next.WriterNode = next.Nodes[0]
+		}
+	}
+
+	if len(next.Fenced) > MaxFenced {
+		next.Fenced = next.Fenced[len(next.Fenced)-MaxFenced:]
+	}
+
+	return Change{Attach: *next, Changed: true}
+}
+
+// MaxFenced bounds attach.fenced, as the CRD does. The oldest entries go
+// first: a node fenced 64 fencings ago that never came back is the least
+// likely to hold a mapping.
+const MaxFenced = 64
+
+// Settle is the controller's write on the confirmations (6.1):
+//
+//   - an entry leaves releasing once its node reports releasedEpoch at or
+//     after sinceEpoch;
+//   - an entry leaves fenced once its node reports releasedEpoch at or
+//     after it, or once both blockstor's Node and the node's Resource
+//     are gone;
+//   - a node in nodes whose Resource is being deleted, or gone, is
+//     released, as an unmake-available would.
+//
+// All of it is one write at the next epoch, or none.
+func Settle(cur *v1alpha1.SharedVolumeAttach, reports Reports) Change {
+	next := cur.DeepCopy()
+
+	released := releaseGone(next, cur.Epoch+1, reports)
+	drained := drainReleasing(next, cur.Epoch, reports)
+	dropped := dropFenced(next, reports)
+
+	if !released && !drained && !dropped {
+		return Change{Attach: *cur.DeepCopy()}
+	}
+
+	next.Epoch = cur.Epoch + 1
+
+	return Change{Attach: *next, Changed: true}
+}
+
+// releaseGone moves the nodes of next whose Resource is gone or being
+// deleted to releasing at epoch.
+func releaseGone(next *v1alpha1.SharedVolumeAttach, epoch int64, reports Reports) bool {
+	changed := false
+
+	for _, node := range slices.Clone(next.Nodes) {
+		rep, ok := reports.Lookup(node)
+		if ok && rep.Present && !rep.Deleting {
+			continue
+		}
+
+		next.Nodes = without(next.Nodes, node)
+		next.Releasing = append(withoutRelease(next.Releasing, node),
+			v1alpha1.SharedVolumeRelease{Node: node, SinceEpoch: epoch})
+		changed = true
+
+		if strings.EqualFold(next.WriterNode, node) {
+			next.WriterNode = ""
+			if len(next.Nodes) == 1 {
+				next.WriterNode = next.Nodes[0]
+			}
+		}
+	}
+
+	return changed
+}
+
+// drainReleasing drops the releasing entries, made at or before epoch,
+// whose node confirmed it let go.
+func drainReleasing(next *v1alpha1.SharedVolumeAttach, epoch int64, reports Reports) bool {
+	kept := make([]v1alpha1.SharedVolumeRelease, 0, len(next.Releasing))
+
+	for _, entry := range next.Releasing {
+		rep, _ := reports.Lookup(entry.Node)
+		if entry.SinceEpoch <= epoch && rep.Shared != nil && rep.Shared.ReleasedEpoch >= entry.SinceEpoch {
+			continue
+		}
+
+		kept = append(kept, entry)
+	}
+
+	changed := len(kept) != len(next.Releasing)
+	next.Releasing = kept
+
+	return changed
+}
+
+// dropFenced drops the fenced entries whose node confirmed, or whose Node
+// and Resource are both gone.
+func dropFenced(next *v1alpha1.SharedVolumeAttach, reports Reports) bool {
+	kept := make([]v1alpha1.SharedVolumeFence, 0, len(next.Fenced))
+
+	for _, entry := range next.Fenced {
+		rep, _ := reports.Lookup(entry.Node)
+		confirmed := rep.Shared != nil && rep.Shared.ReleasedEpoch >= entry.Epoch
+		gone := !rep.Present && !rep.NodeExists
+
+		if confirmed || gone {
+			continue
+		}
+
+		kept = append(kept, entry)
+	}
+
+	changed := len(kept) != len(next.Fenced)
+	next.Fenced = kept
+
+	return changed
+}
+
+// Inactive reports whether a node's row carries the INACTIVE flag on the
+// wire: it is in nodes of none of the definition's volumes (6.1).
+func Inactive(vols []v1alpha1.SharedVolume, node string) bool {
+	for i := range vols {
+		if InNodes(&vols[i].Spec.Attach, node) {
+			return false
+		}
+	}
+
+	return true
+}
+
+// Holders are the nodes that may map the LV or are letting go of it.
+func Holders(cur *v1alpha1.SharedVolumeAttach) []string {
+	out := slices.Clone(cur.Nodes)
+	for _, entry := range cur.Releasing {
+		out = append(out, entry.Node)
+	}
+
+	return out
+}
+
+// InNodes reports whether node is in attach.nodes.
+func InNodes(cur *v1alpha1.SharedVolumeAttach, node string) bool {
+	return slices.ContainsFunc(cur.Nodes, func(n string) bool { return strings.EqualFold(n, node) })
+}
+
+// Releasing reports whether node is in attach.releasing.
+func Releasing(cur *v1alpha1.SharedVolumeAttach, node string) bool {
+	return slices.ContainsFunc(cur.Releasing, func(r v1alpha1.SharedVolumeRelease) bool {
+		return strings.EqualFold(r.Node, node)
+	})
+}
+
+// Fenced reports whether node is in attach.fenced.
+func Fenced(cur *v1alpha1.SharedVolumeAttach, node string) bool {
+	return slices.ContainsFunc(cur.Fenced, func(f v1alpha1.SharedVolumeFence) bool {
+		return strings.EqualFold(f.Node, node)
+	})
+}
+
+// spelled returns node as attach spells it: the lists are compared by
+// the API server's CEL exactly, so an entry that moves keeps its spelling.
+func spelled(cur *v1alpha1.SharedVolumeAttach, node string) string {
+	for _, n := range Holders(cur) {
+		if strings.EqualFold(n, node) {
+			return n
+		}
+	}
+
+	return node
+}
+
+func without(nodes []string, node string) []string {
+	out := make([]string, 0, len(nodes))
+
+	for _, n := range nodes {
+		if !strings.EqualFold(n, node) {
+			out = append(out, n)
+		}
+	}
+
+	return out
+}
+
+func withoutRelease(entries []v1alpha1.SharedVolumeRelease, node string) []v1alpha1.SharedVolumeRelease {
+	out := make([]v1alpha1.SharedVolumeRelease, 0, len(entries)+1)
+
+	for _, e := range entries {
+		if !strings.EqualFold(e.Node, node) {
+			out = append(out, e)
+		}
+	}
+
+	return out
+}
+
+func withoutFence(entries []v1alpha1.SharedVolumeFence, node string) []v1alpha1.SharedVolumeFence {
+	out := make([]v1alpha1.SharedVolumeFence, 0, len(entries)+1)
+
+	for _, e := range entries {
+		if !strings.EqualFold(e.Node, node) {
+			out = append(out, e)
+		}
+	}
+
+	return out
+}
