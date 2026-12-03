@@ -302,6 +302,71 @@ func TestAPathIsAddedOnlyOnceTheEntrySaysMultipath(t *testing.T) {
 	}
 }
 
+// m3 of review r6: a node left out for a moment for its multipath
+// configuration, whose key stayed on every path, is reported registered
+// again without a kill; one whose key went meanwhile registers afresh.
+func TestARefusalThatPassesKillsNothing(t *testing.T) {
+	t.Parallel()
+
+	w := newMultipathWorld(t)
+	w.target.Refused = map[string]string{node: reservation.ReasonMultipathConfigUnreadable}
+
+	err := w.register(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if e := w.entry(t); e.State != crdv1alpha1.SharedSpaceNodeUnregistered || e.Reason != reservation.ReasonMultipathConfigUnreadable {
+		t.Fatalf("want the refusal reported, got %+v", e)
+	}
+
+	w.target.Refused = nil
+
+	err = w.register(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if e := w.entry(t); e.State != crdv1alpha1.SharedSpaceNodeRegistered || !w.active(t, lvName) {
+		t.Fatalf("want the node registered again with its mapping kept, got %+v", e)
+	}
+
+	// The key was preempted while the node was left out.
+	lost := newMultipathWorld(t)
+	lost.target.Refused = map[string]string{node: reservation.ReasonMultipathConfigUnreadable}
+
+	err = lost.register(t)
+	if err == nil {
+		lost.target.Refused = nil
+		lost.target.Restart()
+		err = lost.register(t)
+	}
+
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if lost.active(t, lvName) || !lost.pathKey("sdc") {
+		t.Fatal("a node whose key went must kill its mappings and register afresh")
+	}
+
+	// A path came back without the key while the node was left out: the
+	// add-path guards did not run, so the node registers afresh.
+	partial := newMultipathWorld(t)
+	partial.target.Refused = map[string]string{node: reservation.ReasonMultipathConfigUnreadable}
+
+	err = partial.register(t)
+	if err == nil {
+		partial.target.Refused = nil
+		partial.target.ReloginPath(node, "sdd")
+		err = partial.register(t)
+	}
+
+	if err != nil || partial.active(t, lvName) || !partial.pathKey("sdd") {
+		t.Fatalf("a key on some paths only must lead to a fresh registration: %v", err)
+	}
+}
+
 // D52: a node whose multipathd manages keys, or whose map is not a
 // multipath map, takes no part, with the reason in its entry.
 func TestARefusedMapIsReported(t *testing.T) {

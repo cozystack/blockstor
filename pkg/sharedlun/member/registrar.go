@@ -138,16 +138,9 @@ func (r *Runner) register(ctx context.Context, spaceID string) error {
 	// after the entry says Multipath (D52).
 	defer r.reportKind(ctx, spaceID, dev)
 
-	key := reservation.Key(r.Node, member.KeyEpoch)
-
-	seen, _ := attach.Observed(space, r.Node)
-	if seen.KeyEpoch == member.KeyEpoch {
-		switch {
-		case seen.State == crdv1alpha1.SharedSpaceNodeRegistered:
-			return r.check(ctx, spaceID, dev, member, key, devs, nil)
-		case seen.Reason == reservation.ReasonRegistrationLost:
-			return nil // the controller gives the next epoch (D44)
-		}
+	done, err := r.atEpoch(ctx, space, dev, member, devs)
+	if done || err != nil {
+		return err
 	}
 
 	if other := collision(space, r.Node, r.hash()); other != "" {
@@ -159,6 +152,53 @@ func (r *Runner) register(ctx context.Context, spaceID string) error {
 	}
 
 	return r.registerFresh(ctx, space, dev, member, devs)
+}
+
+// atEpoch acts on what the node's entry says at its member's epoch:
+// registered is checked, a lost key waits for the next epoch, a refusal
+// that passed is reported again. done false goes on to a fresh
+// registration.
+func (r *Runner) atEpoch(ctx context.Context, space *crdv1alpha1.SharedSpace, dev reservation.Device,
+	member crdv1alpha1.SharedSpaceMember, devs []string,
+) (bool, error) {
+	key := reservation.Key(r.Node, member.KeyEpoch)
+
+	seen, _ := attach.Observed(space, r.Node)
+	if seen.KeyEpoch != member.KeyEpoch {
+		return false, nil
+	}
+
+	switch {
+	case seen.State == crdv1alpha1.SharedSpaceNodeRegistered:
+		return true, r.check(ctx, space.Name, dev, member, key, devs, nil)
+	case seen.Reason == reservation.ReasonRegistrationLost:
+		return true, nil // the controller gives the next epoch (D44)
+	case seen.State == crdv1alpha1.SharedSpaceNodeUnregistered && reservation.DeviceUnsupported(seen.Reason):
+		return r.backFromRefusal(ctx, space.Name, dev, member, key)
+	}
+
+	return false, nil
+}
+
+// backFromRefusal handles a node that was left out for its device or its
+// multipath configuration, not for a lost key (m3 of review r6): a key
+// still held on every live path is reported registered again without a
+// kill (done true). Otherwise the node registers afresh.
+func (r *Runner) backFromRefusal(ctx context.Context, spaceID string, dev reservation.Device,
+	member crdv1alpha1.SharedSpaceMember, key uint64,
+) (bool, error) {
+	ok, err := held(dev, key)
+	if err != nil && !errors.Is(err, reservation.ErrPartial) {
+		return false, err
+	}
+
+	if !ok {
+		return false, nil
+	}
+
+	r.Log.Info("the device takes reservation commands again and the key is held", "space", spaceID)
+
+	return true, r.writeEntry(ctx, spaceID, member, crdv1alpha1.SharedSpaceNodeRegistered, "")
 }
 
 // registerFresh registers the key of the member's epoch on the device.
