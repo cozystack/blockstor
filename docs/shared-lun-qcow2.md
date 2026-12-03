@@ -264,7 +264,7 @@ The initial size is `min(cap, extendBelowMiB + minExtendStepMiB)`, 4.5 GiB with 
 
 The headroom is `max(1 % of the virtual size, 256 MiB)`, rounded up to an extent. A daemon killed between the write of a refcount and the write of the L2 entry that uses it leaks that cluster: the image stays consistent and the cluster stays taken until a repair. The leak per kill is bounded by the allocations in flight, megabytes in practice. Phase 1 had one extent of headroom, which one kill under load can exceed; vdsm has 10 %, sized for internal snapshots and bitmaps that are not used here. The 1 % is an assumption until X7 measures the leak. The coordinator sets the condition `ImageFull` on a volume whose LV is at the cap and whose image has written past the size of a fully allocated image (`allocatedKib` above the measured size): leaked clusters are taking the headroom. `qemu-img check -r leaks` on the detached volume frees them. Doing that repair automatically is a follow-up.
 
-Open: at the cap the supervisor arms no mark (7.1), so a write that needs a cluster beyond the headroom fails with `ENOSPC` instead of pausing. A second mark at the cap cannot be the same `suspendBelowMiB`, because a healthy, fully written image stays only the headroom, 256 MiB for small volumes, below the cap. Closing it needs a headroom of at least `suspendBelowMiB` above the measured size, or a suspend at the cap tied to `ImageFull`; X7 measures how much a kill leaks.
+**At the cap the volume pauses, it does not fail.** The supervisor arms a final mark at `cap - suspendBelowMiB`, but never below the fully allocated image (`Policy.FullImage`, from the same measurement), which a healthy image does not pass. Only clusters leaked by killed daemons take a volume past it. There the device is suspended as at the second mark, the supervisor reports the volume blocked as `ImageFull`, and the coordinator's condition says why; the volume resumes when its cap grows with a resize or when a repair has freed the clusters and the volume is attached again. Where the headroom is smaller than `suspendBelowMiB`, below about 100 GiB of virtual size, the mark sits at the fully allocated size and leaves only the headroom for what is in flight below the device; a write that needs more than that still fails. That takes leaks of more than the whole headroom minus the in-flight requests, which X7 measures.
 
 | Alternative | Why not |
 |---|---|
@@ -429,7 +429,7 @@ Two marks below the end of the LV, both in the space's policy:
 | `extendBelowMiB` | 2048 | the writer asks for an extension |
 | `suspendBelowMiB` | 1024 | the consumer's device is suspended until the LV has grown |
 
-**Decision (Q12): both marks are event-driven.** The supervisor arms `block-set-write-threshold` on the protocol node at `LV size - extendBelow`. When it fires, the supervisor records a growth request and arms the threshold again at `LV size - suspendBelow`. When that fires, it suspends. A 2 s poll of `wr_highest_offset` and of the LV's size (`BLKGETSIZE64` on the LV, no LVM call) stands behind the events, and runs every 250 ms while a request is open, so that the supervisor notices the grown LV quickly, releases the suspend and arms the first mark again. An LV that is at its cap has no marks armed: there is nothing left to ask for.
+**Decision (Q12): both marks are event-driven.** The supervisor arms `block-set-write-threshold` on the protocol node at `LV size - extendBelow`. When it fires, the supervisor records a growth request and arms the threshold again at `LV size - suspendBelow`. When that fires, it suspends. A 2 s poll of `wr_highest_offset` and of the LV's size (`BLKGETSIZE64` on the LV, no LVM call) stands behind the events, and runs every 250 ms while a request is open, so that the supervisor notices the grown LV quickly, releases the suspend and arms the first mark again. An LV that is at its cap asks for nothing; it has one final mark, where it is suspended for good (4.3).
 
 Today the suspend decision is taken only when the watcher runs, on the first event and then every 2 s (`pkg/qsd/supervisor/watcher.go:80-146`). At 500 MiB/s a writer crosses the whole 1 GiB between the two marks between two polls, and at 1 GiB/s the 1 GiB after it as well: the write fails before anyone looked. The second threshold closes that.
 
@@ -502,7 +502,7 @@ In both shapes the daemon is told nothing: QEMU writes past the old end of a `ho
 | the Kubernetes API is unreachable | the same, until it is back |
 | this node's satellite is down | the supervisor still suspends; the request leaves when the satellite is back |
 | the VG is full | `ExtendFailed` on the `SharedVolume` and an Event; paused until space appears |
-| the image reached the cap with leaked clusters | `ImageFull`; a write past the headroom fails, which is open (4.3) |
+| the image reached the cap with leaked clusters | `ImageFull`; paused at the final mark until the cap grows or a repair (4.3) |
 
 In all of them the workload is paused, not corrupted, and not told about an error it would have to handle.
 

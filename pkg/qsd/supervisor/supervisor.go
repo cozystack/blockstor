@@ -72,6 +72,11 @@ const (
 	KindTeardown = "teardown"
 )
 
+// BlockedImageFull is Status.Blocked of a volume suspended at the final
+// mark of its cap (4.3): leaked clusters took the headroom, and it stays
+// suspended until its cap grows or a repair frees them.
+const BlockedImageFull = "ImageFull"
+
 // Supervisor serves the volumes of one node.
 type Supervisor struct {
 	Store   Store
@@ -1085,6 +1090,10 @@ func (v *volume) status(ctx context.Context) Status {
 
 	st.LVSize, st.Highest, st.Requested, st.Suspended = watch.LVSize, watch.Highest, watch.Requested,
 		watch.Suspended
+
+	if st.Blocked == "" && watch.Suspended && spec.Policy.AtFinalMark(watch.Highest, watch.LVSize) {
+		st.Blocked = BlockedImageFull
+	}
 
 	if spec.DMName != "" {
 		info, err := v.sup.DM.Info(ctx, spec.DMName)

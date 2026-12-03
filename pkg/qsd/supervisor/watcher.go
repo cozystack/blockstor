@@ -210,7 +210,10 @@ func (w *Watcher) interval(err error) time.Duration {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	if err == nil && !w.state.Suspended && w.state.Requested <= w.state.LVSize {
+	// Suspended at the cap, nothing is on its way: no fast poll.
+	waiting := w.state.Suspended && !w.Policy.AtFinalMark(w.state.Highest, w.state.LVSize)
+
+	if err == nil && !waiting && w.state.Requested <= w.state.LVSize {
 		return orDefault(w.Poll, DefaultPoll)
 	}
 

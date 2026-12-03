@@ -72,6 +72,10 @@ type Policy struct {
 	MaxPhysical int64 `json:"maxPhysical"`
 	// Extent is the VG's extent size; requests are rounded up to it.
 	Extent int64 `json:"extent"`
+	// FullImage is the size of the image with every cluster allocated
+	// (pkg/sharedlun/thin.Measure). A healthy image never writes past
+	// it; the final mark at the cap is never below it.
+	FullImage int64 `json:"fullImage,omitempty"`
 }
 
 // DefaultPolicy is the design's policy for a volume whose cap is
@@ -99,6 +103,8 @@ func (p *Policy) Validate() error {
 		return errors.Wrapf(ErrBadPolicy, "steps %d to %d", p.MinExtendStep, p.MaxExtendStep)
 	case p.Horizon < 0 || p.Extent < 0:
 		return errors.Wrap(ErrBadPolicy, "negative horizon or extent")
+	case p.FullImage < 0 || p.FullImage > p.MaxPhysical:
+		return errors.Wrapf(ErrBadPolicy, "a fully allocated image of %d above the cap %d", p.FullImage, p.MaxPhysical)
 	}
 
 	return nil
@@ -118,10 +124,15 @@ func InitialSize(p *Policy) int64 {
 
 // Marks returns the write threshold to arm for an LV of lvSize when the
 // highest written offset is highest: the first mark while the writes are
-// below it, the second once they passed the first, and none (false) at
-// the cap or past the second mark.
+// below it, the second once they passed the first, the final mark at the
+// cap, and none (false) past the last one.
 func (p *Policy) Marks(highest, lvSize int64) (int64, bool) {
 	if lvSize >= p.MaxPhysical {
+		final := p.finalMark()
+		if highest < final {
+			return final, true
+		}
+
 		return 0, false
 	}
 
@@ -136,6 +147,11 @@ func (p *Policy) Marks(highest, lvSize int64) (int64, bool) {
 	}
 
 	return 0, false
+}
+
+// AtFinalMark reports whether a volume is suspended at its cap.
+func (p *Policy) AtFinalMark(highest, lvSize int64) bool {
+	return lvSize >= p.MaxPhysical && highest >= p.finalMark()
 }
 
 // Sample is a point of the write history: the highest written offset
@@ -179,18 +195,35 @@ func (p *Policy) Request(prev, now Sample, lvSize int64) (int64, bool) {
 }
 
 // ShouldSuspend reports whether the writes are past the second mark of
-// an LV below its cap.
+// an LV below its cap, or past the final mark of one at its cap.
 func (p *Policy) ShouldSuspend(highest, lvSize int64) bool {
-	return lvSize < p.MaxPhysical && lvSize-highest < p.SuspendBelow
+	if lvSize >= p.MaxPhysical {
+		return p.AtFinalMark(highest, lvSize)
+	}
+
+	return lvSize-highest < p.SuspendBelow
 }
 
 // HasRoom reports whether an image daemon may start on a device with
 // requests waiting: the LV must have at least SuspendBelow free above
 // the allocation, because those requests are already below the
 // device-mapper device where no suspend holds them (9.2). An LV at its
-// cap always has room.
+// cap has room while the allocation is below the final mark.
 func (p *Policy) HasRoom(allocated, lvSize int64) bool {
-	return lvSize >= p.MaxPhysical || lvSize-allocated >= p.SuspendBelow
+	if lvSize >= p.MaxPhysical {
+		return !p.AtFinalMark(allocated, lvSize)
+	}
+
+	return lvSize-allocated >= p.SuspendBelow
+}
+
+// finalMark is where a volume at its cap is suspended (4.3): SuspendBelow
+// under the cap, but never below the fully allocated image, which a
+// healthy image does not pass. Only clusters leaked by killed daemons
+// take a volume past it; it stays suspended, ImageFull, until its cap
+// grows with a resize or a repair frees the clusters.
+func (p *Policy) finalMark() int64 {
+	return max(p.MaxPhysical-p.SuspendBelow, min(p.FullImage, p.MaxPhysical), 0)
 }
 
 func (p *Policy) roundUp(size int64) int64 {

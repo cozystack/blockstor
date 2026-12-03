@@ -134,7 +134,8 @@ func TestMarks(t *testing.T) {
 		{0, 4 * gib, 2 * gib, true},       // first mark
 		{2 * gib, 4 * gib, 3 * gib, true}, // past the first: the second
 		{3 * gib, 4 * gib, 0, false},      // past the second: suspended, nothing armed
-		{0, 100 * gib, 0, false},          // at the cap
+		{0, 100 * gib, 99 * gib, true},    // at the cap: the final mark
+		{99 * gib, 100 * gib, 0, false},   // past it: suspended, nothing armed
 		{0, mib, 0, false},                // LV below the second mark: nothing to arm
 	}
 
@@ -145,12 +146,47 @@ func TestMarks(t *testing.T) {
 		}
 	}
 
-	if !p.ShouldSuspend(3*gib+mib, 4*gib) || p.ShouldSuspend(3*gib, 4*gib) || p.ShouldSuspend(100*gib, 100*gib) {
+	if !p.ShouldSuspend(3*gib+mib, 4*gib) || p.ShouldSuspend(3*gib, 4*gib) || !p.ShouldSuspend(100*gib, 100*gib) {
 		t.Fatal("ShouldSuspend")
 	}
 
-	if p.HasRoom(3*gib+1, 4*gib) || !p.HasRoom(3*gib, 4*gib) || !p.HasRoom(100*gib, 100*gib) {
+	if p.HasRoom(3*gib+1, 4*gib) || !p.HasRoom(3*gib, 4*gib) || p.HasRoom(100*gib, 100*gib) || !p.HasRoom(98*gib, 100*gib) {
 		t.Fatal("HasRoom")
+	}
+}
+
+// 4.3: at the cap a volume is suspended at the final mark, SuspendBelow
+// under the cap but never below the fully allocated image, so a healthy
+// image never stops there and a leaking one pauses instead of failing.
+func TestFinalMark(t *testing.T) {
+	for name, tc := range map[string]struct {
+		full, mark int64
+	}{
+		"headroom above suspendBelow": {95 * gib, 99 * gib},
+		"headroom below suspendBelow": {99*gib + 768*mib, 99*gib + 768*mib},
+		"no measurement":              {0, 99 * gib},
+	} {
+		p := supervisor.DefaultPolicy(100*gib, extent)
+		p.FullImage = tc.full
+
+		if got, ok := p.Marks(0, 100*gib); !ok || got != tc.mark {
+			t.Errorf("%s: final mark %d, want %d", name, got, tc.mark)
+		}
+
+		if p.ShouldSuspend(tc.mark-1, 100*gib) || !p.ShouldSuspend(tc.mark, 100*gib) {
+			t.Errorf("%s: suspend around %d", name, tc.mark)
+		}
+
+		if tc.full > 0 && (p.ShouldSuspend(tc.full-1, 100*gib) || p.AtFinalMark(tc.full-1, 100*gib)) {
+			t.Errorf("%s: a healthy image stopped at the cap", name)
+		}
+
+		// A larger cap, after a resize, ends ImageFull: the volume grows
+		// again, and an LV large enough lets it go.
+		p.MaxPhysical = 200 * gib
+		if p.AtFinalMark(tc.mark, 100*gib) || p.ShouldSuspend(tc.mark, 104*gib) {
+			t.Errorf("%s: still held after the cap grew", name)
+		}
 	}
 }
 

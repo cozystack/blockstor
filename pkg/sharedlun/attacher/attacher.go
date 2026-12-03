@@ -667,7 +667,10 @@ func policy(sp space, vol *crdv1alpha1.SharedVolume) supervisor.Policy {
 		maxPhysical = thin.Cap(vol.Spec.VirtualSizeKib*kib, sp.extentKib*kib)
 	}
 
-	return thin.PolicyOf(sp.qcow2, maxPhysical, sp.extentKib*kib)
+	pol := thin.PolicyOf(sp.qcow2, maxPhysical, sp.extentKib*kib)
+	pol.FullImage = min(thin.Measure(vol.Spec.VirtualSizeKib*kib), maxPhysical)
+
+	return pol
 }
 
 // reportActive refreshes the mapping when the LV is larger than what the

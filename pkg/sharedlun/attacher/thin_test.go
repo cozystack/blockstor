@@ -144,7 +144,7 @@ func TestSyncThinActivates(t *testing.T) {
 	}
 
 	if !called(e.lvm, "lvchange -ay") || fake.got.Image != "/dev/"+vgName+"/"+lvName || fake.got.VirtualBytes != 10<<30 ||
-		fake.got.Policy.MaxPhysical != 11<<30 {
+		fake.got.Policy.MaxPhysical != 11<<30 || fake.got.Policy.FullImage != thin.Measure(10<<30) {
 		t.Fatalf("export %+v, commands %v", fake.got, e.lvm.Commands())
 	}
 

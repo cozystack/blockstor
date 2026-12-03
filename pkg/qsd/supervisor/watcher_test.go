@@ -234,6 +234,36 @@ func TestWatcherTwoMarks(t *testing.T) {
 	}
 }
 
+// 4.3: at the cap the final mark is armed, and a write past it suspends
+// the device instead of letting the image run out of LV.
+func TestWatcherSuspendsAtTheCap(t *testing.T) {
+	mon := &fakeMonitor{}
+	rec := &recorder{}
+	lv := &lvSize{size: 100 * gib}
+	clk := &clock{now: time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)}
+	w := newWatcher(mon, rec, lv, clk)
+	ctx := context.Background()
+
+	mon.set(50 * gib)
+
+	if err := w.Observe(ctx, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := mon.armed(); len(got) != 1 || got[0] != 99*gib {
+		t.Fatalf("armed = %v, want the final mark", got)
+	}
+
+	if err := w.Observe(ctx, 99*gib+mib); err != nil {
+		t.Fatal(err)
+	}
+
+	suspends, _ := rec.snapshot()
+	if len(suspends) != 1 || !suspends[0] || w.State().Requested != 0 {
+		t.Fatalf("suspends %v, state %+v", suspends, w.State())
+	}
+}
+
 func TestWatcherKeepsItsStateAcrossARestart(t *testing.T) {
 	mon := &fakeMonitor{}
 	rec := &recorder{}
