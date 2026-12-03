@@ -7,6 +7,7 @@
 #   - hostPID  for /proc namespace access by drbdadm / drbdsetup
 #   - privileged for /dev/drbd* + LV/zvol opens
 #   - hostPath /dev /lib/modules /run/lvm /var/lib/blockstor-satellite
+#   - hostPath /etc read-only at /host/etc (multipath configuration)
 #
 # We don't yet replace the piraeus satellite. This DaemonSet runs
 # alongside it (different state dir, different controller endpoint) so
@@ -314,6 +315,10 @@ spec:
             # which libzfs treats as "partition not present" and aborts.
             # Piraeus's satellite ships this as ro; we do the same.
             - {name: run-udev, mountPath: /run/udev, readOnly: true}
+            # The host's multipath configuration: a shared-LUN node
+            # whose multipathd manages reservation keys takes no part
+            # in the reservation (docs/shared-lun.md D52).
+            - {name: host-etc, mountPath: /host/etc, readOnly: true}
             - {name: state, mountPath: /var/lib/blockstor-satellite}
             - {name: pool, mountPath: /var/lib/blockstor-pool}
             # Bug 310: host-shared /etc/drbd.d/ inside the container,
@@ -398,6 +403,7 @@ spec:
         - {name: modules, hostPath: {path: /lib/modules}}
         - {name: lvm-run, hostPath: {path: /run/lvm, type: DirectoryOrCreate}}
         - {name: run-udev, hostPath: {path: /run/udev, type: Directory}}
+        - {name: host-etc, hostPath: {path: /etc, type: Directory}}
         - {name: state, hostPath: {path: /var/lib/blockstor-satellite, type: DirectoryOrCreate}}
         - {name: pool, hostPath: {path: /var/lib/blockstor-pool, type: DirectoryOrCreate}}
         # Bug 305: shared with piraeus-satellite (LinstorSatellite-
