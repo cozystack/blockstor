@@ -20,6 +20,7 @@ package member
 
 import (
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -354,6 +355,72 @@ func TestAPreemptAroundAPathRegisterIsUndone(t *testing.T) {
 
 	if w.active(t, lvName) {
 		t.Fatal("the node's mappings must be killed")
+	}
+}
+
+// m1 of review r8: a path register whose answer was lost may have run on
+// the target. It is checked and taken back like one that succeeded: the
+// path is unregistered and added again on the next pass, and a preempt
+// around it is reported lost with the mappings killed.
+func TestAPathRegisterWithALostAnswerIsTakenBack(t *testing.T) {
+	t.Parallel()
+
+	w := newMultipathWorld(t)
+	w.target.ReloginPath(node, "sdd")
+	w.target.LoseRegisterOnceAnswer = fmt.Errorf("%w: answer lost", reservation.ErrTransient)
+
+	err := w.register(t)
+	if err == nil || w.pathKey("sdd") || !w.pathKey("sdc") || !w.active(t, lvName) {
+		t.Fatalf("want the path taken back and the node untouched, got %v", err)
+	}
+
+	if e := w.entry(t); e.State != crdv1alpha1.SharedSpaceNodeRegistered {
+		t.Fatalf("want the node still registered, got %+v", e)
+	}
+
+	// A register that failed without running: the undo finds nothing to
+	// take back, and the pass reports the register's own failure only.
+	w.target.LoseRegisterOnceAnswer = nil
+	w.target.FailRegisterOnce = fmt.Errorf("%w: path down", reservation.ErrTransient)
+
+	err = w.register(t)
+	if !errors.Is(err, reservation.ErrTransient) || errors.Is(err, reservation.ErrConflict) || w.pathKey("sdd") {
+		t.Fatalf("want only the register's failure, got %v", err)
+	}
+
+	w.target.FailRegisterOnce = nil
+
+	err = w.register(t)
+	if err != nil || !w.pathKey("sdd") {
+		t.Fatalf("want the path added on the next pass, got %v", err)
+	}
+
+	// A preempt around a register whose answer was lost.
+	p := newMultipathWorld(t)
+	p.target.ReloginPath(node, "sdd")
+	p.target.LoseRegisterOnceAnswer = fmt.Errorf("%w: answer lost", reservation.ErrTransient)
+
+	a, err := p.target.Opener("node-a").Open("")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	kb := reservation.Key(node, 1)
+	p.target.BeforeRegister = func(_ string, oldKey, newKey uint64) {
+		if oldKey == 0 && newKey == kb {
+			p.target.BeforeRegister = nil
+
+			err := a.PreemptAbort(reservation.Key("node-a", 1), kb)
+			if err != nil {
+				t.Error(err)
+			}
+		}
+	}
+
+	_ = p.register(t)
+
+	if p.pathKey("sdd") || p.active(t, lvName) || p.entry(t).Reason != reservation.ReasonRegistrationLost {
+		t.Fatalf("want the path taken back, the mappings killed and RegistrationLost, got %+v", p.entry(t))
 	}
 }
 

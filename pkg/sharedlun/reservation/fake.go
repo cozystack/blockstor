@@ -71,6 +71,13 @@ type FakeTarget struct {
 	// opener leaves them out, and a command on one opened before answers
 	// ErrTransient.
 	DownPaths map[string]bool
+	// FailRegisterOnce, when set, is what a register without retries
+	// answers without running.
+	FailRegisterOnce error
+	// LoseRegisterOnceAnswer, when set, is what a register without
+	// retries answers after the target ran it: the command executed and
+	// its answer was lost on the transport.
+	LoseRegisterOnceAnswer error
 	// BeforeRegister, when set, runs before every register, outside the
 	// target's lock, with the command's port: a test makes another node
 	// act between two commands of a node.
@@ -383,6 +390,10 @@ func (d *fakeDevice) register(command string, oldKey, newKey uint64) error {
 		return d.t.FailRegister
 	}
 
+	if command == "register-once" && d.t.FailRegisterOnce != nil {
+		return d.t.FailRegisterOnce
+	}
+
 	cur, registered := d.t.regs[port]
 
 	switch {
@@ -398,6 +409,10 @@ func (d *fakeDevice) register(command string, oldKey, newKey uint64) error {
 		}
 	default:
 		d.t.regs[port] = newKey
+	}
+
+	if command == "register-once" && d.t.LoseRegisterOnceAnswer != nil {
+		return d.t.LoseRegisterOnceAnswer
 	}
 
 	return nil

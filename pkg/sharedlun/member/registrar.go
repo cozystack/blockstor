@@ -733,7 +733,10 @@ func (r *Runner) addPaths(ctx context.Context, spaceID string, mpath reservation
 	return false, nil
 }
 
-// addPath registers key on path and checks holder again (D52).
+// addPath registers key on path and checks holder again (D52). A register
+// that failed other than with a conflict may still have run on the
+// target (its answer lost on the transport), so it is checked and taken
+// back like one that succeeded (m1 of review r8).
 func (r *Runner) addPath(ctx context.Context, space *crdv1alpha1.SharedSpace, path, holder reservation.Path,
 	key uint64, devs []string,
 ) (bool, error) {
@@ -741,11 +744,15 @@ func (r *Runner) addPath(ctx context.Context, space *crdv1alpha1.SharedSpace, pa
 	// longer than the bound the coordinator settles for (M1 of review r7).
 	err := path.RegisterNoRetry(0, key)
 	if err != nil {
-		return false, fmt.Errorf("register %s on path %s: %w", reservation.FormatKey(key), path.Name, err)
+		err = fmt.Errorf("register %s on path %s: %w", reservation.FormatKey(key), path.Name, err)
+
+		if errors.Is(err, reservation.ErrConflict) {
+			return false, err // the nexus holds another key; nothing was registered
+		}
 	}
 
 	post := holder.Register(key, key)
-	if post == nil {
+	if post == nil && err == nil {
 		r.Log.Info("registered the reservation key on a path that came back", "space", space.Name,
 			"path", path.Name, "key", reservation.FormatKey(key))
 
@@ -753,6 +760,9 @@ func (r *Runner) addPath(ctx context.Context, space *crdv1alpha1.SharedSpace, pa
 	}
 
 	undo := path.Register(key, 0)
+	if err != nil && errors.Is(undo, reservation.ErrConflict) {
+		undo = nil // the failed register did not run
+	}
 
 	if errors.Is(post, reservation.ErrConflict) {
 		r.Log.Info("the reservation key was preempted while a path was registered; taken back", "space", space.Name,
@@ -761,7 +771,11 @@ func (r *Runner) addPath(ctx context.Context, space *crdv1alpha1.SharedSpace, pa
 		return true, errors.Join(undo, r.killMappings(ctx, space, devs))
 	}
 
-	return false, errors.Join(fmt.Errorf("check path %s again after a path was registered: %w", holder.Name, post), undo)
+	if post != nil {
+		post = fmt.Errorf("check path %s again after a path was registered: %w", holder.Name, post)
+	}
+
+	return false, errors.Join(err, post, undo)
 }
 
 // held reports whether this node's device holds key: the device lists it,
