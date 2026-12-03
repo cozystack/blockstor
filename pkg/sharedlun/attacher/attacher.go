@@ -43,11 +43,12 @@ import (
 
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	"github.com/cozystack/blockstor/pkg/naming"
+	"github.com/cozystack/blockstor/pkg/qsd/supervisor"
 	"github.com/cozystack/blockstor/pkg/sharedlun/attach"
 	"github.com/cozystack/blockstor/pkg/sharedlun/coordinator"
+	"github.com/cozystack/blockstor/pkg/sharedlun/thin"
 	"github.com/cozystack/blockstor/pkg/sharedlun/vg"
 	"github.com/cozystack/blockstor/pkg/store"
-	"github.com/cozystack/blockstor/pkg/validate"
 )
 
 // Poll is how often a replica in a shared pool is looked at again: the
@@ -57,6 +58,10 @@ const Poll = 5 * time.Second
 // ErrNotSharedPool is returned for a replica whose pool is not of a
 // shared kind.
 var ErrNotSharedPool = errors.New("not a shared pool")
+
+// errThinNotServed refuses to map a thin volume on a node whose
+// satellite has no thin data path configured.
+var errThinNotServed = errors.New("thin volumes are not served on this node")
 
 // errNotPermitted is the direct read's answer when the attach value no
 // longer permits the mapping the node wrote its intent for.
@@ -77,8 +82,20 @@ type Attacher struct {
 	// Exec runs blkid and mkfs for the first activation of a filesystem
 	// volume (format). Nil formats nothing.
 	Exec Runner
+	// Thin is the thin data path of this node; nil means thin volumes
+	// are not served here and are never mapped.
+	Thin Thin
 	// Log is the logger.
 	Log logr.Logger
+}
+
+// Thin is the writer node's data path of a thin volume (pkg/sharedlun/thin).
+type Thin interface {
+	Attach(ctx context.Context, vol *thin.Volume) (string, error)
+	Observe(ctx context.Context, vol *thin.Volume) (int64, error)
+	Device(ctx context.Context, rdName string, vn int32) (thin.Device, error)
+	Detach(ctx context.Context, rdName string, vn int32) error
+	Kill(ctx context.Context, rdName string, vn int32) (bool, error)
 }
 
 // Result says what the caller does next.
@@ -87,12 +104,17 @@ type Result struct {
 	// node is in no volume's attach.nodes: a replica being deleted may
 	// then drop its finalizer.
 	Released bool
+	// Requeue is when to look again: Poll, or thin.Poll while a thin
+	// volume is mapped here and its writes need watching (6.3).
+	Requeue time.Duration
 }
 
 // space is what the commands need about the replica's shared space.
 type space struct {
-	vgName string
-	devs   []string
+	vgName    string
+	devs      []string
+	thin      crdv1alpha1.SharedSpaceThin
+	extentKib int64
 }
 
 // Sync brings this node's mappings of res's volumes in line with the
@@ -118,22 +140,22 @@ func (a *Attacher) Sync(ctx context.Context, res *crdv1alpha1.Resource) (Result,
 		return Result{}, err
 	}
 
-	released := true
-
-	for _, vn := range numbers {
-		done, err := a.syncVolume(ctx, res, sp, local[vg.LVName(res.Spec.ResourceDefinitionName, vn)], vn)
-		if err != nil {
-			return Result{}, err
-		}
-
-		released = released && done
-	}
-
+	result := Result{Released: true, Requeue: Poll}
 	// inUse is the open count of any of the replica's devices (6.1).
 	open := false
 
 	for _, vn := range numbers {
-		open = open || local[vg.LVName(res.Spec.ResourceDefinitionName, vn)].Open
+		state, err := a.syncVolume(ctx, res, sp, local[vg.LVName(res.Spec.ResourceDefinitionName, vn)], vn)
+		if err != nil {
+			return Result{}, err
+		}
+
+		result.Released = result.Released && state.released
+		open = open || state.open
+
+		if state.thinMapped {
+			result.Requeue = thin.Poll
+		}
 	}
 
 	if res.Status.InUse != open {
@@ -148,7 +170,18 @@ func (a *Attacher) Sync(ctx context.Context, res *crdv1alpha1.Resource) (Result,
 		*res = *next
 	}
 
-	return Result{Released: released}, nil
+	return result, nil
+}
+
+// volumeState is what one volume's pass found.
+type volumeState struct {
+	// released: nothing of it is mapped here and the node is out of
+	// its attach.nodes.
+	released bool
+	// open: the consumer's device is open.
+	open bool
+	// thinMapped: a thin volume is mapped here.
+	thinMapped bool
 }
 
 // Sweep kills the mappings of space's LVs on this node that no object
@@ -190,6 +223,15 @@ func (a *Attacher) Sweep(ctx context.Context, spaceID string) error {
 
 		if kill {
 			a.Log.Info("killing a mapping no object permits", "lv", lvs[i].Name)
+
+			if rdName, vn, ok := ownerOf(&lvs[i]); ok && a.Thin != nil && lvs[i].HasTag(vg.TagFormatPrefix+string(crdv1alpha1.SharedVolumeFormatQcow2)) {
+				_, err = a.Thin.Kill(ctx, rdName, vn)
+				if err != nil {
+					errs = append(errs, fmt.Errorf("kill the thin export of %s: %w", lvs[i].Name, err))
+
+					continue
+				}
+			}
 
 			err = a.LVM.LVKill(ctx, shared.Spec.VGName, devs, lvs[i].Name)
 			if err != nil {
@@ -263,25 +305,35 @@ func ownerOf(logical *vg.LVInfo) (string, int32, bool) {
 	return rdName, int32(vn), true
 }
 
-// syncVolume handles one volume; it reports whether nothing of it is
-// mapped here and this node is out of its attach.nodes.
-func (a *Attacher) syncVolume(ctx context.Context, res *crdv1alpha1.Resource, sp space, logical vg.LVInfo, vn int32) (bool, error) {
+// syncVolume handles one volume.
+func (a *Attacher) syncVolume(ctx context.Context, res *crdv1alpha1.Resource, sp space, logical vg.LVInfo, vn int32,
+) (volumeState, error) {
 	rdName := res.Spec.ResourceDefinitionName
 	lvName := vg.LVName(rdName, vn)
-	have := attach.Local{Mapped: logical.Active, Open: logical.Open}
 
 	vol, found, err := a.volume(ctx, rdName, vn)
 	if err != nil {
-		return false, err
+		return volumeState{}, err
 	}
+
+	isThin := thinVolume(vol, found, &logical)
+
+	have, err := a.local(ctx, rdName, vn, &logical, isThin)
+	if err != nil {
+		return volumeState{}, err
+	}
+
+	state := volumeState{open: have.Open, thinMapped: isThin && have.Mapped}
 
 	if !found {
 		// No object permits a mapping: the direct read confirmed it.
 		if have.Mapped {
-			return false, a.kill(ctx, res, sp, lvName, vn, 0)
+			return state, a.kill(ctx, res, sp, lvName, vn, 0, isThin)
 		}
 
-		return true, a.report(ctx, res, vn, inactive(0, 0), nil)
+		state.released = true
+
+		return state, a.report(ctx, res, vn, inactive(0, 0), nil)
 	}
 
 	epoch := vol.Spec.Attach.Epoch
@@ -290,7 +342,9 @@ func (a *Attacher) syncVolume(ctx context.Context, res *crdv1alpha1.Resource, sp
 	// The coordinator of the space maps an LV it creates; on its own
 	// node that mapping is its work, not an attachment (D23).
 	if logical.HasTag(vg.TagCreating) && naming.Same(vol.Status.CreatingNode, a.Node) {
-		return !member, nil
+		state.released = !member
+
+		return state, nil
 	}
 
 	// B1 of review r3: a killed mapping (the error target) is no
@@ -298,31 +352,52 @@ func (a *Attacher) syncVolume(ctx context.Context, res *crdv1alpha1.Resource, sp
 	// open the node reports Deactivating without a device; once closed
 	// the LV is deactivated, and a permitted node maps it again through
 	// the activation of 6.1, with its checks.
-	stop, err := a.settleKilled(ctx, res, sp, &logical, vn, epoch)
-	if err != nil {
-		return false, err
-	}
+	// A thin volume is never killed with the error target: its kill
+	// tears the data path down (kill with isThin).
+	if !isThin {
+		stop, err := a.settleKilled(ctx, res, sp, &logical, vn, epoch)
+		if err != nil {
+			return volumeState{}, err
+		}
 
-	if stop {
-		return !member, nil
-	}
+		if stop {
+			state.released = !member
 
-	have = attach.Local{Mapped: logical.Active, Open: logical.Open}
+			return state, nil
+		}
+
+		have = attach.Local{Mapped: logical.Active, Open: logical.Open}
+		state.open = have.Open
+	}
 
 	switch attach.Decide(vol, a.Node, have) {
 	case attach.Activate:
-		return false, a.activate(ctx, res, sp, logical, vn)
+		state.thinMapped = isThin
+
+		return state, a.activate(ctx, res, sp, logical, vn)
 	case attach.Release:
-		return !member, a.release(ctx, res, sp, lvName, vn, epoch)
+		state.released = !member
+
+		return state, a.release(ctx, res, sp, lvName, vn, epoch, isThin)
 	case attach.Kill:
-		return !member, a.kill(ctx, res, sp, lvName, vn, epoch)
+		state.released = !member
+
+		return state, a.kill(ctx, res, sp, lvName, vn, epoch, isThin)
 	case attach.Keep, attach.Wait:
 	}
 
 	if have.Mapped {
-		return false, a.keep(ctx, res, sp, logical, vn, epoch)
+		return state, a.keep(ctx, res, sp, vol, logical, vn)
 	}
 
+	state.released = !member
+
+	return state, a.reportIdle(ctx, res, vn, epoch, member)
+}
+
+// reportIdle reports a volume this node does not map; a node out of
+// attach.nodes has released it under epoch.
+func (a *Attacher) reportIdle(ctx context.Context, res *crdv1alpha1.Resource, vn int32, epoch int64, member bool) error {
 	prev := sharedOf(res, vn)
 	report := inactive(epoch, prev.ReleasedEpoch)
 
@@ -330,7 +405,37 @@ func (a *Attacher) syncVolume(ctx context.Context, res *crdv1alpha1.Resource, sp
 		report.ReleasedEpoch = max(prev.ReleasedEpoch, epoch)
 	}
 
-	return !member, a.report(ctx, res, vn, report, nil)
+	return a.report(ctx, res, vn, report, nil)
+}
+
+// thinVolume reports whether a volume is thin: by its object, or by
+// its LV's tag when the object is gone.
+func thinVolume(vol *crdv1alpha1.SharedVolume, found bool, logical *vg.LVInfo) bool {
+	if found {
+		return vol.Spec.Format == crdv1alpha1.SharedVolumeFormatQcow2
+	}
+
+	return logical.HasTag(vg.TagFormatPrefix + string(crdv1alpha1.SharedVolumeFormatQcow2))
+}
+
+// local is what this node holds of a volume. A thin volume is mapped
+// while its LV is active or its consumer device exists, and open while
+// that device is: its LV is always open, by the daemon.
+func (a *Attacher) local(ctx context.Context, rdName string, vn int32, logical *vg.LVInfo, isThin bool) (attach.Local, error) {
+	if !isThin {
+		return attach.Local{Mapped: logical.Active, Open: logical.Open}, nil
+	}
+
+	if a.Thin == nil {
+		return attach.Local{Mapped: logical.Active, Open: logical.Open}, nil
+	}
+
+	dev, err := a.Thin.Device(ctx, rdName, vn)
+	if err != nil {
+		return attach.Local{}, fmt.Errorf("inspect the device of %s/%d: %w", rdName, vn, err)
+	}
+
+	return attach.Local{Mapped: logical.Active || dev.Exists, Open: dev.Open}, nil
 }
 
 // activate is the intent-before-action sequence of 6.1.
@@ -344,11 +449,10 @@ func (a *Attacher) activate(ctx context.Context, res *crdv1alpha1.Resource, sp s
 
 	epoch := vol.Spec.Attach.Epoch
 	prev := sharedOf(res, vn)
+	isThin := vol.Spec.Format == crdv1alpha1.SharedVolumeFormatQcow2
 
-	// A qcow2 volume is not served: mapping its LV raw would hand the
-	// consumer the image's metadata as data.
-	if vol.Spec.Format == crdv1alpha1.SharedVolumeFormatQcow2 {
-		a.Log.Info("not mapping", "resource", rdName, "volume", vn, "reason", validate.ErrSharedQcow2NotServed.Error())
+	if isThin && a.Thin == nil {
+		a.Log.Info("not mapping", "resource", rdName, "volume", vn, "reason", errThinNotServed.Error())
 
 		return a.report(ctx, res, vn, inactive(epoch, prev.ReleasedEpoch), nil)
 	}
@@ -356,6 +460,12 @@ func (a *Attacher) activate(ctx context.Context, res *crdv1alpha1.Resource, sp s
 	intent := crdv1alpha1.ResourceSharedStatus{
 		VolumeNumber: vn, ObservedEpoch: epoch, State: crdv1alpha1.ResourceSharedStateActivating,
 		ReleasedEpoch: prev.ReleasedEpoch, RefreshedSizeKib: prev.RefreshedSizeKib,
+	}
+
+	// A writer records that it opens the image before it starts the
+	// daemon, so the field never shows less than the truth (6.1).
+	if isThin {
+		intent.ImageOpenEpoch = &epoch
 	}
 
 	err = a.report(ctx, res, vn, &intent, nil)
@@ -381,6 +491,12 @@ func (a *Attacher) activate(ctx context.Context, res *crdv1alpha1.Resource, sp s
 	err = a.LVM.LVActivate(ctx, sp.vgName, sp.devs, lvName)
 	if err != nil {
 		return fmt.Errorf("activate %s/%s: %w", sp.vgName, lvName, err)
+	}
+
+	// The LV of a thin volume holds its qcow2 image, never a
+	// filesystem: the thin path takes over and nothing is formatted.
+	if isThin {
+		return a.keepThin(ctx, res, sp, vol, logical, vn)
 	}
 
 	// The device is reported only once it carries its filesystem; a
@@ -430,22 +546,106 @@ func (a *Attacher) mayMap(ctx context.Context, vol *crdv1alpha1.SharedVolume, fo
 
 // keep reports a mapping this node may keep, refreshing it first when
 // the LV grew (6.2).
-func (a *Attacher) keep(ctx context.Context, res *crdv1alpha1.Resource, sp space, logical vg.LVInfo, vn int32, epoch int64) error {
+func (a *Attacher) keep(ctx context.Context, res *crdv1alpha1.Resource, sp space, vol *crdv1alpha1.SharedVolume,
+	logical vg.LVInfo, vn int32,
+) error {
+	if vol.Spec.Format == crdv1alpha1.SharedVolumeFormatQcow2 && a.Thin != nil {
+		return a.keepThin(ctx, res, sp, vol, logical, vn)
+	}
+
 	if sharedOf(res, vn).State != crdv1alpha1.ResourceSharedStateActive {
-		vol, found, err := a.volume(ctx, res.Spec.ResourceDefinitionName, vn)
+		err := a.format(ctx, res, sp, vol, logical, vn)
 		if err != nil {
 			return err
 		}
+	}
 
-		if found {
-			err = a.format(ctx, res, sp, vol, logical, vn)
-			if err != nil {
-				return err
-			}
+	return a.reportActive(ctx, res, sp, logical, vn, vol.Spec.Attach.Epoch, sharedOf(res, vn).ReleasedEpoch)
+}
+
+// keepThin brings the writer's data path up or keeps it (7.3): the LV
+// is refreshed when the coordinator extended it, the daemon and the
+// consumer device exist at the volume's virtual size, and the growth
+// policy runs on the highest written offset (6.3). It reports Active
+// with the device, the image open under the epoch, and the size the
+// writer asks for.
+func (a *Attacher) keepThin(ctx context.Context, res *crdv1alpha1.Resource, sp space, vol *crdv1alpha1.SharedVolume,
+	logical vg.LVInfo, vn int32,
+) error {
+	rdName := res.Spec.ResourceDefinitionName
+	prev := sharedOf(res, vn)
+	epoch := vol.Spec.Attach.Epoch
+
+	opened := prev.ImageOpenEpoch
+	if opened == nil {
+		opened = &epoch
+	}
+
+	if !logical.Active {
+		err := a.LVM.LVActivate(ctx, sp.vgName, sp.devs, logical.Name)
+		if err != nil {
+			return fmt.Errorf("activate %s/%s: %w", sp.vgName, logical.Name, err)
+		}
+	} else if prev.RefreshedSizeKib != 0 && logical.SizeKib > prev.RefreshedSizeKib {
+		err := a.LVM.LVRefresh(ctx, sp.vgName, sp.devs, logical.Name)
+		if err != nil {
+			return fmt.Errorf("refresh %s/%s: %w", sp.vgName, logical.Name, err)
 		}
 	}
 
-	return a.reportActive(ctx, res, sp, logical, vn, epoch, sharedOf(res, vn).ReleasedEpoch)
+	export := &thin.Volume{
+		Definition: rdName, Number: vn, Image: "/dev/" + sp.vgName + "/" + logical.Name,
+		LVBytes: logical.SizeKib * kib, VirtualBytes: vol.Spec.VirtualSizeKib * kib, Policy: policy(sp, vol),
+	}
+
+	path, err := a.Thin.Attach(ctx, export)
+	if err != nil {
+		return fmt.Errorf("export %s/%s: %w", sp.vgName, logical.Name, err)
+	}
+
+	want, err := a.Thin.Observe(ctx, export)
+	if err != nil {
+		return fmt.Errorf("watch %s/%s: %w", sp.vgName, logical.Name, err)
+	}
+
+	report := crdv1alpha1.ResourceSharedStatus{
+		VolumeNumber: vn, ObservedEpoch: epoch, State: crdv1alpha1.ResourceSharedStateActive,
+		ReleasedEpoch: prev.ReleasedEpoch, ImageOpenEpoch: opened, RefreshedSizeKib: logical.SizeKib,
+		RequestedPhysicalSizeKib: max(prev.RequestedPhysicalSizeKib, (want+kib-1)/kib),
+	}
+
+	// Reported as a local STORAGE-only volume, as for raw (D38): the
+	// device and the size the consumer sees, no DRBD disk state.
+	return a.report(ctx, res, vn, &report, &crdv1alpha1.ResourceVolumeStatus{
+		VolumeNumber: vn, StoragePool: res.Spec.StoragePool, DevicePath: path,
+		AppliedSizeKib: vol.Spec.VirtualSizeKib,
+	})
+}
+
+// kib is a kibibyte in bytes.
+const kib = int64(1) << 10
+
+// policy is D14 for vol in the space sp.
+func policy(sp space, vol *crdv1alpha1.SharedVolume) supervisor.Policy {
+	maxPhysical := vol.Spec.MaxPhysicalSizeKib * kib
+	if maxPhysical <= 0 {
+		maxPhysical = thin.FullyAllocated(vol.Spec.VirtualSizeKib*kib, sp.extentKib*kib)
+	}
+
+	pol := supervisor.DefaultPolicy(maxPhysical, sp.extentKib*kib)
+	if sp.thin.ExtendStepMiB > 0 {
+		pol.ExtendStep = sp.thin.ExtendStepMiB * supervisor.MiB
+	}
+
+	if sp.thin.ExtendBelowMiB > 0 {
+		pol.ExtendBelow = sp.thin.ExtendBelowMiB * supervisor.MiB
+	}
+
+	if sp.thin.SuspendBelowMiB > 0 {
+		pol.SuspendBelow = sp.thin.SuspendBelowMiB * supervisor.MiB
+	}
+
+	return pol
 }
 
 // reportActive refreshes the mapping when the LV is larger than what the
@@ -514,8 +714,20 @@ func (a *Attacher) reportKilled(ctx context.Context, res *crdv1alpha1.Resource, 
 
 // release closes gracefully: the node is in releasing and the device is
 // not open.
-func (a *Attacher) release(ctx context.Context, res *crdv1alpha1.Resource, sp space, lvName string, vn int32, epoch int64) error {
+func (a *Attacher) release(ctx context.Context, res *crdv1alpha1.Resource, sp space, lvName string, vn int32, epoch int64,
+	isThin bool,
+) error {
 	prev := sharedOf(res, vn)
+
+	// Thin: the device goes, then the daemon flushes, closes the image
+	// and exits (7.3); only then may the LV go and imageOpenEpoch with
+	// it.
+	if isThin && a.Thin != nil {
+		err := a.Thin.Detach(ctx, res.Spec.ResourceDefinitionName, vn)
+		if err != nil {
+			return fmt.Errorf("detach %s/%s: %w", sp.vgName, lvName, err)
+		}
+	}
 
 	err := a.LVM.LVDeactivate(ctx, sp.vgName, sp.devs, lvName)
 	if err != nil {
@@ -528,13 +740,45 @@ func (a *Attacher) release(ctx context.Context, res *crdv1alpha1.Resource, sp sp
 // kill takes the mapping away from a node that was overruled (D23). An
 // open device keeps the LV active with the error target until its holder
 // closes it; the node reports Deactivating meanwhile.
-func (a *Attacher) kill(ctx context.Context, res *crdv1alpha1.Resource, sp space, lvName string, vn int32, epoch int64) error {
+func (a *Attacher) kill(ctx context.Context, res *crdv1alpha1.Resource, sp space, lvName string, vn int32, epoch int64,
+	isThin bool,
+) error {
 	prev := sharedOf(res, vn)
 
 	a.Log.Info("killing a mapping this node is not permitted", "resource", res.Spec.ResourceDefinitionName,
 		"volume", vn, "epoch", epoch)
 
+	// Thin: the consumer's I/O fails and the daemon dies without a
+	// flush before the LV goes (D23). The daemon is gone after this
+	// even while the error device is still held open.
+	stillOpen := false
+
+	if isThin && a.Thin != nil {
+		var err error
+
+		stillOpen, err = a.Thin.Kill(ctx, res.Spec.ResourceDefinitionName, vn)
+		if err != nil {
+			report := crdv1alpha1.ResourceSharedStatus{
+				VolumeNumber: vn, ObservedEpoch: epoch, State: crdv1alpha1.ResourceSharedStateDeactivating,
+				ReleasedEpoch: prev.ReleasedEpoch, ImageOpenEpoch: prev.ImageOpenEpoch,
+			}
+
+			reportErr := a.report(ctx, res, vn, &report, nil)
+
+			return errors.Join(fmt.Errorf("kill the export of %s/%s: %w", sp.vgName, lvName, err), reportErr)
+		}
+	}
+
 	err := a.LVM.LVKill(ctx, sp.vgName, sp.devs, lvName)
+	if err == nil && stillOpen {
+		report := crdv1alpha1.ResourceSharedStatus{
+			VolumeNumber: vn, ObservedEpoch: epoch, State: crdv1alpha1.ResourceSharedStateDeactivating,
+			ReleasedEpoch: prev.ReleasedEpoch,
+		}
+
+		return a.report(ctx, res, vn, &report, nil)
+	}
+
 	if err != nil {
 		report := crdv1alpha1.ResourceSharedStatus{
 			VolumeNumber: vn, ObservedEpoch: epoch, State: crdv1alpha1.ResourceSharedStateDeactivating,
@@ -624,7 +868,7 @@ func (a *Attacher) spaceOf(ctx context.Context, res *crdv1alpha1.Resource) (spac
 		return space{}, fmt.Errorf("resolve the PVs of %s: %w", sp.Name, err)
 	}
 
-	return space{vgName: sp.Spec.VGName, devs: devs}, nil
+	return space{vgName: sp.Spec.VGName, devs: devs, thin: sp.Spec.Thin, extentKib: sp.Status.ExtentSizeKib}, nil
 }
 
 // volumeNumbers are the definition's volumes, read directly, and every

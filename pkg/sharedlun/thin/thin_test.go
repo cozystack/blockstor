@@ -396,3 +396,34 @@ func TestKill(t *testing.T) {
 		t.Fatalf("a kill flushed through the daemon: %v", daemons.log)
 	}
 }
+
+// D14: the fully allocated size covers the data and qcow2's metadata,
+// whose overhead the design measured at 0.016 % for 64 KiB clusters,
+// and leaves one extent on top.
+func TestFullyAllocated(t *testing.T) {
+	t.Parallel()
+
+	const extent = int64(4) << 20
+
+	got := thin.FullyAllocated(10*gib, extent)
+	overhead := got - 10*gib - extent
+
+	if got%extent != 0 || overhead <= 0 || overhead > extent {
+		t.Fatalf("10 GiB: %d (metadata and rounding %d)", got, overhead)
+	}
+
+	// 1 TiB: 16 Mi clusters need 128 MiB of L2 entries and 32 MiB of
+	// refcounts, about 0.015 %.
+	got = thin.FullyAllocated(1<<40, extent)
+	if over := got - 1<<40 - extent; over < 160<<20 || float64(over)/float64(1<<40) > 0.0002 {
+		t.Fatalf("1 TiB: overhead %d", over)
+	}
+
+	if got := thin.InitialSize(thin.FullyAllocated(gib, extent), 4096<<20, extent); got != thin.FullyAllocated(gib, extent) {
+		t.Fatalf("a volume below one step is fully allocated from the start: %d", got)
+	}
+
+	if got := thin.InitialSize(thin.FullyAllocated(100*gib, extent), 4096<<20, extent); got != 4*gib {
+		t.Fatalf("initial size %d", got)
+	}
+}

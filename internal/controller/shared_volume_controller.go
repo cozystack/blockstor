@@ -37,7 +37,9 @@ import (
 	blockstoriov1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/naming"
+	"github.com/cozystack/blockstor/pkg/qsd/supervisor"
 	"github.com/cozystack/blockstor/pkg/sharedlun/coordinator"
+	"github.com/cozystack/blockstor/pkg/sharedlun/thin"
 	"github.com/cozystack/blockstor/pkg/store"
 )
 
@@ -145,8 +147,18 @@ func (r *SharedVolumeReconciler) ensureVolume(
 	}
 
 	vol.Spec.VirtualSizeKib = vd.SizeKib
-	if vol.Spec.Format == blockstoriov1alpha1.SharedVolumeFormatRaw || vol.Spec.PhysicalSizeKib < vd.SizeKib {
-		vol.Spec.PhysicalSizeKib = vd.SizeKib
+
+	// A thin volume's LV grows with its writes, not with its virtual
+	// size; only the ceiling moves (D14).
+	if vol.Spec.Format == blockstoriov1alpha1.SharedVolumeFormatQcow2 {
+		_, maxKib, err := r.thinSizes(ctx, vol.Spec.SharedSpaceID, vd.SizeKib)
+		if err != nil {
+			return err
+		}
+
+		vol.Spec.MaxPhysicalSizeKib = max(vol.Spec.MaxPhysicalSizeKib, maxKib)
+	} else {
+		vol.Spec.PhysicalSizeKib = max(vol.Spec.PhysicalSizeKib, vd.SizeKib)
 	}
 
 	err = r.Update(ctx, &vol)
@@ -162,8 +174,17 @@ func (r *SharedVolumeReconciler) createVolume(
 	vd *blockstoriov1alpha1.ResourceDefinitionVolume, pool *blockstoriov1alpha1.StoragePool, name string,
 ) error {
 	format := blockstoriov1alpha1.SharedVolumeFormatRaw
+	physicalKib, maxKib := vd.SizeKib, int64(0)
+
 	if pool.Spec.ProviderKind == apiv1.StoragePoolKindSharedLVMThin {
 		format = blockstoriov1alpha1.SharedVolumeFormatQcow2
+
+		var err error
+
+		physicalKib, maxKib, err = r.thinSizes(ctx, pool.Spec.SharedSpaceID, vd.SizeKib)
+		if err != nil {
+			return err
+		}
 	}
 
 	vol := &blockstoriov1alpha1.SharedVolume{
@@ -181,7 +202,8 @@ func (r *SharedVolumeReconciler) createVolume(
 			VolumeNumber:       vd.VolumeNumber,
 			Format:             format,
 			VirtualSizeKib:     vd.SizeKib,
-			PhysicalSizeKib:    vd.SizeKib,
+			PhysicalSizeKib:    physicalKib,
+			MaxPhysicalSizeKib: maxKib,
 		},
 	}
 
@@ -192,6 +214,34 @@ func (r *SharedVolumeReconciler) createVolume(
 
 	return nil
 }
+
+// thinSizes is D14 for a thin volume of virtualKib in space: the initial
+// LV size, one step or the whole volume when smaller, and the fully
+// allocated size, both in KiB.
+func (r *SharedVolumeReconciler) thinSizes(ctx context.Context, spaceID string, virtualKib int64) (int64, int64, error) {
+	var space blockstoriov1alpha1.SharedSpace
+
+	err := r.Get(ctx, ctrl.ObjectKey{Name: spaceID}, &space)
+	if err != nil {
+		return 0, 0, fmt.Errorf("get shared space %s: %w", spaceID, err)
+	}
+
+	extent := space.Status.ExtentSizeKib << kibShift
+
+	step := space.Spec.Thin.ExtendStepMiB << mibShift
+	if step <= 0 {
+		step = supervisor.DefaultExtendStep
+	}
+
+	maxBytes := thin.FullyAllocated(virtualKib<<kibShift, extent)
+
+	return thin.InitialSize(maxBytes, step, extent) >> kibShift, maxBytes >> kibShift, nil
+}
+
+const (
+	kibShift = 10
+	mibShift = 20
+)
 
 // ReconcileSharedVolume drops the finalizer of a deleted SharedVolume once
 // the coordinator reports its LV removed.

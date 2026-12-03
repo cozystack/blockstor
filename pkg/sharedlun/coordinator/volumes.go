@@ -33,7 +33,6 @@ import (
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	"github.com/cozystack/blockstor/pkg/naming"
 	"github.com/cozystack/blockstor/pkg/sharedlun/vg"
-	"github.com/cozystack/blockstor/pkg/validate"
 )
 
 // SharedVolumeConditionRemoved is True once the coordinator removed the
@@ -109,12 +108,12 @@ func (c *Coordinator) lvs(ctx context.Context, space *crdv1alpha1.SharedSpace, d
 func (c *Coordinator) createVolume(ctx context.Context, space *crdv1alpha1.SharedSpace, devs []string,
 	vol *crdv1alpha1.SharedVolume, lvs lvSet,
 ) error {
-	if vol.Spec.Format == crdv1alpha1.SharedVolumeFormatQcow2 {
+	if vol.Spec.Format == crdv1alpha1.SharedVolumeFormatQcow2 && c.cfg.Images == nil {
 		return c.setVolume(ctx, vol, func(status *crdv1alpha1.SharedVolumeStatus) {
 			status.Phase = crdv1alpha1.SharedVolumePhaseCreating
 			meta.SetStatusCondition(&status.Conditions, metav1.Condition{
 				Type: crdv1alpha1.SharedVolumeConditionCreated, Status: metav1.ConditionFalse, Reason: "NotServed",
-				Message: validate.ErrSharedQcow2NotServed.Error(),
+				Message: "the coordinator's node has no blockstor-qsd pod to format qcow2 images",
 			})
 		})
 	}
@@ -147,7 +146,7 @@ func (c *Coordinator) createVolume(ctx context.Context, space *crdv1alpha1.Share
 		return err
 	}
 
-	err = c.wipe(ctx, space, devs, tmp)
+	err = c.wipe(ctx, space, devs, vol, tmp)
 	if err != nil {
 		return err
 	}
@@ -188,17 +187,30 @@ func (c *Coordinator) renameVolume(ctx context.Context, space *crdv1alpha1.Share
 var errLVMissing = errors.New("the LV is not in the volume group")
 
 // wipe maps the new LV on this node, erases what an earlier volume left on
-// its extents' first blocks, and unmaps it. A raw volume gets no more: a
-// thick volume is not zeroed, as on a local LVM pool (N6).
-func (c *Coordinator) wipe(ctx context.Context, space *crdv1alpha1.SharedSpace, devs []string, name string) error {
+// its extents' first blocks, writes the qcow2 header of a thin volume,
+// and unmaps it. A raw volume gets no more: a thick volume is not
+// zeroed, as on a local LVM pool (N6); a thin one cannot leak, since
+// unallocated clusters read as zeros.
+func (c *Coordinator) wipe(ctx context.Context, space *crdv1alpha1.SharedSpace, devs []string,
+	vol *crdv1alpha1.SharedVolume, name string,
+) error {
 	err := c.cfg.LVM.LVActivate(ctx, space.Spec.VGName, devs, name)
 	if err != nil {
 		return fmt.Errorf("activate %s: %w", name, err)
 	}
 
-	err = c.cfg.LVM.Wipe(ctx, "/dev/"+space.Spec.VGName+"/"+name)
+	path := "/dev/" + space.Spec.VGName + "/" + name
+
+	err = c.cfg.LVM.Wipe(ctx, path)
 	if err != nil {
 		return fmt.Errorf("wipe %s: %w", name, err)
+	}
+
+	if vol.Spec.Format == crdv1alpha1.SharedVolumeFormatQcow2 {
+		err = c.cfg.Images.Format(ctx, path, vol.Spec.VirtualSizeKib<<kibShift)
+		if err != nil {
+			return fmt.Errorf("format %s: %w", name, err)
+		}
 	}
 
 	err = c.cfg.LVM.LVDeactivate(ctx, space.Spec.VGName, devs, name)
@@ -291,9 +303,12 @@ func (c *Coordinator) removeLeftover(ctx context.Context, space *crdv1alpha1.Sha
 	return true, c.setVolume(ctx, vol, func(status *crdv1alpha1.SharedVolumeStatus) { status.CreatingNode = "" })
 }
 
-// extendVolume grows the LV to spec.physicalSizeKib, capped at
-// maxPhysicalSizeKib when that is set. The sizes thin attachments ask for
-// join the target with stage 5.
+// kibShift converts KiB to bytes.
+const kibShift = 10
+
+// extendVolume grows the LV to the larger of spec.physicalSizeKib and
+// the largest size a thin volume's writer asks for, capped at
+// maxPhysicalSizeKib when that is set (5.3, 6.3).
 func (c *Coordinator) extendVolume(ctx context.Context, space *crdv1alpha1.SharedSpace, devs []string,
 	vol *crdv1alpha1.SharedVolume, lvs lvSet,
 ) error {
@@ -311,6 +326,16 @@ func (c *Coordinator) extendVolume(ctx context.Context, space *crdv1alpha1.Share
 	}
 
 	target := vol.Spec.PhysicalSizeKib
+
+	if vol.Spec.Format == crdv1alpha1.SharedVolumeFormatQcow2 {
+		requested, err := c.requested(ctx, vol)
+		if err != nil {
+			return err
+		}
+
+		target = max(target, requested)
+	}
+
 	if vol.Spec.MaxPhysicalSizeKib > 0 {
 		target = min(target, vol.Spec.MaxPhysicalSizeKib)
 	}
@@ -338,6 +363,34 @@ func (c *Coordinator) extendVolume(ctx context.Context, space *crdv1alpha1.Share
 	return c.setVolume(ctx, vol, func(status *crdv1alpha1.SharedVolumeStatus) {
 		status.PhysicalSizeKib = lvs[final].SizeKib
 	})
+}
+
+// requested is the largest requestedPhysicalSizeKib any attachment of
+// the volume reports.
+func (c *Coordinator) requested(ctx context.Context, vol *crdv1alpha1.SharedVolume) (int64, error) {
+	var list crdv1alpha1.ResourceList
+
+	err := c.cfg.Client.List(ctx, &list)
+	if err != nil {
+		return 0, fmt.Errorf("list resources: %w", err)
+	}
+
+	var out int64
+
+	for i := range list.Items {
+		res := &list.Items[i]
+		if !naming.Same(res.Spec.ResourceDefinitionName, vol.Spec.ResourceDefinition) {
+			continue
+		}
+
+		for j := range res.Status.Shared {
+			if res.Status.Shared[j].VolumeNumber == vol.Spec.VolumeNumber {
+				out = max(out, res.Status.Shared[j].RequestedPhysicalSizeKib)
+			}
+		}
+	}
+
+	return out, nil
 }
 
 // removeVolume is the delete of 5.3: only when the object is being deleted

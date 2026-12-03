@@ -41,7 +41,7 @@ import (
 func sharedFixture(t *testing.T, extra ...client.Object) client.Client {
 	t.Helper()
 
-	objs := make([]client.Object, 0, 3+len(extra))
+	objs := make([]client.Object, 0, 4+len(extra))
 	objs = append(objs,
 		&blockstoriov1alpha1.ResourceDefinition{
 			ObjectMeta: metav1.ObjectMeta{Name: "pvc-1", UID: "rd-uid"},
@@ -54,6 +54,13 @@ func sharedFixture(t *testing.T, extra ...client.Object) client.Client {
 			Spec: blockstoriov1alpha1.StoragePoolSpec{
 				NodeName: "n1", PoolName: "san", ProviderKind: apiv1.StoragePoolKindSharedLVMThin, SharedSpaceID: "san-a",
 			},
+		},
+		&blockstoriov1alpha1.SharedSpace{
+			ObjectMeta: metav1.ObjectMeta{Name: "san-a"},
+			Spec: blockstoriov1alpha1.SharedSpaceSpec{
+				VGName: "san_a", Thin: blockstoriov1alpha1.SharedSpaceThin{ExtendStepMiB: 4096, ExtendBelowMiB: 2048, SuspendBelowMiB: 1024},
+			},
+			Status: blockstoriov1alpha1.SharedSpaceStatus{ExtentSizeKib: 4096},
 		},
 		&blockstoriov1alpha1.StoragePool{
 			ObjectMeta: metav1.ObjectMeta{Name: "thin.n1"},
@@ -130,6 +137,12 @@ func TestSharedVolumeFollowsTheFirstSharedReplica(t *testing.T) {
 				len(vol.OwnerReferences) != 1 || vol.OwnerReferences[0].UID != "rd-uid" {
 				t.Fatalf("shared volume %+v", vol)
 			}
+
+			// D14: the ceiling is the fully allocated image plus an
+			// extent; a volume below one step starts there.
+			if vol.Spec.MaxPhysicalSizeKib != 8192 || vol.Spec.PhysicalSizeKib != 8192 {
+				t.Fatalf("sizes %+v", vol.Spec)
+			}
 		})
 	}
 }
@@ -155,7 +168,8 @@ func TestSharedVolumeGrowsWithTheDefinition(t *testing.T) {
 	var vol blockstoriov1alpha1.SharedVolume
 	_ = cli.Get(t.Context(), client.ObjectKey{Name: "pvc-1-00000"}, &vol)
 
-	if vol.Spec.VirtualSizeKib != 4096 || vol.Spec.PhysicalSizeKib != 4096 {
+	// A thin volume's LV grows with its writes: only the ceiling moves.
+	if vol.Spec.VirtualSizeKib != 4096 || vol.Spec.PhysicalSizeKib != 8192 || vol.Spec.MaxPhysicalSizeKib != 12288 {
 		t.Fatalf("spec %+v", vol.Spec)
 	}
 }

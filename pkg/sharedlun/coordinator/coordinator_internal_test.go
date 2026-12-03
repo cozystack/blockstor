@@ -21,6 +21,7 @@ package coordinator
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -190,7 +191,8 @@ func TestCreateVolume(t *testing.T) {
 	}
 }
 
-// Thin volumes are not served before stage 5: nothing is created.
+// A thin volume needs the blockstor-qsd pod on the coordinator's node to
+// format its image; without one nothing is created.
 func TestCreateQcow2IsNotServed(t *testing.T) {
 	t.Parallel()
 
@@ -204,6 +206,105 @@ func TestCreateQcow2IsNotServed(t *testing.T) {
 	vol := getVolume(t, cli, "pvc-1")
 	if len(lvm.Writes()) != 0 || !meta.IsStatusConditionFalse(vol.Status.Conditions, crdv1alpha1.SharedVolumeConditionCreated) {
 		t.Fatalf("writes %v, status %+v", lvm.Writes(), vol.Status)
+	}
+}
+
+// images records the formats and whether the LV was mapped for each.
+type images struct {
+	lvm    *vg.Fake
+	got    []string
+	mapped bool
+}
+
+func (i *images) Format(_ context.Context, path string, virtualBytes int64) error {
+	i.got = append(i.got, fmt.Sprintf("%s %d", path, virtualBytes))
+	lv, _ := i.lvm.LV("pvc-1_00000_new")
+	i.mapped = lv.Active
+
+	return nil
+}
+
+// 5.3: a thin volume's image is formatted on the mapped LV under its
+// temporary name, after the wipe, with the volume's virtual size, at
+// the initial physical size the controller chose.
+func TestCreateQcow2(t *testing.T) {
+	t.Parallel()
+
+	lvm := vg.NewFake()
+	cli := newClient(t, initialised(lvm), volume("pvc-1", func(v *crdv1alpha1.SharedVolume) {
+		v.Spec.Format = crdv1alpha1.SharedVolumeFormatQcow2
+		v.Spec.VirtualSizeKib = 10 << 20
+		v.Spec.PhysicalSizeKib = 4 << 20
+		v.Spec.MaxPhysicalSizeKib = 11 << 20
+	}))
+	img := &images{lvm: lvm}
+	c := leading(t, cli, lvm)
+	c.cfg.Images = img
+
+	err := c.pass(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if len(img.got) != 1 || img.got[0] != fmt.Sprintf("/dev/%s/pvc-1_00000_new %d", vgName, int64(10)<<30) || !img.mapped {
+		t.Fatalf("formats %v, mapped %v", img.got, img.mapped)
+	}
+
+	if !slices.Contains(lvm.Commands(), "wipefs /dev/"+vgName+"/pvc-1_00000_new") {
+		t.Fatalf("commands %v", lvm.Commands())
+	}
+
+	vol := getVolume(t, cli, "pvc-1")
+	lv, _ := lvm.LV("pvc-1_00000")
+
+	if vol.Status.Phase != crdv1alpha1.SharedVolumePhaseReady || lv.SizeKib != 4<<20 || lv.Active ||
+		!lv.HasTag(vg.TagFormatPrefix+"qcow2") {
+		t.Fatalf("status %+v lv %+v", vol.Status, lv)
+	}
+}
+
+// 5.3, 6.3: a thin volume grows to the largest size a writer asks for,
+// never past maxPhysicalSizeKib.
+func TestExtendFollowsRequests(t *testing.T) {
+	t.Parallel()
+
+	lvm := vg.NewFake()
+	space := initialised(lvm)
+	lvm.SetLV(&vg.LVInfo{Name: "pvc-1_00000", UUID: "u", SizeKib: 4096})
+
+	vol := volume("pvc-1", func(v *crdv1alpha1.SharedVolume) {
+		v.Spec.Format = crdv1alpha1.SharedVolumeFormatQcow2
+		v.Spec.MaxPhysicalSizeKib = 10240
+	})
+	vol.Status.Phase = crdv1alpha1.SharedVolumePhaseReady
+
+	writer := func(node string, requested int64) *crdv1alpha1.Resource {
+		return &crdv1alpha1.Resource{
+			ObjectMeta: metav1.ObjectMeta{Name: "pvc-1." + node},
+			Spec:       crdv1alpha1.ResourceSpec{ResourceDefinitionName: "pvc-1", NodeName: node},
+			Status: crdv1alpha1.ResourceStatus{Shared: []crdv1alpha1.ResourceSharedStatus{
+				{VolumeNumber: 0, RequestedPhysicalSizeKib: requested},
+			}},
+		}
+	}
+
+	cli := newClient(t, space, vol, writer("n1", 8192))
+
+	_ = leading(t, cli, lvm).pass(t.Context())
+
+	if lv, _ := lvm.LV("pvc-1_00000"); lv.SizeKib != 8192 {
+		t.Fatalf("lv %+v, want the writer's request", lv)
+	}
+
+	err := cli.Create(t.Context(), writer("n2", 1<<20))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_ = leading(t, cli, lvm).pass(t.Context())
+
+	if lv, _ := lvm.LV("pvc-1_00000"); lv.SizeKib != 10240 || getVolume(t, cli, "pvc-1").Status.PhysicalSizeKib != 10240 {
+		t.Fatalf("lv %+v, want the cap", lv)
 	}
 }
 

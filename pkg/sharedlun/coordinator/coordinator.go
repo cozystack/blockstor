@@ -88,6 +88,10 @@ type Config struct {
 	Keep int
 	// Timings are D10's.
 	Timings Timings
+	// Images formats the qcow2 image of a new thin volume, in the
+	// blockstor-qsd pod of this node (7.1); nil means thin volumes are
+	// not created here.
+	Images Images
 	// Log is the coordinator's logger.
 	Log logr.Logger
 	// Reservations opens the LUN's device for its persistent
@@ -98,6 +102,11 @@ type Config struct {
 	Reader client.Reader
 	// Events records the preempts on the SharedSpace; nil records none.
 	Events events.EventRecorder
+}
+
+// Images formats qcow2 images (pkg/qsd/client).
+type Images interface {
+	Format(ctx context.Context, path string, virtualBytes int64) error
 }
 
 // Coordinator is one term of one node as coordinator of one space: it
