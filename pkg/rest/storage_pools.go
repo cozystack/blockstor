@@ -510,7 +510,7 @@ func (s *Server) listFilteredStoragePools(ctx context.Context, nodeFilter, poolF
 		out = append(out, pools[i])
 	}
 
-	s.decorateSharedPools(ctx, out)
+	store.DecorateSharedPools(ctx, s.Store, out)
 
 	return out, nil
 }
@@ -536,7 +536,7 @@ func (s *Server) handleNodeStoragePoolGet(w http.ResponseWriter, r *http.Request
 	redactSensitiveProps(sp.Props)
 
 	pools := []apiv1.StoragePool{sp}
-	s.decorateSharedPools(r.Context(), pools)
+	store.DecorateSharedPools(r.Context(), s.Store, pools)
 
 	writeJSON(w, http.StatusOK, pools[0])
 }

@@ -240,3 +240,37 @@ func TestSharedVolumeLifetimeNativeCLI(t *testing.T) {
 		})
 	}
 }
+
+// D48: the native `sp l` shows Warning in State for the pools of a shared
+// space whose LUN serves no working reservation, as `linstor sp l` does.
+func TestStoragePoolListWarnsAboutReservations(t *testing.T) {
+	t.Parallel()
+
+	app, out, errBuf := newApp(t, func(ctx context.Context, backend store.Store) {
+		_ = backend.Nodes().Create(ctx, &apiv1.Node{Name: "node-1"})
+		_ = backend.StoragePools().Create(ctx, &apiv1.StoragePool{
+			StoragePoolName: "san", NodeName: "node-1", ProviderKind: apiv1.StoragePoolKindSharedLVM, SharedSpaceID: "san-a",
+		})
+		_ = backend.StoragePools().Create(ctx, &apiv1.StoragePool{
+			StoragePoolName: "local", NodeName: "node-1", ProviderKind: apiv1.StoragePoolKindLVM,
+		})
+
+		shared, _ := backend.(store.SharedStore)
+		space := &crdv1alpha1.SharedSpace{ObjectMeta: metav1.ObjectMeta{Name: "san-a"}}
+		space.Status.Reservations.State = crdv1alpha1.SharedSpaceReservationsUnsupported
+		_ = shared.SharedSpaces().Create(ctx, space)
+	})
+
+	if got := app.Run(t.Context(), []string{"sp", "l"}); got != 0 {
+		t.Fatalf("exit = %d (stderr: %s)", got, errBuf.String())
+	}
+
+	for _, line := range strings.Split(out.String(), "\n") {
+		switch {
+		case strings.Contains(line, "san ") && !strings.Contains(line, "Warning"):
+			t.Errorf("the shared pool's row does not warn: %q", line)
+		case strings.Contains(line, "local") && !strings.Contains(line, "Ok"):
+			t.Errorf("the local pool's row changed: %q", line)
+		}
+	}
+}

@@ -16,7 +16,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package rest
+package store
 
 import (
 	"context"
@@ -25,7 +25,12 @@ import (
 
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
-	"github.com/cozystack/blockstor/pkg/store"
+)
+
+// The obj_refs keys of a pool report, as upstream spells them.
+const (
+	reportRefNode     = "Node"
+	reportRefStorPool = "StorPool"
 )
 
 // sharedPoolWarning is the ret_code of a pool report that warns about the
@@ -33,12 +38,12 @@ import (
 // storage-pool subject, so `linstor sp l` renders State as Warning.
 const sharedPoolWarning = apiv1.APICallRcMaskWarn | apiv1.APICallRcMaskStorPool
 
-// decorateSharedPools adds to each pool of a shared space the warnings of
+// DecorateSharedPools adds to each pool of a shared space the warnings of
 // docs/shared-lun.md 9.6 (D48): the LUN serves no reservation, the target
 // does not persist it, the pool's node is fenced, or its key cannot be
 // registered. A space that cannot be read adds nothing.
-func (s *Server) decorateSharedPools(ctx context.Context, pools []apiv1.StoragePool) {
-	shared, ok := s.Store.(store.SharedStore)
+func DecorateSharedPools(ctx context.Context, st Store, pools []apiv1.StoragePool) {
+	shared, ok := st.(SharedStore)
 	if !ok {
 		return
 	}
@@ -69,14 +74,14 @@ func (s *Server) decorateSharedPools(ctx context.Context, pools []apiv1.StorageP
 
 // reservationWarnings are the warnings of one pool of space.
 func reservationWarnings(space *crdv1alpha1.SharedSpace, pool *apiv1.StoragePool) []apiv1.APICallRc {
-	refs := map[string]string{objRefNode: pool.NodeName, objRefStorPool: pool.StoragePoolName}
+	refs := map[string]string{reportRefNode: pool.NodeName, reportRefStorPool: pool.StoragePoolName}
 	warn := func(message, cause string) apiv1.APICallRc {
 		return apiv1.APICallRc{RetCode: sharedPoolWarning, Message: message, Cause: cause, ObjRefs: refs}
 	}
 
 	var out []apiv1.APICallRc
 
-	if msg, cause := spaceReservationWarning(space); msg != "" {
+	if msg, cause := SpaceReservationWarning(space); msg != "" {
 		out = append(out, warn(msg, cause))
 	}
 
@@ -98,9 +103,9 @@ func reservationWarnings(space *crdv1alpha1.SharedSpace, pool *apiv1.StoragePool
 	return out
 }
 
-// spaceReservationWarning is the warning about the space as a whole, or
+// SpaceReservationWarning is the warning about the space as a whole, or
 // none when its reservation is held and persists through a power loss.
-func spaceReservationWarning(space *crdv1alpha1.SharedSpace) (string, string) {
+func SpaceReservationWarning(space *crdv1alpha1.SharedSpace) (string, string) {
 	r := space.Status.Reservations
 
 	switch {

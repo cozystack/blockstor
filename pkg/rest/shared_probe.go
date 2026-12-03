@@ -52,7 +52,7 @@ func (s *Server) sharedProbeResult(ctx context.Context, spaceID string) []apiv1.
 	for {
 		space, err := shared.SharedSpaces().Get(ctx, spaceID)
 		if err == nil && space.Status.Reservations.State != "" {
-			msg, cause := spaceReservationWarning(&space)
+			msg, cause := store.SpaceReservationWarning(&space)
 			if msg == "" {
 				return nil
 			}
