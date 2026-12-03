@@ -351,9 +351,9 @@ type Reconciler struct {
 	// A volume that genuinely received the clone (RestoreVolumeFromSnapshot
 	// or cross-node recv succeeded) is recorded as false, so the legitimate
 	// all-clone restore fast-path keeps its skip (every diskful replica is
-	// byte-identical to the snapshot). Process-memory only; on a restart
-	// applyStorage re-runs (and re-probes) before seedInitialGI in the same
-	// pass, repopulating the marker, so the gate stays correct.
+	// byte-identical to the snapshot). Process-memory only; a restart loses
+	// the marker, so resolveVolumeSeed additionally requires the positive
+	// restoreClonedHere proof before a restore-backed volume may day0-skip.
 	restoreBlankFallback map[string]bool
 
 	// growSteps records, per "<resource>/<volNumber>", the grow step
@@ -992,12 +992,14 @@ func (r *Reconciler) FlushStorageDevices(ctx context.Context, resName string, vo
 // the node that has the device open for writing.
 const drbdRolePrimary = "Primary"
 
-// DeleteResource tears down a resource: drbdadm down (best-effort —
-// the kernel handles a missing one fine), DeleteVolume on every
-// requested volume_number through the named Provider, then remove
-// the .res file. Idempotent on a missing resource. Per-step errors
-// land in the response body so the controller can surface granular
-// status without aborting the rest of the cleanup.
+// DeleteResource tears down a resource: drbdadm down, with a drbdsetup
+// down fallback, then DeleteVolume on every requested volume_number
+// through the named Provider, then remove the .res file. Idempotent on
+// a missing resource. If both down attempts fail, the kernel slot must
+// be proven absent before cleanup proceeds; a loaded or inconclusive
+// slot keeps the delete pending so the finalizer and markers are not
+// released over a live kernel resource. Per-step errors land in the
+// response body so the controller can surface granular status.
 func (r *Reconciler) DeleteResource(ctx context.Context, req *intent.DeleteResourceRequest) (*intent.DeleteResourceResponse, error) {
 	defer r.inflight.enter(req.GetName())()
 
@@ -1050,6 +1052,29 @@ func (r *Reconciler) deleteResource(ctx context.Context, req *intent.DeleteResou
 			setupErr := r.cfg.Adm.SetupDown(ctx, req.GetName())
 			if setupErr != nil {
 				downMsg += "; drbdsetup down: " + setupErr.Error()
+
+				// Both teardown attempts failed. Do not release the
+				// finalizer / remove the .res and ownership markers over a
+				// kernel slot that may still be live: a leaked slot pins its
+				// minor/port and blocks the next replica that lands on them.
+				// Prove the slot is gone before cleanup proceeds; an
+				// inconclusive probe is fail-closed.
+				loaded, probeErr := r.cfg.Adm.IsLoaded(ctx, req.GetName())
+				if probeErr != nil {
+					//nolint:nilerr // surfaced as ok=false; error reserved for transport faults
+					return &intent.DeleteResourceResponse{
+						Ok:      false,
+						Message: downMsg + "; kernel probe: " + probeErr.Error(),
+					}, nil
+				}
+
+				if loaded {
+					//nolint:nilerr // surfaced as ok=false; error reserved for transport faults
+					return &intent.DeleteResourceResponse{
+						Ok:      false,
+						Message: downMsg + "; kernel slot still loaded after down",
+					}, nil
+				}
 			}
 		}
 	}
@@ -7385,24 +7410,17 @@ func (r *Reconciler) resolveVolumeSeed(ctx context.Context, resourceName string,
 	skipAllowed := skipInitialSync != nil && *skipInitialSync
 
 	// Bug 397 (P0, DATA INTEGRITY): restore-aware skip gate. A
-	// snapshot-restore-backed volume (SourceSnapshot set) that fell back to
-	// a BLANK CreateVolume on THIS node — because the snapshot was not
-	// present locally and the cross-node fetch missed (or no fetcher /
-	// shipper is configured) — holds NONE of the snapshot's data. If it
-	// took the day0 skip-init-sync seed it would latch UpToDate while empty
-	// (its day0 clean bitmap matches the restored peer's day0 clean bitmap,
-	// so DRBD does NO resync) → silent data-integrity loss, an empty
-	// replica presenting as a good copy and promotable on failover.
-	//
-	// Refuse the skip for the blank-fallback replica: it then comes up
-	// Inconsistent and SyncTargets the real restored peer, recovering the
-	// snapshot's data over the wire. The LEGITIMATE all-clone restore
-	// fast-path is preserved: a replica that genuinely received the clone
-	// (RestoreVolumeFromSnapshot / cross-node recv succeeded) is recorded
-	// as NOT a blank fallback, so it keeps its skip — every diskful replica
-	// is byte-identical to the snapshot and a full resync is needless.
+	// snapshot-restore-backed volume may take the day0 skip only when this
+	// process has positive proof that it materialised the snapshot here. A
+	// blank fallback, or a restart that lost the in-memory clone record,
+	// holds none of the snapshot's data and must come up Inconsistent and
+	// SyncTarget the real restored peer instead of latching UpToDate empty.
+	// The controller's persisted SkipInitialSync=false is the primary
+	// remote-source guard; this is the satellite-side restart/blank-fallback
+	// backstop. The legitimate all-clone fast path is preserved while the
+	// positive clone record stands.
 	if skipAllowed && vol.GetSourceSnapshot() != "" &&
-		r.isRestoreBlankFallback(resourceName, vol.GetVolumeNumber()) {
+		!r.isRestoredFromSnapshot(resourceName, vol.GetVolumeNumber()) {
 		skipAllowed = false
 	}
 

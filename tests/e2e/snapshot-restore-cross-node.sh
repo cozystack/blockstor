@@ -101,6 +101,15 @@ rest_post "/v1/resource-definitions/${RD_DST}/autoplace" \
 echo ">> wait for $RD_DST UpToDate on $N2 + $N3"
 wait_uptodate "$RD_DST" "$N2" "$N3"
 
+# The cross-node replica has no local copy of the source snapshot. Its
+# controller-persisted skip decision must therefore be false; otherwise a
+# blank fallback could be seeded as day0 UpToDate and read zeros.
+skip_n3=$(kubectl get resource "${RD_DST}.${N3}" -o jsonpath='{.spec.skipInitialSync}' 2>/dev/null || true)
+if [[ "$skip_n3" != "false" ]]; then
+    echo "FAIL: $RD_DST on $N3 must have spec.skipInitialSync=false (got '${skip_n3}')"
+    exit 1
+fi
+
 DEV_DST=$(device_for_rd "$RD_DST" "$N3")
 
 # The post-resync flush can still lag the UpToDate signal by a few seconds

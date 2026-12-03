@@ -165,6 +165,12 @@ func TestResolveVolumeSeedBug397BlankFallbackRefusesSkip(t *testing.T) {
 			// Reproduce what materializeVolume records for this replica.
 			if tc.sourceSnap != "" {
 				rec.recordRestoreBlankFallback("pvc-rseed", 0, tc.blankFallback)
+				if !tc.blankFallback {
+					// A genuine local clone / cross-node receive into a volume
+					// that was not on disk before is the positive proof the
+					// restart-safe seed gate requires.
+					rec.recordRestoreClonedHere("pvc-rseed", 0, true)
+				}
 			}
 
 			vol := &intent.DesiredVolume{
@@ -273,4 +279,80 @@ func TestMaterializeVolumeBug397RecordsBlankFallback(t *testing.T) {
 			t.Errorf("genuine clone must NOT be marked blank-fallback (would break the fast-path skip)")
 		}
 	})
+}
+
+// TestRestoreRemoteNodeControllerFalseSurvivesSatelliteRestart pins the
+// restart-safe half of the restore-source regression: the controller has
+// persisted SkipInitialSync=false because the source snapshot is ready only
+// on other nodes. After a satellite restart the process-local blank-fallback
+// marker is gone and the provider reports the existing blank volume as a
+// resumed restore, but the persisted controller decision must still refuse
+// the day0 skip seed.
+func TestRestoreRemoteNodeControllerFalseSurvivesSatelliteRestart(t *testing.T) {
+	bptr := func(b bool) *bool { return &b }
+
+	prov := &restoreSeedFakeProvider{kind: ProviderKindZFSThin, absent: false}
+	vol := &intent.DesiredVolume{
+		VolumeNumber:   0,
+		SizeKib:        1024 * 1024,
+		StoragePool:    "zfsthin1",
+		SourceSnapshot: "pvc-src:snap-1",
+	}
+
+	first := NewReconciler(ReconcilerConfig{
+		Providers: map[string]storage.Provider{"zfsthin1": prov},
+		NodeName:  "n3",
+	})
+	if err := first.materializeVolume(t.Context(), prov, "pvc-clone", vol, vol.GetSizeKib()); err != nil {
+		t.Fatalf("first materializeVolume: %v", err)
+	}
+
+	// A new Reconciler over the same provider models a satellite restart:
+	// restoreBlankFallback / restoreClonedHere are empty again.
+	restarted := NewReconciler(ReconcilerConfig{
+		Providers: map[string]storage.Provider{"zfsthin1": prov},
+		NodeName:  "n3",
+	})
+	if err := restarted.materializeVolume(t.Context(), prov, "pvc-clone", vol, vol.GetSizeKib()); err != nil {
+		t.Fatalf("restarted materializeVolume: %v", err)
+	}
+
+	_, ok := restarted.resolveVolumeSeed(t.Context(), "pvc-clone", vol, false, false, bptr(false))
+	if ok {
+		t.Fatal("controller-persisted SkipInitialSync=false must refuse the day0 skip after satellite restart")
+	}
+}
+
+// TestRestoreRestartWithoutCloneProofRefusesSkip is the satellite-side
+// backstop: even if a stale or raced controller decision says skip=true, a
+// restart that lost the positive "cloned here" record must not seed an
+// existing restore-backed volume as day0 UpToDate.
+func TestRestoreRestartWithoutCloneProofRefusesSkip(t *testing.T) {
+	bptr := func(b bool) *bool { return &b }
+
+	fx := storage.NewFakeExec()
+	fx.Expect("drbdsetup status pvc-clone --json",
+		storage.FakeResponse{Stdout: []byte(`[{"node-id":0,"connections":[]}]`)})
+
+	prov := &restoreSeedFakeProvider{kind: ProviderKindZFSThin, absent: false}
+	vol := &intent.DesiredVolume{
+		VolumeNumber:   0,
+		SizeKib:        1024 * 1024,
+		StoragePool:    "zfsthin1",
+		SourceSnapshot: "pvc-src:snap-1",
+	}
+
+	restarted := NewReconciler(ReconcilerConfig{
+		Providers: map[string]storage.Provider{"zfsthin1": prov},
+		Adm:       drbd.NewAdm(fx),
+		NodeName:  "n3",
+	})
+	if err := restarted.materializeVolume(t.Context(), prov, "pvc-clone", vol, vol.GetSizeKib()); err != nil {
+		t.Fatalf("restarted materializeVolume: %v", err)
+	}
+
+	_, ok := restarted.resolveVolumeSeed(t.Context(), "pvc-clone", vol, false, false, bptr(true))
+	if ok {
+		t.Fatal("a restart without positive clone proof must refuse the day0 skip for a restore-backed volume")
+	}
 }

@@ -51,6 +51,7 @@ import (
 	"github.com/cozystack/blockstor/pkg/finalizers"
 	"github.com/cozystack/blockstor/pkg/naming"
 	"github.com/cozystack/blockstor/pkg/store"
+	storek8s "github.com/cozystack/blockstor/pkg/store/k8s"
 )
 
 // resourceFinalizer is the legacy controller-side finalizer the
@@ -883,7 +884,7 @@ func (r *ResourceReconciler) allocateAndApplyDRBDIDs(ctx context.Context, reader
 	originalSpec := target.Spec.DeepCopy()
 	originalStatus := target.Status.DeepCopy()
 
-	picked, err := r.reserveIdentities(ctx, target, rd, originalSpec)
+	picked, err := r.reserveIdentities(ctx, reader, target, rd, originalSpec)
 	if err != nil {
 		if errors.IsNotFound(err) {
 			return false, nil
@@ -947,6 +948,7 @@ func (r *ResourceReconciler) allocateAndApplyDRBDIDs(ctx context.Context, reader
 // peers have their identities.
 func (r *ResourceReconciler) reserveIdentities(
 	ctx context.Context,
+	reader client.Reader,
 	target *blockstoriov1alpha1.Resource,
 	rd *blockstoriov1alpha1.ResourceDefinition,
 	originalSpec *blockstoriov1alpha1.ResourceSpec,
@@ -967,7 +969,7 @@ func (r *ResourceReconciler) reserveIdentities(
 	backfillResourceSpecFromStatus(target)
 
 	// (2) allocate any still-missing per-replica identities INTO Spec.
-	err := r.allocateResourceSpecFields(ctx, target, rd)
+	err := r.allocateResourceSpecFields(ctx, reader, target, rd)
 	if err != nil {
 		return nil, err
 	}
@@ -1055,7 +1057,7 @@ func backfillResourceSpecFromStatus(target *blockstoriov1alpha1.Resource) {
 // DRBDPort preferred seed is tried first on the node; on collision the
 // allocator falls back to the lowest per-node-free port.
 func (r *ResourceReconciler) allocateResourceSpecFields(
-	ctx context.Context, target *blockstoriov1alpha1.Resource, rd *blockstoriov1alpha1.ResourceDefinition,
+	ctx context.Context, reader client.Reader, target *blockstoriov1alpha1.Resource, rd *blockstoriov1alpha1.ResourceDefinition,
 ) error {
 	// Read before a node id is allocated below: one allocated now comes
 	// with the definition's count, one already there predates the record.
@@ -1092,18 +1094,26 @@ func (r *ResourceReconciler) allocateResourceSpecFields(
 	}
 
 	// Skip-init-sync hardening: stamp the append-only per-replica
-	// SkipInitialSync = !RD.Spec.Initialized ALONGSIDE the node-id/port
-	// allocation so all one-time Spec-identity writes land in a single
-	// patch + requeue (keeps the allocate→steady-state convergence to one
-	// extra pass, and an idempotent re-reconcile a true no-op). Read from
-	// the persisted RD latch, NOT live peer/kernel state, so the decision
-	// is offline-safe. Set-if-nil: a non-nil value is authoritative and
-	// NEVER overwritten (restore-safe / settable-once). When the RD is
-	// absent (unit-test fast path / rd-delete in flight) we leave it nil
-	// and the runApply-side ensureSkipInitSyncDecision fallback stamps it
-	// once the RD is observable.
+	// SkipInitialSync ALONGSIDE the node-id/port allocation so all one-time
+	// Spec-identity writes land in a single patch + requeue. The default is
+	// !RD.Spec.Initialized, read from the persisted RD latch rather than
+	// live peer/kernel state. A restore/clone source-aware override forces
+	// false when the source snapshot is ready only on other nodes. Set-if-
+	// nil: a non-nil value is authoritative and NEVER overwritten. When the
+	// RD is absent we leave it nil and the runApply-side
+	// ensureSkipInitSyncDecision fallback stamps it once the RD is observable.
 	if target.Spec.SkipInitialSync == nil && rd != nil {
 		v := !rdInitialized(rd)
+
+		skip, decided, err := r.restoreSourceSkipDecision(ctx, reader, target, rd)
+		if err != nil {
+			return err
+		}
+
+		if decided {
+			v = skip
+		}
+
 		target.Spec.SkipInitialSync = &v
 	}
 
@@ -1676,6 +1686,21 @@ func (r *ResourceReconciler) ensureSkipInitSyncDecision(ctx context.Context, tar
 	}
 
 	skip := !rdInitialized(rd)
+
+	reader := r.APIReader
+	if reader == nil {
+		reader = r.Client
+	}
+
+	sourceSkip, decided, err := r.restoreSourceSkipDecision(ctx, reader, target, rd)
+	if err != nil {
+		return false, err
+	}
+
+	if decided {
+		skip = sourceSkip
+	}
+
 	target.Spec.SkipInitialSync = &skip
 
 	if err := r.patchResourceSkipInitialSync(ctx, target.Name, skip); err != nil {
@@ -1712,6 +1737,80 @@ func restoredDefinitionInUse(rd *blockstoriov1alpha1.ResourceDefinition, peers [
 	}
 
 	return false
+}
+
+// restoreSourceSkipDecision makes the restore/clone skip-initial-sync
+// decision source-aware. A fresh restored RD may skip the initial sync only
+// when this replica can materialise the source snapshot locally. If the
+// source snapshot already has ready copies and none of them is on this
+// replica's node, the replica must SyncTarget from a restored peer instead
+// of seeding a blank fallback volume as day0 UpToDate.
+//
+// The decision is persisted in Resource.Spec.SkipInitialSync, so it survives
+// controller and satellite restarts. When the source snapshot is absent or
+// has no ready node yet, the caller keeps the existing RD-initialized
+// decision; the satellite's bounded requeue / blank-fallback guard handles
+// the local materialisation race.
+func (r *ResourceReconciler) restoreSourceSkipDecision(
+	ctx context.Context,
+	reader client.Reader,
+	target *blockstoriov1alpha1.Resource,
+	rd *blockstoriov1alpha1.ResourceDefinition,
+) (bool, bool, error) {
+	marker := rd.Spec.Props[store.RestoreFromSnapshotProp]
+	if marker == "" {
+		return false, false, nil
+	}
+
+	srcRD, snapName, ok := strings.Cut(marker, ":")
+	if !ok || srcRD == "" || snapName == "" {
+		return false, false, nil
+	}
+
+	registeredSource := srcRD
+
+	var src blockstoriov1alpha1.ResourceDefinition
+
+	err := reader.Get(ctx, client.ObjectKey{Name: naming.Key(srcRD)}, &src)
+	switch {
+	case err == nil:
+		registeredSource = storek8s.OriginalName(&src.ObjectMeta)
+	case !errors.IsNotFound(err):
+		return false, false, err
+	}
+
+	var snap blockstoriov1alpha1.Snapshot
+
+	err = reader.Get(ctx, client.ObjectKey{Name: storek8s.SnapshotCRName(registeredSource, snapName)}, &snap)
+	if errors.IsNotFound(err) {
+		return false, false, nil
+	}
+
+	if err != nil {
+		return false, false, err
+	}
+
+	ready := false
+	localReady := false
+
+	for i := range snap.Status.NodeStatus {
+		entry := &snap.Status.NodeStatus[i]
+		if !entry.Ready || entry.Failed {
+			continue
+		}
+
+		ready = true
+
+		if naming.Same(entry.NodeName, target.Spec.NodeName) {
+			localReady = true
+		}
+	}
+
+	if !ready || localReady {
+		return false, false, nil
+	}
+
+	return false, true, nil
 }
 
 // rdInitialized reports whether the RD's append-only initialized latch
