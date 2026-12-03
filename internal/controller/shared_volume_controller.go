@@ -229,7 +229,7 @@ func (r *SharedVolumeReconciler) thinSizes(ctx context.Context, spaceID string, 
 
 	extent := space.Status.ExtentSizeKib << kibShift
 
-	maxBytes := thin.FullyAllocated(virtualKib<<kibShift, extent)
+	maxBytes := thin.Cap(virtualKib<<kibShift, extent)
 
 	pol := supervisor.DefaultPolicy(maxBytes, extent)
 	if space.Spec.Thin.ExtendBelowMiB > 0 {

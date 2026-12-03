@@ -142,9 +142,9 @@ func TestSharedVolumeFollowsTheFirstSharedReplica(t *testing.T) {
 				t.Fatalf("shared volume %+v", vol)
 			}
 
-			// D14: the ceiling is the fully allocated image plus an
-			// extent; a volume below one step starts there.
-			if vol.Spec.MaxPhysicalSizeKib != 8192 || vol.Spec.PhysicalSizeKib != 8192 {
+			// Q3: the cap is the fully allocated image plus 256 MiB for
+			// leaked clusters; a volume below one step starts there.
+			if vol.Spec.MaxPhysicalSizeKib != 266240 || vol.Spec.PhysicalSizeKib != 266240 {
 				t.Fatalf("sizes %+v", vol.Spec)
 			}
 		})
@@ -173,7 +173,7 @@ func TestSharedVolumeGrowsWithTheDefinition(t *testing.T) {
 	_ = cli.Get(t.Context(), client.ObjectKey{Name: "pvc-1-00000"}, &vol)
 
 	// A thin volume's LV grows with its writes: only the ceiling moves.
-	if vol.Spec.VirtualSizeKib != 4096 || vol.Spec.PhysicalSizeKib != 8192 || vol.Spec.MaxPhysicalSizeKib != 12288 {
+	if vol.Spec.VirtualSizeKib != 4096 || vol.Spec.PhysicalSizeKib != 266240 || vol.Spec.MaxPhysicalSizeKib != 270336 {
 		t.Fatalf("spec %+v", vol.Spec)
 	}
 }

@@ -632,7 +632,7 @@ const kib = int64(1) << 10
 func policy(sp space, vol *crdv1alpha1.SharedVolume) supervisor.Policy {
 	maxPhysical := vol.Spec.MaxPhysicalSizeKib * kib
 	if maxPhysical <= 0 {
-		maxPhysical = thin.FullyAllocated(vol.Spec.VirtualSizeKib*kib, sp.extentKib*kib)
+		maxPhysical = thin.Cap(vol.Spec.VirtualSizeKib*kib, sp.extentKib*kib)
 	}
 
 	pol := supervisor.DefaultPolicy(maxPhysical, sp.extentKib*kib)

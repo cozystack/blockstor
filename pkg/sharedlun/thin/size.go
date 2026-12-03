@@ -26,20 +26,19 @@ const (
 	entryBytes    = 8
 	bitsPerByte   = 8
 	defaultExtent = int64(4) << 20
+	// minHeadroom and headroomPercent bound the room left for clusters
+	// a killed daemon leaks (docs/shared-lun-qcow2.md 4.3).
+	minHeadroom     = int64(256) << 20
+	headroomPercent = 100
 )
 
-// FullyAllocated is maxPhysicalSizeKib of D14 in bytes: the size of an
-// image of virtualBytes with every cluster allocated, as qemu-img
-// measure reports it for the layout above, rounded up to an extent,
-// plus one extent. It is computed here rather than by running qemu-img
-// because the controller, which sets it, has no QEMU; the count is
-// QEMU's: header, L1 and L2 tables, data, and the refcount blocks and
-// table that cover all of them including themselves.
-func FullyAllocated(virtualBytes, extentBytes int64) int64 {
-	if extentBytes <= 0 {
-		extentBytes = defaultExtent
-	}
-
+// Measure is the size of an image of virtualBytes with every cluster
+// allocated, as qemu-img measure reports it for the layout above. It is
+// computed here rather than by running qemu-img because the controller,
+// which needs it, has no QEMU; the count is QEMU's: header, L1 and L2
+// tables, data, and the refcount blocks and table that cover all of
+// them including themselves.
+func Measure(virtualBytes int64) int64 {
 	dataClusters := ceilDiv(virtualBytes, ClusterSize)
 	l2Clusters := ceilDiv(dataClusters*entryBytes, ClusterSize)
 	l1Clusters := ceilDiv(l2Clusters*entryBytes, ClusterSize)
@@ -65,19 +64,20 @@ func FullyAllocated(virtualBytes, extentBytes int64) int64 {
 		refblocks, reftable = nextBlocks, nextTable
 	}
 
-	size := (dataClusters + meta + refblocks + reftable) * ClusterSize
-
-	return ceilDiv(size, extentBytes)*extentBytes + extentBytes
+	return (dataClusters + meta + refblocks + reftable) * ClusterSize
 }
 
-// InitialSize is the size a new thin LV starts with (D14): one step, or
-// the whole volume when that is smaller.
-func InitialSize(maxPhysical, step, extentBytes int64) int64 {
+// Cap is maxPhysicalSizeKib in bytes (Q3): the fully allocated image
+// plus headroom for leaked clusters, max(1 % of the virtual size,
+// 256 MiB), rounded up to an extent. The LV never needs to be larger.
+func Cap(virtualBytes, extentBytes int64) int64 {
 	if extentBytes <= 0 {
 		extentBytes = defaultExtent
 	}
 
-	return min(ceilDiv(step, extentBytes)*extentBytes, maxPhysical)
+	headroom := max(virtualBytes/headroomPercent, minHeadroom)
+
+	return ceilDiv(Measure(virtualBytes)+headroom, extentBytes) * extentBytes
 }
 
 func ceilDiv(a, b int64) int64 { return (a + b - 1) / b }
