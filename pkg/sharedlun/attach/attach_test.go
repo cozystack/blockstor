@@ -681,3 +681,63 @@ func disable(space *v1alpha1.SharedSpace) *v1alpha1.SharedSpace {
 
 	return space
 }
+
+// 9.2, step 2: the writer moves to the other member only when that one
+// reports waiting I/O and the writer reports that it gave the image up,
+// both at the current epoch; never while the writer has the image open.
+func TestMoveWriter(t *testing.T) {
+	t.Parallel()
+
+	qcow2 := v1alpha1.SharedVolumeFormatQcow2
+	cur := v1alpha1.SharedVolumeAttach{Epoch: 5, Nodes: []string{"a", "b"}, WriterNode: "a"}
+	opened := int64(5)
+
+	waiting := func(epoch int64) attach.Report {
+		rep := online("b", v1alpha1.ResourceSharedStateActive, epoch, true)
+		rep.Shared.Waiting = true
+
+		return rep
+	}
+	gaveUp := online("a", v1alpha1.ResourceSharedStateActive, 5, true)
+	serving := online("a", v1alpha1.ResourceSharedStateActive, 5, true)
+	serving.Shared.ImageOpenEpoch = &opened
+	oldReport := online("a", v1alpha1.ResourceSharedStateActive, 4, true)
+	offline := gaveUp
+	offline.Online = false
+	idle := online("b", v1alpha1.ResourceSharedStateActive, 5, true)
+
+	rows := []struct {
+		name    string
+		format  v1alpha1.SharedVolumeFormat
+		cur     v1alpha1.SharedVolumeAttach
+		reports attach.Reports
+		moved   bool
+	}{
+		{"waiting and given up", qcow2, cur, reports(waiting(5), gaveUp), true},
+		{"the writer still has the image", qcow2, cur, reports(waiting(5), serving), false},
+		{"the writer's report is older", qcow2, cur, reports(waiting(5), oldReport), false},
+		{"the writer is not online", qcow2, cur, reports(waiting(5), offline), false},
+		{"nothing waits", qcow2, cur, reports(idle, gaveUp), false},
+		{"the wait is from an older epoch", qcow2, cur, reports(waiting(4), gaveUp), false},
+		{"one node", qcow2, v1alpha1.SharedVolumeAttach{Epoch: 5, Nodes: []string{"a"}, WriterNode: "a"}, reports(waiting(5), gaveUp), false},
+		{"raw", v1alpha1.SharedVolumeFormatRaw, v1alpha1.SharedVolumeAttach{Epoch: 5, Nodes: []string{"a", "b"}}, reports(waiting(5), gaveUp), false},
+	}
+
+	for _, tc := range rows {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			vol := volume(tc.format, tc.cur)
+			change := attach.MoveWriter(vol, tc.reports)
+			mustValid(t, vol, change)
+
+			if change.Changed != tc.moved {
+				t.Fatalf("moved = %v, want %v", change.Changed, tc.moved)
+			}
+
+			if tc.moved && (change.Attach.WriterNode != "b" || change.Attach.Epoch != 6 || len(change.Attach.Nodes) != 2) {
+				t.Fatalf("attach = %+v", change.Attach)
+			}
+		})
+	}
+}

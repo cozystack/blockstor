@@ -118,7 +118,7 @@ type Options struct {
 	// (stage 4).
 	SecondConsumerRaw bool
 	// SecondConsumerQcow2 serves the second consumer of a qcow2 volume
-	// (stage 6, 8.4).
+	// as a standby device (docs/shared-lun-qcow2.md 9).
 	SecondConsumerQcow2 bool
 }
 
