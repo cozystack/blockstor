@@ -1,0 +1,312 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/*
+Copyright 2026 Cozystack contributors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package reservation
+
+import (
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
+)
+
+// FakeTarget is a LUN with SPC-4 persistent reservations as a
+// conforming target implements them, seen from any number of initiator
+// ports. Tests give each node a port and can move a node to a new port,
+// as an iSCSI re-login with a new session identifier does.
+type FakeTarget struct {
+	mu sync.Mutex
+	// regs is the registered key of each initiator port.
+	regs map[string]uint64
+	// reserved is set while the type 7 reservation is held.
+	reserved bool
+	// ports maps a node to the initiator port it uses now.
+	ports map[string]string
+
+	// Unsupported makes every command answer ErrNotSupported.
+	Unsupported bool
+	// Caps is what REPORT CAPABILITIES answers; CapsErr replaces it.
+	Caps    Capabilities
+	CapsErr error
+	// Log records the commands, as "<node> <op> <args>".
+	Log []string
+}
+
+// NewFakeTarget returns a target that supports type 7 and persists
+// through power loss.
+func NewFakeTarget() *FakeTarget {
+	return &FakeTarget{
+		regs:  map[string]uint64{},
+		ports: map[string]string{},
+		Caps:  Capabilities{PTPLCapable: true, PTPLActive: true, TypeMaskValid: true, WriteExclusiveAllRegistrants: true},
+	}
+}
+
+// Opener returns node's opener: every path opens the LUN through the
+// node's current port.
+func (t *FakeTarget) Opener(node string) Opener {
+	return fakeOpener{t: t, node: node}
+}
+
+// Relogin moves node to a new initiator port; its registration stays
+// behind under the old one.
+func (t *FakeTarget) Relogin(node string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	t.ports[node] = t.port(node) + "'"
+}
+
+// Restart loses every registration and the reservation, as a target
+// without persistence does.
+func (t *FakeTarget) Restart() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	t.regs = map[string]uint64{}
+	t.reserved = false
+}
+
+// Keys lists the registered keys.
+func (t *FakeTarget) Keys() []uint64 {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	return t.keys()
+}
+
+// Reserved reports whether the reservation is held.
+func (t *FakeTarget) Reserved() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	return t.reserved
+}
+
+// CanWrite reports whether node's writes reach the LUN.
+func (t *FakeTarget) CanWrite(node string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	_, registered := t.regs[t.port(node)]
+
+	return !t.reserved || registered
+}
+
+// Registered reports node's key through its current port.
+func (t *FakeTarget) Registered(node string) (uint64, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	key, ok := t.regs[t.port(node)]
+
+	return key, ok
+}
+
+// RegisterAs registers key from a port of its own, as a node ignoring
+// the rules (or a human with sg_persist) would.
+func (t *FakeTarget) RegisterAs(port string, key uint64) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	t.regs[port] = key
+}
+
+func (t *FakeTarget) port(node string) string {
+	if p, ok := t.ports[node]; ok {
+		return p
+	}
+
+	return node
+}
+
+func (t *FakeTarget) keys() []uint64 {
+	out := make([]uint64, 0, len(t.regs))
+	for _, k := range t.regs {
+		out = append(out, k)
+	}
+
+	slices.Sort(out)
+
+	return out
+}
+
+type fakeOpener struct {
+	t    *FakeTarget
+	node string
+}
+
+func (o fakeOpener) Open(string) (Device, error) {
+	return &fakeDevice{t: o.t, node: o.node}, nil
+}
+
+type fakeDevice struct {
+	t    *FakeTarget
+	node string
+}
+
+func (d *fakeDevice) Close() error { return nil }
+
+func (d *fakeDevice) Register(oldKey, newKey uint64) error {
+	port, err := d.begin("register", oldKey, newKey)
+	defer d.t.mu.Unlock()
+
+	if err != nil {
+		return err
+	}
+
+	cur, registered := d.t.regs[port]
+
+	switch {
+	case !registered && oldKey != 0:
+		return ErrConflict
+	case registered && cur != oldKey:
+		return ErrConflict
+	case newKey == 0:
+		delete(d.t.regs, port)
+
+		if len(d.t.regs) == 0 {
+			d.t.reserved = false
+		}
+	default:
+		d.t.regs[port] = newKey
+	}
+
+	return nil
+}
+
+func (d *fakeDevice) Reserve(key uint64) error {
+	port, err := d.begin("reserve", key)
+	defer d.t.mu.Unlock()
+
+	if err != nil {
+		return err
+	}
+
+	if !d.holds(port, key) {
+		return ErrConflict
+	}
+
+	d.t.reserved = true
+
+	return nil
+}
+
+func (d *fakeDevice) PreemptAbort(key, victim uint64) error {
+	port, err := d.begin("preempt-abort", key, victim)
+	defer d.t.mu.Unlock()
+
+	if err != nil {
+		return err
+	}
+
+	if !d.holds(port, key) || !slices.Contains(d.t.keys(), victim) {
+		return ErrConflict
+	}
+
+	for p, k := range d.t.regs {
+		if k == victim {
+			delete(d.t.regs, p)
+		}
+	}
+
+	return nil
+}
+
+func (d *fakeDevice) Clear(key uint64) error {
+	port, err := d.begin("clear", key)
+	defer d.t.mu.Unlock()
+
+	if err != nil {
+		return err
+	}
+
+	if !d.holds(port, key) {
+		return ErrConflict
+	}
+
+	d.t.regs = map[string]uint64{}
+	d.t.reserved = false
+
+	return nil
+}
+
+func (d *fakeDevice) ReadKeys() ([]uint64, error) {
+	_, err := d.begin("read-keys")
+	defer d.t.mu.Unlock()
+
+	if err != nil {
+		return nil, err
+	}
+
+	return d.t.keys(), nil
+}
+
+func (d *fakeDevice) ReadReservation() (Reservation, error) {
+	_, err := d.begin("read-reservation")
+	defer d.t.mu.Unlock()
+
+	if err != nil || !d.t.reserved {
+		return Reservation{}, err
+	}
+
+	return Reservation{Held: true, Type: TypeWriteExclusiveAllRegistrants}, nil
+}
+
+func (d *fakeDevice) Capabilities() (Capabilities, error) {
+	_, err := d.begin("capabilities")
+	defer d.t.mu.Unlock()
+
+	if err != nil {
+		return Capabilities{}, err
+	}
+
+	if d.t.CapsErr != nil {
+		return Capabilities{}, d.t.CapsErr
+	}
+
+	return d.t.Caps, nil
+}
+
+// begin locks the target, logs the command and answers ErrNotSupported
+// on an unsupported target.
+func (d *fakeDevice) begin(op string, args ...uint64) (string, error) {
+	d.t.mu.Lock()
+
+	var entry strings.Builder
+
+	entry.WriteString(d.node + " " + op)
+
+	for _, a := range args {
+		entry.WriteString(" " + FormatKey(a))
+	}
+
+	d.t.Log = append(d.t.Log, entry.String())
+
+	if d.t.Unsupported {
+		return "", fmt.Errorf("%w: fake target", ErrNotSupported)
+	}
+
+	return d.t.port(d.node), nil
+}
+
+func (d *fakeDevice) holds(port string, key uint64) bool {
+	cur, ok := d.t.regs[port]
+
+	return ok && cur == key
+}

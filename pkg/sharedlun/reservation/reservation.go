@@ -1,0 +1,139 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/*
+Copyright 2026 Cozystack contributors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+// Package reservation drives the persistent reservation of a shared LUN
+// through its block device (docs/shared-lun.md 9.3, D41): the kernel's
+// generic reservation ioctls for every change, and for reading the keys
+// and the reservation either the kernel's read ioctls or, on SCSI
+// devices of a kernel without them, PERSISTENT RESERVE IN through SG_IO.
+// Nothing outside the process is run.
+package reservation
+
+import (
+	"errors"
+	"fmt"
+	"hash/fnv"
+	"math"
+	"strings"
+)
+
+// Errors a device answers with.
+var (
+	// ErrConflict is RESERVATION CONFLICT: the command was refused by the
+	// target's reservation rules. A register of a key over itself
+	// answers it when this initiator port is not registered with the key.
+	ErrConflict = errors.New("reservation conflict")
+	// ErrNotSupported: the device, its driver or the kernel cannot do
+	// the operation.
+	ErrNotSupported = errors.New("persistent reservations are not supported")
+)
+
+// TypeWriteExclusiveAllRegistrants is the SCSI reservation type 7 that
+// the shared spaces use (D42). The kernel's ioctls number it 5.
+const TypeWriteExclusiveAllRegistrants = 7
+
+// Reservation is what READ RESERVATION answers.
+type Reservation struct {
+	// Held is false when no reservation exists.
+	Held bool
+	// Key is the holder's key; for an all-registrants type it is zero or
+	// any registrant's.
+	Key uint64
+	// Type is the SCSI reservation type.
+	Type uint8
+}
+
+// Capabilities is what REPORT CAPABILITIES answers.
+type Capabilities struct {
+	// PTPLCapable is PTPL_C: the target can persist through power loss.
+	PTPLCapable bool
+	// PTPLActive is PTPL_A: persistence through power loss is on.
+	PTPLActive bool
+	// TypeMaskValid is TMV: Types lists the supported types.
+	TypeMaskValid bool
+	// WriteExclusiveAllRegistrants is the WR_EX_AR bit of the type mask.
+	WriteExclusiveAllRegistrants bool
+}
+
+// Device is one LUN's reservation, through this node's path to it. Keys
+// are 64-bit; zero is "no key".
+type Device interface {
+	// Register replaces this initiator's key oldKey by newKey: oldKey
+	// zero registers an unregistered initiator, newKey zero unregisters.
+	// With oldKey == newKey it changes nothing and answers ErrConflict
+	// unless this initiator is registered with that key.
+	Register(oldKey, newKey uint64) error
+	// Reserve takes the reservation of type 7 under key.
+	Reserve(key uint64) error
+	// PreemptAbort removes every registration of victim and aborts the
+	// commands they have queued at the target.
+	PreemptAbort(key, victim uint64) error
+	// Clear removes every registration and the reservation.
+	Clear(key uint64) error
+	// ReadKeys lists the registered keys.
+	ReadKeys() ([]uint64, error)
+	// ReadReservation reports the reservation.
+	ReadReservation() (Reservation, error)
+	// Capabilities reports REPORT CAPABILITIES; ErrNotSupported where
+	// the device cannot be asked.
+	Capabilities() (Capabilities, error)
+	// Close releases the device.
+	Close() error
+}
+
+// Opener opens the device node of a LUN.
+type Opener interface {
+	Open(path string) (Device, error)
+}
+
+// keyMarker is the top byte of every key blockstor registers, so the
+// coordinator can tell its keys from anything else on the LUN.
+const keyMarker = 0xB5
+
+// MaxEpoch is the largest key epoch the low three bytes of a key carry.
+const MaxEpoch = 1<<24 - 1
+
+// Key is node's key at epoch (D43): the marker, a 32-bit FNV-1a hash of
+// the lowercased node name, and the epoch in the low three bytes.
+func Key(node string, epoch int64) uint64 {
+	return keyMarker<<56 | uint64(NodeHash(node))<<24 | uint64(epoch&MaxEpoch)
+}
+
+// NodeHash is the node part of the node's keys.
+func NodeHash(node string) uint32 {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(strings.ToLower(node)))
+
+	return h.Sum32()
+}
+
+// Ours reports whether key has blockstor's layout.
+func Ours(key uint64) bool {
+	return key>>56 == keyMarker
+}
+
+// KeyHash and KeyEpoch split a key of blockstor's layout.
+func KeyHash(key uint64) uint32 { return uint32(key >> 24 & math.MaxUint32) }
+
+// KeyEpoch is the epoch part of key.
+func KeyEpoch(key uint64) int64 { return int64(key & MaxEpoch) }
+
+// FormatKey prints a key the way sg_persist does, for messages.
+func FormatKey(key uint64) string {
+	return fmt.Sprintf("0x%x", key)
+}
