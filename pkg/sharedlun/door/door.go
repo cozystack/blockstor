@@ -215,6 +215,20 @@ func Reports(ctx context.Context, st store.Store, replicas []apiv1.Resource, vol
 	return out
 }
 
+// registered is the gate of D50 for the space of the definition's volumes.
+func registered(ctx context.Context, shared store.SharedStore, spaceID, node string) error {
+	space, err := shared.SharedSpaces().Get(ctx, spaceID)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil
+	}
+
+	if err != nil {
+		return fmt.Errorf("get shared space %s: %w", spaceID, err)
+	}
+
+	return attach.Registered(&space, node) //nolint:wrapcheck // the gate's refusal is the answer
+}
+
 // mayStillWrite answers, for the volume's space, whether a node may still
 // write to the LUN (attach.MayStillWrite). A space that cannot be read
 // counts every node as one that may.
@@ -290,6 +304,11 @@ func Activate(ctx context.Context, st store.Store, rdName, node string, opts att
 
 	vols, _ := st.(store.SharedStore)
 	granted := Granted{}
+
+	err = registered(ctx, vols, def.Volumes[0].Spec.SharedSpaceID, node)
+	if err != nil {
+		return nil, created, err
+	}
 
 	for i := range def.Volumes {
 		vol := &def.Volumes[i]

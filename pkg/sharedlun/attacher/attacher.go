@@ -382,6 +382,18 @@ func (a *Attacher) mayMap(ctx context.Context, vol *crdv1alpha1.SharedVolume, fo
 		return fmt.Errorf("%w: epoch %d does not let this node map", errNotPermitted, epoch)
 	}
 
+	var shared crdv1alpha1.SharedSpace
+
+	err := a.Reader.Get(ctx, client.ObjectKey{Name: vol.Spec.SharedSpaceID}, &shared)
+	if err != nil {
+		return fmt.Errorf("%w: read shared space %s: %w", errNotPermitted, vol.Spec.SharedSpaceID, err)
+	}
+
+	err = attach.Registered(&shared, a.Node)
+	if err != nil {
+		return fmt.Errorf("%w: %w", errNotPermitted, err)
+	}
+
 	reports, err := a.reports(ctx, vol)
 	if err != nil {
 		return err

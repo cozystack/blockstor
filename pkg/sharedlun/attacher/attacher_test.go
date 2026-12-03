@@ -203,6 +203,42 @@ func TestSyncActivatesAfterTheIntent(t *testing.T) {
 	}
 }
 
+// D50: on a space with persistent reservations, a node whose key is not
+// registered does not map, even when the attach names it.
+func TestSyncNeedsARegisteredKey(t *testing.T) {
+	t.Parallel()
+
+	e := newEnv(t, crdv1alpha1.SharedVolumeAttach{Epoch: 3, Nodes: []string{self}}, nil)
+
+	var space crdv1alpha1.SharedSpace
+
+	err := e.cli.Get(t.Context(), client.ObjectKey{Name: "san-a"}, &space)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	space.Status.Reservations = crdv1alpha1.SharedSpaceReservations{
+		State: crdv1alpha1.SharedSpaceReservationsEnabled,
+		Nodes: []crdv1alpha1.SharedSpaceNodeReservation{
+			{Node: self, State: crdv1alpha1.SharedSpaceNodeUnregistered, KeyEpoch: 2},
+		},
+	}
+
+	err = e.cli.Update(t.Context(), &space)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = e.sync(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if called(e.lvm, "lvchange -ay") {
+		t.Fatal("an unregistered node mapped the LV")
+	}
+}
+
 // intentProbe records what the API shows at the moment of lvchange -ay.
 type intentProbe struct {
 	*vg.Fake

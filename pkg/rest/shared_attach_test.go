@@ -21,6 +21,7 @@ package rest
 import (
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -353,6 +354,38 @@ func TestSharedMakeAvailableWaitsForFence(t *testing.T) {
 	cur := attachOf(t, st)
 	if !slices.Equal(cur.Nodes, []string{"n2"}) || len(cur.Releasing) != 0 || len(cur.Fenced) != 1 {
 		t.Fatalf("attach %+v", cur)
+	}
+}
+
+// D50: on a space with persistent reservations, a node whose key is not
+// registered is refused with FAIL_IN_USE, and nothing is written.
+func TestSharedMakeAvailableNeedsARegisteredKey(t *testing.T) {
+	st := seedThickDefinition(t)
+	base := startSharedServer(t, st)
+
+	space := &crdv1alpha1.SharedSpace{ObjectMeta: metav1.ObjectMeta{Name: "san-a"}}
+	space.Status.Reservations = crdv1alpha1.SharedSpaceReservations{
+		State: crdv1alpha1.SharedSpaceReservationsEnabled,
+		Nodes: []crdv1alpha1.SharedSpaceNodeReservation{
+			{Node: "n1", State: crdv1alpha1.SharedSpaceNodeRegistered, KeyEpoch: 1},
+			{Node: "n2", State: crdv1alpha1.SharedSpaceNodeUnregistered, KeyEpoch: 2},
+		},
+	}
+	must(t, st.SharedSpaces().Create(t.Context(), space))
+
+	code, body := makeAvailable(t, base, "n2", "")
+	if code != http.StatusConflict || !strings.Contains(body, "reservation key") ||
+		!strings.Contains(body, strconv.FormatInt(apiCallRcError|apiCallRcFailInUse, 10)) {
+		t.Fatalf("an unregistered node: %d %s", code, body)
+	}
+
+	if cur := attachOf(t, st); len(cur.Nodes) != 0 {
+		t.Fatalf("a refusal wrote %+v", cur)
+	}
+
+	code, body = makeAvailable(t, base, "n1", "")
+	if code != http.StatusOK {
+		t.Fatalf("a registered node: %d %s", code, body)
 	}
 }
 

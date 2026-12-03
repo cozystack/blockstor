@@ -97,6 +97,9 @@ var (
 	// is not ONLINE. Nothing is attached elsewhere until it is fenced
 	// (9.2, D22).
 	ErrNotFenced = errors.New("a node that may still map the volume is not online and not fenced")
+	// ErrNotRegistered: on a space with persistent reservations, the node
+	// has no registered key, so its writes would be refused (D50).
+	ErrNotRegistered = errors.New("the node's reservation key is not registered on the shared space's LUN")
 	// ErrTwoActive: two nodes are already active (FAIL_EXISTS_LIVE_MIGRATE).
 	ErrTwoActive = errors.New("the volume is already active on two nodes")
 	// ErrSecondConsumer: a second consumer is not served for this volume
@@ -457,6 +460,29 @@ func MayStillWrite(space *v1alpha1.SharedSpace, node string) bool {
 	}
 
 	return false
+}
+
+// Registered is the gate of D50: on a space with persistent reservations a
+// node may be given a volume only while its entry is Registered. A space
+// without reservations lets every node through.
+func Registered(space *v1alpha1.SharedSpace, node string) error {
+	if !Enforced(space) {
+		return nil
+	}
+
+	for _, entry := range space.Status.Reservations.Nodes {
+		if !strings.EqualFold(entry.Node, node) {
+			continue
+		}
+
+		if entry.State == v1alpha1.SharedSpaceNodeRegistered {
+			return nil
+		}
+
+		return fmt.Errorf("%w: node %s is %s on shared space %s", ErrNotRegistered, node, entry.State, space.Name)
+	}
+
+	return fmt.Errorf("%w: node %s has no entry on shared space %s yet", ErrNotRegistered, node, space.Name)
 }
 
 // Enforced reports whether space fences with a persistent reservation.

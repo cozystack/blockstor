@@ -187,7 +187,8 @@ func writeSharedAttachError(w http.ResponseWriter, rdName, node string, err erro
 			Message: fmt.Sprintf("Resource '%s': %v", rdName, err),
 			ObjRefs: refs,
 		}})
-	case errors.Is(err, attach.ErrNotFenced), errors.Is(err, attach.ErrStillReleasing), errors.Is(err, attach.ErrNotReady):
+	case errors.Is(err, attach.ErrNotFenced), errors.Is(err, attach.ErrStillReleasing), errors.Is(err, attach.ErrNotReady),
+		errors.Is(err, attach.ErrNotRegistered):
 		writeJSON(w, http.StatusConflict, []apiv1.APICallRc{{
 			RetCode: apiCallRcError | apiCallRcFailInUse,
 			Message: fmt.Sprintf("Resource '%s' cannot be attached on '%s' yet: %v", rdName, node, err),
