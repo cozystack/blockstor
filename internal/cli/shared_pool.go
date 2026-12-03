@@ -102,21 +102,24 @@ func createSharedDevicePool(ctx context.Context, run *runContext, provider stora
 		return fmt.Errorf("get device %s: %w", name, err)
 	}
 
+	// --pool-name names the volume group and --storage-pool the pool, as
+	// on the REST door (with_storage_pool.name); the pool takes the
+	// volume group's name only when no pool name is given.
+	poolName := run.Flags.Values["storage-pool"]
+	if poolName == "" {
+		poolName = vgName
+	}
+
 	pool := &apiv1.StoragePool{
-		NodeName: node, StoragePoolName: vgName, ProviderKind: kind,
+		NodeName: node, StoragePoolName: poolName, ProviderKind: kind,
 		SharedSpaceID: run.Flags.Values["shared-space"], Props: map[string]string{propLvmVG: vgName},
 	}
 
-	_, err = store.ClaimSharedSpace(ctx, run.Store, store.SharedClaim{
+	err = store.CreateSharedDevicePool(ctx, run.Store, store.SharedClaim{
 		SpaceID: pool.SharedSpaceID, VGName: vgName, Node: node, Device: dev.DevicePath,
-	})
+	}, &nodeObj, pool)
 	if err != nil {
-		return err //nolint:wrapcheck // names the space
-	}
-
-	err = store.RegisterSharedPool(ctx, run.Store, &nodeObj, pool, nil)
-	if err != nil {
-		return fmt.Errorf("register storage pool %s on %s: %w", vgName, node, err)
+		return fmt.Errorf("register storage pool %s on %s: %w", poolName, node, err)
 	}
 
 	return nil

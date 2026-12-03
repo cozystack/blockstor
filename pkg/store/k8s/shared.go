@@ -23,6 +23,7 @@ import (
 
 	"github.com/cockroachdb/errors"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/util/retry"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -93,6 +94,15 @@ func (s *sharedSpaces) PatchStatus(ctx context.Context, spaceID string, mutate f
 
 		return s.c.Status().Update(ctx, &space)
 	})
+	if err != nil {
+		return sharedErr(err, "shared space", spaceID)
+	}
+
+	return nil
+}
+
+func (s *sharedSpaces) Delete(ctx context.Context, spaceID string) error {
+	err := s.c.Delete(ctx, &crdv1alpha1.SharedSpace{ObjectMeta: metav1.ObjectMeta{Name: spaceID}})
 	if err != nil {
 		return sharedErr(err, "shared space", spaceID)
 	}

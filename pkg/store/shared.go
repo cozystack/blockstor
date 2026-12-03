@@ -46,6 +46,8 @@ type SharedSpaceStore interface {
 	Create(ctx context.Context, space *crdv1alpha1.SharedSpace) error
 	// PatchStatus applies mutate to the object's status.
 	PatchStatus(ctx context.Context, id string, mutate func(*crdv1alpha1.SharedSpaceStatus)) error
+	// Delete removes the object. ErrNotFound when it is gone.
+	Delete(ctx context.Context, id string) error
 }
 
 // SharedVolumeStore persists the SharedVolume objects (5.3).
@@ -281,6 +283,19 @@ func (s *inMemorySharedSpaces) PatchStatus(_ context.Context, spaceID string, mu
 
 	mutate(&space.Status)
 	s.m[spaceID] = space
+
+	return nil
+}
+
+func (s *inMemorySharedSpaces) Delete(_ context.Context, spaceID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if _, ok := s.m[spaceID]; !ok {
+		return fmt.Errorf("shared space %q: %w", spaceID, ErrNotFound)
+	}
+
+	delete(s.m, spaceID)
 
 	return nil
 }

@@ -32,7 +32,7 @@ import (
 // The doors create SharedSpaces and record the PV UUID in their status;
 // the explicit deletes of D12 delete SharedVolumes; `node lost` clears a
 // node from both kinds' status.
-// +kubebuilder:rbac:groups=blockstor.org,resources=sharedspaces,verbs=get;list;watch;create
+// +kubebuilder:rbac:groups=blockstor.org,resources=sharedspaces,verbs=get;list;watch;create;delete
 // +kubebuilder:rbac:groups=blockstor.org,resources=sharedspaces/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=blockstor.org,resources=sharedvolumes,verbs=get;list;watch;delete
 // +kubebuilder:rbac:groups=blockstor.org,resources=sharedvolumes/status,verbs=get;update;patch
@@ -150,12 +150,9 @@ func (s *Server) createSharedDevicePool(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 
-	_, err = store.ClaimSharedSpace(ctx, s.Store, store.SharedClaim{
+	err = store.CreateSharedDevicePool(ctx, s.Store, store.SharedClaim{
 		SpaceID: pool.SharedSpaceID, VGName: req.PoolName, Node: node, Device: targets[0].DevicePath,
-	})
-	if err == nil {
-		err = store.RegisterSharedPool(ctx, s.Store, &nodeObj, pool, nil)
-	}
+	}, &nodeObj, pool)
 
 	switch {
 	case err == nil:
