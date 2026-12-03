@@ -344,6 +344,16 @@ spec:
                             periodic check. Empty while the log is watched.
                           maxLength: 1024
                           type: string
+                        device:
+                          description: |-
+                            device is how the node reaches the LUN, as its satellite last
+                            reported: SinglePath or Multipath. Unset until it reported; a
+                            fence of a node not reported SinglePath waits SettleAfter before
+                            it is recorded (D52).
+                          enum:
+                          - SinglePath
+                          - Multipath
+                          type: string
                         keyEpoch:
                           description: keyEpoch is the member epoch this observation
                             is about.

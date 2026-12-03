@@ -711,7 +711,7 @@ func (c *Coordinator) fence(ctx context.Context, dev reservation.Device, own uin
 			errPreempt, m.Node, other)
 	}
 
-	settled, err := c.settled(dev, own, m)
+	settled, err := c.settled(dev, own, m, settleFor(space, m.Node, c.cfg.Timings.settleAfter()))
 	if err != nil || !settled {
 		return err
 	}
@@ -734,8 +734,11 @@ func (c *Coordinator) fence(ctx context.Context, dev reservation.Device, own uin
 // that came back, can land after the preempt. Once the keys were found
 // gone, the coordinator waits SettleAfter and reads them again; a key of
 // the node that came back is preempted again and the wait starts over.
-// Only then is the fence recorded and the node's volumes released.
-func (c *Coordinator) settled(dev reservation.Device, own uint64, m crdv1alpha1.SharedSpaceMember) (bool, error) {
+// Only then is the fence recorded and the node's volumes released. With
+// wait zero the fence is recorded once the preempt is verified.
+func (c *Coordinator) settled(dev reservation.Device, own uint64, m crdv1alpha1.SharedSpaceMember,
+	wait time.Duration,
+) (bool, error) {
 	key := naming.Key(m.Node)
 	cur, waiting := c.settling[key]
 	waiting = waiting && cur.epoch == m.KeyEpoch
@@ -750,7 +753,7 @@ func (c *Coordinator) settled(dev reservation.Device, own uint64, m crdv1alpha1.
 	}
 
 	back := len(prefixKeys(keys, m.Node)) > 0
-	if waiting && !back && c.clock().Sub(cur.at) < c.cfg.Timings.settleAfter() {
+	if waiting && !back && c.clock().Sub(cur.at) < wait {
 		return false, nil
 	}
 
@@ -759,7 +762,7 @@ func (c *Coordinator) settled(dev reservation.Device, own uint64, m crdv1alpha1.
 		return false, err
 	}
 
-	if waiting && !back {
+	if wait == 0 || (waiting && !back) {
 		delete(c.settling, key)
 
 		return true, nil
@@ -777,6 +780,18 @@ func (c *Coordinator) settled(dev reservation.Device, own uint64, m crdv1alpha1.
 	c.settling[key] = settle{at: c.clock(), epoch: m.KeyEpoch}
 
 	return false, nil
+}
+
+// settleFor is how long a fence of node settles (D52): only a node on a
+// multipath map adds a path behind its registration, so a node whose
+// satellite reported a single path is recorded at once; one that did not
+// report, or reported a multipath map, waits.
+func settleFor(space *crdv1alpha1.SharedSpace, node string, wait time.Duration) time.Duration {
+	if seen, ok := attach.Observed(space, node); ok && seen.Device == crdv1alpha1.SharedSpaceNodeSinglePath {
+		return 0
+	}
+
+	return wait
 }
 
 // preemptPrefix removes every key of node's prefix. A preempt counts only
@@ -899,7 +914,7 @@ func (c *Coordinator) preemptStale(dev reservation.Device, own uint64, keys []ui
 
 // observe upserts one node's entry in status.reservations.nodes, when
 // match accepts the current entry (or there is none, or match is nil).
-// The node's own report of its kernel log is kept.
+// The node's own reports of its kernel log and its device are kept.
 func (c *Coordinator) observe(ctx context.Context, entry *crdv1alpha1.SharedSpaceNodeReservation,
 	match func(crdv1alpha1.SharedSpaceNodeReservation) bool,
 ) error {
@@ -916,7 +931,7 @@ func (c *Coordinator) observe(ctx context.Context, entry *crdv1alpha1.SharedSpac
 			return true
 		}
 
-		next.ConflictsUnwatched = nodes[i].ConflictsUnwatched
+		next.ConflictsUnwatched, next.Device = nodes[i].ConflictsUnwatched, nodes[i].Device
 		if (match != nil && !match(nodes[i])) || nodes[i] == next {
 			return false
 		}

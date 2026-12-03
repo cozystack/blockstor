@@ -134,6 +134,10 @@ func (r *Runner) register(ctx context.Context, spaceID string) error {
 
 	defer func() { _ = dev.Close() }()
 
+	// Reported after this pass's check, so a path is added only on a pass
+	// after the entry says Multipath (D52).
+	defer r.reportKind(ctx, spaceID, dev)
+
 	key := reservation.Key(r.Node, member.KeyEpoch)
 
 	seen, _ := attach.Observed(space, r.Node)
@@ -581,12 +585,18 @@ const PathAddDeadline = 5 * time.Second
 // errPathAddLate: the deadline passed before a path was registered.
 var errPathAddLate = errors.New("the member was read too long ago to register a path")
 
+// errNotReportedMultipath: the node's entry does not say Multipath yet,
+// so the coordinator would not settle a fence of it; the path is added
+// once the report is in, a pass later.
+var errNotReportedMultipath = errors.New("the entry does not report a multipath device yet; the path is added on a later pass")
+
 // addPaths registers key on the live paths of a multipath map that do
 // not hold it, while another live path does (D52). The guards against a
 // fence that lands meanwhile:
 //   - before: the member is read directly from the API server and must be
-//     neither fenced nor at another epoch, and another path must hold the
-//     key right now;
+//     neither fenced nor at another epoch, the node's entry must already
+//     report its device Multipath (so a fence of it settles), and another
+//     path must hold the key right now;
 //   - after: the path that held the key is checked again; a conflict
 //     there means the key was preempted around the register, which is
 //     then taken back, and the node reports its key lost (lost true) and
@@ -606,6 +616,10 @@ func (r *Runner) addPaths(ctx context.Context, spaceID string, mpath reservation
 
 	if again.Fenced || again.KeyEpoch != member.KeyEpoch {
 		return false, fmt.Errorf("%w: no path is registered", errEpochMoved)
+	}
+
+	if seen, _ := attach.Observed(space, r.Node); seen.Device != crdv1alpha1.SharedSpaceNodeMultipath {
+		return false, errNotReportedMultipath
 	}
 
 	var holder *reservation.Path
@@ -756,7 +770,10 @@ func (r *Runner) writeEntry(ctx context.Context, spaceID string, member crdv1alp
 		return fmt.Errorf("get shared space %s: %w", spaceID, err)
 	}
 
-	if cur, ok := attach.Observed(&space, r.Node); ok && cur == next {
+	cur, ok := attach.Observed(&space, r.Node)
+	next.Device = cur.Device
+
+	if ok && cur == next {
 		return nil
 	}
 
@@ -779,6 +796,37 @@ func (r *Runner) writeEntry(ctx context.Context, spaceID string, member crdv1alp
 		next.Node = nodes[i].Node
 		nodes[i] = next
 	})
+}
+
+// reportKind writes in the node's entry, when there is one, how the node
+// reaches the LUN (D52).
+func (r *Runner) reportKind(ctx context.Context, spaceID string, dev reservation.Device) {
+	kind := crdv1alpha1.SharedSpaceNodeSinglePath
+	if _, isMP := dev.(reservation.Multipath); isMP {
+		kind = crdv1alpha1.SharedSpaceNodeMultipath
+	}
+
+	var space crdv1alpha1.SharedSpace
+
+	err := r.Client.Get(ctx, client.ObjectKey{Name: spaceID}, &space)
+	if err != nil {
+		return
+	}
+
+	if seen, ok := attach.Observed(&space, r.Node); !ok || seen.Device == kind {
+		return
+	}
+
+	err = r.updateSpace(ctx, spaceID, func(s *crdv1alpha1.SharedSpaceStatus) {
+		for i := range s.Reservations.Nodes {
+			if naming.Same(s.Reservations.Nodes[i].Node, r.Node) {
+				s.Reservations.Nodes[i].Device = kind
+			}
+		}
+	})
+	if err != nil {
+		r.Log.Info("report the device kind", "space", spaceID, "err", err)
+	}
 }
 
 func (r *Runner) conflictsUnwatched() string {

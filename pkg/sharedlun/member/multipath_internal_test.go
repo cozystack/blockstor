@@ -222,6 +222,86 @@ func TestASlowPathAddRegistersNothing(t *testing.T) {
 	}
 }
 
+// D52: the node reports how it reaches the LUN, and adds a path only on a
+// pass after its entry says Multipath, so the coordinator, which records
+// a fence of a node reported SinglePath at once, settles any fence that
+// could race with the add. A state change keeps the report.
+func TestAPathIsAddedOnlyOnceTheEntrySaysMultipath(t *testing.T) {
+	t.Parallel()
+
+	single := newRegWorld(t, 1, nil)
+	single.runner.Swept.Mark("san-a")
+
+	err := single.register(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if e := single.entry(t); e.State != crdv1alpha1.SharedSpaceNodeRegistered || e.Device != crdv1alpha1.SharedSpaceNodeSinglePath {
+		t.Fatalf("want a single path reported, got %+v", e)
+	}
+
+	w := newMultipathWorld(t)
+	if w.entry(t).Device != crdv1alpha1.SharedSpaceNodeMultipath {
+		t.Fatalf("want the map reported, got %+v", w.entry(t))
+	}
+
+	// The device was a single path until now.
+	err = w.runner.updateSpace(t.Context(), "san-a", func(s *crdv1alpha1.SharedSpaceStatus) {
+		for i := range s.Reservations.Nodes {
+			if s.Reservations.Nodes[i].Node == node {
+				s.Reservations.Nodes[i].Device = crdv1alpha1.SharedSpaceNodeSinglePath
+			}
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	w.target.ReloginPath(node, "sdd")
+
+	err = w.register(t)
+	if !errors.Is(err, errNotReportedMultipath) || w.pathKey("sdd") {
+		t.Fatalf("want no path added before the report, got %v", err)
+	}
+
+	if e := w.entry(t); e.Device != crdv1alpha1.SharedSpaceNodeMultipath || e.State != crdv1alpha1.SharedSpaceNodeRegistered {
+		t.Fatalf("want the map reported at the end of the pass, got %+v", e)
+	}
+
+	err = w.register(t)
+	if err != nil || !w.pathKey("sdd") {
+		t.Fatalf("want the path added on the next pass, got %v", err)
+	}
+
+	member := crdv1alpha1.SharedSpaceMember{Node: node, KeyEpoch: 1}
+
+	err = w.runner.writeEntry(t.Context(), "san-a", member, crdv1alpha1.SharedSpaceNodeUnregistered, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if e := w.entry(t); e.State != crdv1alpha1.SharedSpaceNodeUnregistered || e.Device != crdv1alpha1.SharedSpaceNodeMultipath {
+		t.Fatalf("a state change must keep the device report, got %+v", e)
+	}
+
+	// The same entry again is no write.
+	var before, after crdv1alpha1.SharedSpace
+
+	err = w.cli.Get(t.Context(), client.ObjectKey{Name: "san-a"}, &before)
+	if err == nil {
+		err = w.runner.writeEntry(t.Context(), "san-a", member, crdv1alpha1.SharedSpaceNodeUnregistered, "test")
+	}
+
+	if err == nil {
+		err = w.cli.Get(t.Context(), client.ObjectKey{Name: "san-a"}, &after)
+	}
+
+	if err != nil || before.ResourceVersion != after.ResourceVersion {
+		t.Fatalf("an unchanged entry must not be written again: %v", err)
+	}
+}
+
 // D52: a node whose multipathd manages keys, or whose map is not a
 // multipath map, takes no part, with the reason in its entry.
 func TestARefusedMapIsReported(t *testing.T) {

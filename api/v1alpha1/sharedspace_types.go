@@ -78,6 +78,20 @@ const (
 	SharedSpaceNodeUnregistered SharedSpaceNodeReservationState = "Unregistered"
 )
 
+// SharedSpaceNodeDevice is how a member node reaches the LUN, as its
+// satellite last saw it (D52).
+// +kubebuilder:validation:Enum=SinglePath;Multipath
+type SharedSpaceNodeDevice string
+
+const (
+	// SharedSpaceNodeSinglePath: one path, no device-mapper map.
+	SharedSpaceNodeSinglePath SharedSpaceNodeDevice = "SinglePath"
+	// SharedSpaceNodeMultipath: a multipath map, whose paths the node
+	// registers one by one; a fence of such a node settles before it is
+	// recorded.
+	SharedSpaceNodeMultipath SharedSpaceNodeDevice = "Multipath"
+)
+
 // Annotations and conditions of a SharedSpace (docs/shared-lun.md 4.3, 5.2).
 const (
 	// SharedSpaceInitNodeAnnotation names the one node allowed to put the
@@ -298,6 +312,13 @@ type SharedSpaceNodeReservation struct {
 	// +kubebuilder:validation:MaxLength=1024
 	// +optional
 	ConflictsUnwatched string `json:"conflictsUnwatched,omitempty"`
+
+	// device is how the node reaches the LUN, as its satellite last
+	// reported: SinglePath or Multipath. Unset until it reported; a
+	// fence of a node not reported SinglePath waits SettleAfter before
+	// it is recorded (D52).
+	// +optional
+	Device SharedSpaceNodeDevice `json:"device,omitempty"`
 }
 
 // SharedSpaceReservations is the state of the space's persistent

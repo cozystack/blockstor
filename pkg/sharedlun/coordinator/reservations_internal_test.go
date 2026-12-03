@@ -811,6 +811,56 @@ func TestACoordinatorWithAReturningPathKeepsTheReservation(t *testing.T) {
 	}
 }
 
+// setDevice writes the device a node's satellite reported.
+func (w *prWorld) setDevice(t *testing.T, node string, device crdv1alpha1.SharedSpaceNodeDevice) {
+	t.Helper()
+
+	err := w.coord.updateSpace(t.Context(), func(space *crdv1alpha1.SharedSpace) bool {
+		for i := range space.Status.Reservations.Nodes {
+			if space.Status.Reservations.Nodes[i].Node == node {
+				space.Status.Reservations.Nodes[i].Device = device
+			}
+		}
+
+		return true
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// D52: only a node on a multipath map adds paths behind its registration,
+// so a fence of a node reported SinglePath is recorded as soon as the
+// preempt is verified, and keeps the report; one reported Multipath, or
+// not reported at all (the other tests), settles.
+func TestASinglePathFenceIsRecordedAtOnce(t *testing.T) {
+	t.Parallel()
+
+	w := enabled(t)
+	w.setDevice(t, peer, crdv1alpha1.SharedSpaceNodeSinglePath)
+	w.fenceMember(t, peer)
+	mustPass(t, w)
+
+	if e := w.observed(t, peer); !e.Preempted || e.Device != crdv1alpha1.SharedSpaceNodeSinglePath {
+		t.Fatalf("want the fence recorded in one pass with the device kept, got %+v", e)
+	}
+
+	mp := enabled(t)
+	mp.setDevice(t, peer, crdv1alpha1.SharedSpaceNodeMultipath)
+	mp.fenceMember(t, peer)
+	mustPass(t, mp)
+
+	if mp.observed(t, peer).Preempted {
+		t.Fatal("a fence of a node on a multipath map must settle")
+	}
+
+	mp.settle(t)
+
+	if !mp.observed(t, peer).Preempted {
+		t.Fatal("the fence must be recorded once it settled")
+	}
+}
+
 // D52: a verified preempt is recorded only after SettleAfter: a register
 // that a node on a multipath map sent before it read the fence can land
 // after the preempt. A key of the node that came back meanwhile, or is
