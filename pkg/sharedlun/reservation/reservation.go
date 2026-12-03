@@ -48,7 +48,7 @@ var (
 // satellite found its key no longer registered through its path (D44).
 // Until the coordinator preempted it, the key may still be listed under
 // an older path of the node.
-const ReasonRegistrationLost = "RegistrationLost: the node's key is no longer registered on the LUN"
+const ReasonRegistrationLost = "RegistrationLost: the node's key is not registered through its device"
 
 // TypeWriteExclusiveAllRegistrants is the SCSI reservation type 7 that
 // the shared spaces use (D42). The kernel's ioctls number it 5.
@@ -140,9 +140,9 @@ func KeyHash(key uint64) uint32 { return uint32(key >> 24 & math.MaxUint32) }
 // KeyEpoch is the epoch part of key.
 func KeyEpoch(key uint64) int64 { return int64(key & MaxEpoch) }
 
-// Listed reports whether the device lists key among its registrations:
-// the registration check of docs/shared-lun.md 9.4 (D44), a read that
-// changes nothing on the LUN.
+// Listed reports whether the device lists key among its registrations,
+// the first half of the registration check of docs/shared-lun.md 9.4
+// (D44). A listed key may belong to a nexus the node no longer uses.
 func Listed(dev Device, key uint64) (bool, error) {
 	keys, err := dev.ReadKeys()
 	if err != nil {

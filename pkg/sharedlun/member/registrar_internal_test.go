@@ -229,48 +229,63 @@ func TestAFencedNodeDoesNotRegister(t *testing.T) {
 func TestALostKeyIsReportedNotReplaced(t *testing.T) {
 	t.Parallel()
 
-	w := newRegWorld(t, 1, nil)
-	w.runner.Swept.Mark("san-a")
+	for name, lose := range map[string]func(*reservation.FakeTarget){
+		"target state lost": func(f *reservation.FakeTarget) { f.Restart() },
+		// A new session id: the key stays listed under the old port, and
+		// only the register of the key over itself sees it.
+		"re-login": func(f *reservation.FakeTarget) { f.Relogin(node) },
+		// A preempt: the register over itself conflicts and creates
+		// nothing.
+		"preempted": func(f *reservation.FakeTarget) {
+			f.RegisterAs("other", reservation.Key("other", 1))
 
-	err := w.register(t)
-	if err != nil || w.entry(t).State != crdv1alpha1.SharedSpaceNodeRegistered {
-		t.Fatalf("register: %v %+v", err, w.entry(t))
-	}
+			dev, _ := f.Opener("other").Open("/dev/sdb")
+			_ = dev.PreemptAbort(reservation.Key("other", 1), reservation.Key(node, 1))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 
-	err = w.register(t)
-	if err != nil || w.entry(t).State != crdv1alpha1.SharedSpaceNodeRegistered {
-		t.Fatalf("a registered key must pass the check: %v %+v", err, w.entry(t))
-	}
+			w := newRegWorld(t, 1, nil)
+			w.runner.Swept.Mark("san-a")
 
-	w.target.Log = nil
-	w.target.Restart() // a target without persistence lost every key
+			err := w.register(t)
+			if err != nil || w.entry(t).State != crdv1alpha1.SharedSpaceNodeRegistered {
+				t.Fatalf("register: %v %+v", err, w.entry(t))
+			}
 
-	err = w.register(t)
-	if err != nil {
-		t.Fatal(err)
-	}
+			err = w.register(t)
+			if err != nil || w.entry(t).State != crdv1alpha1.SharedSpaceNodeRegistered {
+				t.Fatalf("a registered key must pass the check: %v %+v", err, w.entry(t))
+			}
 
-	e := w.entry(t)
-	if e.State != crdv1alpha1.SharedSpaceNodeUnregistered || e.Reason != reservation.ReasonRegistrationLost || e.KeyEpoch != 1 {
-		t.Fatalf("want Unregistered with the reason at the same epoch, got %+v", e)
-	}
+			lose(w.target)
 
-	// The check only reads: on a dm-multipath map a failed register
-	// would be rolled back on every path.
-	for _, entry := range w.target.Log {
-		if !strings.Contains(entry, " read-") {
-			t.Fatalf("the check sent %q", entry)
-		}
-	}
+			err = w.register(t)
+			if err != nil {
+				t.Fatal(err)
+			}
 
-	// Still at the same epoch: it does not register again by itself.
-	err = w.register(t)
-	if err != nil {
-		t.Fatal(err)
-	}
+			e := w.entry(t)
+			if e.State != crdv1alpha1.SharedSpaceNodeUnregistered || e.Reason != reservation.ReasonRegistrationLost ||
+				e.KeyEpoch != 1 {
+				t.Fatalf("want Unregistered with the reason at the same epoch, got %+v", e)
+			}
 
-	if isRegistered(w.target) {
-		t.Fatal("the node must wait for the controller's next epoch")
+			if _, ok := w.target.Registered(node); ok {
+				t.Fatal("the check must not register the node")
+			}
+
+			// Still at the same epoch: it does not register again by itself.
+			err = w.register(t)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if _, ok := w.target.Registered(node); ok {
+				t.Fatal("the node must wait for the controller's next epoch")
+			}
+		})
 	}
 }
 

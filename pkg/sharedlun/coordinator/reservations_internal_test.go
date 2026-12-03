@@ -769,13 +769,12 @@ func TestWithoutItsKeyTheCoordinatorDoesNothing(t *testing.T) {
 	w := enabled(t)
 	w.fenceMember(t, peer)
 
-	// The key re-listed under a port this node no longer uses is not
-	// told apart by a read; the target refuses the preempt from the new
-	// port, so nothing is fenced either.
+	// The key still listed under a port this node no longer uses: the
+	// register of the key over itself sees it.
 	w.target.Relogin(self)
 
-	if w.pass(t) == nil || !w.target.CanWrite(peer) {
-		t.Fatal("a coordinator whose key stayed with an old port must not fence")
+	if !errors.Is(w.pass(t), errOwnKey) || !w.target.CanWrite(peer) {
+		t.Fatal("a coordinator whose key stayed with an old port must not act")
 	}
 
 	w2 := enabled(t)

@@ -184,8 +184,8 @@ func (c *Coordinator) probe(ctx context.Context, dev reservation.Device) {
 	}
 }
 
-// ownKey is this node's key of its member epoch, checked listed on the
-// device with a read (D44). A node fenced, or with evidence against it,
+// ownKey is this node's key of its member epoch, checked as a satellite
+// checks it: listed, and a register of the key over itself (D44). A node fenced, or with evidence against it,
 // answers ErrFencedSelf.
 func (c *Coordinator) ownKey(ctx context.Context, dev reservation.Device, space *crdv1alpha1.SharedSpace) (uint64, error) {
 	member, ok := attach.Member(space, c.cfg.Node)
@@ -211,6 +211,14 @@ func (c *Coordinator) ownKey(ctx context.Context, dev reservation.Device, space 
 
 	if !listed {
 		return 0, fmt.Errorf("%w: %s is not registered", errOwnKey, reservation.FormatKey(key))
+	}
+
+	// Listed is not enough: the key may belong to a nexus this node no
+	// longer uses (D44).
+	err = dev.Register(key, key)
+	if err != nil {
+		return 0, fmt.Errorf("%w: %s is not registered through this node's device: %w", errOwnKey,
+			reservation.FormatKey(key), err)
 	}
 
 	return key, nil

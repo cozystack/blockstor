@@ -234,11 +234,17 @@ func (r *Runner) ownMember(ctx context.Context, spaceID string) (*crdv1alpha1.Sh
 	return &space, member, nil
 }
 
-// check is the registration check: a read of the keys on the device,
-// never a reservation command, so it changes nothing on the LUN whatever
-// the device is (a dm-multipath map rolls a failed register back on all
-// its paths). A key found gone is never replaced here: the node writes
-// RegistrationLost, and the controller gives it a new epoch.
+// check is the registration check (D44): the key must be listed on the
+// device, and a register of the key over itself, which the target
+// refuses unless the initiator sending it is registered with that key,
+// must succeed. The register cannot create a registration: from an
+// unregistered nexus a nonzero old key is a reservation conflict, so a
+// check delayed past a fence only fails. Through a multipath map it goes
+// to every path; a path without the key fails it, and dm then unregisters
+// the other paths too, but that node's writes down the bad path already
+// fail. Any failure is RegistrationLost: the key is never replaced here,
+// the controller gives a new epoch, and the node is admitted again by the
+// ordinary path (kill, fresh registration).
 func (r *Runner) check(ctx context.Context, spaceID string, dev reservation.Device,
 	member crdv1alpha1.SharedSpaceMember, key uint64,
 ) error {
@@ -248,11 +254,14 @@ func (r *Runner) check(ctx context.Context, spaceID string, dev reservation.Devi
 	}
 
 	if listed {
-		return nil
+		err = dev.Register(key, key)
+		if err == nil {
+			return nil
+		}
 	}
 
-	r.Log.Info("the reservation key is no longer registered on the LUN", "space", spaceID,
-		"key", reservation.FormatKey(key))
+	r.Log.Info("the reservation key is not registered through this node's device", "space", spaceID,
+		"key", reservation.FormatKey(key), "listed", listed, "err", err)
 
 	return r.writeEntry(ctx, spaceID, member, crdv1alpha1.SharedSpaceNodeUnregistered, reservation.ReasonRegistrationLost)
 }
