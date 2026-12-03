@@ -165,6 +165,49 @@ func TestTheCommandBoundIsReported(t *testing.T) {
 	}
 }
 
+// m1 of review r7: a path is added only when the bound in the entry
+// covers the map as it is now. A path that joins with a longer recovery
+// is reported first and added on the pass after.
+func TestAPathIsAddedOnlyUnderAReportedBound(t *testing.T) {
+	t.Parallel()
+
+	w := newMultipathWorld(t)
+	w.target.PathBound = map[string]time.Duration{node: 60 * time.Second}
+
+	err := w.register(t)
+	if err != nil || w.entry(t).PathCommandBoundSeconds != 60 {
+		t.Fatalf("want the bound reported, got %v %+v", err, w.entry(t))
+	}
+
+	w.target.ReloginPath(node, "sdd")
+	w.target.PathBound[node] = 135*time.Second + time.Millisecond
+
+	err = w.register(t)
+	if !errors.Is(err, errBoundNotReported) || w.pathKey("sdd") {
+		t.Fatalf("a path must not be added under a shorter reported bound: %v", err)
+	}
+
+	if got := w.entry(t).PathCommandBoundSeconds; got != 136 {
+		t.Fatalf("want the new bound reported, rounded up, got %d", got)
+	}
+
+	err = w.register(t)
+	if err != nil || !w.pathKey("sdd") || !w.active(t, lvName) {
+		t.Fatalf("want the path added on the pass after the report, got %v", err)
+	}
+
+	// A known bound under an unknown report, and the other way round, are
+	// not covered; both unknown is (SettleUnknown).
+	for _, c := range []struct {
+		reported, current int32
+		want              bool
+	}{{0, 0, true}, {0, 60, false}, {60, 0, false}, {59, 60, false}, {60, 60, true}, {61, 60, true}} {
+		if got := boundCovers(c.reported, c.current); got != c.want {
+			t.Errorf("boundCovers(%d, %d) = %v, want %v", c.reported, c.current, got, c.want)
+		}
+	}
+}
+
 func (w *regWorld) pathKey(path string) bool {
 	k, ok := w.target.RegisteredPath(node, path)
 

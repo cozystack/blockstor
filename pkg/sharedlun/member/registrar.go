@@ -638,6 +638,31 @@ const maxReportedBound = 24 * time.Hour
 // once the report is in, a pass later.
 var errNotReportedMultipath = errors.New("the entry does not report a multipath device yet; the path is added on a later pass")
 
+// errBoundNotReported: the bound in the node's entry does not cover the
+// map as it is now (a new path with a longer recovery joined it), so the
+// coordinator would settle a fence of it for too short a time; the path
+// is added once the report is in, a pass later (m1 of review r7).
+var errBoundNotReported = errors.New("the entry does not report the command bound of the map yet; the path is added on a later pass")
+
+// reportedBound is the command bound of the map as the entry carries it:
+// whole seconds, rounded up, capped at a day; 0 when it is unknown.
+func reportedBound(mpath reservation.Multipath) int32 {
+	bound := min(mpath.CommandBound(), maxReportedBound)
+
+	return int32((bound + time.Second - 1) / time.Second) //nolint:gosec // capped at a day
+}
+
+// boundCovers says whether the bound in the entry covers the map's: a
+// known bound at least as long, or both unknown, which the coordinator
+// settles for SettleUnknown.
+func boundCovers(reported, current int32) bool {
+	if current == 0 {
+		return reported == 0
+	}
+
+	return reported >= current
+}
+
 // addPaths registers key on the live paths of a multipath map that do
 // not hold it, while another live path does (D52). The guards against a
 // fence that lands meanwhile:
@@ -666,8 +691,13 @@ func (r *Runner) addPaths(ctx context.Context, spaceID string, mpath reservation
 		return false, fmt.Errorf("%w: no path is registered", errEpochMoved)
 	}
 
-	if seen, _ := attach.Observed(space, r.Node); seen.Device != crdv1alpha1.SharedSpaceNodeMultipath {
+	seen, _ := attach.Observed(space, r.Node)
+	if seen.Device != crdv1alpha1.SharedSpaceNodeMultipath {
 		return false, errNotReportedMultipath
+	}
+
+	if !boundCovers(seen.PathCommandBoundSeconds, reportedBound(mpath)) {
+		return false, errBoundNotReported
 	}
 
 	var holder *reservation.Path
@@ -863,7 +893,7 @@ func (r *Runner) reportKind(ctx context.Context, spaceID string, dev reservation
 
 	if mpath, isMP := dev.(reservation.Multipath); isMP {
 		kind = crdv1alpha1.SharedSpaceNodeMultipath
-		bound = int32(min(mpath.CommandBound(), maxReportedBound) / time.Second) //nolint:gosec // capped at a day
+		bound = reportedBound(mpath)
 	}
 
 	var space crdv1alpha1.SharedSpace
