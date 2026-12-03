@@ -141,6 +141,17 @@ func (c *Client) Live(ctx context.Context) error {
 	return c.call(ctx, http.MethodGet, "/v1/live", nil, nil)
 }
 
+// Changes waits until the pod's change counter differs from since and
+// returns it (docs/shared-lun-qcow2.md 9.3). It also returns, with the
+// same counter, after the server's bound.
+func (c *Client) Changes(ctx context.Context, since uint64) (uint64, error) {
+	var out server.Changes
+
+	err := c.call(ctx, http.MethodGet, "/v1/changes?since="+strconv.FormatUint(since, 10), nil, &out)
+
+	return out.Seq, err
+}
+
 // Format writes a qcow2 header for an image of virtualBytes on path.
 func (c *Client) Format(ctx context.Context, path string, virtualBytes int64) error {
 	return c.call(ctx, http.MethodPost, "/v1/images", server.Image{Path: path, VirtualBytes: virtualBytes}, nil)

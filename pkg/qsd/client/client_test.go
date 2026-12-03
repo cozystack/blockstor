@@ -644,3 +644,48 @@ func TestHealth(t *testing.T) {
 		t.Fatalf("health %+v %v", got, err)
 	}
 }
+
+// docs/shared-lun-qcow2.md 9.3: GET /v1/changes answers at once with a
+// counter the caller has not seen, and waits for the next change with
+// one it has.
+func TestChanges(t *testing.T) {
+	t.Parallel()
+
+	r := serve(t, server.Health{})
+	ctx := t.Context()
+
+	seq, err := r.cli.Changes(ctx, 0)
+	if err != nil || seq == 0 {
+		t.Fatalf("changes: %d %v", seq, err)
+	}
+
+	got := make(chan uint64, 1)
+
+	go func() {
+		next, _ := r.cli.Changes(ctx, seq)
+		got <- next
+	}()
+
+	select {
+	case next := <-got:
+		t.Fatalf("answered %d with nothing changed", next)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	if err := r.perms.Grant(name); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := r.cli.Put(ctx, &r.spec); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case next := <-got:
+		if next == seq {
+			t.Fatalf("answered the same counter %d", next)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no answer after a change")
+	}
+}

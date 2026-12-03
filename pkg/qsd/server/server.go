@@ -172,6 +172,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/handover/{name}", s.handOver)
 	mux.HandleFunc("GET /v1/ready", s.ready)
 	mux.HandleFunc("GET /v1/live", s.live)
+	mux.HandleFunc("GET /v1/changes", s.changes)
 
 	return mux
 }
@@ -288,6 +289,38 @@ var errNotReady = errors.New("volumes are still served by an older pod")
 // LiveWait bounds how long the liveness answer waits for the
 // supervisor's state.
 const LiveWait = 2 * time.Second
+
+// ChangesWait bounds one long poll of GET /v1/changes.
+const ChangesWait = 25 * time.Second
+
+// Changes is the answer of GET /v1/changes.
+type Changes struct {
+	Seq uint64 `json:"seq"`
+}
+
+// changes answers once the supervisor's change counter differs from
+// ?since, or after ChangesWait with the same counter (9.3): the
+// satellite looks at its volumes when it changes instead of on a
+// period.
+func (s *Server) changes(w http.ResponseWriter, r *http.Request) {
+	var since uint64
+
+	if raw := r.URL.Query().Get("since"); raw != "" {
+		n, err := strconv.ParseUint(raw, 10, 64)
+		if err != nil {
+			fail(w, http.StatusBadRequest, fmt.Errorf("since: %w", err))
+
+			return
+		}
+
+		since = n
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), ChangesWait)
+	defer cancel()
+
+	answer(w, http.StatusOK, Changes{Seq: s.Supervisor.Changes(ctx, since)})
+}
 
 // live answers 200 while the supervisor does its work and 503 when it
 // is hung, for the liveness probe of the pod (QN6).

@@ -157,6 +157,9 @@ type Supervisor struct {
 
 	// handing makes the handovers this supervisor asks for one at a
 	// time, so that each volume pauses alone.
+	// feed counts the changes the satellite waits for (Changes).
+	feed changes
+
 	handing  sync.Mutex
 	mu       sync.Mutex
 	retired  bool
@@ -170,6 +173,10 @@ type Supervisor struct {
 // image daemon where its permit exists, a teardown where a kill was
 // recorded (5.5). The volumes' actors live until ctx ends or Shutdown.
 func (s *Supervisor) Start(ctx context.Context) error {
+	// The counter starts above 0, so a waiter that knows nothing yet
+	// returns at once.
+	s.changed()
+
 	records, err := s.Store.Load()
 	if err != nil {
 		return err
@@ -669,9 +676,15 @@ func (v *volume) publish() {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 
+	prev := v.snap
 	v.snap = snapshot{
 		known: v.known, owned: v.owner != nil || v.sup.Owners == nil,
 		rec: v.rec, handle: v.handle, disk: v.disk, restarts: v.restarts, watcher: v.watcher,
+	}
+
+	if prev.known != v.snap.known || prev.rec.Standby != v.snap.rec.Standby || prev.rec.kind() != v.snap.rec.kind() ||
+		prev.rec.Teardown != v.snap.rec.Teardown || (prev.handle == nil) != (v.snap.handle == nil) {
+		v.sup.changed()
 	}
 }
 

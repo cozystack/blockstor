@@ -264,26 +264,29 @@ func (v *volume) turn(ctx context.Context, to Standby) error {
 
 // startArming runs, once, the rule of the device's standby kind: a
 // refusing device is armed once an opener holds it, an armed one goes
-// back to refusing once nothing holds it. A device armed from the
-// start (ArmAtStart) stays armed.
+// back to refusing once nothing holds it, unless it is armed from the
+// start (ArmAtStart). On an armed device the same watch tells the
+// satellite at once when requests start or stop waiting (9.3).
 func (v *volume) startArming(ctx context.Context) {
-	if v.stopA != nil || v.rec.Standby == StandbyArmed && v.sup.ArmAtStart {
+	if v.stopA != nil {
 		return
 	}
 
 	mctx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
-	dmName, path := v.rec.Spec.DMName, v.rec.Spec.DevicePath()
-	held, next := true, opArm
+	spec := v.rec.Spec
+	rule := watchRule{held: true, fire: true}
+	next := opArm
 
 	if v.rec.Standby == StandbyArmed {
-		held, next = false, opDisarm
+		rule = watchRule{held: false, fire: !v.sup.ArmAtStart, tick: v.sup.waitingWatch(&spec, v.disk)}
+		next = opDisarm
 	}
 
 	go func() {
 		defer close(done)
 
-		if v.sup.waitForOpener(mctx, dmName, path, held) {
+		if v.sup.waitForOpener(mctx, spec.DMName, spec.DevicePath(), rule) {
 			v.post(request{op: next})
 		}
 	}()
@@ -302,16 +305,51 @@ func (v *volume) stopArming() {
 	v.stopA = nil
 }
 
-// waitForOpener is the arming rule of 9.2: with held set it returns
+// watchRule is what waitForOpener waits for: held, an opener for
+// ArmAfter, or not held, no opener for DisarmAfter. Without fire it
+// never returns before ctx ends. tick runs on every poll.
+type watchRule struct {
+	held bool
+	fire bool
+	tick func(ctx context.Context)
+}
+
+// waitingWatch returns a tick that tells the waiters of Changes when
+// requests start or stop waiting on the armed device of spec (9.3).
+func (s *Supervisor) waitingWatch(spec *VolumeSpec, disk string) func(ctx context.Context) {
+	last := false
+
+	return func(ctx context.Context) {
+		if disk == "" {
+			got, err := s.Host.Disk(spec.Name)
+			if err != nil {
+				return
+			}
+
+			disk = got
+		}
+
+		inflight, _ := s.Host.Inflight(disk)
+
+		now := s.waiting(ctx, spec, disk, inflight)
+		if now != last {
+			last = now
+
+			s.changed()
+		}
+	}
+}
+
+// waitForOpener is the arming rule of 9.2: with rule.held it returns
 // true once an opener other than the kubelet's loop devices has held
 // the device for ArmAfter without a break; without, once no such opener
 // has held it for DisarmAfter. It returns false when ctx ends. A count
 // of loop devices that cannot be read counts as an opener: arming too
 // early costs a stall of the source, arming too late a paused VM, and
 // refusing a held device fails a VM's request.
-func (s *Supervisor) waitForOpener(ctx context.Context, dmName, path string, held bool) bool {
+func (s *Supervisor) waitForOpener(ctx context.Context, dmName, path string, rule watchRule) bool {
 	after := s.armAfter()
-	if !held {
+	if !rule.held {
 		after = s.disarmAfter()
 	}
 
@@ -325,7 +363,11 @@ func (s *Supervisor) waitForOpener(ctx context.Context, dmName, path string, hel
 		case <-ctx.Done():
 			return false
 		case now := <-ticker.C:
-			if s.opened(ctx, dmName, path) != held {
+			if rule.tick != nil {
+				rule.tick(ctx)
+			}
+
+			if !rule.fire || s.opened(ctx, dmName, path) != rule.held {
 				since = time.Time{}
 
 				continue
