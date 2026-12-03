@@ -510,6 +510,8 @@ func (s *Server) listFilteredStoragePools(ctx context.Context, nodeFilter, poolF
 		out = append(out, pools[i])
 	}
 
+	s.decorateSharedPools(ctx, out)
+
 	return out, nil
 }
 
@@ -533,7 +535,10 @@ func (s *Server) handleNodeStoragePoolGet(w http.ResponseWriter, r *http.Request
 	// response — the store cache stays un-redacted.
 	redactSensitiveProps(sp.Props)
 
-	writeJSON(w, http.StatusOK, sp)
+	pools := []apiv1.StoragePool{sp}
+	s.decorateSharedPools(r.Context(), pools)
+
+	writeJSON(w, http.StatusOK, pools[0])
 }
 
 // isKnownStoragePoolKind mirrors the set of apiv1.StoragePoolKind*

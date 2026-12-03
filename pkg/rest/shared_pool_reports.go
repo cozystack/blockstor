@@ -1,0 +1,120 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/*
+Copyright 2026 Cozystack contributors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package rest
+
+import (
+	"context"
+	"fmt"
+	"strings"
+
+	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
+	"github.com/cozystack/blockstor/pkg/store"
+)
+
+// sharedPoolWarning is the ret_code of a pool report that warns about the
+// shared space's persistent reservation: upstream MASK_WARN with the
+// storage-pool subject, so `linstor sp l` renders State as Warning.
+const sharedPoolWarning = apiv1.APICallRcMaskWarn | apiv1.APICallRcMaskStorPool
+
+// decorateSharedPools adds to each pool of a shared space the warnings of
+// docs/shared-lun.md 9.6 (D48): the LUN serves no reservation, the target
+// does not persist it, the pool's node is fenced, or its key cannot be
+// registered. A space that cannot be read adds nothing.
+func (s *Server) decorateSharedPools(ctx context.Context, pools []apiv1.StoragePool) {
+	shared, ok := s.Store.(store.SharedStore)
+	if !ok {
+		return
+	}
+
+	spaces := map[string]*crdv1alpha1.SharedSpace{}
+
+	for i := range pools {
+		spaceID := pools[i].SharedSpaceID
+		if spaceID == "" || !apiv1.IsSharedPoolKind(pools[i].ProviderKind) {
+			continue
+		}
+
+		space, seen := spaces[spaceID]
+		if !seen {
+			got, err := shared.SharedSpaces().Get(ctx, spaceID)
+			if err == nil {
+				space = &got
+			}
+
+			spaces[spaceID] = space
+		}
+
+		if space != nil {
+			pools[i].Reports = append(pools[i].Reports, reservationWarnings(space, &pools[i])...)
+		}
+	}
+}
+
+// reservationWarnings are the warnings of one pool of space.
+func reservationWarnings(space *crdv1alpha1.SharedSpace, pool *apiv1.StoragePool) []apiv1.APICallRc {
+	refs := map[string]string{objRefNode: pool.NodeName, objRefStorPool: pool.StoragePoolName}
+	warn := func(message, cause string) apiv1.APICallRc {
+		return apiv1.APICallRc{RetCode: sharedPoolWarning, Message: message, Cause: cause, ObjRefs: refs}
+	}
+
+	var out []apiv1.APICallRc
+
+	if msg, cause := spaceReservationWarning(space); msg != "" {
+		out = append(out, warn(msg, cause))
+	}
+
+	for _, entry := range space.Status.Reservations.Nodes {
+		if !strings.EqualFold(entry.Node, pool.NodeName) {
+			continue
+		}
+
+		switch {
+		case entry.State == crdv1alpha1.SharedSpaceNodeFenced:
+			out = append(out, warn(fmt.Sprintf("node %s is fenced on shared space %s (reservation key preempted); "+
+				"its volumes are stopped", entry.Node, space.Name), entry.Reason))
+		case entry.State == crdv1alpha1.SharedSpaceNodeUnregistered && entry.Reason != "":
+			out = append(out, warn(fmt.Sprintf("node %s cannot register its reservation key on shared space %s; "+
+				"no volume of the space is attached on it", entry.Node, space.Name), entry.Reason))
+		}
+	}
+
+	return out
+}
+
+// spaceReservationWarning is the warning about the space as a whole, or
+// none when its reservation is held and persists through a power loss.
+func spaceReservationWarning(space *crdv1alpha1.SharedSpace) (string, string) {
+	r := space.Status.Reservations
+
+	switch {
+	case space.Spec.Reservations == crdv1alpha1.SharedSpaceReservationsDisabled,
+		r.State == crdv1alpha1.SharedSpaceReservationsStateDisabled:
+		return fmt.Sprintf("shared space %s: persistent reservations are disabled; volumes of an unreachable node "+
+			"are not taken over automatically", space.Name), "spec.reservations is Disabled"
+	case r.State == crdv1alpha1.SharedSpaceReservationsUnsupported:
+		return fmt.Sprintf("shared space %s: the LUN does not support persistent reservations; volumes of an "+
+			"unreachable node are not taken over automatically", space.Name), r.Reason
+	case r.State == crdv1alpha1.SharedSpaceReservationsEnabled && !r.PersistThroughPowerLoss:
+		return fmt.Sprintf("shared space %s: the target does not persist reservations through a power loss; "+
+			"fences are lost if the target restarts", space.Name), r.Reason
+	}
+
+	return "", ""
+}

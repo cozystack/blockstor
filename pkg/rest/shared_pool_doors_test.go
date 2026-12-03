@@ -25,6 +25,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -131,6 +132,80 @@ func TestSharedDevicePoolClaimsOnce(t *testing.T) {
 			!nodeProp(t, st, node, "san-a") {
 			t.Fatalf("%s: pool %+v %v", node, pool, err)
 		}
+	}
+}
+
+// D48: `ps cdp` with a shared space waits for the probe of persistent
+// reservations and answers its result: the warning `sp l` shows, an Info
+// when the probe has not finished, nothing when the reservation is held
+// and persistent.
+func TestSharedDevicePoolReportsTheProbe(t *testing.T) {
+	for name, tc := range map[string]struct {
+		state   crdv1alpha1.SharedSpaceReservationsState
+		persist bool
+		want    string
+		mask    int64
+	}{
+		"unsupported":    {crdv1alpha1.SharedSpaceReservationsUnsupported, false, "does not support persistent reservations", maskWarn},
+		"not persistent": {crdv1alpha1.SharedSpaceReservationsEnabled, false, "fences are lost", maskWarn},
+		"persistent":     {crdv1alpha1.SharedSpaceReservationsEnabled, true, "", 0},
+		"no answer":      {"", false, "has not finished", maskInfo},
+	} {
+		t.Run(name, func(t *testing.T) {
+			st := doorStore(t)
+
+			base, stop := startServerCustom(t, &Server{
+				Addr: pickFreeAddr(t), Store: st, Client: newFakeRESTClient(t), Namespace: testRESTNamespace,
+				SharedProbeWait: time.Second,
+			})
+			defer stop()
+
+			// The coordinator of node-a, played here: it writes the probe's
+			// result once the space is claimed.
+			go func() {
+				for range 20 {
+					time.Sleep(100 * time.Millisecond)
+
+					if tc.state == "" {
+						return
+					}
+
+					err := st.SharedSpaces().PatchStatus(t.Context(), "san-a", func(status *crdv1alpha1.SharedSpaceStatus) {
+						status.Reservations.State, status.Reservations.PersistThroughPowerLoss = tc.state, tc.persist
+					})
+					if err == nil {
+						return
+					}
+				}
+			}()
+
+			code, body := sharedCall(t, http.MethodPost, base+"/v1/physical-storage/node-a", cdpShared)
+			if code >= http.StatusBadRequest {
+				t.Fatalf("ps cdp: %d %s", code, body)
+			}
+
+			var replies []apiv1.APICallRc
+
+			err := json.Unmarshal([]byte(body), &replies)
+			if err != nil {
+				t.Fatalf("decode %s: %v", body, err)
+			}
+
+			found := false
+
+			for _, rc := range replies {
+				if strings.Contains(rc.Message, "shared space san-a") {
+					found = tc.want != "" && strings.Contains(rc.Message, tc.want) && rc.RetCode == tc.mask
+					if !found {
+						t.Fatalf("unexpected reply %+v", rc)
+					}
+				}
+			}
+
+			if found != (tc.want != "") {
+				t.Fatalf("want %q, got %s", tc.want, body)
+			}
+		})
 	}
 }
 

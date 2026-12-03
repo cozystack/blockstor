@@ -1,0 +1,131 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/*
+Copyright 2026 Cozystack contributors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package rest
+
+import (
+	"strings"
+	"testing"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
+)
+
+// docs/shared-lun.md 9.6, D48, docs/cli-parity-known-deltas.md row 124:
+// the pools of a shared space carry a Warning, with upstream's MASK_WARN
+// so `linstor sp l` shows it in State, when the LUN serves no working
+// reservation or the pool's node is fenced. A space whose reservation is
+// held and persistent adds nothing.
+func TestSharedPoolReservationWarnings(t *testing.T) {
+	for name, tc := range map[string]struct {
+		mutate func(*crdv1alpha1.SharedSpace)
+		want   map[string]string // node -> substring of its warning; "" for none
+	}{
+		"enabled and persistent": {
+			mutate: func(*crdv1alpha1.SharedSpace) {},
+			want:   map[string]string{"n1": "", "n2": ""},
+		},
+		"unsupported": {
+			mutate: func(s *crdv1alpha1.SharedSpace) {
+				s.Status.Reservations = crdv1alpha1.SharedSpaceReservations{
+					State: crdv1alpha1.SharedSpaceReservationsUnsupported, Reason: "refused",
+				}
+			},
+			want: map[string]string{
+				"n1": "the LUN does not support persistent reservations; volumes of an unreachable node are not taken over automatically",
+				"n2": "the LUN does not support persistent reservations",
+			},
+		},
+		"disabled": {
+			mutate: func(s *crdv1alpha1.SharedSpace) {
+				s.Spec.Reservations = crdv1alpha1.SharedSpaceReservationsDisabled
+			},
+			want: map[string]string{"n1": "reservations are disabled", "n2": "reservations are disabled"},
+		},
+		"not persistent": {
+			mutate: func(s *crdv1alpha1.SharedSpace) { s.Status.Reservations.PersistThroughPowerLoss = false },
+			want:   map[string]string{"n1": "fences are lost if the target restarts", "n2": "fences are lost"},
+		},
+		"a fenced node": {
+			mutate: func(s *crdv1alpha1.SharedSpace) {
+				s.Status.Reservations.Nodes[1].State = crdv1alpha1.SharedSpaceNodeFenced
+				s.Status.Reservations.Nodes[1].Preempted = true
+			},
+			want: map[string]string{
+				"n1": "", "n2": "node n2 is fenced on shared space san-a (reservation key preempted); its volumes are stopped",
+			},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			st := seedThickDefinition(t)
+			space := &crdv1alpha1.SharedSpace{ObjectMeta: metav1.ObjectMeta{Name: "san-a"}}
+			space.Status.Reservations = crdv1alpha1.SharedSpaceReservations{
+				State: crdv1alpha1.SharedSpaceReservationsEnabled, PersistThroughPowerLoss: true,
+				Nodes: []crdv1alpha1.SharedSpaceNodeReservation{
+					{Node: "n1", State: crdv1alpha1.SharedSpaceNodeRegistered, KeyEpoch: 1},
+					{Node: "n2", State: crdv1alpha1.SharedSpaceNodeRegistered, KeyEpoch: 1},
+				},
+			}
+			tc.mutate(space)
+			must(t, st.SharedSpaces().Create(t.Context(), space))
+
+			base := startSharedServer(t, st)
+
+			var pools []apiv1.StoragePool
+
+			getJSON(t, base+"/v1/view/storage-pools", &pools)
+
+			for i := range pools {
+				want, ok := tc.want[pools[i].NodeName]
+				if !ok {
+					continue
+				}
+
+				checkWarning(t, pools[i].NodeName, pools[i].Reports, want)
+			}
+
+			var one apiv1.StoragePool
+
+			getJSON(t, base+"/v1/nodes/n2/storage-pools/san", &one)
+			checkWarning(t, "n2 (get)", one.Reports, tc.want["n2"])
+		})
+	}
+}
+
+func checkWarning(t *testing.T, node string, reports []apiv1.APICallRc, want string) {
+	t.Helper()
+
+	if want == "" {
+		if len(reports) != 0 {
+			t.Errorf("%s: want no report, got %+v", node, reports)
+		}
+
+		return
+	}
+
+	for _, rc := range reports {
+		// Upstream MASK_WARN: the two top bits are 10.
+		if uint64(rc.RetCode)>>62 == 2 && strings.Contains(rc.Message, want) {
+			return
+		}
+	}
+
+	t.Errorf("%s: want a warning containing %q, got %+v", node, want, reports)
+}

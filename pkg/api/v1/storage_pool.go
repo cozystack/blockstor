@@ -93,6 +93,11 @@ const (
 	// as severity ERROR and renders the state column as "Error".
 	APICallRcMaskError int64 = -0x4000_0000_0000_0000
 
+	// APICallRcMaskWarn is upstream `ApiConsts.MASK_WARN`
+	// (`0x8000_0000_0000_0000L`), the sign bit alone. The Python CLI's
+	// `get_replies_state` renders an entry with it as "Warning".
+	APICallRcMaskWarn int64 = -0x8000_0000_0000_0000
+
 	// APICallRcMaskStorPool is upstream `ApiConsts.MASK_STOR_POOL`
 	// (`0x0000_0000_0014_0000L`). Tags the entry as "subject =
 	// StoragePool" so audit-log greppers can route it.

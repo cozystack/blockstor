@@ -186,6 +186,12 @@ type Server struct {
 	// DefaultSharedAttachWait.
 	SharedAttachWait time.Duration
 
+	// SharedProbeWait bounds how long a `ps cdp` with a shared space
+	// waits for the probe of persistent reservations, so its answer can
+	// carry the result (docs/shared-lun.md D48). Zero skips the wait;
+	// the binaries set DefaultSharedProbeWait.
+	SharedProbeWait time.Duration
+
 	// idleTimeout overrides restIdleTimeout so a test can watch idle
 	// connections being closed without waiting two minutes. Zero is
 	// restIdleTimeout.

@@ -388,7 +388,7 @@ func writePhysicalStorageBusyDevice(w http.ResponseWriter, node string, dev *api
 // vdoRequested=true appends the Bug 326 "VDO not implemented" advisory
 // so callers that set `vdo_enable=true` learn the request landed
 // without VDO setup.
-func writePhysicalStorageCreateAccepted(w http.ResponseWriter, node string, vdoRequested bool) {
+func writePhysicalStorageCreateAccepted(w http.ResponseWriter, node string, vdoRequested bool, extra ...apiv1.APICallRc) {
 	w.Header().Set("Location", "/v1/nodes/"+node+"/physical-storage")
 
 	entries := []apiv1.APICallRc{
@@ -408,6 +408,8 @@ func writePhysicalStorageCreateAccepted(w http.ResponseWriter, node string, vdoR
 			Message: physicalStorageVdoNotImplementedNotice,
 		})
 	}
+
+	entries = append(entries, extra...)
 
 	writeJSON(w, http.StatusAccepted, entries)
 }

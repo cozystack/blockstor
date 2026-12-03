@@ -235,6 +235,7 @@ func registerProbesAndREST(mgr manager.Manager, st store.Store, flags *apiserver
 		OnReady:            ready.MarkBound,
 		ResourceReadyWait:  rest.DefaultResourceReadyWait,
 		ResourceDeployWait: rest.DefaultResourceDeployWait,
+		SharedProbeWait:    rest.DefaultSharedProbeWait,
 	})
 	if err != nil {
 		return errors.Wrap(err, "add rest server")

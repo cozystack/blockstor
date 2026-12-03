@@ -350,6 +350,7 @@ func main() {
 			OnReady:            ready.MarkBound,
 			ResourceReadyWait:  rest.DefaultResourceReadyWait,
 			ResourceDeployWait: rest.DefaultResourceDeployWait,
+			SharedProbeWait:    rest.DefaultSharedProbeWait,
 		}); err != nil {
 			setupLog.Error(err, "Failed to register REST API server")
 			os.Exit(1)

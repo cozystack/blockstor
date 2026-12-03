@@ -159,7 +159,7 @@ func (s *Server) createSharedDevicePool(w http.ResponseWriter, r *http.Request, 
 
 	switch {
 	case err == nil:
-		writePhysicalStorageCreateAccepted(w, node, requestedVdoSetup(req))
+		writePhysicalStorageCreateAccepted(w, node, requestedVdoSetup(req), s.sharedProbeResult(ctx, pool.SharedSpaceID)...)
 	case errors.Is(err, store.ErrAlreadyExists):
 		s.refuseDuplicateStoragePool(w, pool, node)
 	default:
