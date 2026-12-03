@@ -166,6 +166,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PUT /v1/daemons/{name}", s.put)
 	mux.HandleFunc("DELETE /v1/daemons/{name}", s.remove)
 	mux.HandleFunc("POST /v1/images", s.format)
+	mux.HandleFunc("POST /v1/handover/{name}", s.handOver)
+	mux.HandleFunc("GET /v1/ready", s.ready)
 
 	return mux
 }
@@ -236,6 +238,42 @@ func (s *Server) remove(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// handOver gives a volume to the newer supervisor of the node that asks
+// for it with its generation (5.6). It answers once this supervisor no
+// longer serves the volume.
+func (s *Server) handOver(w http.ResponseWriter, r *http.Request) {
+	from, err := strconv.ParseInt(r.URL.Query().Get("generation"), 10, 64)
+	if err != nil {
+		fail(w, http.StatusBadRequest, fmt.Errorf("a generation is expected: %w", err))
+
+		return
+	}
+
+	err = s.Supervisor.HandOut(r.Context(), r.PathValue("name"), from)
+	if err != nil {
+		fail(w, code(err), err)
+
+		return
+	}
+
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// ready answers 200 once the supervisor serves every volume it knows,
+// none waiting for an older pod to hand it over: the readiness of the
+// pod, after which the DaemonSet deletes the older one (5.6).
+func (s *Server) ready(w http.ResponseWriter, _ *http.Request) {
+	if !s.Supervisor.Ready() {
+		fail(w, http.StatusServiceUnavailable, errNotReady)
+
+		return
+	}
+
+	w.WriteHeader(http.StatusNoContent)
+}
+
+var errNotReady = errors.New("volumes are still served by an older pod")
+
 func (s *Server) format(w http.ResponseWriter, r *http.Request) {
 	var img Image
 
@@ -264,7 +302,8 @@ func code(err error) int {
 	case errors.Is(err, daemon.ErrInvalidSpec), errors.Is(err, supervisor.ErrBadPolicy):
 		return http.StatusBadRequest
 	case errors.Is(err, supervisor.ErrShrink), errors.Is(err, supervisor.ErrTearingDown),
-		errors.Is(err, supervisor.ErrInUse), errors.Is(err, supervisor.ErrNoPermit):
+		errors.Is(err, supervisor.ErrInUse), errors.Is(err, supervisor.ErrNoPermit),
+		errors.Is(err, supervisor.ErrNotNewer):
 		return http.StatusConflict
 	default:
 		return http.StatusServiceUnavailable

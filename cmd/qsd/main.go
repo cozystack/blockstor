@@ -21,7 +21,9 @@ limitations under the License.
 // qcow2 volume the satellite of its node attached, owns the consumer's
 // device-mapper device and the growth loop, and serves its state
 // directory's recorded set again after its own restart. The satellite
-// talks to it over a unix socket in that directory.
+// talks to it over a unix socket in that directory. During a surge
+// update of the DaemonSet the new pod takes the volumes over from the
+// old one, one at a time (5.6).
 package main
 
 import (
@@ -35,11 +37,15 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"syscall"
 	"time"
 
+	"github.com/cozystack/blockstor/pkg/qsd/client"
 	"github.com/cozystack/blockstor/pkg/qsd/daemon"
 	"github.com/cozystack/blockstor/pkg/qsd/dm"
+	"github.com/cozystack/blockstor/pkg/qsd/owner"
+	"github.com/cozystack/blockstor/pkg/qsd/peers"
 	"github.com/cozystack/blockstor/pkg/qsd/permit"
 	"github.com/cozystack/blockstor/pkg/qsd/server"
 	"github.com/cozystack/blockstor/pkg/qsd/supervisor"
@@ -55,12 +61,22 @@ const (
 	// below the pod's terminationGracePeriodSeconds of 60.
 	shutdownGrace = 45 * time.Second
 	apiGrace      = 5 * time.Second
+	probeTimeout  = 5 * time.Second
+
+	// podUIDEnv names the pod (the downward API's metadata.uid): it
+	// keeps the pod's generation across restarts of its container.
+	podUIDEnv = "POD_UID"
 )
 
 func main() {
 	stateDir := flag.String("state-dir", defaultStateDir, "state directory shared with the satellite (hostPath)")
+	probe := flag.String("probe", "", "check this pod's supervisor and exit: ready (for the readiness probe)")
 
 	flag.Parse()
+
+	if *probe != "" {
+		os.Exit(runProbe(*stateDir, *probe))
+	}
 
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
 	logger.Info("blockstor-qsd starting", "blockstor_version", version.Version, "state_dir", *stateDir)
@@ -76,9 +92,11 @@ func run(stateDir string, logger *slog.Logger) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 
-	err := os.MkdirAll(stateDir, stateDirMode)
+	pods := peers.In(stateDir)
+
+	self, retired, err := join(ctx, stateDir, pods, logger)
 	if err != nil {
-		return fmt.Errorf("create %s: %w", stateDir, err)
+		return err
 	}
 
 	exec := storage.RealExec{}
@@ -90,10 +108,15 @@ func run(stateDir string, logger *slog.Logger) error {
 		Daemons: supervisor.ManagerDaemons{Manager: &daemon.Manager{
 			Layout: layout, Launcher: daemon.ExecLauncher{}, Bus: bus,
 		}},
-		Host:   supervisor.SysHost{Bus: bus},
-		DM:     &dm.DM{Exec: exec},
-		Layout: layout,
-		Log:    logger,
+		Host:       supervisor.SysHost{Bus: bus},
+		DM:         &dm.DM{Exec: exec},
+		Layout:     layout,
+		Log:        logger,
+		Owners:     supervisor.OwnerDir(owner.In(stateDir)),
+		Peers:      peers.Peers{Dir: pods, Self: self},
+		Generation: self.Generation,
+		Retired:    retired,
+		OnRetire:   func() error { return pods.Retire(self.ID) },
 	}
 
 	// The actors outlive the signal: Shutdown below quits the daemons.
@@ -102,7 +125,7 @@ func run(stateDir string, logger *slog.Logger) error {
 		return fmt.Errorf("load the recorded volumes: %w", err)
 	}
 
-	api, err := serve(ctx, stateDir, sup, exec, logger, stop)
+	api, err := serve(ctx, stateDir, pods.Socket(self.ID), !sup.Retired, sup, exec, logger, stop)
 	if err != nil {
 		return err
 	}
@@ -129,12 +152,38 @@ func run(stateDir string, logger *slog.Logger) error {
 	return nil
 }
 
-func serve(
-	ctx context.Context, stateDir string, sup *supervisor.Supervisor, exec storage.Exec, logger *slog.Logger,
-	stop context.CancelFunc,
-) (*http.Server, error) {
-	sock := filepath.Join(stateDir, server.SocketName)
+// join finds this pod's generation and whether it is retired: it handed
+// volumes out before, or an older pod restarted while a newer one runs,
+// which has or takes its volumes (5.6).
+func join(ctx context.Context, stateDir string, pods peers.Dir, logger *slog.Logger) (peers.Self, bool, error) {
+	err := os.MkdirAll(stateDir, stateDirMode)
+	if err != nil {
+		return peers.Self{}, false, fmt.Errorf("create %s: %w", stateDir, err)
+	}
 
+	self, err := pods.Join(podID())
+	if err != nil {
+		return peers.Self{}, false, fmt.Errorf("join the pods of the node: %w", err)
+	}
+
+	newer, err := pods.Newer(ctx, self)
+	if err != nil {
+		return peers.Self{}, false, fmt.Errorf("look for a newer pod: %w", err)
+	}
+
+	logger.Info("blockstor-qsd pod", "pod", self.ID, "generation", self.Generation,
+		"retired", self.Retired, "newer_pod_runs", newer)
+
+	return self, self.Retired || newer, nil
+}
+
+// serve listens on the pod's own socket, where its peers find it, and
+// unless it is retired puts it under the satellite's name with one
+// rename, so that the satellite's calls move to the newer pod at once.
+func serve(
+	ctx context.Context, stateDir, sock string, public bool, sup *supervisor.Supervisor, exec storage.Exec,
+	logger *slog.Logger, stop context.CancelFunc,
+) (*http.Server, error) {
 	err := os.Remove(sock)
 	if err != nil && !os.IsNotExist(err) {
 		return nil, fmt.Errorf("remove the stale socket: %w", err)
@@ -160,5 +209,74 @@ func serve(
 		}
 	}()
 
+	if public {
+		err = publish(sock, filepath.Join(stateDir, server.SocketName))
+		if err != nil {
+			_ = api.Close()
+
+			return nil, err
+		}
+	}
+
 	return api, nil
 }
+
+// publish makes sock reachable under name: a hard link to a temporary
+// name, renamed over name, so that name never is missing.
+func publish(sock, name string) error {
+	tmp := name + ".new"
+
+	err := os.Remove(tmp)
+	if err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("remove %s: %w", tmp, err)
+	}
+
+	err = os.Link(sock, tmp)
+	if err != nil {
+		return fmt.Errorf("link %s: %w", sock, err)
+	}
+
+	err = os.Rename(tmp, name)
+	if err != nil {
+		return fmt.Errorf("publish %s: %w", name, err)
+	}
+
+	return nil
+}
+
+// podID is the pod's UID, or the process id outside a pod.
+func podID() string {
+	if id := os.Getenv(podUIDEnv); id != "" {
+		return id
+	}
+
+	return "pid-" + strconv.Itoa(os.Getpid())
+}
+
+// runProbe asks this pod's own supervisor and returns the exit code of
+// an exec probe.
+func runProbe(stateDir, what string) int {
+	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
+	defer cancel()
+
+	cli := client.New(peers.In(stateDir).Socket(podID()))
+
+	var err error
+
+	switch what {
+	case "ready":
+		err = cli.Ready(ctx)
+	default:
+		err = fmt.Errorf("%w: %q", errUnknownProbe, what)
+	}
+
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+
+		return 1
+	}
+
+	return 0
+}
+
+var errUnknownProbe = errors.New("unknown probe")

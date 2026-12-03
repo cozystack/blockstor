@@ -435,6 +435,59 @@ func TestKill(t *testing.T) {
 	}
 }
 
+// 5.6: a newer pod asks for a volume with its generation: an equal one
+// is refused as a conflict, a newer one gets the volume after its daemon
+// quit, with the consumer's device left in place, and the pod takes no
+// new volume after that.
+func TestHandOver(t *testing.T) {
+	t.Parallel()
+
+	r := serve(t, server.Health{})
+	ctx := t.Context()
+
+	if err := r.perms.Grant(name); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := r.cli.Put(ctx, &r.spec); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.cli.Ready(ctx); err != nil {
+		t.Fatalf("ready: %v", err)
+	}
+
+	if err := r.cli.HandOver(ctx, name, 0); status(t, err) != http.StatusConflict {
+		t.Fatalf("a handover to the same generation: %v", err)
+	}
+
+	if err := r.cli.HandOver(ctx, name, 1); err != nil {
+		t.Fatal(err)
+	}
+
+	want := []string{"attach image", "dm create", "quit"}
+	if got := r.node.seen(); !slices.Equal(got, want) {
+		t.Fatalf("events %v, want %v", got, want)
+	}
+
+	list, err := r.cli.List(ctx)
+	if err != nil || len(list) != 0 {
+		t.Fatalf("list %+v %v", list, err)
+	}
+
+	other := r.spec
+	other.Name = "bsq-other"
+
+	if _, err := r.cli.Put(ctx, &other); status(t, err) != http.StatusServiceUnavailable {
+		t.Fatalf("a new volume after a handover: %v", err)
+	}
+
+	// A volume it never served is no error.
+	if err := r.cli.HandOver(ctx, "bsq-unknown", 1); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestBadRequests(t *testing.T) {
 	t.Parallel()
 

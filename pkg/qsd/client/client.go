@@ -30,6 +30,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 
 	"github.com/cozystack/blockstor/pkg/qsd/server"
 	"github.com/cozystack/blockstor/pkg/qsd/supervisor"
@@ -108,6 +109,19 @@ func (c *Client) Health(ctx context.Context) (server.Health, error) {
 	err := c.call(ctx, http.MethodGet, "/v1/health", nil, &out)
 
 	return out, err
+}
+
+// HandOver asks the pod to give name to the supervisor of generation,
+// which must be newer (5.6). It returns once the pod no longer serves
+// the volume; one that never served it is no error.
+func (c *Client) HandOver(ctx context.Context, name string, generation int64) error {
+	return c.call(ctx, http.MethodPost,
+		"/v1/handover/"+url.PathEscape(name)+"?generation="+strconv.FormatInt(generation, 10), nil, nil)
+}
+
+// Ready reports nil once the pod serves every volume it knows.
+func (c *Client) Ready(ctx context.Context) error {
+	return c.call(ctx, http.MethodGet, "/v1/ready", nil, nil)
 }
 
 // Format writes a qcow2 header for an image of virtualBytes on path.
