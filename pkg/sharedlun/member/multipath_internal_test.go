@@ -467,8 +467,10 @@ func TestARefusalThatPassesKillsNothing(t *testing.T) {
 		t.Fatal("a node whose key went must kill its mappings and register afresh")
 	}
 
-	// A path came back without the key while the node was left out: the
-	// add-path guards did not run, so the node registers afresh.
+	// m2 of review r7: a path came back without the key while the node was
+	// left out. The key is still held on the other path, so the node is
+	// registered again without a kill, and the next pass adds the path
+	// under D52's guards.
 	partial := newMultipathWorld(t)
 	partial.target.Refused = map[string]string{node: reservation.ReasonMultipathConfigUnreadable}
 
@@ -479,8 +481,21 @@ func TestARefusalThatPassesKillsNothing(t *testing.T) {
 		err = partial.register(t)
 	}
 
-	if err != nil || partial.active(t, lvName) || !partial.pathKey("sdd") {
-		t.Fatalf("a key on some paths only must lead to a fresh registration: %v", err)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if e := partial.entry(t); e.State != crdv1alpha1.SharedSpaceNodeRegistered || !partial.active(t, lvName) {
+		t.Fatalf("a key on some paths must be reported registered with the mapping kept, got %+v", e)
+	}
+
+	err = partial.register(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !partial.pathKey("sdd") || !partial.active(t, lvName) || partial.entry(t).State != crdv1alpha1.SharedSpaceNodeRegistered {
+		t.Fatalf("the next pass must add the path without a kill, got %+v", partial.entry(t))
 	}
 }
 

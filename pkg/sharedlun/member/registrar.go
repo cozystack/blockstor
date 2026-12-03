@@ -182,17 +182,21 @@ func (r *Runner) atEpoch(ctx context.Context, space *crdv1alpha1.SharedSpace, de
 
 // backFromRefusal handles a node that was left out for its device or its
 // multipath configuration, not for a lost key (m3 of review r6): a key
-// still held on every live path is reported registered again without a
-// kill (done true). Otherwise the node registers afresh.
+// still held on every live path, or on some of them (a path that came
+// back while the node was left out, m2 of review r7), is reported
+// registered again without a kill (done true), and the next pass adds
+// the key to the other paths under D52's guards. A key held nowhere
+// registers afresh.
 func (r *Runner) backFromRefusal(ctx context.Context, spaceID string, dev reservation.Device,
 	member crdv1alpha1.SharedSpaceMember, key uint64,
 ) (bool, error) {
 	ok, err := held(dev, key)
-	if err != nil && !errors.Is(err, reservation.ErrPartial) {
-		return false, err
-	}
 
-	if !ok {
+	switch {
+	case errors.Is(err, reservation.ErrPartial):
+	case err != nil:
+		return false, err
+	case !ok:
 		return false, nil
 	}
 
