@@ -291,9 +291,41 @@ func (r *Runner) leaseHeld(ctx context.Context, spaceID, coord string) (bool, er
 		return false, nil
 	}
 
-	expiry := spec.RenewTime.Add(time.Duration(*spec.LeaseDurationSeconds) * time.Second)
+	// The holder's renewTime is its clock, not this node's: as client-go
+	// does, the Lease counts as renewed when its record changed, and as
+	// expired once it has not changed for its duration on this node's
+	// clock (m5 of review r4).
+	duration := time.Duration(*spec.LeaseDurationSeconds) * time.Second
+	record := fmt.Sprintf("%s %s %d", *spec.HolderIdentity, spec.RenewTime.UTC().Format(time.RFC3339Nano), *spec.LeaseDurationSeconds)
 
-	return time.Now().Before(expiry), nil
+	return r.clock().Sub(r.observeLease(spaceID, record)) < duration, nil
+}
+
+// observeLease returns when this node first saw the Lease of spaceID with
+// record, by its own clock.
+func (r *Runner) observeLease(spaceID, record string) time.Time {
+	r.leaseMu.Lock()
+	defer r.leaseMu.Unlock()
+
+	if r.leaseSeen == nil {
+		r.leaseSeen = map[string]leaseObservation{}
+	}
+
+	seen, ok := r.leaseSeen[spaceID]
+	if !ok || seen.record != record {
+		seen = leaseObservation{record: record, at: r.clock()}
+		r.leaseSeen[spaceID] = seen
+	}
+
+	return seen.at
+}
+
+func (r *Runner) clock() time.Time {
+	if r.now != nil {
+		return r.now()
+	}
+
+	return time.Now()
 }
 
 // killMappings kills every active LV of the space on this node (D23's

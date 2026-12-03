@@ -286,6 +286,18 @@ type Runner struct {
 	devices map[string][]string
 
 	unwatched atomic.Pointer[string]
+
+	leaseMu   sync.Mutex
+	leaseSeen map[string]leaseObservation
+	// now replaces time.Now in tests.
+	now func() time.Time
+}
+
+// leaseObservation is a coordinator Lease record and when this node first
+// saw it.
+type leaseObservation struct {
+	record string
+	at     time.Time
 }
 
 // ConflictsUnwatched records why the kernel log cannot be watched for

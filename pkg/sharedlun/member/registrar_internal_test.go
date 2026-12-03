@@ -485,7 +485,7 @@ func TestOnlyALiveCoordinatorIsWaitedFor(t *testing.T) {
 		"tainted":         {taint: true, renewed: &fresh, holder: "node-a"},
 		"node lost":       {gone: true, renewed: &fresh, holder: "node-a"},
 		"offline":         {offline: true, renewed: &fresh, holder: "node-a"},
-		"lease expired":   {renewed: &stale, holder: "node-a"},
+		"skewed clock":    {renewed: &stale, holder: "node-a", wait: true},
 		"lease elsewhere": {renewed: &fresh, holder: "node-c"},
 		"no lease":        {},
 	} {
@@ -553,6 +553,79 @@ func TestOnlyALiveCoordinatorIsWaitedFor(t *testing.T) {
 			}
 		})
 	}
+}
+
+// m5 of review r4: the coordinator's Lease is timed on this node's clock,
+// from the last change of its record seen, so clock skew between nodes
+// neither ends the wait early nor keeps it.
+func TestTheLeaseIsTimedLocally(t *testing.T) {
+	t.Parallel()
+
+	w := newRegWorld(t, 2, func(s *crdv1alpha1.SharedSpace) {
+		s.Status.Coordinator.Node = "node-a"
+		s.Status.Reservations.Nodes[0] = crdv1alpha1.SharedSpaceNodeReservation{
+			Node: "node-a", State: crdv1alpha1.SharedSpaceNodeUnregistered, KeyEpoch: 1,
+			Reason: reservation.ReasonRegistrationLost,
+		}
+	})
+	w.runner.Swept.Mark("san-a")
+
+	for _, obj := range []client.Object{
+		&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a"}},
+		&crdv1alpha1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "node-a"},
+			Status:     crdv1alpha1.NodeStatus{ConnectionStatus: crdv1alpha1.NodeConnectionStatusOnline},
+		},
+	} {
+		if err := w.cli.Create(t.Context(), obj); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	holder, duration := "node-a", int32(15)
+	skewed := metav1.NewMicroTime(time.Now().Add(-time.Hour))
+	leases := kubefake.NewClientset().CoordinationV1()
+
+	lease, err := leases.Leases("ns").Create(t.Context(), &coordinationv1.Lease{
+		ObjectMeta: metav1.ObjectMeta{Name: coordinator.LeaseName("san-a"), Namespace: "ns"},
+		Spec:       coordinationv1.LeaseSpec{HolderIdentity: &holder, RenewTime: &skewed, LeaseDurationSeconds: &duration},
+	}, metav1.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now()
+	w.runner.Leases, w.runner.Namespace, w.runner.now = leases, "ns", func() time.Time { return now }
+
+	step := func(advance time.Duration, renew bool, wait bool) {
+		t.Helper()
+
+		now = now.Add(advance)
+
+		if renew {
+			renewed := metav1.NewMicroTime(lease.Spec.RenewTime.Add(time.Second))
+			lease.Spec.RenewTime = &renewed
+
+			lease, err = leases.Leases("ns").Update(t.Context(), lease, metav1.UpdateOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		err := w.register(t)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if waited := !isRegistered(w.target); waited != wait {
+			t.Fatalf("after %s: waited %v, want %v", advance, waited, wait)
+		}
+	}
+
+	step(0, false, true)               // first seen: renewed now, whatever its clock says
+	step(10*time.Second, false, true)  // within its duration
+	step(10*time.Second, true, true)   // renewed: timed from now
+	step(20*time.Second, false, false) // not renewed for longer than its duration
 }
 
 // m4 of review r3: a node whose kernel log cannot be read says so in its
