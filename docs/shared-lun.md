@@ -211,10 +211,12 @@ Each node's satellite keeps writing the VG's size and free space into its own po
 
 | Consumer | Today | Change |
 |---|---|---|
-| REST `query-size-info`, the autoplace capacity gate, `advise` | deduplicated (`pkg/rest/query_size_info.go:193-199,295-317`) | none |
+| REST `query-size-info`, the autoplace capacity gate, `advise` | deduplicated (`pkg/rest/query_size_info.go:193-199,295-317`) | the rule the placer places by (`placer.DedupSpaces`): a shared space counts once, only when the group names its pools, and only when it has at least `place_count` member nodes |
 | linstor-csi GetCapacity | deduplicated by the driver | none |
-| `blockstor rg query-size-info` | counts every row (`internal/cli/definition.go:339-410`) | deduplicate by `sharedSpaceID` |
+| `blockstor rg query-size-info` | counts every row (`internal/cli/definition.go:339-410`) | the same rule as REST |
 | placer | scores rows independently; a placement through one node is not seen on the others until their next probe, up to 30 s | reserve per space within a placement pass, and read `SharedSpace.status.freeCapacity` for shared kinds |
+
+A member node is one with the property of D26; a pool on a node without it counts for neither placement nor capacity, so what `query-size-info` reports is what autoplace can use.
 
 For a thin pool the free capacity is the VG's free space and the virtual sizes may exceed it; the existing oversubscription ratio applies, with `SHARED_LVM_THIN` classified as thin.
 
@@ -413,7 +415,7 @@ When the VG itself is full the extension fails, the `SharedVolume` gets an `Exte
 
 ### 6.5 Layers above
 
-`LUKS` on a shared pool and `DRBD` on a shared pool are refused when the definition or the replica is created. DRBD over one copy of the data replicates nothing. LUKS needs one password per volume shared by all attachments, where blockstor has one per replica (`docs/encryption-keys.md` D4); that is a follow-up. A definition's replicas must all be in pools of one shared space; mixing with local pools is refused.
+`LUKS` on a shared pool and `DRBD` on a shared pool are refused when the definition or the replica is created. A definition that names no layer list, neither itself nor through its group, gets `STORAGE` written onto it when its first replica or an autoplace goes into a shared pool, instead of the `DRBD,STORAGE` default: a StorageClass without `layerList` then works, and only an explicit `DRBD` or `LUKS` is refused. DRBD over one copy of the data replicates nothing. LUKS needs one password per volume shared by all attachments, where blockstor has one per replica (`docs/encryption-keys.md` D4); that is a follow-up. A definition's replicas must all be in pools of one shared space; mixing with local pools is refused.
 
 ### 6.6 Snapshots and clones
 
@@ -665,7 +667,7 @@ The wire shows each attachment as an ordinary storage-only replica with its pool
 | Today | After |
 |---|---|
 | `refuseAutoplaceMultiPlaceWithoutReplication`: `place_count > 1` without DRBD is refused (`pkg/rest/autoplace.go:472-490`) | still refused on local pools. On pools of the two shared kinds it places that many attachments on different nodes of one space, all inactive, over one LV. The `TODO(shared-lun)` goes; no `--shared-lun` flag is added, the pool kind says it |
-| placer: pools with one `sharedSpaceID` are anti-affine (`pkg/placer/placer.go:772-780`) | unchanged for `LVM` and the other old kinds. For the shared kinds it is inverted: all attachments of a definition are in one space |
+| placer: pools with one `sharedSpaceID` are anti-affine (`pkg/placer/placer.go:772-780`) | unchanged for `LVM` and the other old kinds. For the shared kinds it is inverted: all attachments of a definition are in one space, chosen among the spaces with enough member nodes as the one with the most free capacity; when none has enough the autoplace is refused with 409 before anything is written. A shared pool is a candidate only when the filter names it (storage pool, pool list or provider list): a group that names no pool keeps placing on local pools as before |
 | `requireDRBDForDualPrimary`: no DRBD, no dual primary (`pkg/rest/live_migrate.go:206-222`) | on a shared pool the flag is accepted from stage 3, because linstor-csi sends it on every RWX block publish; the "in use elsewhere" row of 8.1 is served for thick from stage 4 and for thin from stage 6. `TestMakeAvailableDualPrimaryNeedsDRBD` keeps pinning the refusal for a local pool |
 | `ContainsReplicationLayer` with its `TODO(shared-lun)` (`pkg/api/v1/layer_stack.go:99-108`) | stays "DRBD only": a shared pool does not replicate, and the callers (tiebreakers, quorum) are right to skip it. The TODO goes; a separate predicate answers "is this a shared pool kind" |
 | `make-available` creates a `DISKLESS` replica (`pkg/rest/autoplace.go:2814-2830`) | on a shared pool it creates an attachment with the node's pool, or refuses when the node has none |
