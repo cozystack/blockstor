@@ -17,7 +17,7 @@ limitations under the License.
 */
 
 // Package reservation drives the persistent reservation of a shared LUN
-// through its block device (docs/shared-lun.md 9.3, D41): the kernel's
+// through its block device (docs/shared-lun.md 9.4, D41): the kernel's
 // generic reservation ioctls for every change, and for reading the keys
 // and the reservation either the kernel's read ioctls or, on SCSI
 // devices of a kernel without them, PERSISTENT RESERVE IN through SG_IO.
@@ -145,7 +145,7 @@ func KeyEpoch(key uint64) int64 { return int64(key & MaxEpoch) }
 // device such as a dm-multipath map. The kernel passes a reservation
 // command on such a device down one path only and registers no key on
 // the others, so the shared spaces serve reservations on a single path
-// and call a dm device unsupported (docs/shared-lun.md 9.3).
+// and call a dm device unsupported (docs/shared-lun.md 9.4).
 func DeviceMapper(path string) bool {
 	target, err := filepath.EvalSymlinks(path)
 	if err != nil {

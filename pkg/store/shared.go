@@ -154,11 +154,11 @@ func DeleteSharedVolumesWithLastReplica(ctx context.Context, st Store, definitio
 	return DeleteSharedVolumes(ctx, st, definition, -1)
 }
 
-// ForgetSharedNode is `node lost` in the shared spaces (9.2): in every
-// space without persistent reservations it overrules node at once, at the
-// operator's risk. A space with reservations is left to its coordinator,
-// which takes the Node's removal as evidence and preempts the node's key;
-// ForgetSharedNodeIn follows once the preempt is verified (D45).
+// ForgetSharedNode is `node lost` or the out-of-service taint in the
+// shared spaces (9.2): in every space without a held reservation it
+// overrules node at once, trusted as given. A space whose reservation is
+// held is left to the controller's fence decision and the coordinator's
+// preempt; ForgetSharedNodeIn follows once the preempt is verified (D45).
 func ForgetSharedNode(ctx context.Context, st Store, node string) error {
 	shared, ok := st.(SharedStore)
 	if !ok {

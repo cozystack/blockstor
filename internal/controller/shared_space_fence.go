@@ -46,7 +46,7 @@ const (
 )
 
 // FenceReconciler keeps the fence decision of a shared space with
-// persistent reservations (docs/shared-lun.md 9.4, D45, D46, D49, D51).
+// persistent reservations (docs/shared-lun.md 9.2, 9.7, D45, D49, D51).
 // Only the controller writes spec.members: satellites, the coordinator
 // among them, cannot write a SharedSpace spec, so a satellite can neither
 // let a fenced node back nor lose a fence by rewriting its status.
