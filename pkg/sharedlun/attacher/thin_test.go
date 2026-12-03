@@ -33,10 +33,11 @@ import (
 // fakeThin records the data path's steps and what the API and the VG
 // showed at each.
 type fakeThin struct {
-	e      *env
-	dev    thin.Device
-	want   int64
-	events []string
+	e         *env
+	dev       thin.Device
+	want      int64
+	allocated int64
+	events    []string
 	// imageOpen is the replica's imageOpenEpoch at Attach.
 	imageOpen *int64
 	// lvActiveAtClose is whether the LV was active at Detach or Kill.
@@ -61,10 +62,10 @@ func (f *fakeThin) Attach(ctx context.Context, vol *thin.Volume) (string, error)
 	return thin.DevicePath(vol.Definition, vol.Number), nil
 }
 
-func (f *fakeThin) Observe(context.Context, *thin.Volume) (int64, error) {
+func (f *fakeThin) Observe(context.Context, string, int32) (thin.Usage, error) {
 	f.events = append(f.events, "observe")
 
-	return f.want, nil
+	return thin.Usage{Requested: f.want, Allocated: f.allocated}, nil
 }
 
 func (f *fakeThin) Device(context.Context, string, int32) (thin.Device, error) { return f.dev, nil }
@@ -203,7 +204,7 @@ func TestSyncThinGrowthAndInUse(t *testing.T) {
 	}
 
 	e.setLV(func(lv *vg.LVInfo) { lv.Open = true })
-	fake.want = 9 << 30
+	fake.want, fake.allocated = 9<<30, 5<<30
 
 	_, err = e.sync(t)
 	if err != nil {
@@ -213,6 +214,17 @@ func TestSyncThinGrowthAndInUse(t *testing.T) {
 	res := e.replica(t, self)
 	if got := sharedOf(res); got.RequestedPhysicalSizeKib != 9<<20 {
 		t.Fatalf("report %+v", got)
+	}
+
+	// 4.2: the allocation reaches the API, and seeds the growth loop of
+	// the next attach.
+	if len(res.Status.Volumes) != 1 || res.Status.Volumes[0].AllocatedKib != 5<<20 {
+		t.Fatalf("volumes %+v", res.Status.Volumes)
+	}
+
+	_, err = e.sync(t)
+	if err != nil || fake.got.Allocated != 5<<30 {
+		t.Fatalf("seed %d, %v", fake.got.Allocated, err)
 	}
 
 	if res.Status.InUse {

@@ -92,7 +92,7 @@ type Attacher struct {
 // Thin is the writer node's data path of a thin volume (pkg/sharedlun/thin).
 type Thin interface {
 	Attach(ctx context.Context, vol *thin.Volume) (string, error)
-	Observe(ctx context.Context, vol *thin.Volume) (int64, error)
+	Observe(ctx context.Context, rdName string, vn int32) (thin.Usage, error)
 	Device(ctx context.Context, rdName string, vn int32) (thin.Device, error)
 	Detach(ctx context.Context, rdName string, vn int32) error
 	Kill(ctx context.Context, rdName string, vn int32) (bool, error)
@@ -593,33 +593,54 @@ func (a *Attacher) keepThin(ctx context.Context, res *crdv1alpha1.Resource, sp s
 		}
 	}
 
-	export := &thin.Volume{
+	allocatedKib := volumeOf(res, vn).AllocatedKib
+
+	// The permit and the request to serve follow the activation (8.2):
+	// the pod opens the image only while the permit exists.
+	path, err := a.Thin.Attach(ctx, &thin.Volume{
 		Definition: rdName, Number: vn, Image: "/dev/" + sp.vgName + "/" + logical.Name,
-		LVBytes: logical.SizeKib * kib, VirtualBytes: vol.Spec.VirtualSizeKib * kib, Policy: policy(sp, vol),
-	}
-
-	path, err := a.Thin.Attach(ctx, export)
+		VirtualBytes: vol.Spec.VirtualSizeKib * kib, Policy: policy(sp, vol), Allocated: allocatedKib * kib,
+	})
 	if err != nil {
-		return fmt.Errorf("export %s/%s: %w", sp.vgName, logical.Name, err)
+		return fmt.Errorf("serve %s/%s: %w", sp.vgName, logical.Name, err)
 	}
 
-	want, err := a.Thin.Observe(ctx, export)
+	usage, err := a.Thin.Observe(ctx, rdName, vn)
 	if err != nil {
 		return fmt.Errorf("watch %s/%s: %w", sp.vgName, logical.Name, err)
+	}
+
+	if usage.Blocked != "" {
+		a.Log.Info("the qsd pod does not run the image", "resource", rdName, "volume", vn, "reason", usage.Blocked)
 	}
 
 	report := crdv1alpha1.ResourceSharedStatus{
 		VolumeNumber: vn, ObservedEpoch: epoch, State: crdv1alpha1.ResourceSharedStateActive,
 		ReleasedEpoch: prev.ReleasedEpoch, ImageOpenEpoch: opened, RefreshedSizeKib: logical.SizeKib,
-		RequestedPhysicalSizeKib: max(prev.RequestedPhysicalSizeKib, (want+kib-1)/kib),
+		RequestedPhysicalSizeKib: max(prev.RequestedPhysicalSizeKib, ceilKib(usage.Requested)),
 	}
 
 	// Reported as a local STORAGE-only volume, as for raw (D38): the
-	// device and the size the consumer sees, no DRBD disk state.
+	// device and the size the consumer sees, no DRBD disk state, and how
+	// much of the LV the image has written (4.2).
 	return a.report(ctx, res, vn, &report, &crdv1alpha1.ResourceVolumeStatus{
 		VolumeNumber: vn, StoragePool: res.Spec.StoragePool, DevicePath: path,
-		AppliedSizeKib: vol.Spec.VirtualSizeKib,
+		AppliedSizeKib: vol.Spec.VirtualSizeKib, AllocatedKib: max(allocatedKib, ceilKib(usage.Allocated)),
 	})
+}
+
+// ceilKib is bytes in KiB, rounded up.
+func ceilKib(bytes int64) int64 { return (bytes + kib - 1) / kib }
+
+// volumeOf is the replica's reported volume vn.
+func volumeOf(res *crdv1alpha1.Resource, vn int32) crdv1alpha1.ResourceVolumeStatus {
+	for i := range res.Status.Volumes {
+		if res.Status.Volumes[i].VolumeNumber == vn {
+			return res.Status.Volumes[i]
+		}
+	}
+
+	return crdv1alpha1.ResourceVolumeStatus{VolumeNumber: vn}
 }
 
 // kib is a kibibyte in bytes.

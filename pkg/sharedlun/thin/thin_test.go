@@ -21,377 +21,189 @@ package thin_test
 import (
 	"context"
 	"errors"
-	"fmt"
-	"io"
 	"slices"
-	"strings"
-	"sync"
 	"testing"
 
 	"github.com/cozystack/blockstor/pkg/qsd/daemon"
-	"github.com/cozystack/blockstor/pkg/qsd/dm"
+	"github.com/cozystack/blockstor/pkg/qsd/permit"
 	"github.com/cozystack/blockstor/pkg/qsd/supervisor"
 	"github.com/cozystack/blockstor/pkg/sharedlun/thin"
 )
 
-const (
-	disk = "/dev/vdb"
-)
+var errDown = errors.New("the pod is down")
 
-var (
-	// errNoDevice is how dmsetup reports a missing device.
-	errNoDevice = errors.New("no such device or address")
-	errCommand  = errors.New("unexpected command")
-)
-
-func vduse() string { return thin.VDUSEName("pvc-1", 0) }
-
-// device is one fake device-mapper device.
-type device struct {
-	table     string
-	pending   string
-	suspended bool
-	open      int
+// pod is a fake blockstor-qsd pod that records what it was asked and
+// whether the permit existed at that moment.
+type pod struct {
+	perms  permit.Dir
+	log    []string
+	specs  []supervisor.VolumeSpec
+	status map[string]supervisor.Status
+	fail   error
 }
 
-// dmsetup is a stateful fake of the dmsetup calls pkg/qsd/dm makes.
-type dmsetup struct {
-	mu      sync.Mutex
-	devices map[string]*device
-	log     []string
+func (p *pod) Put(_ context.Context, spec *supervisor.VolumeSpec) (string, error) {
+	p.log = append(p.log, "put"+p.held(spec.Name))
+	p.specs = append(p.specs, *spec)
+
+	return spec.DevicePath(), p.fail
 }
 
-func (f *dmsetup) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
-	return f.RunWithStdin(ctx, nil, name, args...)
+func (p *pod) Stop(_ context.Context, name string) error {
+	p.log = append(p.log, "stop"+p.held(name))
+	delete(p.status, name)
+
+	return p.fail
 }
 
-func (f *dmsetup) RunWithStdin(_ context.Context, _ io.Reader, name string, args ...string) ([]byte, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
+func (p *pod) Kill(_ context.Context, name string) error {
+	p.log = append(p.log, "kill"+p.held(name))
 
-	if name != "dmsetup" {
-		return nil, fmt.Errorf("%w: %s", errCommand, name)
+	return p.fail
+}
+
+func (p *pod) List(context.Context) ([]supervisor.Status, error) {
+	out := make([]supervisor.Status, 0, len(p.status))
+	for _, st := range p.status {
+		out = append(out, st)
 	}
 
-	verb, dev := args[0], args[len(args)-1]
-	if verb == "create" || verb == "reload" {
-		dev = args[1]
+	return out, p.fail
+}
+
+func (p *pod) held(name string) string {
+	ok, _ := p.perms.Held(name)
+	if ok {
+		return " (permit)"
 	}
 
-	if verb != "info" && verb != "table" && verb != "mknodes" {
-		f.log = append(f.log, verb+" "+dev)
-	}
-
-	if f.devices == nil {
-		f.devices = map[string]*device{}
-	}
-
-	cur := f.devices[dev]
-	if cur == nil && verb != "create" && verb != "mknodes" {
-		return nil, errNoDevice
-	}
-
-	switch verb {
-	case "create":
-		f.devices[dev] = &device{table: args[len(args)-1]}
-	case "info":
-		state := "Active"
-		if cur.suspended {
-			state = "Suspended"
-		}
-
-		return fmt.Appendf(nil, "%s %d\n", state, cur.open), nil
-	case "table":
-		return []byte(strings.Replace(cur.table, disk, "252:16", 1) + "\n"), nil
-	case "reload":
-		cur.pending = args[len(args)-1]
-	case "suspend":
-		cur.suspended = true
-	case "resume":
-		cur.suspended = false
-		if cur.pending != "" {
-			cur.table, cur.pending = cur.pending, ""
-		}
-	case "remove":
-		delete(f.devices, dev)
-	}
-
-	return nil, nil
+	return " (no permit)"
 }
 
-func (f *dmsetup) dev(name string) *device {
-	f.mu.Lock()
-	defer f.mu.Unlock()
+func setup(t *testing.T) (*thin.Exporter, *pod) {
+	t.Helper()
 
-	return f.devices[name]
+	p := &pod{perms: permit.In(t.TempDir()), status: map[string]supervisor.Status{}}
+
+	return &thin.Exporter{QSD: p, Permits: p.perms}, p
 }
 
-type qsd struct {
-	size    int64
-	highest int64
-	log     []string
-}
+var name = thin.VDUSEName("pvc-1", 0) //nolint:gochecknoglobals // the volume of every test
 
-func (q *qsd) Start(_ context.Context, spec *daemon.Spec) (string, error) {
-	q.log = append(q.log, "start "+spec.Name+" "+spec.Image)
-
-	return disk, nil
-}
-
-func (q *qsd) Stop(_ context.Context, name string) error {
-	q.log = append(q.log, "stop "+vduse())
-
-	return nil
-}
-
-func (q *qsd) Kill(_ context.Context, name string) error {
-	q.log = append(q.log, "kill "+vduse())
-
-	return nil
-}
-
-func (q *qsd) Highest(context.Context, string) (int64, error) { return q.highest, nil }
-
-func (q *qsd) Resize(_ context.Context, name string, size int64) error {
-	q.log = append(q.log, fmt.Sprintf("resize %s %d", name, size))
-	q.size = size
-
-	return nil
-}
-
-type sizes struct{ q *qsd }
-
-func (s sizes) Size(context.Context, string) (int64, error) { return s.q.size, nil }
-
-func setup() (*thin.Exporter, *dmsetup, *qsd) {
-	fake := &dmsetup{}
-	daemons := &qsd{size: 10 * gib}
-
-	return &thin.Exporter{
-		QSD: daemons, Suspender: &dm.Suspender{DM: &dm.DM{Exec: fake}}, Sizes: sizes{daemons},
-	}, fake, daemons
-}
-
-func volume(lvBytes int64) *thin.Volume {
-	pol := supervisor.DefaultPolicy(11*gib, 4<<20)
-
-	return &thin.Volume{
-		Definition: "pvc-1", Number: 0, Image: "/dev/san/pvc-1_00000", LVBytes: lvBytes, VirtualBytes: 10 * gib,
-		Policy: pol,
-	}
-}
-
-// 7.3: the daemon runs on the LV and the consumer gets a dm-linear over
-// the VDUSE disk under a stable name; a second pass changes nothing.
-func TestAttach(t *testing.T) {
+// 8.2: the permit exists before the pod is asked; the spec carries the
+// device-mapper name, the virtual size, the policy and the allocation.
+func TestAttachGrantsThePermitFirst(t *testing.T) {
 	t.Parallel()
 
-	exp, fake, daemons := setup()
+	exp, p := setup(t)
+	pol := supervisor.DefaultPolicy(11*gib, 4*mib)
 
-	path, err := exp.Attach(t.Context(), volume(4*gib))
-	if err != nil || path != "/dev/mapper/bs-pvc-1_00000" {
-		t.Fatalf("attach %q %v", path, err)
+	path, err := exp.Attach(t.Context(), &thin.Volume{
+		Definition: "pvc-1", Number: 0, Image: "/dev/san_a/pvc-1_00000", VirtualBytes: 10 * gib,
+		Policy: pol, Allocated: 3 * gib,
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 
-	if got := fake.dev("bs-pvc-1_00000"); got == nil || got.table != "0 20971520 linear /dev/vdb 0" {
-		t.Fatalf("device %+v", got)
+	if path != "/dev/mapper/bs-pvc-1_00000" || !slices.Equal(p.log, []string{"put (permit)"}) {
+		t.Fatalf("path %q, log %v", path, p.log)
 	}
 
-	if !slices.Equal(daemons.log, []string{"start " + vduse() + " /dev/san/pvc-1_00000"}) {
-		t.Fatalf("daemons %v", daemons.log)
-	}
-
-	_, err = exp.Attach(t.Context(), volume(4*gib))
-	if err != nil || !slices.Equal(fake.log, []string{"create bs-pvc-1_00000"}) {
-		t.Fatalf("second pass %v %v", fake.log, err)
+	got := p.specs[0]
+	if got.Name != name || got.DMName != "bs-pvc-1_00000" || got.Size != 10*gib || got.Allocated != 3*gib ||
+		got.Policy != pol || got.Driver != daemon.DriverHostDevice {
+		t.Fatalf("spec %+v", got)
 	}
 }
 
-// 6.3: a volume whose spec grew is resized in the daemon, and the device
-// is reloaded with the new length; a device suspended for growth keeps
-// its suspension and takes the table when it resumes.
-func TestAttachGrowsTheImage(t *testing.T) {
+// 8.3, 8.4: the permit is gone before the pod is asked to stop or kill.
+func TestDetachAndKillRevokeFirst(t *testing.T) {
 	t.Parallel()
 
-	exp, fake, daemons := setup()
-	ctx := t.Context()
+	exp, p := setup(t)
 
-	_, err := exp.Attach(ctx, volume(4*gib))
-	if err != nil {
+	if err := p.perms.Grant(name); err != nil {
 		t.Fatal(err)
 	}
 
-	bigger := volume(4 * gib)
-	bigger.VirtualBytes = 12 * gib
-
-	_, err = exp.Attach(ctx, bigger)
-	if err != nil {
+	if err := exp.Detach(t.Context(), "pvc-1", 0); err != nil {
 		t.Fatal(err)
 	}
 
-	if !slices.Contains(daemons.log, fmt.Sprintf("resize %s %d", vduse(), 12*gib)) {
-		t.Fatalf("daemons %v", daemons.log)
-	}
-
-	if got := fake.dev("bs-pvc-1_00000"); got.table != "0 25165824 linear /dev/vdb 0" || got.suspended {
-		t.Fatalf("device %+v", got)
-	}
-
-	// Suspended for growth: the reload waits for the resume.
-	daemons.highest = 4*gib - 512<<20
-
-	_, err = exp.Observe(ctx, volume(4*gib))
-	if err != nil || !fake.dev("bs-pvc-1_00000").suspended {
-		t.Fatalf("not suspended: %v", err)
-	}
-
-	bigger.VirtualBytes = 14 * gib
-
-	_, err = exp.Attach(ctx, bigger)
-	if err != nil {
+	if err := p.perms.Grant(name); err != nil {
 		t.Fatal(err)
 	}
 
-	if got := fake.dev("bs-pvc-1_00000"); !got.suspended {
-		t.Fatalf("a resize resumed a device suspended for growth: %+v", got)
-	}
-}
+	p.status[name] = supervisor.Status{Name: name, Kind: supervisor.KindTeardown, OpenCount: 1}
 
-// 6.3, 6.4: past extendBelow the writer asks for more; below
-// suspendBelow its device is suspended until the LV is larger.
-func TestObserve(t *testing.T) {
-	t.Parallel()
-
-	exp, fake, daemons := setup()
-	ctx := t.Context()
-
-	_, err := exp.Attach(ctx, volume(4*gib))
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	daemons.highest = gib
-
-	want, err := exp.Observe(ctx, volume(4*gib))
-	if err != nil || want != 0 || fake.dev("bs-pvc-1_00000").suspended {
-		t.Fatalf("plenty of room: %d %v", want, err)
-	}
-
-	daemons.highest = 3 * gib
-
-	want, err = exp.Observe(ctx, volume(4*gib))
-	if err != nil || want != 6*gib || fake.dev("bs-pvc-1_00000").suspended {
-		t.Fatalf("asking: %d %v", want, err)
-	}
-
-	daemons.highest = 4*gib - 512<<20
-
-	_, err = exp.Observe(ctx, volume(4*gib))
-	if err != nil || !fake.dev("bs-pvc-1_00000").suspended {
-		t.Fatalf("not suspended: %v", err)
-	}
-
-	want, err = exp.Observe(ctx, volume(10*gib))
-	if err != nil || want != 0 || fake.dev("bs-pvc-1_00000").suspended {
-		t.Fatalf("not resumed after the extension: %d %v", want, err)
-	}
-}
-
-// 6.4: a restarted satellite does not know why a device is suspended;
-// its first observation recomputes the reason instead of resuming.
-func TestObserveAfterARestart(t *testing.T) {
-	t.Parallel()
-
-	exp, fake, daemons := setup()
-	ctx := t.Context()
-
-	_, err := exp.Attach(ctx, volume(4*gib))
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	daemons.highest = 4*gib - 512<<20
-
-	_, err = exp.Observe(ctx, volume(4*gib))
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	restarted := &thin.Exporter{QSD: daemons, Suspender: &dm.Suspender{DM: &dm.DM{Exec: fake}}, Sizes: sizes{daemons}}
-
-	_, err = restarted.Observe(ctx, volume(4*gib))
-	if err != nil || !fake.dev("bs-pvc-1_00000").suspended {
-		t.Fatalf("resumed while still short: %v", err)
-	}
-
-	// Restarted again, and the extension arrived meanwhile: nothing
-	// in memory holds the device, yet it must resume.
-	again := &thin.Exporter{QSD: daemons, Suspender: &dm.Suspender{DM: &dm.DM{Exec: fake}}, Sizes: sizes{daemons}}
-
-	_, err = again.Observe(ctx, volume(10*gib))
-	if err != nil || fake.dev("bs-pvc-1_00000").suspended {
-		t.Fatalf("not resumed: %v", err)
-	}
-}
-
-// 7.3: detach removes the device before the daemon stops.
-func TestDetach(t *testing.T) {
-	t.Parallel()
-
-	exp, fake, daemons := setup()
-	ctx := t.Context()
-
-	_, err := exp.Attach(ctx, volume(4*gib))
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	err = exp.Detach(ctx, "pvc-1", 0)
-	if err != nil || fake.dev("bs-pvc-1_00000") != nil {
-		t.Fatalf("detach %v", err)
-	}
-
-	if daemons.log[len(daemons.log)-1] != "stop "+vduse() {
-		t.Fatalf("daemons %v", daemons.log)
-	}
-}
-
-// D23: a kill fails the consumer's I/O before the daemon is killed, and
-// keeps the error device while the consumer holds it.
-func TestKill(t *testing.T) {
-	t.Parallel()
-
-	exp, fake, daemons := setup()
-	ctx := t.Context()
-
-	_, err := exp.Attach(ctx, volume(4*gib))
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	fake.dev("bs-pvc-1_00000").open = 1
-
-	open, err := exp.Kill(ctx, "pvc-1", 0)
+	open, err := exp.Kill(t.Context(), "pvc-1", 0)
 	if err != nil || !open {
-		t.Fatalf("kill %v %v", open, err)
+		t.Fatalf("kill: open %v, %v", open, err)
 	}
 
-	if got := fake.dev("bs-pvc-1_00000"); got == nil || !strings.HasSuffix(got.table, " error") {
-		t.Fatalf("device %+v", got)
+	if !slices.Equal(p.log, []string{"stop (no permit)", "kill (no permit)"}) {
+		t.Fatalf("log %v", p.log)
 	}
 
-	if daemons.log[len(daemons.log)-1] != "kill "+vduse() {
-		t.Fatalf("daemons %v", daemons.log)
+	delete(p.status, name)
+
+	if open, err := exp.Kill(t.Context(), "pvc-1", 0); err != nil || open {
+		t.Fatalf("a closed device: open %v, %v", open, err)
+	}
+}
+
+// A pod that cannot be asked leaves the kill unfinished, and the caller
+// keeps the LV; the permit is gone all the same.
+func TestKillOfAnUnreachablePod(t *testing.T) {
+	t.Parallel()
+
+	exp, p := setup(t)
+	p.fail = errDown
+
+	if err := p.perms.Grant(name); err != nil {
+		t.Fatal(err)
 	}
 
-	fake.dev("bs-pvc-1_00000").open = 0
-
-	open, err = exp.Kill(ctx, "pvc-1", 0)
-	if err != nil || open || fake.dev("bs-pvc-1_00000") != nil {
-		t.Fatalf("second kill %v %v", open, err)
+	if open, err := exp.Kill(t.Context(), "pvc-1", 0); !errors.Is(err, errDown) || !open {
+		t.Fatalf("open %v, %v", open, err)
 	}
 
-	if slices.Contains(daemons.log, "stop "+vduse()) {
-		t.Fatalf("a kill flushed through the daemon: %v", daemons.log)
+	if ok, _ := p.perms.Held(name); ok {
+		t.Fatal("the permit survived a failed kill")
+	}
+}
+
+func TestObserveAndDevice(t *testing.T) {
+	t.Parallel()
+
+	exp, p := setup(t)
+
+	if dev, err := exp.Device(t.Context(), "pvc-1", 0); err != nil || dev.Exists {
+		t.Fatalf("no volume: %+v %v", dev, err)
+	}
+
+	p.status[name] = supervisor.Status{
+		Name: name, DevicePath: "/dev/mapper/bs-pvc-1_00000", OpenCount: 2,
+		LVSize: 4 * gib, Highest: 3 * gib, Requested: 6 * gib,
+	}
+
+	dev, err := exp.Device(t.Context(), "pvc-1", 0)
+	if err != nil || !dev.Exists || !dev.Open {
+		t.Fatalf("device %+v %v", dev, err)
+	}
+
+	usage, err := exp.Observe(t.Context(), "pvc-1", 0)
+	if err != nil || usage.Requested != 6*gib || usage.Allocated != 3*gib {
+		t.Fatalf("usage %+v %v", usage, err)
+	}
+
+	// A request the LV already meets is not passed on.
+	st := p.status[name]
+	st.LVSize = 6 * gib
+	p.status[name] = st
+
+	if usage, _ := exp.Observe(t.Context(), "pvc-1", 0); usage.Requested != 0 {
+		t.Fatalf("usage %+v", usage)
 	}
 }
