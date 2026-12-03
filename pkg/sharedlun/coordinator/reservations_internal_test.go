@@ -477,7 +477,7 @@ type istgtRelabel struct{ reservation.Device }
 func (d istgtRelabel) PreemptAbort(key, victim uint64) error {
 	err := d.Device.PreemptAbort(key, victim)
 	if err == nil {
-		_ = d.Device.Register(key, victim)
+		_ = d.Register(key, victim)
 	}
 
 	return err //nolint:wrapcheck // the fake's answer
