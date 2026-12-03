@@ -21,6 +21,7 @@ package reservation
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"syscall"
 )
 
@@ -35,6 +36,18 @@ const (
 	// prStatusReservationConflict is PR_STS_RESERVATION_CONFLICT, which
 	// the ioctls return as a positive value.
 	prStatusReservationConflict = 0x18
+
+	// The pr_status values of a command that did not reach a decision of
+	// the target (include/uapi/linux/pr.h; sd_scsi_to_pr_err in
+	// drivers/scsi/sd.c maps the host byte to them): PR_STS_IOERR, a
+	// BUSY or TASK SET FULL status passed through, PR_STS_PATH_FAILED,
+	// PR_STS_RETRY_PATH_FAILURE and PR_STS_PATH_FAST_FAILED.
+	prStatusIOErr          = 0x02
+	prStatusBusy           = 0x08
+	prStatusTaskSetFull    = 0x28
+	prStatusPathFailed     = 0x10000
+	prStatusRetryPath      = 0xe0000
+	prStatusPathFastFailed = 0xf0000
 
 	// prFlagIgnoreKey is PR_FL_IGNORE_KEY. It is never set: a register
 	// that ignored the old key would succeed for any initiator, so the
@@ -100,20 +113,25 @@ func clearArg(key uint64) prClear {
 
 // result reads the answer of a reservation ioctl: an errno saying the
 // device cannot do it is ErrNotSupported, RESERVATION CONFLICT is
-// ErrConflict, and any other positive pr_status is a failure. Only zero
-// is GOOD.
+// ErrConflict, a path or I/O failure is ErrTransient (M3 of review r4),
+// and any other positive pr_status is a failure. Only zero is GOOD.
 func result(status uintptr, errno syscall.Errno) error {
 	switch {
 	case errno == syscall.EOPNOTSUPP:
 		return fmt.Errorf("%w: %w", ErrNotSupported, errno)
 	case errno == syscall.EINVAL:
 		return fmt.Errorf("%w: %w", ErrRefused, errno)
-	case errno == syscall.ENOTTY || errno == syscall.EAGAIN || errno == syscall.EBUSY:
+	case errno == syscall.ENOTTY || errno == syscall.EAGAIN || errno == syscall.EBUSY ||
+		errno == syscall.EIO || errno == syscall.ETIMEDOUT || errno == syscall.ENOLINK:
 		return fmt.Errorf("%w: %w", ErrTransient, errno)
 	case errno != 0:
 		return errno
 	case status == prStatusReservationConflict:
 		return ErrConflict
+	case slices.Contains([]uintptr{
+		prStatusIOErr, prStatusBusy, prStatusTaskSetFull, prStatusPathFailed, prStatusRetryPath, prStatusPathFastFailed,
+	}, status):
+		return fmt.Errorf("%w: %w: the command failed on the path with status 0x%x", ErrTransient, errNotGood, status)
 	case status != 0:
 		return fmt.Errorf("%w: reservation command failed with status 0x%x", errNotGood, status)
 	default:

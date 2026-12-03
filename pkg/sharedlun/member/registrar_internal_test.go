@@ -308,20 +308,36 @@ func TestATransientCheckLosesNothing(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// M3 of review r4: neither a path failure nor an unknown status is a
+	// lost registration; only a conflict or a list without the key is.
+	unknown := errUnknownStatus
+
 	for _, set := range []func(){
 		func() { w.target.Transient = true },
 		func() { w.target.Transient, w.target.TransientRegister = false, true },
+		func() { w.target.TransientRegister, w.target.FailRegister = false, unknown },
 	} {
 		set()
 
 		err = w.register(t)
-		if !errors.Is(err, reservation.ErrTransient) {
-			t.Fatalf("want the transient error back, got %v", err)
+		if err == nil {
+			t.Fatal("want the failure back")
 		}
 
-		if e := w.entry(t); e.State != crdv1alpha1.SharedSpaceNodeRegistered {
-			t.Fatalf("a transient failure must not report the key lost, got %+v", e)
+		if e := w.entry(t); e.State != crdv1alpha1.SharedSpaceNodeRegistered || e.CheckFailing == "" {
+			t.Fatalf("a failed check must keep the key and say why, got %+v", e)
 		}
+	}
+
+	w.target.FailRegister = nil
+
+	err = w.register(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if e := w.entry(t); e.State != crdv1alpha1.SharedSpaceNodeRegistered || e.CheckFailing != "" {
+		t.Fatalf("a passing check must clear the failure, got %+v", e)
 	}
 }
 
@@ -695,3 +711,7 @@ func TestTheNodeDoesNotOverwriteItsFence(t *testing.T) {
 		t.Fatalf("the fence was overwritten: %+v", e)
 	}
 }
+
+// errUnknownStatus is a register answer that is neither a conflict nor
+// transient.
+var errUnknownStatus = errors.New("reservation command failed with status 0x40")

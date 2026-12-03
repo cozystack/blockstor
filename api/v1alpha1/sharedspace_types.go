@@ -276,6 +276,14 @@ type SharedSpaceNodeReservation struct {
 	// +optional
 	Reason string `json:"reason,omitempty"`
 
+	// checkFailing says why the node's last registration check reached
+	// no decision (a path failure, an I/O error); the registration is
+	// kept and the check is repeated on the next pass. Empty once a check
+	// answered.
+	// +kubebuilder:validation:MaxLength=1024
+	// +optional
+	CheckFailing string `json:"checkFailing,omitempty"`
+
 	// conflictsUnwatched says why the node's satellite cannot read the
 	// kernel log for reservation conflicts (dmesg_restrict, no
 	// CAP_SYSLOG); a lost registration is then found only by the

@@ -378,11 +378,17 @@ func (r *Runner) check(ctx context.Context, spaceID string, dev reservation.Devi
 ) error {
 	ok, err := held(dev, key)
 	if err != nil {
+		if onHeld == nil {
+			r.noteCheck(ctx, spaceID, member, err.Error())
+		}
+
 		return err
 	}
 
 	if ok {
 		if onHeld == nil {
+			r.noteCheck(ctx, spaceID, member, "")
+
 			return nil
 		}
 
@@ -395,10 +401,45 @@ func (r *Runner) check(ctx context.Context, spaceID string, dev reservation.Devi
 	return r.writeEntry(ctx, spaceID, member, crdv1alpha1.SharedSpaceNodeUnregistered, reservation.ReasonRegistrationLost)
 }
 
+// noteCheck records in this node's Registered entry why its check reached
+// no decision, or clears it.
+func (r *Runner) noteCheck(ctx context.Context, spaceID string, member crdv1alpha1.SharedSpaceMember, failing string) {
+	const most = 1024
+	if len(failing) > most {
+		failing = failing[:most]
+	}
+
+	var space crdv1alpha1.SharedSpace
+
+	err := r.Client.Get(ctx, client.ObjectKey{Name: spaceID}, &space)
+	if err != nil {
+		return
+	}
+
+	if cur, ok := attach.Observed(&space, r.Node); !ok || cur.CheckFailing == failing {
+		return
+	}
+
+	err = r.updateSpace(ctx, spaceID, func(s *crdv1alpha1.SharedSpaceStatus) {
+		for i := range s.Reservations.Nodes {
+			e := &s.Reservations.Nodes[i]
+			if naming.Same(e.Node, r.Node) && e.State == crdv1alpha1.SharedSpaceNodeRegistered && e.KeyEpoch == member.KeyEpoch {
+				e.CheckFailing = failing
+			}
+		}
+	})
+	if err != nil {
+		r.Log.Info("record the registration check", "space", spaceID, "err", err)
+	}
+}
+
 // held reports whether this node's device holds key: the device lists it,
 // and REGISTER with key as both the old and the new key succeeds through
-// it, which it cannot when the key belongs to another nexus. A transient
-// error or an unreadable list is an error, not an answer.
+// it, which it cannot when the key belongs to another nexus. Only a list
+// read without the key and RESERVATION CONFLICT answer false; any other
+// failure, a path failure above all, is an error and the check is
+// repeated (M3 of review r4): a lost registration kills every mapping of
+// the node.
 func held(dev reservation.Device, key uint64) (bool, error) {
 	listed, err := reservation.Listed(dev, key)
 	if err != nil {
@@ -410,11 +451,15 @@ func held(dev reservation.Device, key uint64) (bool, error) {
 	}
 
 	err = dev.Register(key, key)
-	if errors.Is(err, reservation.ErrTransient) {
+	if errors.Is(err, reservation.ErrConflict) {
+		return false, nil
+	}
+
+	if err != nil {
 		return false, fmt.Errorf("check the registration of %s: %w", reservation.FormatKey(key), err)
 	}
 
-	return err == nil, nil
+	return true, nil
 }
 
 // registerKey registers the key of epoch on the device. A key already

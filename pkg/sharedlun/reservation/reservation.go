@@ -48,7 +48,10 @@ var (
 	ErrRefused = errors.New("the target refused a field of the reservation command")
 	// ErrTransient: the device cannot take the command now (ENOTTY from
 	// a device-mapper map without a usable table, EAGAIN while it is
-	// suspended, EBUSY). Retried; never a reason for Unsupported.
+	// suspended, EBUSY), or the command failed on the path or with an
+	// I/O error rather than by a decision of the target (M3 of review
+	// r4). Retried; never a reason for Unsupported, and never a lost
+	// registration.
 	ErrTransient = errors.New("the device cannot take reservation commands now")
 )
 

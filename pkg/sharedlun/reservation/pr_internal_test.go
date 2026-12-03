@@ -52,15 +52,26 @@ func TestOnlyZeroIsGood(t *testing.T) {
 	}{
 		{0, 0, nil},
 		{prStatusReservationConflict, 0, ErrConflict},
-		{0x02, 0, errNotGood},             // CHECK CONDITION
-		{0x08, 0, errNotGood},             // BUSY
+		{0x02, 0, ErrTransient},           // PR_STS_IOERR
+		{0x08, 0, ErrTransient},           // BUSY
+		{0x28, 0, ErrTransient},           // TASK SET FULL
+		{0x10000, 0, ErrTransient},        // PR_STS_PATH_FAILED
+		{0xe0000, 0, ErrTransient},        // PR_STS_RETRY_PATH_FAILURE
+		{0xf0000, 0, ErrTransient},        // PR_STS_PATH_FAST_FAILED
+		{0x02, 0, errNotGood},             // still not GOOD
+		{0x40, 0, errNotGood},             // TASK ABORTED
 		{0, syscall.ENOTTY, ErrTransient}, // dm without a usable table
 		{0, syscall.EAGAIN, ErrTransient}, // dm suspended
+		{0, syscall.EIO, ErrTransient},
 		{0, syscall.EINVAL, ErrRefused},
 		{0, syscall.EOPNOTSUPP, ErrNotSupported},
-		{0, syscall.EIO, syscall.EIO},
+		{0, syscall.EPERM, syscall.EPERM},
 	} {
 		got := result(tc.status, tc.errno)
+		if tc.status == 0x40 && errors.Is(got, ErrTransient) {
+			t.Errorf("result(0x40) = %v must not be transient", got)
+		}
+
 		if (tc.want == nil) != (got == nil) || (tc.want != nil && !errors.Is(got, tc.want)) {
 			t.Errorf("result(0x%x, %v) = %v, want %v", tc.status, tc.errno, got, tc.want)
 		}

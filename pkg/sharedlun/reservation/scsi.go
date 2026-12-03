@@ -153,9 +153,9 @@ func scsiError(status byte, sense []byte) error {
 			return fmt.Errorf("%w: ILLEGAL REQUEST", ErrNotSupported)
 		}
 
-		return fmt.Errorf("CHECK CONDITION, sense key 0x%x", senseKey(sense)) //nolint:err113 // a device answer
+		return fmt.Errorf("%w: CHECK CONDITION, sense key 0x%x", ErrTransient, senseKey(sense))
 	default:
-		return fmt.Errorf("SCSI status 0x%x", status) //nolint:err113 // a device answer
+		return fmt.Errorf("%w: SCSI status 0x%x", ErrTransient, status)
 	}
 }
 

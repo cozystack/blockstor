@@ -48,6 +48,9 @@ type FakeTarget struct {
 	// RefuseRegister makes a register answer ErrRefused, as a target
 	// without PTPL_C answers the APTPL bit the kernel sets.
 	RefuseRegister bool
+	// FailRegister, when set, is what every register answers: a failure
+	// that is neither a conflict nor transient.
+	FailRegister error
 	// DeviceMapper names the nodes whose device is a device-mapper
 	// device: their opener answers ErrDeviceMapper, as Route does.
 	DeviceMapper map[string]bool
@@ -195,6 +198,10 @@ func (d *fakeDevice) Register(oldKey, newKey uint64) error {
 
 	if d.t.TransientRegister {
 		return fmt.Errorf("%w: fake target", ErrTransient)
+	}
+
+	if d.t.FailRegister != nil {
+		return d.t.FailRegister
 	}
 
 	cur, registered := d.t.regs[port]

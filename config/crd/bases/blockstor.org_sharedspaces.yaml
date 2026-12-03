@@ -321,6 +321,14 @@ spec:
                         the epoch of its member entry; the coordinator writes Fenced and
                         preempted. The decision itself is spec.members.
                       properties:
+                        checkFailing:
+                          description: |-
+                            checkFailing says why the node's last registration check reached
+                            no decision (a path failure, an I/O error); the registration is
+                            kept and the check is repeated on the next pass. Empty once a check
+                            answered.
+                          maxLength: 1024
+                          type: string
                         conflictsUnwatched:
                           description: |-
                             conflictsUnwatched says why the node's satellite cannot read the
