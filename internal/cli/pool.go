@@ -29,6 +29,7 @@ import (
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/naming"
 	"github.com/cozystack/blockstor/pkg/store"
+	"github.com/cozystack/blockstor/pkg/validate"
 
 	"github.com/cozystack/blockstor/internal/cli/command"
 	"github.com/cozystack/blockstor/internal/cli/view"
@@ -69,6 +70,11 @@ var storageProviders = map[string]storageProvider{ //nolint:gochecknoglobals // 
 	"file":     {kind: apiv1.StoragePoolKindFile, backingKey: propFileDir},
 	"filethin": {kind: apiv1.StoragePoolKindFileThin, backingKey: propFileDir},
 	"diskless": {kind: apiv1.StoragePoolKindDiskless},
+	// The shared-LUN kinds (docs/shared-lun.md 4.3, the native door).
+	// Both name the bare volume group; a shared thin pool has no thin
+	// pool LV.
+	"shared-lvm":      {kind: apiv1.StoragePoolKindSharedLVM, backingKey: propLvmVG},
+	"shared-lvm-thin": {kind: apiv1.StoragePoolKindSharedLVMThin, backingKey: propLvmVG},
 }
 
 // storagePoolCreate implements `storage-pool create <provider> <node>
@@ -101,7 +107,13 @@ func storagePoolCreate(ctx context.Context, run *runContext) error {
 		NodeName:        run.Flags.Positionals[1],
 		StoragePoolName: run.Flags.Positionals[2],
 		ProviderKind:    provider.kind,
+		SharedSpaceID:   run.Flags.Values["shared-space"],
 		Props:           props,
+	}
+
+	err = validate.StoragePoolCreate(pool.ProviderKind, pool.SharedSpaceID, false)
+	if err != nil {
+		return fmt.Errorf("%w: %w", command.ErrUsage, err)
 	}
 
 	err = checkPoolTarget(ctx, run, pool.NodeName, provider, backing)
@@ -364,7 +376,8 @@ func checkPoolTarget(
 	var prop string
 
 	switch provider.kind {
-	case apiv1.StoragePoolKindLVM, apiv1.StoragePoolKindLVMThin:
+	case apiv1.StoragePoolKindLVM, apiv1.StoragePoolKindLVMThin,
+		apiv1.StoragePoolKindSharedLVM, apiv1.StoragePoolKindSharedLVMThin:
 		prop = nodePropDiscoveredVGs
 	case apiv1.StoragePoolKindZFS, apiv1.StoragePoolKindZFSThin:
 		prop = nodePropDiscoveredZPools
