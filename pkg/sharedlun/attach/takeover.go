@@ -23,10 +23,13 @@ import (
 //
 // Where the locks say nothing the requests alone decide, as before: no
 // holder on the writer's device, a writer's holder without any lock
-// (locking=off), or an unknown state from a pod that does not read the
-// locks.
+// (locking=off), or no state at all from a pod that does not read the
+// locks. A state that could not be read (Unknown) or was not read yet
+// (Pending) is not "no locks": it never lets a waiting request take the
+// image and never keeps a wait from being bounded.
 
 // lockless reports whether the locks of a holder state tell nothing.
+// Unknown and Pending are not lockless: they are states not read.
 func lockless(holder v1alpha1.ResourceSharedHolder) bool {
 	return holder == "" || holder == v1alpha1.ResourceSharedHolderNone || holder == v1alpha1.ResourceSharedHolderNoLocks
 }
@@ -54,12 +57,15 @@ func otherMember(vol *v1alpha1.SharedVolume, node string) (string, bool) {
 // current epoch requests waiting on its standby device, and its holder
 // has the write lock, or the writer's holder state, writerHolder, says
 // the locks tell nothing. A member that reports no holder state (an
-// older satellite) asks on its waiting requests alone.
+// older satellite) asks on its waiting requests alone. Nobody asks a
+// writer whose own holder has the write lock: two QEMUs never hold it
+// at once in a migration, and between two consumers that both write the
+// image would change hands on every request.
 func TakeoverAsked(vol *v1alpha1.SharedVolume, node string, writerHolder v1alpha1.ResourceSharedHolder,
 	reports Reports,
 ) bool {
 	other, ok := otherMember(vol, node)
-	if !ok {
+	if !ok || writerHolder == v1alpha1.ResourceSharedHolderWriteLocked {
 		return false
 	}
 
@@ -106,8 +112,9 @@ func DrainsWait(holder, writerHolder v1alpha1.ResourceSharedHolder) bool {
 // member is gone, or when nothing makes it give the image up and its
 // own holder may write: the holder has the write lock again (the source
 // of a cancelled migration), the locks are not read, or requests wait
-// on a holder whose locks are not seen. A writer whose holder closed
-// the device keeps the image released: whoever opens it next takes it,
+// on a holder whose locks are not seen or not read. Nothing is taken
+// from anybody by that: the other member does not ask. A writer whose
+// holder closed the device keeps the image released: whoever opens it next takes it,
 // here by taking the write lock, on the other member by asking.
 func Retakes(vol *v1alpha1.SharedVolume, node string, holder v1alpha1.ResourceSharedHolder, waiting bool,
 	reports Reports,
@@ -123,7 +130,8 @@ func Retakes(vol *v1alpha1.SharedVolume, node string, holder v1alpha1.ResourceSh
 	switch holder {
 	case "", v1alpha1.ResourceSharedHolderWriteLocked:
 		return true
-	case v1alpha1.ResourceSharedHolderNoLocks, v1alpha1.ResourceSharedHolderNone:
+	case v1alpha1.ResourceSharedHolderNoLocks, v1alpha1.ResourceSharedHolderNone,
+		v1alpha1.ResourceSharedHolderUnknown, v1alpha1.ResourceSharedHolderPending:
 		// Requests are listed as waiting only while something holds the
 		// device (R2): with no holder seen, the pod cannot see the
 		// holders' locks (no host PID namespace), and the waiting

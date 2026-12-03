@@ -426,7 +426,7 @@ const (
 // ResourceSharedHolder is what the processes that hold a node's device
 // of a qcow2 volume hold on it, by QEMU's image locks
 // (docs/shared-lun-qcow2.md 9.2, QN8).
-// +kubebuilder:validation:Enum=NoHolder;WriteLocked;WriteReleased;Unlocked;NoLocksSeen
+// +kubebuilder:validation:Enum=NoHolder;WriteLocked;WriteReleased;Unlocked;NoLocksSeen;Unknown;Pending
 type ResourceSharedHolder string
 
 const (
@@ -444,6 +444,13 @@ const (
 	// ResourceSharedHolderNoLocks: held for a while and never locked:
 	// QEMU with locking=off, or a consumer that is not QEMU.
 	ResourceSharedHolderNoLocks ResourceSharedHolder = "NoLocksSeen"
+	// ResourceSharedHolderUnknown: the holders or their locks could not
+	// be read (no host PID namespace, no CAP_SYS_PTRACE, a read error).
+	// Never taken for "no locks".
+	ResourceSharedHolderUnknown ResourceSharedHolder = "Unknown"
+	// ResourceSharedHolderPending: the node's pod reads the locks, but
+	// has not read them for this device yet.
+	ResourceSharedHolderPending ResourceSharedHolder = "Pending"
 )
 
 // ResourceSharedStatus is a node's confirmation about its attachment of a

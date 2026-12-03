@@ -902,6 +902,8 @@ spec:
                       - WriteReleased
                       - Unlocked
                       - NoLocksSeen
+                      - Unknown
+                      - Pending
                       type: string
                     imageOpenEpoch:
                       description: |-
