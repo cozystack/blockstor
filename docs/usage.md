@@ -355,7 +355,7 @@ allowVolumeExpansion: true
 
 `allowRemoteVolumeAccess` is required. Without it linstor-csi pins a volume without DRBD to the node it was created on, and a PV's node affinity cannot be changed later, so the volume could never move. With `fromSame` on the space's key the PV may be scheduled on every node of the space, including nodes that join later, and on no node outside it. The key exists for linstor-csi only under its property namespace, `Aux` by default.
 
-For KubeVirt disks request `volumeMode: Block` and `accessModes: [ReadWriteMany]`; linstor-csi accepts RWX block without DRBD only on a shared pool. A filesystem volume is `ReadWriteOnce`.
+For KubeVirt disks request `volumeMode: Block` and `accessModes: [ReadWriteMany]`; linstor-csi accepts RWX block without DRBD only on a shared pool. A filesystem volume is `ReadWriteOnce`; it is formatted with the class's filesystem by the node it is first attached on.
 
 ### What you see
 

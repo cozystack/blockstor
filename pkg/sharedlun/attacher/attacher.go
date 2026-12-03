@@ -74,6 +74,9 @@ type Attacher struct {
 	LVM vg.LVM
 	// Devices resolves the space's PVs to this node's device paths.
 	Devices coordinator.DeviceResolver
+	// Exec runs blkid and mkfs for the first activation of a filesystem
+	// volume (format). Nil formats nothing.
+	Exec Runner
 	// Log is the logger.
 	Log logr.Logger
 }
@@ -364,6 +367,13 @@ func (a *Attacher) activate(ctx context.Context, res *crdv1alpha1.Resource, sp s
 		return fmt.Errorf("activate %s/%s: %w", sp.vgName, lvName, err)
 	}
 
+	// The device is reported only once it carries its filesystem; a
+	// failed format leaves the intent in place and keep retries it.
+	err = a.format(ctx, res, sp, vol, logical, vn)
+	if err != nil {
+		return err
+	}
+
 	return a.reportActive(ctx, res, sp, logical, vn, epoch, prev.ReleasedEpoch)
 }
 
@@ -393,6 +403,20 @@ func (a *Attacher) mayMap(ctx context.Context, vol *crdv1alpha1.SharedVolume, fo
 // keep reports a mapping this node may keep, refreshing it first when
 // the LV grew (6.2).
 func (a *Attacher) keep(ctx context.Context, res *crdv1alpha1.Resource, sp space, logical vg.LVInfo, vn int32, epoch int64) error {
+	if sharedOf(res, vn).State != crdv1alpha1.ResourceSharedStateActive {
+		vol, found, err := a.volume(ctx, res.Spec.ResourceDefinitionName, vn)
+		if err != nil {
+			return err
+		}
+
+		if found {
+			err = a.format(ctx, res, sp, vol, logical, vn)
+			if err != nil {
+				return err
+			}
+		}
+	}
+
 	return a.reportActive(ctx, res, sp, logical, vn, epoch, sharedOf(res, vn).ReleasedEpoch)
 }
 
