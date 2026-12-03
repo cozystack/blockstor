@@ -137,13 +137,13 @@ func TestSharedDoorsNativeCLI(t *testing.T) {
 	shared, _ := backend.(store.SharedStore)
 
 	argv := []string{"physical-storage", "create-device-pool", "lvm", "node-1", "/dev/sdb", "--pool-name", "san_a", "--shared-space", "san-a"}
-	// The hint names the shared kind: `linstor sp c lvm ... --shared-space`
-	// makes a local LVM pool with a label (N1), not a shared pool. The
+	// The hint names only the native door: `linstor sp c lvm ...
+	// --shared-space` makes a local LVM pool with a label (D54). The
 	// metadata area is D7's, which cannot be grown later.
 	if got := app.Run(t.Context(), argv); got == 0 ||
 		!strings.Contains(errBuf.String(), "pvcreate --metadatasize 64m --pvmetadatacopies 2 /dev/sdb") ||
 		!strings.Contains(errBuf.String(), "vgcreate --setautoactivation n --physicalextentsize 4m san_a /dev/sdb") ||
-		!strings.Contains(errBuf.String(), "storage-pool create shared-lvm <node> <pool> san_a --shared-space san-a") {
+		!strings.HasSuffix(strings.TrimSpace(errBuf.String()), "blockstor storage-pool create shared-lvm <node> <pool> san_a --shared-space san-a") {
 		t.Fatalf("ps cdp --shared-space: exit %d, stderr %q; want the refusal with the commands to use", got, errBuf.String())
 	}
 

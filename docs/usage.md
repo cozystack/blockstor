@@ -321,13 +321,13 @@ blockstor storage-pool create shared-lvm worker-2 san san_a --shared-space san-a
 blockstor storage-pool create shared-lvm worker-3 san san_a --shared-space san-a
 ```
 
-This writes nothing to the LUN. The shared space id (`san-a`) names the LUN: it is a lowercase DNS-1123 name, at most 63 characters. The first call creates a `SharedSpace` object for it, and that node's satellite adopts the volume group it sees under `san_a`, recording its UUID. On every later node the satellite checks that it sees the volume group with that UUID; a node that sees another VG under that name reports the pool `Faulty`. Over REST the same is `POST /v1/nodes/<node>/storage-pools` with `"provider_kind": "SHARED_LVM"`, `"shared_space": "san-a"` and `"props": {"StorDriver/LvmVg": "san_a"}`.
+This writes nothing to the LUN. The shared space id (`san-a`) names the LUN: it is a lowercase DNS-1123 name, at most 63 characters. The first call creates a `SharedSpace` object for it, and that node's satellite adopts the volume group it sees under `san_a`, recording its UUID. On every later node the satellite checks that it sees the volume group with that UUID; a node that sees another VG under that name reports the pool `Faulty`.
 
 `shared-lvm-thin` is refused: it would make the thin kind, which is not served yet. `physical-storage create-device-pool ... --shared-space` is refused with the commands of steps 1 and 2.
 
 Each node with a pool of the space gets the node property `Aux/topology/shared-space.blockstor.org/san-a`; the StorageClass below uses it as the topology key `shared-space.blockstor.org/san-a`. `Aux/topology` is the namespace piraeus-operator starts linstor-csi with; it is set by the flag `--csi-topology-namespace` of the apiserver and the controller (or the variable `BLOCKSTOR_CSI_TOPOLOGY_NAMESPACE`, also read by the native `blockstor` CLI) and must equal linstor-csi's `--property-namespace`. A node registered by an earlier build, or under another namespace, carries the property under another name; blockstor still counts it in the space and moves it under the namespace in use when the apiserver starts. Restart the csi-node pod of such a node afterwards so linstor-csi reports the key.
 
-`linstor storage-pool create lvm <node> <pool> <vg> --shared-space <id>` keeps its LINSTOR meaning, a local `LVM` pool with a free space manager name, and does not create a shared pool.
+Create shared pools with `blockstor storage-pool create shared-lvm` only. `linstor storage-pool create lvm <node> <pool> <vg> --shared-space <id>` keeps its LINSTOR meaning, a local `LVM` pool with a free space manager name, and does not create a shared pool.
 
 Check the pools:
 

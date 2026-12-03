@@ -80,8 +80,7 @@ func SharedDevicePoolRefusal(vgName, device, spaceID string) error {
 	return fmt.Errorf("%w; create the volume group on the LUN first, once, from any node: "+
 		"pvcreate --metadatasize 64m --pvmetadatacopies 2 %s && "+
 		"vgcreate --setautoactivation n --physicalextentsize 4m %s %s; "+
-		"then on each node: blockstor storage-pool create shared-lvm <node> <pool> %s --shared-space %s "+
-		"(REST: provider_kind SHARED_LVM)",
+		"then on each node: blockstor storage-pool create shared-lvm <node> <pool> %s --shared-space %s",
 		ErrSharedDevicePool, device, vgName, device, vgName, spaceID)
 }
 
