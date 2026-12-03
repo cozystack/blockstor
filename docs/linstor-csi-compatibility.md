@@ -90,7 +90,7 @@ linstor-csi v1.13 accepts an RWX block volume without DRBD when every pool of th
 | DeleteVolume | the LV is removed once no node maps it |
 | CreateSnapshot | refused: the pool reports no snapshot support |
 
-A replica of such a volume looks like any storage-only replica: state `Created`, `InUse` while the device is open, no DRBD disk state. The StorageClass needs `allowRemoteVolumeAccess` with `fromSame` on the node property blockstor sets for the space, or the driver pins the volume to the node it was created on. A node that is offline while it has a volume mapped blocks that volume on every other node until it is fenced (the `node.kubernetes.io/out-of-service` taint, or `linstor node lost`). The differences from LINSTOR's shared storage pools are rows 113, 122 and 123 of `cli-parity-known-deltas.md`.
+A replica of such a volume looks like any storage-only replica: state `Created`, `InUse` while the device is open, no DRBD disk state. The StorageClass needs `allowRemoteVolumeAccess` with `fromSame` on the node property blockstor sets for the space, or the driver pins the volume to the node it was created on. A node that is offline while it has a volume mapped blocks that volume on every other node until it is fenced: on a LUN with persistent reservations by the `node.kubernetes.io/out-of-service` taint or `linstor node lost`, after which blockstor preempts the node's key; on a LUN without them only by the node's return or `linstor node lost` (see `docs/usage.md`). The differences from LINSTOR's shared storage pools are rows 113, 122 and 123 of `cli-parity-known-deltas.md`.
 
 ## Not served
 
