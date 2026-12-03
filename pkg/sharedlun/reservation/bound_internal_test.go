@@ -112,6 +112,20 @@ func TestThePathCommandBoundIsReadFromSysfs(t *testing.T) {
 	sysPath(t, sys, "sdc", "platform/host2/session1/target2:0:0/2:0:0:1", "30\n", "10\n")
 	writeFile(t, filepath.Join(sys, "class", "iscsi_session", "session1", "recovery_tmo"), "120\n")
 
+	// m3 of review r8: libiscsi's TMF timeouts, as iscsid sets them, and
+	// the kernel's defaults when the session does not show them.
+	sysPath(t, sys, "sdg", "platform/host6/session2/target6:0:0/6:0:0:1", "30\n", "10\n")
+	writeFile(t, filepath.Join(sys, "class", "iscsi_session", "session2", "recovery_tmo"), "5\n")
+	writeFile(t, filepath.Join(sys, "class", "iscsi_session", "session2", "abort_tmo"), "15\n")
+	writeFile(t, filepath.Join(sys, "class", "iscsi_session", "session2", "lu_reset_tmo"), "30\n")
+	writeFile(t, filepath.Join(sys, "class", "iscsi_session", "session2", "tgt_reset_tmo"), "30\n")
+
+	sysPath(t, sys, "sdh", "platform/host7/session3/target7:0:0/7:0:0:1", "30\n", "10\n")
+	writeFile(t, filepath.Join(sys, "class", "iscsi_session", "session3", "recovery_tmo"), "5\n")
+	writeFile(t, filepath.Join(sys, "class", "iscsi_session", "session3", "abort_tmo"), "bad\n")
+
+	sysPath(t, sys, "sdk", "pci0000:00/host10/port-10:0/end_device-10:0/target10:0:0/10:0:0:0", "30\n", "10\n")
+
 	sysPath(t, sys, "sdd", "pci0000:00/host3/rport-3:0-1/target3:0:0/3:0:0:1", "30\n", "10\n")
 	writeFile(t, filepath.Join(sys, "class", "fc_remote_ports", "rport-3:0-1", "fast_io_fail_tmo"), "5\n")
 	writeFile(t, filepath.Join(sys, "class", "fc_remote_ports", "rport-3:0-1", "dev_loss_tmo"), "60\n")
@@ -123,7 +137,8 @@ func TestThePathCommandBoundIsReadFromSysfs(t *testing.T) {
 	sysPath(t, sys, "sdf", "pci0000:00/virtio1/host5/target5:0:0/5:0:0:1", "30\n", "10\n")
 
 	for name, want := range map[string]time.Duration{
-		"sdc": 135 * time.Second, // iSCSI: 120 + 5 + 10
+		"sdc": 180 * time.Second, // iSCSI, default TMF timeouts: 120 + 5 + 10 + 15 + 30
+		"sdg": 85 * time.Second,  // iSCSI, iscsid's TMF timeouts: 5 + 5 + 15 + 30 + 30
 		"sdd": 20 * time.Second,  // FC with fast_io_fail_tmo: 5 + 5 + 10
 		"sde": 75 * time.Second,  // FC without it: 60 + 5 + 10
 	} {
@@ -133,12 +148,14 @@ func TestThePathCommandBoundIsReadFromSysfs(t *testing.T) {
 		}
 	}
 
-	_, err := PathCommandBound(sysBlock, "sdf")
-	if err == nil {
-		t.Error("a transport that is neither iSCSI nor FC has no known bound")
+	for _, name := range []string{"sdf", "sdk", "sdh"} {
+		_, err := PathCommandBound(sysBlock, name)
+		if err == nil {
+			t.Errorf("%s: a transport other than iSCSI or FC, or an unreadable timeout, has no known bound", name)
+		}
 	}
 
-	if got := MapCommandBound(sysBlock, []string{"sdc", "sdd", "sde"}); got != 135*time.Second {
+	if got := MapCommandBound(sysBlock, []string{"sdc", "sdd", "sde"}); got != 180*time.Second {
 		t.Errorf("a map's bound is its longest path's, got %v", got)
 	}
 

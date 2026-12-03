@@ -21,6 +21,7 @@ package reservation
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -32,28 +33,37 @@ import (
 // Channel; how long it keeps a command is not known.
 var errNoTransport = errors.New("the path's transport is neither iSCSI nor Fibre Channel")
 
+// libiscsi's task management timeouts when the session does not show
+// them (libiscsi.c, iscsi_session_setup): the abort, the LU reset and the
+// target reset (m3 of review r8).
+const (
+	defaultAbortTmo    = 10 * time.Second
+	defaultLUResetTmo  = 15 * time.Second
+	defaultTgtResetTmo = 30 * time.Second
+)
+
 // PathCommandBound is how long the register that adds the key to the
 // SCSI disk name (RegisterNoRetry) can still reach the target after it
 // was issued (M1 of reviews r6 and r7). The command's timer runs only
 // while it is dispatched: while the transport recovers, a queued command
 // is held, and a dispatched one has its timer reset. SG_IO runs it once,
 // so the bound is one recovery of the transport plus PathRegisterTimeout
-// plus the error handler's timeout:
+// plus the time its error handler may take:
 //   - iSCSI: the session's recovery_tmo (the time a session may stay
-//     down before its commands are failed);
+//     down before its commands are failed), and libiscsi's error
+//     handler, which escalates through an abort, an LU reset and a
+//     target reset, each waiting for the target's answer for the
+//     session's abort_tmo, lu_reset_tmo and tgt_reset_tmo (m3 of review
+//     r8);
 //   - Fibre Channel: the remote port's fast_io_fail_tmo, or its
-//     dev_loss_tmo when fast_io_fail_tmo is off.
+//     dev_loss_tmo when fast_io_fail_tmo is off, and the device's
+//     eh_timeout.
 //
 // sysBlock is /sys/block; the classes are read next to it.
 func PathCommandBound(sysBlock, name string) (time.Duration, error) {
 	device := filepath.Join(sysBlock, name, "device")
 
-	handler, err := readSeconds(filepath.Join(device, "eh_timeout"))
-	if err != nil {
-		return 0, err
-	}
-
-	recovery, err := transportRecovery(filepath.Dir(sysBlock), device)
+	recovery, handler, err := transportBound(filepath.Dir(sysBlock), device)
 	if err != nil {
 		return 0, fmt.Errorf("%s: %w", name, err)
 	}
@@ -78,31 +88,74 @@ func MapCommandBound(sysBlock string, paths []string) time.Duration {
 	return bound
 }
 
-// transportRecovery finds the iSCSI session or the FC remote port in the
-// sysfs path of the SCSI device and reads its recovery time.
-func transportRecovery(sys, device string) (time.Duration, error) {
+// transportBound finds the iSCSI session or the FC remote port in the
+// sysfs path of the SCSI device, and reads its
+// recovery time and the time its error handler may take.
+func transportBound(sys, device string) (time.Duration, time.Duration, error) {
 	resolved, err := filepath.EvalSymlinks(device)
 	if err != nil {
-		return 0, fmt.Errorf("resolve %s: %w", device, err)
+		return 0, 0, fmt.Errorf("resolve %s: %w", device, err)
 	}
 
 	for part := range strings.SplitSeq(resolved, string(filepath.Separator)) {
 		switch {
 		case strings.HasPrefix(part, "session"):
-			return readSeconds(filepath.Join(sys, "class", "iscsi_session", part, "recovery_tmo"))
+			return iscsiBound(filepath.Join(sys, "class", "iscsi_session", part))
 		case strings.HasPrefix(part, "rport-"):
-			rport := filepath.Join(sys, "class", "fc_remote_ports", part)
-
-			fast, err := readSeconds(filepath.Join(rport, "fast_io_fail_tmo"))
-			if err == nil {
-				return fast, nil
-			}
-
-			return readSeconds(filepath.Join(rport, "dev_loss_tmo"))
+			return portBound(filepath.Join(sys, "class", "fc_remote_ports", part), device)
 		}
 	}
 
-	return 0, errNoTransport
+	return 0, 0, errNoTransport
+}
+
+// iscsiBound reads an iSCSI session's recovery_tmo and the sum of its task
+// management timeouts, with libiscsi's defaults for those it does not
+// show.
+func iscsiBound(session string) (time.Duration, time.Duration, error) {
+	recovery, err := readSeconds(filepath.Join(session, "recovery_tmo"))
+	if err != nil {
+		return 0, 0, err
+	}
+
+	var handler time.Duration
+
+	for _, tmf := range []struct {
+		name string
+		def  time.Duration
+	}{{"abort_tmo", defaultAbortTmo}, {"lu_reset_tmo", defaultLUResetTmo}, {"tgt_reset_tmo", defaultTgtResetTmo}} {
+		tmo, err := readSeconds(filepath.Join(session, tmf.name))
+
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			tmo = tmf.def
+		case err != nil:
+			return 0, 0, err
+		}
+
+		handler += tmo
+	}
+
+	return recovery, handler, nil
+}
+
+// portBound reads an FC remote port's fast_io_fail_tmo, or its
+// dev_loss_tmo when that is off, and the device's eh_timeout.
+func portBound(port, device string) (time.Duration, time.Duration, error) {
+	handler, err := readSeconds(filepath.Join(device, "eh_timeout"))
+	if err != nil {
+		return 0, 0, err
+	}
+
+	recovery, err := readSeconds(filepath.Join(port, "fast_io_fail_tmo"))
+	if err != nil {
+		recovery, err = readSeconds(filepath.Join(port, "dev_loss_tmo"))
+		if err != nil {
+			return 0, 0, err
+		}
+	}
+
+	return recovery, handler, nil
 }
 
 // readSeconds reads a sysfs attribute in whole seconds; "off" and any
