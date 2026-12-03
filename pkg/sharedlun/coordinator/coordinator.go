@@ -34,10 +34,12 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/tools/events"
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	"github.com/cozystack/blockstor/pkg/sharedlun/reservation"
 	"github.com/cozystack/blockstor/pkg/sharedlun/vg"
 )
 
@@ -87,6 +89,14 @@ type Config struct {
 	Timings Timings
 	// Log is the coordinator's logger.
 	Log logr.Logger
+	// Reservations opens the LUN's device for its persistent
+	// reservation (section 9); nil leaves reservations alone.
+	Reservations reservation.Opener
+	// Reader reads the evidence about a node directly from the API
+	// server; nil reads through Client.
+	Reader client.Reader
+	// Events records the preempts on the SharedSpace; nil records none.
+	Events events.EventRecorder
 }
 
 // Coordinator is one term of one node as coordinator of one space: it
@@ -129,6 +139,12 @@ func (c *Coordinator) Lead(ctx context.Context) {
 
 	for {
 		err := c.pass(ctx)
+		if errors.Is(err, ErrFencedSelf) {
+			c.cfg.Log.Info("fenced on the shared space; stepping down", "space", c.cfg.SpaceID)
+
+			return
+		}
+
 		if err != nil && ctx.Err() == nil {
 			c.cfg.Log.Info("shared space pass failed", "space", c.cfg.SpaceID, "err", err)
 		}
@@ -159,9 +175,14 @@ func (c *Coordinator) takeOver(ctx context.Context) bool {
 		}
 
 		if previous != "" {
+			err = c.fencePrevious(ctx, previous, c.spaceDevices(ctx))
+			if err != nil && ctx.Err() == nil {
+				c.cfg.Log.Info("fence the previous coordinator", "space", c.cfg.SpaceID, "node", previous, "err", err)
+			}
+
 			c.setCondition(ctx, crdv1alpha1.SharedSpaceConditionCoordinatorReady, metav1.ConditionFalse,
 				"WaitingForPrevious", fmt.Sprintf("node %s coordinated this space and did not step down; "+
-					"metadata is frozen until it is back and idle or fenced (docs/shared-lun.md 5.2)", previous))
+					"metadata is frozen until it is back and idle or fenced (docs/shared-lun.md 5.2, 9.5)", previous))
 		}
 
 		select {
@@ -230,11 +251,17 @@ func (c *Coordinator) pass(ctx context.Context) error {
 	}
 
 	if space.Status.VGUUID == "" {
-		if strings.EqualFold(space.Annotations[crdv1alpha1.SharedSpaceInitNodeAnnotation], c.cfg.Node) {
-			return c.initialize(ctx, &space)
+		if !strings.EqualFold(space.Annotations[crdv1alpha1.SharedSpaceInitNodeAnnotation], c.cfg.Node) {
+			return nil
 		}
 
-		return nil
+		// The probe of D47 runs before anything is written to the LUN.
+		err = c.reservations(ctx, &space, []string{space.Annotations[crdv1alpha1.SharedSpaceInitDeviceAnnotation]})
+		if err != nil {
+			return fmt.Errorf("persistent reservations of %s: %w", space.Name, err)
+		}
+
+		return c.initialize(ctx, &space)
 	}
 
 	devs, err := c.cfg.Devices.Resolve(ctx, space.Status.PVUUIDs)
@@ -243,6 +270,20 @@ func (c *Coordinator) pass(ctx context.Context) error {
 			"DevicesNotFound", err.Error())
 
 		return fmt.Errorf("resolve the devices of %s: %w", space.Name, err)
+	}
+
+	// A coordinator whose own key is not registered cannot write on a
+	// space with reservations; one that was fenced stops (9.5).
+	err = c.reservations(ctx, &space, devs)
+	if err != nil {
+		c.setCondition(ctx, crdv1alpha1.SharedSpaceConditionCoordinatorReady, metav1.ConditionFalse,
+			"Reservations", err.Error())
+
+		if errors.Is(err, ErrFencedSelf) || space.Status.Reservations.State == crdv1alpha1.SharedSpaceReservationsEnabled {
+			return fmt.Errorf("persistent reservations of %s: %w", space.Name, err)
+		}
+
+		c.cfg.Log.Info("persistent reservations", "space", space.Name, "err", err)
 	}
 
 	ok, err := c.consistent(ctx, &space, devs)
@@ -256,6 +297,23 @@ func (c *Coordinator) pass(ctx context.Context) error {
 	err = c.reconcileVolumes(ctx, &space, devs)
 
 	return errors.Join(err, c.capacity(ctx, &space, devs))
+}
+
+// spaceDevices resolves the space's devices, or none.
+func (c *Coordinator) spaceDevices(ctx context.Context) []string {
+	var space crdv1alpha1.SharedSpace
+
+	err := c.cfg.Client.Get(ctx, client.ObjectKey{Name: c.cfg.SpaceID}, &space)
+	if err != nil || len(space.Status.PVUUIDs) == 0 {
+		return nil
+	}
+
+	devs, err := c.cfg.Devices.Resolve(ctx, space.Status.PVUUIDs)
+	if err != nil {
+		return nil
+	}
+
+	return devs
 }
 
 // capacity writes the volume group's size and free space into the space:
