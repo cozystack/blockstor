@@ -1,0 +1,96 @@
+vars: {
+  d2-config: {
+    layout-engine: elk
+    theme-id: 0
+  }
+}
+direction: down
+grid-rows: 2
+horizontal-gap: 80
+vertical-gap: 90
+
+classes: {
+  api: {style: {fill: "#eef3fb"; stroke: "#3b6fb6"}}
+  node: {style: {fill: "#f4f8ee"; stroke: "#5b8a2d"}}
+  pod: {style: {fill: "#ffffff"; stroke: "#5b8a2d"}}
+  proc: {style: {fill: "#ffffff"; stroke: "#777777"}}
+  dev: {style: {fill: "#fff7e6"; stroke: "#b9770e"}}
+  san: {style: {fill: "#fbeeee"; stroke: "#a33"}}
+}
+
+a: "Node A: writer of the volume" {
+  class: node
+
+  consumer: "consumer\ncontainer: mount or raw block\nKubeVirt VM: QEMU opens the device as raw" {class: proc}
+  dm: "/dev/mapper/bs-<rd>_00000\ndm-linear: stable path, open count, suspend" {class: dev}
+  vd: "/dev/vdX\nvirtio-blk on virtio_vdpa over VDUSE" {class: dev}
+
+  qsd: "blockstor-qsd pod (DaemonSet, OnDelete)" {
+    class: pod
+    sup: "supervisor\nstarts and restarts daemons, vdpa, dmsetup\nwrite threshold: growth request, suspend" {class: proc}
+    d: "qemu-storage-daemon, one per volume\nvduse-blk (write-through) -> qcow2 -> host_device (O_DIRECT)" {class: proc}
+    sup -> d: QMP
+  }
+
+  sat: "satellite\nlvchange -ay / --refresh / -an\nintent and reports under the attach epoch\nrelays growth requests" {class: proc}
+  lv: "/dev/<vg>/<rd>_00000\nLV, active on the writer only" {class: dev}
+
+  consumer -> dm: {style.stroke: "#222222"}
+  dm -> vd: {style.stroke: "#222222"}
+  vd -> qsd.d: {style.stroke: "#222222"}
+  qsd.d -> lv: {style.stroke: "#222222"}
+  sat -> qsd.sup: "unix socket" {style.stroke: "#3b6fb6"}
+}
+
+b: "Node B: second consumer during a live migration" {
+  class: node
+
+  consumer: "target QEMU\nsilent until switchover" {class: proc}
+  dm: "/dev/mapper/bs-<rd>_00000" {class: dev}
+  vd: "/dev/vdX" {class: dev}
+  qsd: "blockstor-qsd pod" {
+    class: pod
+    d: "qemu-storage-daemon\nvduse-blk -> NBD client\nno LV mapped, no image open" {class: proc}
+  }
+  sat: "satellite\nafter A has let go: maps the LV,\nrestarts the daemon on the local image" {class: proc}
+
+  consumer -> dm: {style.stroke: "#222222"}
+  dm -> vd: {style.stroke: "#222222"}
+  vd -> qsd.d: {style.stroke: "#222222"}
+  sat -> qsd: "unix socket" {style.stroke: "#3b6fb6"}
+}
+
+kube: "Kubernetes API" {
+  class: api
+  objs: |md
+    **SharedSpace**: VG identity, capacity, qcow2 growth policy\
+    **Lease**: which satellite is the coordinator\
+    **SharedVolume** per LV: virtual size, LV size, cap, spec.attach\
+    (nodes, writerNode, epoch)\
+    **Resource** per node: the wire row and the node's report\
+    (epoch, imageOpenEpoch, growth request, allocated size)
+  |
+}
+
+c: "Coordinator node (any node of the space)" {
+  class: node
+  sat: "satellite holding the Lease\nlvcreate, qcow2 format, lvextend, lvremove" {class: proc}
+}
+
+lun: "Shared LUN: one VG, autoactivation off" {
+  class: san
+  shape: cylinder
+}
+
+legend: |md
+  black: the data path; blue: control through the API and the node's socket;\
+  green: writes to the LUN (volume data from the writer, VG metadata from the coordinator only);\
+  dashed: NBD over TLS-PSK, only while a second node is attached
+| {near: bottom-center}
+
+kube -> a: {style.stroke: "#3b6fb6"}
+kube -> b: {style.stroke: "#3b6fb6"}
+kube -> c.sat: {style.stroke: "#3b6fb6"}
+b.qsd.d -> a.qsd.d: "reads and writes" {style: {stroke: "#b9770e"; stroke-dash: 4}}
+a.lv -> lun: {style.stroke: "#5b8a2d"}
+c.sat -> lun: "VG metadata" {style.stroke: "#5b8a2d"}
