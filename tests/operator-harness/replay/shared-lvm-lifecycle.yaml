@@ -1,0 +1,165 @@
+name: shared-lvm-lifecycle
+description: |
+  Shared thick LVM (docs/shared-lun.md, phase 1) through the unmodified
+  `linstor` client: a storage-only volume in a SHARED_LVM pool is created,
+  attached on one node, handed over to another, given an attachment row on a
+  third node by make-available, resized, and deleted. Also pins the
+  refusals an operator meets on such a pool: DRBD and LUKS over it, and a
+  third node while two hold the volume is not reachable from the CLI (no
+  auto_manage_dual_primary flag), so it is covered by the cli-matrix cell.
+
+  Phases:
+    1. rd c / vd c / r c node1 -s san: one row, INACTIVE (D32), layer
+       stack STORAGE.
+    2. make-available node1, unmake-available node1, make-available node2:
+       a move; the replica on node1 stays (D13).
+    3. make-available node3: a node of the space without a replica gets
+       one with its pool of the space.
+    4. vd set-size grows the volume.
+    5. A second definition with DRBD,STORAGE and one with LUKS,STORAGE
+       over the shared pool: r c is refused (exit 10).
+    6. rd d removes every row.
+
+  The shared pool must exist on three nodes before the run (docs/usage.md,
+  "Shared-LUN pools"): this workflow does not initialise a LUN. Without it
+  the storage_pool_min_nodes gate SKIPs the workflow.
+
+  L6 companion: tests/e2e/cli-matrix/shared-lvm-lifecycle.sh (creates the
+  pools, checks the mappings on the nodes, the data across a move, two
+  consumers and the REST-only refusals).
+
+prerequisites:
+  min_nodes: 3
+  storage_pool: san
+  storage_pool_min_nodes: { name: san, min: 3 }
+
+vars:
+  sp: san
+
+steps:
+  # --- Phase 1: one inactive row ---
+  - name: create-rd
+    cmd: ["resource-definition", "create", "{{rd}}", "--layer-list", "storage"]
+    expect_exit: 0
+  - name: create-vd
+    cmd: ["volume-definition", "create", "{{rd}}", "64M"]
+    expect_exit: 0
+  - name: r-c-node1
+    cmd: ["resource", "create", "{{node1}}", "{{rd}}", "--storage-pool", "{{sp}}"]
+    expect_exit: 0
+    await:
+      kind: replica_count
+      rd: "{{rd}}"
+      min: 1
+      timeout_s: 120
+  - name: layer-stack-is-storage
+    cmd: ["resource-definition", "list", "--resource-definitions", "{{rd}}"]
+    expect_exit: 0
+    await:
+      kind: rd_layer_stack
+      rd: "{{rd}}"
+      expected: "STORAGE"
+      timeout_s: 30
+
+  # --- Phase 2: attach on node1, move to node2 ---
+  - name: make-available-node1
+    cmd: ["resource", "make-available", "{{node1}}", "{{rd}}"]
+    expect_exit: 0
+  - name: unmake-available-node1
+    cmd: ["resource", "unmake-available", "{{node1}}", "{{rd}}"]
+    expect_exit: 0
+  - name: make-available-node2
+    # node2 has no row yet: make-available creates it with node2's pool of
+    # the space, then waits for node1 to let go before it maps.
+    cmd: ["resource", "make-available", "{{node2}}", "{{rd}}"]
+    expect_exit: 0
+    await:
+      kind: replica_count
+      rd: "{{rd}}"
+      min: 2
+      timeout_s: 60
+  - name: node1-row-kept
+    # unmake-available leaves the row in place (D13).
+    cmd: ["resource", "list", "--resources", "{{rd}}"]
+    expect_exit: 0
+    await:
+      kind: replica_count_max
+      rd: "{{rd}}"
+      max: 2
+      hold_s: 5
+
+  # --- Phase 3: a row on node3 ---
+  - name: unmake-available-node2
+    cmd: ["resource", "unmake-available", "{{node2}}", "{{rd}}"]
+    expect_exit: 0
+  - name: make-available-node3
+    cmd: ["resource", "make-available", "{{node3}}", "{{rd}}"]
+    expect_exit: 0
+    await:
+      kind: replica_count
+      rd: "{{rd}}"
+      min: 3
+      timeout_s: 60
+
+  # --- Phase 4: resize ---
+  - name: vd-set-size
+    cmd: ["volume-definition", "set-size", "{{rd}}", "0", "128M"]
+    expect_exit: 0
+    await:
+      kind: vd_size_kib
+      rd: "{{rd}}"
+      vol: 0
+      expected_kib: 131072
+      timeout_s: 120
+  - name: unmake-available-node3
+    cmd: ["resource", "unmake-available", "{{node3}}", "{{rd}}"]
+    expect_exit: 0
+
+  # --- Phase 5: refusals ---
+  - name: create-rd-drbd
+    cmd: ["resource-definition", "create", "{{rd}}-drbd", "--layer-list", "drbd,storage"]
+    expect_exit: 0
+  - name: create-vd-drbd
+    cmd: ["volume-definition", "create", "{{rd}}-drbd", "64M"]
+    expect_exit: 0
+  - name: r-c-drbd-over-shared-refused
+    cmd: ["resource", "create", "{{node1}}", "{{rd}}-drbd", "--storage-pool", "{{sp}}"]
+    expect_exit: 10
+    await:
+      kind: resource_absent
+      rd: "{{rd}}-drbd"
+      node: "{{node1}}"
+      timeout_s: 10
+  - name: create-rd-luks
+    # A stand without an encryption passphrase refuses a LUKS definition
+    # outright (exit 10); the replica create below is refused either way.
+    cmd: ["resource-definition", "create", "{{rd}}-luks", "--layer-list", "luks,storage"]
+    expect_exit: [0, 10]
+  - name: create-vd-luks
+    cmd: ["volume-definition", "create", "{{rd}}-luks", "64M"]
+    expect_exit: [0, 10]
+  - name: r-c-luks-over-shared-refused
+    cmd: ["resource", "create", "{{node1}}", "{{rd}}-luks", "--storage-pool", "{{sp}}"]
+    expect_exit: 10
+    await:
+      kind: resource_absent
+      rd: "{{rd}}-luks"
+      node: "{{node1}}"
+      timeout_s: 10
+
+  # --- Phase 6: delete ---
+  - name: rd-d
+    cmd: ["resource-definition", "delete", "{{rd}}"]
+    expect_exit: 0
+    await:
+      kind: rd_absent
+      rd: "{{rd}}"
+      timeout_s: 120
+
+teardown:
+  - cmd: ["resource-definition", "delete", "{{rd}}-drbd"]
+  - cmd: ["resource-definition", "delete", "{{rd}}-luks"]
+  - cmd: ["resource-definition", "delete", "{{rd}}"]
+
+invariants:
+  - no_orphans
