@@ -777,6 +777,12 @@ func (s *state) candidateNodeProps(pool *apiv1.StoragePool) (map[string]string, 
 		return nil, false
 	}
 
+	// A node without the space's node property cannot contribute its
+	// topology key yet: no replica goes there (docs/shared-lun.md D26).
+	if apiv1.IsSharedPoolKind(pool.ProviderKind) && !apiv1.NodeInSharedSpace(nodeProps, pool.SharedSpaceID) {
+		return nil, false
+	}
+
 	// ProviderKind mixing gate (Bug 76): see allowsKindMix doc.
 	if !s.allowsKindMix(pool.ProviderKind) {
 		return nil, false

@@ -34,7 +34,12 @@ import (
 // "san", and pvc-l with a replica on n1 in "thin".
 func seedSharedCluster(ctx context.Context, backend store.Store) {
 	for _, n := range []string{"n1", "n2", "n3"} {
-		_ = backend.Nodes().Create(ctx, &apiv1.Node{Name: n, Type: apiv1.NodeTypeSatellite})
+		props := map[string]string{}
+		if n != "n3" {
+			props[apiv1.SharedSpaceNodeProp("san-a")] = "true"
+		}
+
+		_ = backend.Nodes().Create(ctx, &apiv1.Node{Name: n, Type: apiv1.NodeTypeSatellite, Props: props})
 		_ = backend.StoragePools().Create(ctx, &apiv1.StoragePool{
 			StoragePoolName: "thin", NodeName: n, ProviderKind: apiv1.StoragePoolKindLVMThin,
 			FreeCapacity: 1 << 30, TotalCapacity: 1 << 30, SupportsSnapshot: true,
@@ -47,6 +52,12 @@ func seedSharedCluster(ctx context.Context, backend store.Store) {
 			SharedSpaceID: "san-a", FreeCapacity: 1 << 30, TotalCapacity: 1 << 30,
 		})
 	}
+
+	// A pool of space san-a on n3, which lacks the space's node property.
+	_ = backend.StoragePools().Create(ctx, &apiv1.StoragePool{
+		StoragePoolName: "san-out", NodeName: "n3", ProviderKind: apiv1.StoragePoolKindSharedLVMThin,
+		SharedSpaceID: "san-a", FreeCapacity: 1 << 30, TotalCapacity: 1 << 30,
+	})
 
 	for rd, replicas := range map[string]map[string]string{
 		"pvc-s": {"n1": "san", "n2": "san"},
@@ -130,6 +141,10 @@ func TestSharedPoolRefusalsNativeDoor(t *testing.T) {
 		"autoplace with DRBD into a shared pool": {
 			[]string{"resource", "create", "pvc-new", "--auto-place", "2", "--storage-pool", "san", "--layer-list", "drbd,storage"},
 			"STORAGE only",
+		},
+		"shared replica on a node outside the space": {
+			[]string{"resource", "create", "n3", "pvc-s", "--storage-pool", "san-out"},
+			"does not belong to the shared space",
 		},
 		"device pool with a shared space": {
 			[]string{"physical-storage", "create-device-pool", "lvmthin", "n3", "/dev/sdb", "--pool-name", "san", "--shared-space", "san-a"},

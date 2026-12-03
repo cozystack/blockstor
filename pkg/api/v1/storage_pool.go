@@ -140,6 +140,23 @@ func IsSharedPoolKind(kind string) bool {
 	return kind == StoragePoolKindSharedLVM || kind == StoragePoolKindSharedLVMThin
 }
 
+// SharedSpaceNodePropPrefix prefixes the node property that says a node
+// belongs to a shared space (docs/shared-lun.md 10.4, D26): every node
+// with a pool of space <id> carries `Aux/shared-space.blockstor.org/<id>`
+// set to "true". linstor-csi turns it into a topology segment.
+const SharedSpaceNodePropPrefix = "Aux/shared-space.blockstor.org/"
+
+// SharedSpaceNodeProp returns the node property of the shared space id.
+func SharedSpaceNodeProp(id string) string {
+	return SharedSpaceNodePropPrefix + id
+}
+
+// NodeInSharedSpace reports whether a node with props belongs to the
+// shared space id.
+func NodeInSharedSpace(props map[string]string, id string) bool {
+	return id != "" && props[SharedSpaceNodeProp(id)] == "true"
+}
+
 // WireProviderKind is the provider kind LINSTOR clients see for kind:
 // the shared kinds read as LVM and LVM_THIN, which with shared_space set
 // is how LINSTOR itself presents shared storage. Every other kind is

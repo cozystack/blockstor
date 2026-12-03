@@ -61,6 +61,10 @@ var (
 	// pools at once.
 	ErrSharedPoolMix = errors.New("all replicas of a definition in a shared pool must be in pools of one shared space and kind")
 
+	// ErrSharedNodeNotInSpace refuses a replica in a shared pool on a node
+	// that does not carry the space's node property yet (D26).
+	ErrSharedNodeNotInSpace = errors.New("the node does not belong to the shared space yet")
+
 	// ErrSharedDevicePool refuses `ps cdp` with a shared space until
 	// the coordinator can initialise a LUN once (docs/shared-lun.md 4.3).
 	ErrSharedDevicePool = errors.New(
@@ -153,6 +157,24 @@ func SharedLayerStack(stack []string) error {
 	}
 
 	return nil
+}
+
+// SharedNodeInSpace refuses a replica in pool, a pool of a shared kind,
+// on a node whose properties (nodeProps) lack the space's node property:
+// the node cannot contribute the space's topology key yet, so no volume
+// may get a row there (docs/shared-lun.md 10.4, D26). A pool of a local
+// kind passes.
+func SharedNodeInSpace(pool *apiv1.StoragePool, nodeProps map[string]string) error {
+	if pool == nil || !apiv1.IsSharedPoolKind(pool.ProviderKind) {
+		return nil
+	}
+
+	if apiv1.NodeInSharedSpace(nodeProps, pool.SharedSpaceID) {
+		return nil
+	}
+
+	return fmt.Errorf("%w: node %s has no property %s=true for pool %s", ErrSharedNodeNotInSpace,
+		pool.NodeName, apiv1.SharedSpaceNodeProp(pool.SharedSpaceID), pool.StoragePoolName)
 }
 
 // SharedReplicaCreate checks a replica about to be created (6.5): pool is

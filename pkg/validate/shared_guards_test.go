@@ -176,3 +176,30 @@ func TestAutoplaceShared(t *testing.T) {
 		}
 	}
 }
+
+func TestSharedNodeInSpace(t *testing.T) {
+	t.Parallel()
+
+	pools := guardPools()
+	san, _ := validate.PoolNamed(pools, "n1", "san")
+	thin, _ := validate.PoolNamed(pools, "n1", "thin")
+	member := map[string]string{apiv1.SharedSpaceNodeProp("san-a"): "true"}
+
+	checks := map[string]struct {
+		err  error
+		want error
+	}{
+		"member of the space":        {validate.SharedNodeInSpace(&san, member), nil},
+		"no property":                {validate.SharedNodeInSpace(&san, nil), validate.ErrSharedNodeNotInSpace},
+		"property of another space":  {validate.SharedNodeInSpace(&san, map[string]string{apiv1.SharedSpaceNodeProp("san-b"): "true"}), validate.ErrSharedNodeNotInSpace},
+		"property not true":          {validate.SharedNodeInSpace(&san, map[string]string{apiv1.SharedSpaceNodeProp("san-a"): "false"}), validate.ErrSharedNodeNotInSpace},
+		"local pool without the key": {validate.SharedNodeInSpace(&thin, nil), nil},
+		"no pool":                    {validate.SharedNodeInSpace(nil, nil), nil},
+	}
+
+	for name, check := range checks {
+		if !errors.Is(check.err, check.want) || (check.want == nil && check.err != nil) {
+			t.Errorf("%s: got %v, want %v", name, check.err, check.want)
+		}
+	}
+}

@@ -124,6 +124,15 @@ func refuseSharedReplicaCreate(ctx context.Context, run *runContext, res *apiv1.
 	stack := definitionStack(ctx, run, res.Name, nil)
 
 	err = validate.SharedReplicaCreate(res, pool, stack, replicas, pools)
+	if err == nil && pool != nil && apiv1.IsSharedPoolKind(pool.ProviderKind) {
+		node, nodeErr := run.Store.Nodes().Get(ctx, res.NodeName)
+		if nodeErr != nil {
+			return fmt.Errorf("get node %s: %w", res.NodeName, nodeErr)
+		}
+
+		err = validate.SharedNodeInSpace(pool, node.Props)
+	}
+
 	if err != nil {
 		return fmt.Errorf("create resource %s on %s: %w", res.Name, res.NodeName, err)
 	}

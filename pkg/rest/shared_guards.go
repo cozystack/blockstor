@@ -143,7 +143,17 @@ func (s *Server) refuseSharedReplicaCreate(w http.ResponseWriter, r *http.Reques
 		stack = s.resolveAutoplaceLayerStack(r.Context(), &rd)
 	}
 
-	return writeSharedRefusal(w, validate.SharedReplicaCreate(res, pool, stack, replicas, pools), nil)
+	err = validate.SharedReplicaCreate(res, pool, stack, replicas, pools)
+	if err == nil && pool != nil && apiv1.IsSharedPoolKind(pool.ProviderKind) {
+		node, nodeErr := s.Store.Nodes().Get(r.Context(), res.NodeName)
+		if nodeErr != nil {
+			return writeSharedRefusal(w, nil, fmt.Errorf("get node %s: %w", res.NodeName, nodeErr))
+		}
+
+		err = validate.SharedNodeInSpace(pool, node.Props)
+	}
+
+	return writeSharedRefusal(w, err, nil)
 }
 
 // refuseSharedAutoplace checks an autoplace into shared pools: its

@@ -40,9 +40,17 @@ func seedSharedDefinition(t *testing.T) store.Store {
 	ctx := t.Context()
 
 	for _, n := range []string{"n1", "n2", "n3"} {
-		seedNodeForF2(t, st, n)
+		props := map[string]string{}
+		if n != "n3" {
+			props[apiv1.SharedSpaceNodeProp("san-a")] = "true"
+		}
 
-		err := st.StoragePools().Create(ctx, &apiv1.StoragePool{
+		err := st.Nodes().Create(ctx, &apiv1.Node{Name: n, Type: apiv1.NodeTypeSatellite, Props: props})
+		if err != nil {
+			t.Fatalf("seed node: %v", err)
+		}
+
+		err = st.StoragePools().Create(ctx, &apiv1.StoragePool{
 			StoragePoolName: "thin", NodeName: n, ProviderKind: apiv1.StoragePoolKindLVMThin,
 			FreeCapacity: 1 << 30, TotalCapacity: 1 << 30, SupportsSnapshot: true,
 		})
@@ -59,6 +67,15 @@ func seedSharedDefinition(t *testing.T) store.Store {
 		if err != nil {
 			t.Fatalf("seed san: %v", err)
 		}
+	}
+
+	// A pool of space san-a on n3, which lacks the space's node property.
+	err := st.StoragePools().Create(ctx, &apiv1.StoragePool{
+		StoragePoolName: "san-out", NodeName: "n3", ProviderKind: apiv1.StoragePoolKindSharedLVMThin,
+		SharedSpaceID: "san-a", FreeCapacity: 1 << 30, TotalCapacity: 1 << 30,
+	})
+	if err != nil {
+		t.Fatalf("seed san-out: %v", err)
 	}
 
 	for rd, replicas := range map[string]map[string]string{
@@ -296,6 +313,10 @@ func TestSharedReplicaCreateRefusals(t *testing.T) {
 		"local replica of a shared definition": {
 			"pvc-s", "", `{"resource":{"node_name":"n3","props":{"StorPoolName":"thin"}}}`,
 			"one shared space and kind",
+		},
+		"shared replica on a node outside the space": {
+			"pvc-new", "STORAGE", `{"resource":{"node_name":"n3","props":{"StorPoolName":"san-out"}}}`,
+			"does not belong to the shared space",
 		},
 		"shared replica of a local definition": {
 			"pvc-l", "", `{"resource":{"node_name":"n2","props":{"StorPoolName":"san"}}}`,

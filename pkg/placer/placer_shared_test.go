@@ -27,14 +27,18 @@ import (
 )
 
 // seedSharedPools creates n1..n3 with a SHARED_LVM_THIN pool "san": n1 and
-// n2 in space san-a, n3 in space san-b.
+// n2 in space san-a, n3 in space san-b, each node carrying the property
+// of its space.
 func seedSharedPools(t *testing.T, st store.Store) {
 	t.Helper()
 
 	ctx := t.Context()
 
-	for _, n := range []string{"n1", "n2", "n3"} {
-		err := st.Nodes().Create(ctx, &apiv1.Node{Name: n, Type: apiv1.NodeTypeSatellite})
+	for n, space := range map[string]string{"n1": "san-a", "n2": "san-a", "n3": "san-b"} {
+		err := st.Nodes().Create(ctx, &apiv1.Node{
+			Name: n, Type: apiv1.NodeTypeSatellite,
+			Props: map[string]string{apiv1.SharedSpaceNodeProp(space): "true"},
+		})
 		if err != nil {
 			t.Fatalf("seed node: %v", err)
 		}
@@ -63,6 +67,36 @@ func TestPlaceSkipsUnnamedSharedPools(t *testing.T) {
 	placed, _, err := placer.New(st).Place(t.Context(), "pvc-1", &apiv1.AutoSelectFilter{PlaceCount: 1})
 	if err == nil && placed != 0 {
 		t.Fatalf("placed %d replicas on %v without naming a shared pool", placed, replicaNodes(t, st, "pvc-1"))
+	}
+}
+
+// docs/shared-lun.md D26: a node without the space's node property gets
+// no replica in a pool of that space.
+func TestPlaceSharedKindSkipsNodeOutsideSpace(t *testing.T) {
+	t.Parallel()
+
+	st := store.NewInMemory()
+	seedSharedPools(t, st)
+
+	node, err := st.Nodes().Get(t.Context(), "n2")
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+
+	node.Props = map[string]string{}
+
+	err = st.Nodes().Update(t.Context(), &node)
+	if err != nil {
+		t.Fatalf("update: %v", err)
+	}
+
+	placed, _, err := placer.New(st).Place(t.Context(), "pvc-1", &apiv1.AutoSelectFilter{PlaceCount: 2, StoragePool: "san"})
+	if err != nil {
+		t.Fatalf("Place: %v", err)
+	}
+
+	if on := replicaNodes(t, st, "pvc-1"); on["n2"] || placed != 1 {
+		t.Fatalf("placed %d on %v; n2 lacks the property of san-a", placed, on)
 	}
 }
 
