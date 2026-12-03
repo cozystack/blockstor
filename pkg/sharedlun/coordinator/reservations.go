@@ -53,11 +53,14 @@ const (
 
 // Reasons of the Reservations condition.
 const (
-	reasonEnabled     = "Enabled"
-	reasonEnabling    = "Enabling"
-	reasonUnsupported = "Unsupported"
-	reasonDisabled    = "Disabled"
-	reasonStateLost   = "StateLost"
+	reasonEnabled  = "Enabled"
+	reasonEnabling = "Enabling"
+	// reasonProbeRetrying: the device could not be read now (M4 of
+	// review r2); the state stays unset and the probe runs again.
+	reasonProbeRetrying = "ProbeRetrying"
+	reasonUnsupported   = "Unsupported"
+	reasonDisabled      = "Disabled"
+	reasonStateLost     = "StateLost"
 )
 
 // ReasonNoPersistence starts the reason of a space whose target cannot
@@ -163,6 +166,13 @@ func (c *Coordinator) probe(ctx context.Context, dev reservation.Device) {
 		_, err = dev.ReadReservation()
 	}
 
+	if errors.Is(err, reservation.ErrTransient) {
+		c.setCondition(ctx, crdv1alpha1.SharedSpaceConditionReservations, metav1.ConditionFalse, reasonProbeRetrying,
+			"the reservation keys cannot be read on this device now; the probe is retried: "+err.Error())
+
+		return
+	}
+
 	if err != nil {
 		c.setReservations(ctx, crdv1alpha1.SharedSpaceReservationsUnsupported, false,
 			"the reservation keys cannot be read on this device and kernel: "+err.Error())
@@ -228,8 +238,18 @@ func (c *Coordinator) ownKey(ctx context.Context, dev reservation.Device, space 
 // of every node that may map an LV are registered, the reservation is
 // taken, and the persistence read from the target (D47).
 func (c *Coordinator) enableReservations(ctx context.Context, dev reservation.Device, space *crdv1alpha1.SharedSpace) error {
+	// A refused register alone is not enough to give up (M4 of review
+	// r2): the target's capabilities have to say it cannot persist.
 	if seen, ok := attach.Observed(space, c.cfg.Node); ok && strings.HasPrefix(seen.Reason, ReasonNoPersistence) {
-		c.setReservations(ctx, crdv1alpha1.SharedSpaceReservationsUnsupported, false, seen.Reason)
+		caps, err := dev.Capabilities()
+		if err == nil && !caps.PTPLCapable {
+			c.setReservations(ctx, crdv1alpha1.SharedSpaceReservationsUnsupported, false, seen.Reason)
+
+			return nil
+		}
+
+		c.setCondition(ctx, crdv1alpha1.SharedSpaceConditionReservations, metav1.ConditionFalse, reasonEnabling,
+			"this node's register was refused although the target reports it can persist; retrying: "+seen.Reason)
 
 		return nil
 	}

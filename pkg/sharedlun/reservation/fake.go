@@ -40,6 +40,14 @@ type FakeTarget struct {
 
 	// Unsupported makes every command answer ErrNotSupported.
 	Unsupported bool
+	// Transient makes every command answer ErrTransient, as a dm map
+	// with all paths gone or suspended does.
+	Transient bool
+	// TransientRegister makes only a register answer ErrTransient.
+	TransientRegister bool
+	// RefuseRegister makes a register answer ErrRefused, as a target
+	// without PTPL_C answers the APTPL bit the kernel sets.
+	RefuseRegister bool
 	// Caps is what REPORT CAPABILITIES answers; CapsErr replaces it.
 	Caps    Capabilities
 	CapsErr error
@@ -168,6 +176,14 @@ func (d *fakeDevice) Register(oldKey, newKey uint64) error {
 
 	if err != nil {
 		return err
+	}
+
+	if d.t.RefuseRegister {
+		return fmt.Errorf("%w: fake target", ErrRefused)
+	}
+
+	if d.t.TransientRegister {
+		return fmt.Errorf("%w: fake target", ErrTransient)
 	}
 
 	cur, registered := d.t.regs[port]
@@ -300,6 +316,10 @@ func (d *fakeDevice) begin(op string, args ...uint64) (string, error) {
 
 	if d.t.Unsupported {
 		return "", fmt.Errorf("%w: fake target", ErrNotSupported)
+	}
+
+	if d.t.Transient {
+		return "", fmt.Errorf("%w: fake target", ErrTransient)
 	}
 
 	return d.t.port(d.node), nil

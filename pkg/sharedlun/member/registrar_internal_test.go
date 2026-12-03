@@ -289,6 +289,36 @@ func TestALostKeyIsReportedNotReplaced(t *testing.T) {
 	}
 }
 
+// M4 of review r2: a device that cannot take the check now (a dm map
+// suspended for a table reload) is no lost registration.
+func TestATransientCheckLosesNothing(t *testing.T) {
+	t.Parallel()
+
+	w := newRegWorld(t, 1, nil)
+	w.runner.Swept.Mark("san-a")
+
+	err := w.register(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, set := range []func(){
+		func() { w.target.Transient = true },
+		func() { w.target.Transient, w.target.TransientRegister = false, true },
+	} {
+		set()
+
+		err = w.register(t)
+		if !errors.Is(err, reservation.ErrTransient) {
+			t.Fatalf("want the transient error back, got %v", err)
+		}
+
+		if e := w.entry(t); e.State != crdv1alpha1.SharedSpaceNodeRegistered {
+			t.Fatalf("a transient failure must not report the key lost, got %+v", e)
+		}
+	}
+}
+
 func TestANodeWhoseKeyCollidesRefuses(t *testing.T) {
 	t.Parallel()
 
@@ -432,7 +462,7 @@ func TestARefusedRegisterSaysNoPersistence(t *testing.T) {
 		s.Status.Reservations.State = crdv1alpha1.SharedSpaceReservationsEnabling
 	})
 	w.runner.Swept.Mark("san-a")
-	w.target.Unsupported = true
+	w.target.RefuseRegister = true
 
 	err := w.register(t)
 	if err != nil {

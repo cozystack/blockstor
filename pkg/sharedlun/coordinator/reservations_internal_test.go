@@ -355,11 +355,42 @@ func TestARegisterRefusedForPersistenceMakesTheSpaceUnsupported(t *testing.T) {
 		Node: self, State: crdv1alpha1.SharedSpaceNodeUnregistered, KeyEpoch: 1,
 		Reason: ReasonNoPersistence + "the register (with APTPL set) was refused",
 	})
+
+	// A refused register alone does not give up while the target says
+	// it can persist (M4 of review r2).
+	mustPass(t, w)
+
+	if w.state(t) != crdv1alpha1.SharedSpaceReservationsEnabling {
+		t.Fatalf("one refused register must not make the space Unsupported, got %q", w.state(t))
+	}
+
+	w.target.Caps.PTPLCapable = false
 	mustPass(t, w)
 
 	if r := getSpace(t, w.cli).Status.Reservations; r.State != crdv1alpha1.SharedSpaceReservationsUnsupported ||
 		!strings.HasPrefix(r.Reason, ReasonNoPersistence) {
 		t.Fatalf("want Unsupported with NoPersistence, got %+v", r)
+	}
+}
+
+// M4 of review r2: a device that cannot be read now (a dm map with all
+// paths gone, or suspended) is probed again, never made Unsupported.
+func TestATransientDeviceIsProbedAgain(t *testing.T) {
+	t.Parallel()
+
+	w := newPRWorld(t, nil)
+	w.target.Transient = true
+	mustPass(t, w)
+
+	if w.state(t) != "" {
+		t.Fatalf("want no state while the device cannot be read, got %q", w.state(t))
+	}
+
+	w.target.Transient = false
+	mustPass(t, w)
+
+	if w.state(t) != crdv1alpha1.SharedSpaceReservationsEnabling {
+		t.Fatalf("want Enabling once the device can be read, got %q", w.state(t))
 	}
 }
 

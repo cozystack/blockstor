@@ -142,6 +142,9 @@ func SpaceReservationWarning(space *crdv1alpha1.SharedSpace) (string, string) {
 	case r.State == crdv1alpha1.SharedSpaceReservationsUnsupported:
 		return fmt.Sprintf("shared space %s: the LUN does not support persistent reservations; %s", space.Name,
 			trustedOnly), r.Reason
+	case r.State == "":
+		return fmt.Sprintf("shared space %s: persistent reservations are not probed yet; until they are, %s",
+			space.Name, trustedOnly), "the coordinator has not read the LUN's reservation state yet"
 	case r.State == crdv1alpha1.SharedSpaceReservationsEnabling:
 		return fmt.Sprintf("shared space %s: persistent reservations are being enabled; until they are, %s",
 			space.Name, trustedOnly), "waiting for the nodes with volumes mapped to register their keys"

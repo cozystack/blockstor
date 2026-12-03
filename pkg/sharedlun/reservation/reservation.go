@@ -40,8 +40,16 @@ var (
 	// answers it when this initiator port is not registered with the key.
 	ErrConflict = errors.New("reservation conflict")
 	// ErrNotSupported: the device, its driver or the kernel cannot do
-	// the operation.
+	// the operation (EOPNOTSUPP, or ILLEGAL REQUEST from the target).
 	ErrNotSupported = errors.New("persistent reservations are not supported")
+	// ErrRefused: the target refused a field of the command (EINVAL).
+	// For a register it is the APTPL bit the kernel always sets, on a
+	// target that cannot persist (D44).
+	ErrRefused = errors.New("the target refused a field of the reservation command")
+	// ErrTransient: the device cannot take the command now (ENOTTY from
+	// a device-mapper map without a usable table, EAGAIN while it is
+	// suspended, EBUSY). Retried; never a reason for Unsupported.
+	ErrTransient = errors.New("the device cannot take reservation commands now")
 )
 
 // ReasonRegistrationLost is the reason of a node's entry after its

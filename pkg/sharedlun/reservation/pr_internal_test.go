@@ -52,10 +52,11 @@ func TestOnlyZeroIsGood(t *testing.T) {
 	}{
 		{0, 0, nil},
 		{prStatusReservationConflict, 0, ErrConflict},
-		{0x02, 0, errNotGood}, // CHECK CONDITION
-		{0x08, 0, errNotGood}, // BUSY
-		{0, syscall.ENOTTY, ErrNotSupported},
-		{0, syscall.EINVAL, ErrNotSupported},
+		{0x02, 0, errNotGood},             // CHECK CONDITION
+		{0x08, 0, errNotGood},             // BUSY
+		{0, syscall.ENOTTY, ErrTransient}, // dm without a usable table
+		{0, syscall.EAGAIN, ErrTransient}, // dm suspended
+		{0, syscall.EINVAL, ErrRefused},
 		{0, syscall.EOPNOTSUPP, ErrNotSupported},
 		{0, syscall.EIO, syscall.EIO},
 	} {

@@ -104,8 +104,12 @@ func clearArg(key uint64) prClear {
 // is GOOD.
 func result(status uintptr, errno syscall.Errno) error {
 	switch {
-	case errno == syscall.ENOTTY || errno == syscall.EOPNOTSUPP || errno == syscall.EINVAL:
+	case errno == syscall.EOPNOTSUPP:
 		return fmt.Errorf("%w: %w", ErrNotSupported, errno)
+	case errno == syscall.EINVAL:
+		return fmt.Errorf("%w: %w", ErrRefused, errno)
+	case errno == syscall.ENOTTY || errno == syscall.EAGAIN || errno == syscall.EBUSY:
+		return fmt.Errorf("%w: %w", ErrTransient, errno)
 	case errno != 0:
 		return errno
 	case status == prStatusReservationConflict:

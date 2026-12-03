@@ -64,6 +64,10 @@ func TestSharedPoolReservationWarnings(t *testing.T) {
 			mutate: func(s *crdv1alpha1.SharedSpace) { s.Status.Reservations.PersistThroughPowerLoss = false },
 			want:   map[string]string{"n1": "fences are lost if the target restarts", "n2": "fences are lost"},
 		},
+		"not probed yet": {
+			mutate: func(s *crdv1alpha1.SharedSpace) { s.Status.Reservations.State = "" },
+			want:   map[string]string{"n1": "not probed yet", "n2": "trusted as given"},
+		},
 		"enabling": {
 			mutate: func(s *crdv1alpha1.SharedSpace) {
 				s.Status.Reservations.State = crdv1alpha1.SharedSpaceReservationsEnabling

@@ -40,6 +40,9 @@ const (
 	// ReasonKeyCollision: the hash of this node's name equals another
 	// member's, so the keys could not tell them apart.
 	ReasonKeyCollision = "KeyCollision: the key of this node would equal the key of node "
+	// ReasonNotSupported: this node's device does not take reservation
+	// commands.
+	ReasonNotSupported = "NotSupported: this node's device does not take reservation commands: "
 )
 
 // errNoEntry: the space runs without reservations, or this node is no
@@ -153,9 +156,14 @@ func (r *Runner) registerFresh(ctx context.Context, space *crdv1alpha1.SharedSpa
 	}
 
 	err := registerKey(dev, r.Node, member.KeyEpoch)
-	if errors.Is(err, reservation.ErrNotSupported) {
+	if errors.Is(err, reservation.ErrRefused) {
 		return r.writeEntry(ctx, space.Name, member, crdv1alpha1.SharedSpaceNodeUnregistered,
 			coordinator.ReasonNoPersistence+"the register (with APTPL set) was refused: "+err.Error())
+	}
+
+	if errors.Is(err, reservation.ErrNotSupported) {
+		return r.writeEntry(ctx, space.Name, member, crdv1alpha1.SharedSpaceNodeUnregistered,
+			ReasonNotSupported+err.Error())
 	}
 
 	if err != nil {
@@ -257,6 +265,10 @@ func (r *Runner) check(ctx context.Context, spaceID string, dev reservation.Devi
 		err = dev.Register(key, key)
 		if err == nil {
 			return nil
+		}
+
+		if errors.Is(err, reservation.ErrTransient) {
+			return fmt.Errorf("check the registration of %s: %w", reservation.FormatKey(key), err)
 		}
 	}
 

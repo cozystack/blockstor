@@ -133,7 +133,7 @@ func (d *blockDevice) ReadKeys() ([]uint64, error) {
 
 	runtime.KeepAlive(keys)
 
-	if errors.Is(err, ErrNotSupported) {
+	if noReadIoctl(err) {
 		return d.scsi().ReadKeys()
 	}
 
@@ -148,7 +148,7 @@ func (d *blockDevice) ReadReservation() (Reservation, error) {
 	var arg prReadReservation
 
 	err := d.ioctl(iocPRReadReservation, unsafe.Pointer(&arg))
-	if errors.Is(err, ErrNotSupported) {
+	if noReadIoctl(err) {
 		return d.scsi().ReadReservation()
 	}
 
@@ -161,6 +161,12 @@ func (d *blockDevice) ReadReservation() (Reservation, error) {
 	}
 
 	return Reservation{Held: true, Key: arg.Key, Type: scsiType(arg.Type)}, nil
+}
+
+// noReadIoctl: the kernel has no read ioctl (before 6.19 it answers
+// ENOTTY), or the driver has no read operation; SG_IO is tried then.
+func noReadIoctl(err error) bool {
+	return errors.Is(err, unix.ENOTTY) || errors.Is(err, ErrNotSupported)
 }
 
 // Capabilities exists only through SG_IO.
@@ -181,8 +187,10 @@ func (d *blockDevice) scsi() scsiReader {
 	return scsiReader{run: d.sgio}
 }
 
-// sgio runs a PERSISTENT RESERVE IN through SG_IO. A device that is not
-// SCSI (an NVMe namespace) answers ENOTTY or EINVAL: not supported.
+// sgio runs a PERSISTENT RESERVE IN through SG_IO. EINVAL and EOPNOTSUPP
+// say the device cannot pass SCSI commands; ENOTTY is also what a
+// device-mapper map without a usable table answers, so it is transient,
+// and so are EAGAIN and EBUSY.
 func (d *blockDevice) sgio(cdb, buf []byte) (byte, []byte, int, error) {
 	sense := make([]byte, senseBufLen)
 	hdr := sgIOHdr{
@@ -205,8 +213,12 @@ func (d *blockDevice) sgio(cdb, buf []byte) (byte, []byte, int, error) {
 	runtime.KeepAlive(d.f)
 
 	if errno != 0 {
-		if errno == unix.ENOTTY || errno == unix.EINVAL || errno == unix.EOPNOTSUPP {
+		if errno == unix.EINVAL || errno == unix.EOPNOTSUPP {
 			return 0, nil, 0, fmt.Errorf("%w: SG_IO: %w", ErrNotSupported, errno)
+		}
+
+		if errno == unix.ENOTTY || errno == unix.EAGAIN || errno == unix.EBUSY {
+			return 0, nil, 0, fmt.Errorf("%w: SG_IO: %w", ErrTransient, errno)
 		}
 
 		return 0, nil, 0, fmt.Errorf("SG_IO: %w", errno)
