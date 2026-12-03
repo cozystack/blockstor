@@ -6,263 +6,559 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/cozystack/blockstor/pkg/qsd/daemon"
+	"github.com/cozystack/blockstor/pkg/qsd/permit"
 	"github.com/cozystack/blockstor/pkg/qsd/supervisor"
 )
 
-var (
-	errStart  = errors.New("start failed")
-	errSource = errors.New("source down")
+const (
+	name   = "bsq-pvc-1_00000"
+	dmName = "bs-pvc-1_00000"
+	image  = "/dev/san_a/pvc-1_00000"
+	vsize  = 100 * gib
 )
 
-type fakeHandle struct {
-	name   string
-	exited chan struct{}
+type rig struct {
+	t    *testing.T
+	w    *world
+	root string
+	perm permit.Dir
+	sup  *supervisor.Supervisor
+	stop context.CancelFunc
+	spec supervisor.VolumeSpec
 }
 
-func (h *fakeHandle) Exited() <-chan struct{} { return h.exited }
+func newRig(t *testing.T) *rig {
+	t.Helper()
 
-func (h *fakeHandle) die() { close(h.exited) }
+	r := &rig{t: t, w: newWorld(), root: t.TempDir()}
+	r.perm = permit.In(r.root)
+	r.w.lvBytes[image] = 4 * gib
+	r.spec = supervisor.VolumeSpec{
+		Spec:   daemon.Spec{Name: name, Image: image, Size: vsize},
+		DMName: dmName,
+		Policy: supervisor.DefaultPolicy(101*gib, extent),
+	}
+	r.boot()
 
-type fakeDriver struct {
-	mu       sync.Mutex
-	attached []daemon.Spec
-	detached []string
-	killed   []string
-	handles  map[string]*fakeHandle
-	failOn   string
+	return r
 }
 
-func (d *fakeDriver) Attach(_ context.Context, spec *daemon.Spec) (supervisor.Handle, error) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
+// boot starts a supervisor on the rig's state directory, as a new pod
+// does.
+func (r *rig) boot() {
+	r.t.Helper()
 
-	if spec.Name == d.failOn {
-		return nil, errStart
+	ctx, stop := context.WithCancel(context.Background())
+	r.stop = stop
+
+	sup := &supervisor.Supervisor{
+		Store: supervisor.Store{Root: r.root}, Permits: r.perm,
+		Daemons: r.w, Host: r.w, DM: r.w,
+		Layout: daemon.Layout{Root: "/run/blockstor/qsd"},
+		Retry:  5 * time.Millisecond, Poll: time.Hour, FastPoll: time.Hour,
+	}
+	r.sup = sup
+
+	// The actors are gone before the state directory is removed.
+	r.t.Cleanup(func() {
+		stop()
+		sup.Shutdown(context.Background())
+	})
+
+	if err := r.sup.Start(ctx); err != nil {
+		r.t.Fatal(err)
+	}
+}
+
+func (r *rig) grant() {
+	r.t.Helper()
+
+	if err := r.perm.Grant(name); err != nil {
+		r.t.Fatal(err)
+	}
+}
+
+func (r *rig) revoke() {
+	r.t.Helper()
+
+	if err := r.perm.Revoke(name); err != nil {
+		r.t.Fatal(err)
+	}
+}
+
+func (r *rig) status() supervisor.Status {
+	r.t.Helper()
+
+	for _, st := range r.sup.Statuses(context.Background()) {
+		if st.Name == name {
+			return st
+		}
 	}
 
-	d.attached = append(d.attached, *spec)
-	h := &fakeHandle{name: spec.Name, exited: make(chan struct{})}
+	return supervisor.Status{Name: "<gone>"}
+}
 
-	if d.handles == nil {
-		d.handles = map[string]*fakeHandle{}
+// eventually waits for cond.
+func eventually(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+
+		time.Sleep(2 * time.Millisecond)
 	}
-
-	d.handles[spec.Name] = h
-
-	return h, nil
 }
 
-func (d *fakeDriver) Detach(_ context.Context, h supervisor.Handle) error {
-	d.mu.Lock()
-	defer d.mu.Unlock()
+// never checks that cond stays false for a while.
+func never(t *testing.T, what string, cond func() bool) {
+	t.Helper()
 
-	d.detached = append(d.detached, h.(*fakeHandle).name)
+	deadline := time.Now().Add(100 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if cond() {
+			t.Fatalf("%s happened", what)
+		}
 
-	return nil
+		time.Sleep(2 * time.Millisecond)
+	}
 }
 
-func (d *fakeDriver) Kill(h supervisor.Handle) error {
-	d.mu.Lock()
-	defer d.mu.Unlock()
+func TestPutServesTheConsumerDevice(t *testing.T) {
+	r := newRig(t)
+	r.grant()
 
-	d.killed = append(d.killed, h.(*fakeHandle).name)
-
-	return nil
-}
-
-type fakeSource struct {
-	mu    sync.Mutex
-	specs []daemon.Spec
-	err   error
-}
-
-func (s *fakeSource) Desired(context.Context) ([]daemon.Spec, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	return slices.Clone(s.specs), s.err
-}
-
-func (s *fakeSource) set(specs ...daemon.Spec) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	s.specs = specs
-}
-
-func spec(name, image string) daemon.Spec { return daemon.Spec{Name: name, Image: image} }
-
-func TestReconcile(t *testing.T) {
-	src := &fakeSource{}
-	drv := &fakeDriver{}
-	sup := &supervisor.Supervisor{Source: src, Driver: drv}
-	ctx := context.Background()
-
-	src.set(spec("a", "/dev/x/a"), spec("b", "/dev/x/b"))
-
-	if err := sup.Reconcile(ctx); err != nil {
+	path, err := r.sup.Put(context.Background(), &r.spec)
+	if err != nil {
 		t.Fatal(err)
 	}
 
-	// Steady state: nothing to do.
-	if err := sup.Reconcile(ctx); err != nil || len(drv.attached) != 2 {
-		t.Fatalf("attached = %v, err = %v", drv.attached, err)
+	if path != "/dev/mapper/"+dmName {
+		t.Fatalf("path = %q", path)
 	}
 
-	// a dies; its spec changed meanwhile (a live graph change). The
-	// restart uses the newest spec.
-	drv.handles["a"].die()
-	src.set(spec("a", "/dev/x/a2"), spec("b", "/dev/x/b"))
+	if got := r.w.attachedKinds(); !slices.Equal(got, []daemon.Kind{daemon.KindImage}) {
+		t.Fatalf("attached = %v", got)
+	}
 
-	if err := sup.Reconcile(ctx); err != nil {
+	// The request limit comes before the device that inherits it: 4
+	// queues of 256 within three quarters of 1 GiB is 768 KiB.
+	calls := strings.Join(r.w.callLog(), "|")
+	if !strings.Contains(calls, "max_sectors_kb 768|dm create 0 209715200 linear /dev/vdz 0") {
+		t.Fatalf("calls = %s", calls)
+	}
+
+	st := r.status()
+	if !st.Running || st.DevicePath != path || st.Kind != supervisor.KindImage || !st.Permit {
+		t.Fatalf("status = %+v", st)
+	}
+
+	// A repeated PUT changes nothing.
+	if _, err := r.sup.Put(context.Background(), &r.spec); err != nil {
 		t.Fatal(err)
 	}
 
-	if last := drv.attached[len(drv.attached)-1]; last.Name != "a" || last.Image != "/dev/x/a2" {
-		t.Fatalf("restart with %+v", last)
-	}
-
-	// b is no longer desired.
-	src.set(spec("a", "/dev/x/a2"))
-
-	if err := sup.Reconcile(ctx); err != nil {
-		t.Fatal(err)
-	}
-
-	if !slices.Equal(drv.detached, []string{"b"}) {
-		t.Fatalf("detached = %v", drv.detached)
-	}
-
-	statuses := sup.Statuses()
-	if len(statuses) != 1 || statuses[0].Name != "a" || !statuses[0].Running || statuses[0].Restarts != 1 {
-		t.Fatalf("statuses = %+v", statuses)
-	}
-
-	drv.handles["a"].die()
-
-	if st := sup.Statuses(); st[0].Running {
-		t.Fatal("dead daemon reported running")
+	if len(r.w.attachedKinds()) != 1 {
+		t.Fatal("a repeated PUT started a second daemon")
 	}
 }
 
-func TestReconcileErrors(t *testing.T) {
-	src := &fakeSource{err: errSource}
-	drv := &fakeDriver{failOn: "bad"}
-	sup := &supervisor.Supervisor{Source: src, Driver: drv}
-	ctx := context.Background()
+func TestNoPermitNoImage(t *testing.T) {
+	r := newRig(t)
 
-	if err := sup.Reconcile(ctx); !errors.Is(err, errSource) {
+	if _, err := r.sup.Put(context.Background(), &r.spec); !errors.Is(err, supervisor.ErrNoPermit) {
 		t.Fatalf("err = %v", err)
 	}
 
-	src.err = nil
-	src.set(spec("bad", "/x"), spec("good", "/y"))
+	never(t, "a start without a permit", func() bool { return len(r.w.attachedKinds()) > 0 })
 
-	// One failing volume does not stop the others.
-	if err := sup.Reconcile(ctx); !errors.Is(err, errStart) {
-		t.Fatalf("err = %v", err)
+	if st := r.status(); st.Blocked != "NoPermit" || st.Running {
+		t.Fatalf("status = %+v", st)
 	}
 
-	if len(drv.attached) != 1 || drv.attached[0].Name != "good" {
-		t.Fatalf("attached = %v", drv.attached)
+	// The permit appears: the next retry starts the daemon.
+	r.grant()
+	eventually(t, "the start", func() bool { return r.status().Running })
+}
+
+func TestRestartOnExitOnlyWithPermit(t *testing.T) {
+	r := newRig(t)
+	r.grant()
+
+	if _, err := r.sup.Put(context.Background(), &r.spec); err != nil {
+		t.Fatal(err)
+	}
+
+	// Crash with the permit: restarted under the same name, and the
+	// device is not created twice.
+	time.Sleep(10 * time.Millisecond)
+	r.w.lastHandle().die()
+	eventually(t, "the restart", func() bool { return len(r.w.attachedKinds()) == 2 && r.status().Running })
+
+	if strings.Count(strings.Join(r.w.callLog(), "|"), "dm create") != 1 {
+		t.Fatalf("calls = %v", r.w.callLog())
+	}
+
+	// Crash after the permit was removed: nothing comes back.
+	r.revoke()
+	time.Sleep(10 * time.Millisecond)
+	r.w.lastHandle().die()
+	never(t, "a restart without a permit", func() bool { return len(r.w.attachedKinds()) > 2 })
+
+	if st := r.status(); st.Blocked != "NoPermit" {
+		t.Fatalf("status = %+v", st)
 	}
 }
 
-func TestRun(t *testing.T) {
-	src := &fakeSource{}
-	drv := &fakeDriver{}
-	sup := &supervisor.Supervisor{Source: src, Driver: drv}
+func TestRestartFromTheRecordedSet(t *testing.T) {
+	r := newRig(t)
+	r.grant()
 
-	src.set(spec("a", "/x"))
+	if _, err := r.sup.Put(context.Background(), &r.spec); err != nil {
+		t.Fatal(err)
+	}
 
-	ctx, cancel := context.WithCancel(context.Background())
+	// SIGTERM: every daemon quits, nothing is torn down.
+	r.sup.Shutdown(context.Background())
+	r.stop()
+
+	if got := strings.Join(r.w.callLog(), "|"); !strings.HasSuffix(got, "quit image") ||
+		strings.Contains(got, "dm remove") {
+		t.Fatalf("calls = %s", got)
+	}
+
+	// A new pod, permit still there: the daemon is started again.
+	r.boot()
+	eventually(t, "the start from the recorded set", func() bool { return len(r.w.attachedKinds()) == 2 })
+
+	// A new pod after the permit was removed: nothing is started.
+	r.sup.Shutdown(context.Background())
+	r.stop()
+	r.revoke()
+	r.boot()
+	never(t, "a start from the recorded set without a permit", func() bool { return len(r.w.attachedKinds()) > 2 })
+}
+
+func TestShutdownQuitsInParallel(t *testing.T) {
+	r := newRig(t)
+	r.grant()
+
+	other := r.spec
+	other.Name, other.DMName = "bsq-other", "bs-other"
+
+	if err := r.perm.Grant(other.Name); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, spec := range []*supervisor.VolumeSpec{&r.spec, &other} {
+		if _, err := r.sup.Put(context.Background(), spec); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	gate := make(chan struct{})
+	r.w.mu.Lock()
+	r.w.quitGate = gate
+	r.w.mu.Unlock()
+
 	done := make(chan struct{})
 
-	var (
-		mu   sync.Mutex
-		errs []error
-	)
-
 	go func() {
-		sup.Run(ctx, time.Millisecond, func(err error) {
-			mu.Lock()
-			errs = append(errs, err)
-			mu.Unlock()
-		})
+		r.sup.Shutdown(context.Background())
 		close(done)
 	}()
 
-	deadline := time.After(5 * time.Second)
+	// Both quits are under way before either finishes.
+	eventually(t, "two quits at once", func() bool {
+		r.w.mu.Lock()
+		defer r.w.mu.Unlock()
 
-	for {
-		drv.mu.Lock()
-		n := len(drv.attached)
-		drv.mu.Unlock()
-
-		if n > 0 {
-			break
-		}
-
-		select {
-		case <-deadline:
-			t.Fatal("Run did not start the daemon")
-		case <-time.After(time.Millisecond):
-		}
-	}
-
-	cancel()
+		return len(r.w.quit) == 2
+	})
+	close(gate)
 	<-done
-
-	mu.Lock()
-	defer mu.Unlock()
-
-	if len(errs) != 0 {
-		t.Fatalf("errors = %v", errs)
-	}
 }
 
-func TestManagerDriverRejectsForeignHandle(t *testing.T) {
-	drv := supervisor.ManagerDriver{Manager: &daemon.Manager{}}
+func TestNoStartOnWaitingRequestsWithoutRoom(t *testing.T) {
+	r := newRig(t)
+	r.grant()
 
-	if err := drv.Detach(context.Background(), &fakeHandle{}); !errors.Is(err, supervisor.ErrForeignHandle) {
+	// A device whose daemon died with requests waiting below it, on an
+	// LV whose free space above the allocation is under the second
+	// mark.
+	r.w.vduse[name] = true
+	r.w.disks[name] = "/dev/vdz"
+	r.w.inflight["/dev/vdz"] = 3
+	r.spec.Allocated = 3*gib + 512*mib
+
+	if _, err := r.sup.Put(context.Background(), &r.spec); !errors.Is(err, supervisor.ErrNoRoom) {
 		t.Fatalf("err = %v", err)
 	}
+
+	never(t, "a start without room", func() bool { return len(r.w.attachedKinds()) > 0 })
+
+	st := r.status()
+	if st.Blocked != "WaitingForSpace" || st.Requested <= 4*gib {
+		t.Fatalf("status = %+v", st)
+	}
+
+	// The LV grew: the daemon starts.
+	r.w.set(r.w.lvBytes, image, st.Requested)
+	eventually(t, "the start after growth", func() bool { return r.status().Running })
 }
 
-// D23: a killed daemon is not detached, and not started again once it
-// left the desired set.
-func TestKill(t *testing.T) {
-	t.Parallel()
+func TestStartWithoutWaitingRequestsIgnoresRoom(t *testing.T) {
+	r := newRig(t)
+	r.grant()
+	r.spec.Allocated = 3*gib + 512*mib
 
-	src := &fakeSource{}
-	src.set(spec("a", "/dev/vg/a"))
-
-	drv := &fakeDriver{}
-	sup := &supervisor.Supervisor{Source: src, Driver: drv}
-
-	if err := sup.Reconcile(t.Context()); err != nil {
+	if _, err := r.sup.Put(context.Background(), &r.spec); err != nil {
 		t.Fatal(err)
-	}
-
-	src.set()
-
-	if err := sup.Kill("a"); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := sup.Reconcile(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-
-	drv.mu.Lock()
-	defer drv.mu.Unlock()
-
-	if !slices.Equal(drv.killed, []string{"a"}) || len(drv.detached) != 0 || len(drv.attached) != 1 {
-		t.Fatalf("killed %v detached %v attached %d", drv.killed, drv.detached, len(drv.attached))
 	}
 }
+
+func TestKillGoesThroughADrainDaemon(t *testing.T) {
+	r := newRig(t)
+	r.grant()
+
+	if _, err := r.sup.Put(context.Background(), &r.spec); err != nil {
+		t.Fatal(err)
+	}
+
+	r.w.setOpen(dmName, 1)
+
+	// The kind change is on disk before the signal.
+	var recorded bool
+
+	r.w.onKill = func(string) {
+		recs, _ := supervisor.Store{Root: r.root}.Load()
+		recorded = len(recs) == 1 && recs[0].Teardown
+	}
+
+	r.revoke()
+
+	if err := r.sup.Kill(context.Background(), name); err != nil {
+		t.Fatal(err)
+	}
+
+	if !recorded {
+		t.Fatal("killed before the teardown was recorded")
+	}
+
+	calls := strings.Join(r.w.callLog(), "|")
+	if !strings.Contains(calls, "kill image|attach drain|dm error") || strings.Contains(calls, "quit image") {
+		t.Fatalf("calls = %s", calls)
+	}
+
+	if st := r.status(); st.Kind != supervisor.KindTeardown || !strings.HasSuffix(r.w.dm(dmName).table, "error") {
+		t.Fatalf("status = %+v, dm = %+v", st, r.w.dm(dmName))
+	}
+
+	// A PUT for it is refused while it is torn down.
+	r.grant()
+
+	if _, err := r.sup.Put(context.Background(), &r.spec); !errors.Is(err, supervisor.ErrTearingDown) {
+		t.Fatalf("put during teardown: %v", err)
+	}
+
+	// The consumer closes: the device goes, then the drain daemon.
+	r.w.setOpen(dmName, 0)
+	eventually(t, "the teardown", func() bool { return r.status().Name == "<gone>" })
+
+	calls = strings.Join(r.w.callLog(), "|")
+	if !strings.HasSuffix(calls, "dm remove|detach drain") {
+		t.Fatalf("calls = %s", calls)
+	}
+
+	if slices.Contains(r.w.attachedKinds()[1:], daemon.KindImage) {
+		t.Fatal("an image daemon was started after the kill")
+	}
+
+	if recs, _ := (supervisor.Store{Root: r.root}).Load(); len(recs) != 0 {
+		t.Fatalf("left in the store: %+v", recs)
+	}
+}
+
+func TestTeardownSurvivesARestart(t *testing.T) {
+	r := newRig(t)
+	r.grant()
+
+	if _, err := r.sup.Put(context.Background(), &r.spec); err != nil {
+		t.Fatal(err)
+	}
+
+	r.w.setOpen(dmName, 1)
+
+	if err := r.sup.Kill(context.Background(), name); err != nil {
+		t.Fatal(err)
+	}
+
+	// The pod is replaced while the consumer still holds the device.
+	// The permit is still there, and still the image is not reopened.
+	r.sup.Shutdown(context.Background())
+	r.stop()
+	r.boot()
+
+	eventually(t, "the drain daemon after the restart", func() bool {
+		kinds := r.w.attachedKinds()
+
+		return kinds[len(kinds)-1] == daemon.KindDrain && len(kinds) == 3
+	})
+
+	if slices.Contains(r.w.attachedKinds()[1:], daemon.KindImage) {
+		t.Fatalf("attached = %v", r.w.attachedKinds())
+	}
+
+	r.w.setOpen(dmName, 0)
+	eventually(t, "the teardown", func() bool { return r.status().Name == "<gone>" })
+}
+
+func TestStopInOrder(t *testing.T) {
+	r := newRig(t)
+	r.grant()
+
+	if _, err := r.sup.Put(context.Background(), &r.spec); err != nil {
+		t.Fatal(err)
+	}
+
+	r.w.setOpen(dmName, 1)
+
+	if err := r.sup.Stop(context.Background(), name); !errors.Is(err, supervisor.ErrInUse) {
+		t.Fatalf("stop of an open device: %v", err)
+	}
+
+	r.w.setOpen(dmName, 0)
+	r.revoke()
+
+	if err := r.sup.Stop(context.Background(), name); err != nil {
+		t.Fatal(err)
+	}
+
+	if calls := strings.Join(r.w.callLog(), "|"); !strings.HasSuffix(calls, "dm remove|detach image") {
+		t.Fatalf("calls = %s", calls)
+	}
+
+	if r.status().Name != "<gone>" {
+		t.Fatal("still listed")
+	}
+
+	if err := r.sup.Stop(context.Background(), name); err != nil {
+		t.Fatalf("a second stop: %v", err)
+	}
+}
+
+func TestStopOfADeadDaemonDrains(t *testing.T) {
+	r := newRig(t)
+	r.grant()
+
+	if _, err := r.sup.Put(context.Background(), &r.spec); err != nil {
+		t.Fatal(err)
+	}
+
+	r.revoke()
+	time.Sleep(10 * time.Millisecond)
+	r.w.lastHandle().die()
+	eventually(t, "the exit", func() bool { return !r.status().Running })
+
+	if err := r.sup.Stop(context.Background(), name); err != nil {
+		t.Fatal(err)
+	}
+
+	if calls := strings.Join(r.w.callLog(), "|"); !strings.HasSuffix(calls, "attach drain|detach drain") {
+		t.Fatalf("calls = %s", calls)
+	}
+}
+
+func TestResizeByPut(t *testing.T) {
+	r := newRig(t)
+	r.grant()
+
+	if _, err := r.sup.Put(context.Background(), &r.spec); err != nil {
+		t.Fatal(err)
+	}
+
+	bigger := r.spec
+	bigger.Size = 200 * gib
+	bigger.Policy.MaxPhysical = 202 * gib
+
+	if _, err := r.sup.Put(context.Background(), &bigger); err != nil {
+		t.Fatal(err)
+	}
+
+	calls := strings.Join(r.w.callLog(), "|")
+	if !strings.Contains(calls, "block_resize 214748364800|dm reload 0 419430400 linear /dev/vdz 0|dm resume") {
+		t.Fatalf("calls = %s", calls)
+	}
+
+	smaller := r.spec
+
+	if _, err := r.sup.Put(context.Background(), &smaller); !errors.Is(err, supervisor.ErrShrink) {
+		t.Fatalf("shrink: %v", err)
+	}
+}
+
+func TestRecordedSuspendIsApplied(t *testing.T) {
+	r := newRig(t)
+	r.grant()
+
+	// The watch state says the device was held for growth; a device
+	// left from before exists and is not suspended.
+	store := supervisor.Store{Root: r.root}
+	if err := store.SaveWatch(name, &supervisor.WatchState{Highest: 3*gib + mib, Suspended: true, LVSize: 4 * gib}); err != nil {
+		t.Fatal(err)
+	}
+
+	r.w.dms[dmName] = &fakeDM{table: "0 209715200 linear /dev/vdz 0"}
+
+	if _, err := r.sup.Put(context.Background(), &r.spec); err != nil {
+		t.Fatal(err)
+	}
+
+	if !r.w.dm(dmName).suspended {
+		t.Fatal("the recorded suspend was not applied")
+	}
+}
+
+func TestValidateRefusesASpecItCannotKeepSafe(t *testing.T) {
+	r := newRig(t)
+	layout := daemon.Layout{Root: "/run/blockstor/qsd"}
+
+	if err := r.spec.Validate(layout); err != nil {
+		t.Fatal(err)
+	}
+
+	// 64 queues of 1024 pages are 256 MiB in flight, more than three
+	// quarters of a 256 MiB second mark.
+	deep := r.spec
+	deep.Queues, deep.QueueSize = 64, 1024
+	deep.Policy.SuspendBelow, deep.Policy.ExtendBelow = 256*mib, 512*mib
+
+	if err := deep.Validate(layout); !errors.Is(err, supervisor.ErrBadPolicy) {
+		t.Fatalf("err = %v", err)
+	}
+
+	drain := r.spec
+	drain.Kind = daemon.KindDrain
+
+	if err := drain.Validate(layout); !errors.Is(err, daemon.ErrInvalidSpec) {
+		t.Fatalf("drain asked for: %v", err)
+	}
+
+	noDM := r.spec
+	noDM.DMName = ""
+
+	if err := noDM.Validate(layout); !errors.Is(err, daemon.ErrInvalidSpec) {
+		t.Fatalf("no dm name: %v", err)
+	}
+}
+
+// keep sync imported for the fakes' users.
+var _ sync.Locker = (*sync.Mutex)(nil)

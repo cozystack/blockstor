@@ -21,7 +21,6 @@ package client_test
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net"
 	"net/http"
 	"os"
@@ -29,77 +28,216 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/cozystack/blockstor/pkg/qsd/client"
 	"github.com/cozystack/blockstor/pkg/qsd/daemon"
+	"github.com/cozystack/blockstor/pkg/qsd/dm"
+	"github.com/cozystack/blockstor/pkg/qsd/permit"
 	"github.com/cozystack/blockstor/pkg/qsd/qmp"
 	"github.com/cozystack/blockstor/pkg/qsd/server"
 	"github.com/cozystack/blockstor/pkg/qsd/supervisor"
+	"github.com/cozystack/blockstor/pkg/qsd/vdpa"
 )
+
+const (
+	gib    = int64(1) << 30
+	name   = "bsq-pvc-1_00000"
+	dmName = "bs-pvc-1_00000"
+	image  = "/dev/san_a/pvc-1_00000"
+)
+
+// node is a small fake of the daemons, the kernel and device-mapper.
+type node struct {
+	mu     sync.Mutex
+	events []string
+	disks  map[string]int64 // VDUSE name -> disk size
+	dms    map[string]*dm.Info
+	tables map[string]string
+}
 
 type handle struct {
 	exited chan struct{}
+	once   sync.Once
 	mon    *monitor
 }
 
 func (h *handle) Exited() <-chan struct{} { return h.exited }
 
-func (h *handle) Monitor() server.Monitor { return h.mon }
+func (h *handle) QMP() supervisor.QMP { return h.mon }
 
-type monitor struct{ resized []string }
+func (*handle) Subscribe() (<-chan qmp.Event, func()) { return make(chan qmp.Event), func() {} }
 
-func (*monitor) QueryNodeStats(context.Context) ([]qmp.BlockStats, error) {
-	var proto, other qmp.BlockStats
+func (h *handle) end() { h.once.Do(func() { close(h.exited) }) }
 
-	proto.NodeName = daemon.NodeProtocol
-	proto.Stats.WrHighestOffset = 7 << 20
-	other.NodeName = daemon.NodeFormat
-	other.Stats.WrHighestOffset = 9 << 20
+type monitor struct{ n *node }
 
-	return []qmp.BlockStats{other, proto}, nil
-}
+func (*monitor) QueryNodeStats(context.Context) ([]qmp.BlockStats, error) { return nil, nil }
 
-func (m *monitor) BlockResize(_ context.Context, node string, size int64) error {
-	m.resized = append(m.resized, fmt.Sprintf("%s=%d", node, size))
+func (*monitor) SetWriteThreshold(context.Context, string, int64) error { return nil }
 
-	return nil
-}
+func (m *monitor) BlockResize(_ context.Context, _ string, size int64) error {
+	m.n.mu.Lock()
+	defer m.n.mu.Unlock()
 
-type driver struct {
-	mu     sync.Mutex
-	events []string
-	mon    *monitor
-}
-
-func (d *driver) Attach(_ context.Context, spec *daemon.Spec) (supervisor.Handle, error) {
-	d.log("attach " + spec.Name)
-
-	return &handle{exited: make(chan struct{}), mon: d.mon}, nil
-}
-
-func (d *driver) Detach(context.Context, supervisor.Handle) error {
-	d.log("detach")
+	m.n.disks[name] = size
 
 	return nil
 }
 
-func (d *driver) Kill(supervisor.Handle) error {
-	d.log("kill")
+func (n *node) Attach(_ context.Context, spec *daemon.Spec) (supervisor.Handle, string, error) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+
+	full := spec.WithDefaults()
+	n.events = append(n.events, "attach "+string(full.Kind))
+
+	if _, ok := n.disks[spec.Name]; !ok {
+		n.disks[spec.Name] = full.Size
+	}
+
+	return &handle{exited: make(chan struct{}), mon: &monitor{n: n}}, "/dev/vdz", nil
+}
+
+func (n *node) Detach(_ context.Context, h supervisor.Handle) error {
+	n.log("detach")
+	delete(n.disks, name)
+	unwrap(h).end()
 
 	return nil
 }
 
-func (d *driver) log(event string) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
+func (n *node) Quit(_ context.Context, h supervisor.Handle) error {
+	n.log("quit")
+	unwrap(h).end()
 
-	d.events = append(d.events, event)
+	return nil
 }
 
-type disks struct{}
+func (n *node) Kill(h supervisor.Handle) {
+	n.log("kill")
+	unwrap(h).end()
+}
 
-func (disks) WaitBlockDevice(_ context.Context, name string) (string, error) {
-	return "/dev/vd-" + name, nil
+func unwrap(h any) *handle {
+	for {
+		if inner, ok := h.(interface{ Unwrap() supervisor.Handle }); ok {
+			h = inner.Unwrap()
+
+			continue
+		}
+
+		return h.(*handle)
+	}
+}
+
+func (n *node) VDUSEExists(string) (bool, error) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+
+	_, ok := n.disks[name]
+
+	return ok, nil
+}
+
+func (n *node) Disk(string) (string, error) {
+	ok, _ := n.VDUSEExists(name)
+	if !ok {
+		return "", vdpa.ErrNoDisk
+	}
+
+	return "/dev/vdz", nil
+}
+
+func (*node) Inflight(string) (int64, error) { return 0, nil }
+
+func (n *node) DiskBytes(string) (int64, error) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+
+	return n.disks[name], nil
+}
+
+func (*node) MaxSectorsKiB(string) (int64, error) { return 128, nil }
+
+func (*node) SetMaxSectorsKiB(string, int64) error { return nil }
+
+func (*node) DeviceBytes(string) (int64, error) { return 4 * gib, nil }
+
+func (n *node) Create(_ context.Context, dmName, table string) error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+
+	n.events = append(n.events, "dm create")
+	n.dms[dmName] = &dm.Info{}
+	n.tables[dmName] = table
+
+	return nil
+}
+
+func (n *node) Remove(_ context.Context, dmName string) error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+
+	n.events = append(n.events, "dm remove")
+	delete(n.dms, dmName)
+
+	return nil
+}
+
+func (n *node) Info(_ context.Context, dmName string) (dm.Info, error) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+
+	if info := n.dms[dmName]; info != nil {
+		return *info, nil
+	}
+
+	return dm.Info{}, dm.ErrNotFound
+}
+
+func (n *node) Table(_ context.Context, dmName string) (string, error) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+
+	return n.tables[dmName], nil
+}
+
+func (n *node) Reload(_ context.Context, dmName, table string) error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+
+	n.tables[dmName] = table
+
+	return nil
+}
+
+func (*node) Suspend(context.Context, string) error { return nil }
+
+func (*node) Resume(context.Context, string) error { return nil }
+
+func (n *node) ReplaceWithError(_ context.Context, dmName string) error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+
+	n.events = append(n.events, "dm error")
+	n.tables[dmName] = "0 8 error"
+
+	return nil
+}
+
+func (n *node) log(event string) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+
+	n.events = append(n.events, event)
+}
+
+func (n *node) seen() []string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+
+	return slices.Clone(n.events)
 }
 
 type images struct{ got []string }
@@ -110,11 +248,23 @@ func (i *images) Create(_ context.Context, path string, _ int64) error {
 	return nil
 }
 
+type prober struct{ health server.Health }
+
+func (p prober) Probe(context.Context) server.Health { return p.health }
+
 var errNoSocket = errors.New("no socket")
+
+type rig struct {
+	cli   *client.Client
+	node  *node
+	img   *images
+	perms permit.Dir
+	spec  supervisor.VolumeSpec
+}
 
 // serve runs the API on a socket in a short temporary directory: a unix
 // socket path is limited to 108 bytes, which t.TempDir can exceed.
-func serve(t *testing.T) (*client.Client, *driver, *images, string) {
+func serve(t *testing.T, health server.Health) *rig {
 	t.Helper()
 
 	root, err := os.MkdirTemp("", "qsd") //nolint:usetesting // t.TempDir can exceed sun_path
@@ -124,13 +274,29 @@ func serve(t *testing.T) (*client.Client, *driver, *images, string) {
 
 	t.Cleanup(func() { _ = os.RemoveAll(root) })
 
-	drv := &driver{mon: &monitor{}}
-	img := &images{}
-	src := server.DirSource{Root: root}
-	srv := &server.Server{
-		Source: src, Supervisor: &supervisor.Supervisor{Source: src, Driver: drv}, Disks: disks{}, Images: img,
+	r := &rig{
+		node:  &node{disks: map[string]int64{}, dms: map[string]*dm.Info{}, tables: map[string]string{}},
+		img:   &images{},
+		perms: permit.In(root),
+		spec: supervisor.VolumeSpec{
+			Spec:   daemon.Spec{Name: name, Image: image, Size: 10 * gib},
+			DMName: dmName,
+			Policy: supervisor.DefaultPolicy(11*gib, 4<<20),
+		},
 	}
 
+	ctx, stop := context.WithCancel(context.Background())
+	sup := &supervisor.Supervisor{
+		Store: supervisor.Store{Root: root}, Permits: r.perms, Daemons: r.node, Host: r.node, DM: r.node,
+		Layout: daemon.Layout{Root: root}, Retry: time.Hour, Poll: time.Hour, FastPoll: time.Hour,
+	}
+
+	err = sup.Start(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv := &server.Server{Supervisor: sup, Images: r.img, Prober: prober{health: health}}
 	sock := filepath.Join(root, server.SocketName)
 
 	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "unix", sock)
@@ -142,98 +308,174 @@ func serve(t *testing.T) (*client.Client, *driver, *images, string) {
 
 	go func() { _ = httpSrv.Serve(listener) }()
 
-	t.Cleanup(func() { _ = httpSrv.Close() })
+	t.Cleanup(func() {
+		_ = httpSrv.Close()
 
-	return client.New(sock), drv, img, root
+		stop()
+		sup.Shutdown(context.Background())
+	})
+
+	r.cli = client.New(sock)
+
+	return r
 }
 
-// 7.1: the satellite starts a daemon and gets its disk; the daemon stays
-// in the desired set until it is stopped, so a restarted supervisor
-// would bring it back; a kill does not go through the orderly detach.
-func TestStartStopKill(t *testing.T) {
+func status(t *testing.T, err error) int {
+	t.Helper()
+
+	var apiErr *client.Error
+	if !errors.As(err, &apiErr) || !errors.Is(err, client.ErrAPI) {
+		t.Fatalf("not an API error: %v", err)
+	}
+
+	return apiErr.Status
+}
+
+// 5.3, 8.2, 8.3: the satellite grants the permit, asks for the volume
+// and gets the consumer's device; it grows the virtual size with a
+// repeat; it stops the volume in order.
+func TestPutListStop(t *testing.T) {
 	t.Parallel()
 
-	cli, drv, img, root := serve(t)
+	r := serve(t, server.Health{})
 	ctx := t.Context()
-	spec := &daemon.Spec{Name: "bsq-pvc-1", Image: "/dev/san_a/pvc-1_00000"}
 
-	disk, err := cli.Start(ctx, spec)
-	if err != nil || disk != "/dev/vd-bsq-pvc-1" {
-		t.Fatalf("start: %q %v", disk, err)
+	_, err := r.cli.Put(ctx, &r.spec)
+	if status(t, err) != http.StatusConflict {
+		t.Fatalf("a volume without a permit: %v", err)
 	}
 
-	desired, err := server.DirSource{Root: root}.Desired(ctx)
-	if err != nil || len(desired) != 1 || desired[0].Image != spec.Image {
-		t.Fatalf("desired %+v %v", desired, err)
+	err = r.perms.Grant(name)
+	if err != nil {
+		t.Fatal(err)
 	}
 
-	list, err := cli.List(ctx)
-	if err != nil || len(list) != 1 || !list[0].Running {
+	path, err := r.cli.Put(ctx, &r.spec)
+	if err != nil || path != "/dev/mapper/"+dmName {
+		t.Fatalf("put: %q %v", path, err)
+	}
+
+	bigger := r.spec
+	bigger.Size, bigger.Policy.MaxPhysical = 20*gib, 21*gib
+
+	if _, err := r.cli.Put(ctx, &bigger); err != nil {
+		t.Fatalf("grow: %v", err)
+	}
+
+	if _, err := r.cli.Put(ctx, &r.spec); status(t, err) != http.StatusConflict {
+		t.Fatalf("shrink: %v", err)
+	}
+
+	list, err := r.cli.List(ctx)
+	if err != nil || len(list) != 1 || !list[0].Running || list[0].DevicePath != path || !list[0].Permit {
 		t.Fatalf("list %+v %v", list, err)
 	}
 
-	// 6.3: the growth loop reads the protocol node, not the qcow2 one.
-	highest, err := cli.Highest(ctx, spec.Name)
-	if err != nil || highest != 7<<20 {
-		t.Fatalf("highest %d %v", highest, err)
-	}
-
-	err = cli.Resize(ctx, spec.Name, 2<<30)
-	if err != nil || !slices.Equal(drv.mon.resized, []string{"fmt=2147483648"}) {
-		t.Fatalf("resize %v %v", drv.mon.resized, err)
-	}
-
-	err = cli.Stop(ctx, spec.Name)
+	err = r.cli.Stop(ctx, name)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	if _, err := cli.Highest(ctx, spec.Name); !errors.Is(err, client.ErrAPI) {
-		t.Fatalf("a stopped daemon answered: %v", err)
+	if list, _ := r.cli.List(ctx); len(list) != 0 {
+		t.Fatalf("still listed: %+v", list)
 	}
 
-	_, err = cli.Start(ctx, spec)
-	if err != nil {
+	want := []string{"attach image", "dm create", "dm remove", "detach"}
+	if got := r.node.seen(); !slices.Equal(got, want) {
+		t.Fatalf("events %v, want %v", got, want)
+	}
+
+	// A second stop is not an error.
+	if err := r.cli.Stop(ctx, name); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// 8.4: a kill answers once the image is closed and leaves a drain
+// daemon and the error target behind an open device.
+func TestKill(t *testing.T) {
+	t.Parallel()
+
+	r := serve(t, server.Health{})
+	ctx := t.Context()
+
+	if err := r.perms.Grant(name); err != nil {
 		t.Fatal(err)
 	}
 
-	err = cli.Kill(ctx, spec.Name)
-	if err != nil {
+	if _, err := r.cli.Put(ctx, &r.spec); err != nil {
 		t.Fatal(err)
 	}
 
-	if desired, _ := (server.DirSource{Root: root}).Desired(ctx); len(desired) != 0 {
-		t.Fatalf("still desired after the kill: %+v", desired)
+	r.node.mu.Lock()
+	r.node.dms[dmName].OpenCount = 1
+	r.node.mu.Unlock()
+
+	if err := r.perms.Revoke(name); err != nil {
+		t.Fatal(err)
 	}
 
-	want := []string{"attach bsq-pvc-1", "detach", "attach bsq-pvc-1", "kill"}
-	if !slices.Equal(drv.events, want) {
-		t.Fatalf("events %v, want %v", drv.events, want)
+	if err := r.cli.Kill(ctx, name); err != nil {
+		t.Fatal(err)
 	}
 
-	err = cli.Format(ctx, "/dev/san_a/pvc-2_00000", 1<<30)
-	if err != nil || !slices.Equal(img.got, []string{"/dev/san_a/pvc-2_00000"}) {
-		t.Fatalf("format: %v %v", img.got, err)
+	want := []string{"attach image", "dm create", "kill", "attach drain", "dm error"}
+	if got := r.node.seen(); !slices.Equal(got, want) {
+		t.Fatalf("events %v, want %v", got, want)
 	}
 
-	err = cli.Format(ctx, "relative", 1<<30)
-	if !errors.Is(err, client.ErrAPI) {
+	list, err := r.cli.List(ctx)
+	if err != nil || len(list) != 1 || list[0].Kind != supervisor.KindTeardown || list[0].Blocked != "InUse" {
+		t.Fatalf("list %+v %v", list, err)
+	}
+
+	// The device is open: an orderly stop is refused as a conflict.
+	if err := r.cli.Stop(ctx, name); status(t, err) != http.StatusConflict {
+		t.Fatalf("stop of an open device: %v", err)
+	}
+}
+
+func TestBadRequests(t *testing.T) {
+	t.Parallel()
+
+	r := serve(t, server.Health{})
+	ctx := t.Context()
+
+	bad := r.spec
+	bad.Image = "relative"
+
+	if _, err := r.cli.Put(ctx, &bad); status(t, err) != http.StatusBadRequest {
+		t.Fatalf("relative image: %v", err)
+	}
+
+	if list, _ := r.cli.List(ctx); len(list) != 0 {
+		t.Fatalf("a refused spec was recorded: %+v", list)
+	}
+
+	if err := r.cli.Format(ctx, "/dev/san_a/pvc-2_00000", gib); err != nil ||
+		!slices.Equal(r.img.got, []string{"/dev/san_a/pvc-2_00000"}) {
+		t.Fatalf("format: %v %v", r.img.got, err)
+	}
+
+	if err := r.cli.Format(ctx, "relative", gib); status(t, err) != http.StatusBadRequest {
 		t.Fatalf("a relative path was formatted: %v", err)
 	}
 }
 
-// A spec that cannot be launched is refused and not recorded.
-func TestStartRefusesABadSpec(t *testing.T) {
+func TestHealth(t *testing.T) {
 	t.Parallel()
 
-	cli, _, _, root := serve(t)
+	good := server.Health{Modules: map[string]bool{"vduse": true}, QEMU: "qemu-storage-daemon version 10.0.0"}
 
-	_, err := cli.Start(t.Context(), &daemon.Spec{Name: "bad", Image: "relative"})
-	if !errors.Is(err, client.ErrAPI) {
-		t.Fatalf("err %v", err)
+	got, err := serve(t, good).cli.Health(t.Context())
+	if err != nil || got.QEMU != good.QEMU {
+		t.Fatalf("health %+v %v", got, err)
 	}
 
-	if desired, _ := (server.DirSource{Root: root}).Desired(t.Context()); len(desired) != 0 {
-		t.Fatalf("a refused spec was recorded: %+v", desired)
+	broken := server.Health{Modules: map[string]bool{"vduse": false}, Error: "kernel modules not loaded: vduse"}
+
+	got, err = serve(t, broken).cli.Health(t.Context())
+	if status(t, err) != http.StatusServiceUnavailable || got.Error != broken.Error || got.Modules["vduse"] {
+		t.Fatalf("health %+v %v", got, err)
 	}
 }

@@ -17,11 +17,11 @@ limitations under the License.
 */
 
 // Command qsd is the supervisor of the blockstor-qsd DaemonSet
-// (docs/shared-lun.md 7.1): it runs one qemu-storage-daemon per thin
-// volume the satellite of its node attached, restarts one that died with
-// the spec it was started from, and brings back every daemon of its
-// state directory after its own restart. The satellite talks to it over
-// a unix socket in that directory.
+// (docs/shared-lun-qcow2.md 5.2): it runs one qemu-storage-daemon per
+// qcow2 volume the satellite of its node attached, owns the consumer's
+// device-mapper device and the growth loop, and serves its state
+// directory's recorded set again after its own restart. The satellite
+// talks to it over a unix socket in that directory.
 package main
 
 import (
@@ -39,6 +39,8 @@ import (
 	"time"
 
 	"github.com/cozystack/blockstor/pkg/qsd/daemon"
+	"github.com/cozystack/blockstor/pkg/qsd/dm"
+	"github.com/cozystack/blockstor/pkg/qsd/permit"
 	"github.com/cozystack/blockstor/pkg/qsd/server"
 	"github.com/cozystack/blockstor/pkg/qsd/supervisor"
 	"github.com/cozystack/blockstor/pkg/qsd/vdpa"
@@ -48,28 +50,29 @@ import (
 
 const (
 	defaultStateDir = "/run/blockstor/qsd"
-	defaultInterval = 5 * time.Second
 	stateDirMode    = 0o700
-	shutdownGrace   = 5 * time.Second
+	// shutdownGrace bounds the quit of every daemon on SIGTERM; it is
+	// below the pod's terminationGracePeriodSeconds of 60.
+	shutdownGrace = 45 * time.Second
+	apiGrace      = 5 * time.Second
 )
 
 func main() {
 	stateDir := flag.String("state-dir", defaultStateDir, "state directory shared with the satellite (hostPath)")
-	interval := flag.Duration("interval", defaultInterval, "how often the supervisor converges the daemons")
 
 	flag.Parse()
 
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
 	logger.Info("blockstor-qsd starting", "blockstor_version", version.Version, "state_dir", *stateDir)
 
-	err := run(*stateDir, *interval, logger)
+	err := run(*stateDir, logger)
 	if err != nil {
 		logger.Error("blockstor-qsd stopped", "err", err)
 		os.Exit(1)
 	}
 }
 
-func run(stateDir string, interval time.Duration, logger *slog.Logger) error {
+func run(stateDir string, logger *slog.Logger) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 
@@ -80,28 +83,72 @@ func run(stateDir string, interval time.Duration, logger *slog.Logger) error {
 
 	exec := storage.RealExec{}
 	bus := &vdpa.Bus{Exec: exec}
-	source := server.DirSource{Root: stateDir}
+	layout := daemon.Layout{Root: stateDir}
 	sup := &supervisor.Supervisor{
-		Source: source,
-		Driver: supervisor.ManagerDriver{Manager: &daemon.Manager{
-			Layout: daemon.Layout{Root: stateDir}, Launcher: daemon.ExecLauncher{}, Bus: bus,
+		Store:   supervisor.Store{Root: stateDir},
+		Permits: permit.In(stateDir),
+		Daemons: supervisor.ManagerDaemons{Manager: &daemon.Manager{
+			Layout: layout, Launcher: daemon.ExecLauncher{}, Bus: bus,
 		}},
+		Host:   supervisor.SysHost{Bus: bus},
+		DM:     &dm.DM{Exec: exec},
+		Layout: layout,
+		Log:    logger,
 	}
 
+	// The actors outlive the signal: Shutdown below quits the daemons.
+	err = sup.Start(context.WithoutCancel(ctx))
+	if err != nil {
+		return fmt.Errorf("load the recorded volumes: %w", err)
+	}
+
+	api, err := serve(ctx, stateDir, sup, exec, logger, stop)
+	if err != nil {
+		return err
+	}
+
+	<-ctx.Done()
+
+	apiCtx, cancelAPI := context.WithTimeout(context.WithoutCancel(ctx), apiGrace)
+	defer cancelAPI()
+
+	err = api.Shutdown(apiCtx)
+	if err != nil {
+		logger.Warn("stop the API", "err", err)
+	}
+
+	// The daemons are children of this process and end with the
+	// container. A planned stop quits each of them, in parallel: what
+	// was in flight is written and the image is closed cleanly, and the
+	// kernel devices stay for the next pod to reattach (5.5).
+	quitCtx, cancelQuit := context.WithTimeout(context.WithoutCancel(ctx), shutdownGrace)
+	defer cancelQuit()
+
+	sup.Shutdown(quitCtx)
+
+	return nil
+}
+
+func serve(
+	ctx context.Context, stateDir string, sup *supervisor.Supervisor, exec storage.Exec, logger *slog.Logger,
+	stop context.CancelFunc,
+) (*http.Server, error) {
 	sock := filepath.Join(stateDir, server.SocketName)
 
-	err = os.Remove(sock)
+	err := os.Remove(sock)
 	if err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("remove the stale socket: %w", err)
+		return nil, fmt.Errorf("remove the stale socket: %w", err)
 	}
 
 	listener, err := (&net.ListenConfig{}).Listen(ctx, "unix", sock)
 	if err != nil {
-		return fmt.Errorf("listen on %s: %w", sock, err)
+		return nil, fmt.Errorf("listen on %s: %w", sock, err)
 	}
 
 	api := &http.Server{
-		Handler:           (&server.Server{Source: source, Supervisor: sup, Disks: bus, Images: server.QemuImg{Exec: exec}}).Handler(),
+		Handler: (&server.Server{
+			Supervisor: sup, Images: server.QemuImg{Exec: exec}, Prober: server.HostProber{Exec: exec},
+		}).Handler(),
 		ReadHeaderTimeout: server.DefaultWait,
 	}
 
@@ -113,17 +160,5 @@ func run(stateDir string, interval time.Duration, logger *slog.Logger) error {
 		}
 	}()
 
-	// The daemons outlive this process on purpose: a supervisor that
-	// is restarted or upgraded must not stall the volumes (D18).
-	sup.Run(ctx, interval, func(err error) { logger.Warn("supervisor pass", "err", err) })
-
-	shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownGrace)
-	defer cancel()
-
-	err = api.Shutdown(shutdownCtx)
-	if err != nil {
-		return fmt.Errorf("stop the API: %w", err)
-	}
-
-	return nil
+	return api, nil
 }

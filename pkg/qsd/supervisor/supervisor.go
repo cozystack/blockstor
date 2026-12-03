@@ -16,262 +16,1090 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package supervisor is the skeleton of the loop the blockstor-qsd
-// DaemonSet runs on every node (docs/shared-lun.md, 7.1): it converges
-// the running storage daemons to a desired set, restarts a daemon that
-// died with the spec it was started from, and turns a writer's writes
-// into growth requests (6.3) and suspend decisions (6.4).
+// Package supervisor runs the storage daemons of the qcow2 volumes on a
+// node and owns their local data path: the daemons, the vDPA bus, the
+// consumer's device-mapper device, the growth marks and the suspend
+// (docs/shared-lun-qcow2.md 5.2, Q6). It has no access to the Kubernetes
+// API and no knowledge of the volume lock: it serves what the satellite
+// asked for, and opens an image only while the satellite's permit for
+// it exists (Q18).
 package supervisor
 
 import (
 	"context"
+	"log/slog"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/cockroachdb/errors"
 
 	"github.com/cozystack/blockstor/pkg/qsd/daemon"
+	"github.com/cozystack/blockstor/pkg/qsd/dm"
+	"github.com/cozystack/blockstor/pkg/qsd/permit"
+	"github.com/cozystack/blockstor/pkg/qsd/vdpa"
 )
 
-// ErrForeignHandle is returned by ManagerDriver for a handle it did not
-// create.
-var ErrForeignHandle = errors.New("qsd: handle is not a daemon")
+// DefaultRetry is how often a volume that could not be brought to what
+// was asked for is tried again, and the shortest time between two
+// starts of a daemon that keeps dying.
+const DefaultRetry = time.Second
 
-// Source says which volumes should have a daemon on this node. The
-// satellite feeds it; it is an interface so that the wiring (a unix
-// socket, a file, a CRD watch) is decided later.
-type Source interface {
-	Desired(ctx context.Context) ([]daemon.Spec, error)
+// Errors of the socket API.
+var (
+	// ErrNotFound: the supervisor does not know the volume.
+	ErrNotFound = errors.New("qsd: no such volume")
+	// ErrInUse: the consumer's device is open.
+	ErrInUse = errors.New("qsd: the device is in use")
+	// ErrNoPermit: the volume's permit does not exist, so no daemon is
+	// started on its image (Q18).
+	ErrNoPermit = errors.New("qsd: no permit to open the image")
+	// ErrNoRoom: requests wait on the device and the LV has less than
+	// the second mark free; the daemon starts when it has grown (9.2).
+	ErrNoRoom = errors.New("qsd: waiting for the LV to grow")
+	// ErrTearingDown: the volume was killed and is being torn down.
+	ErrTearingDown = errors.New("qsd: the volume is being torn down")
+	// ErrShrink: a smaller virtual size was asked for.
+	ErrShrink = errors.New("qsd: a volume does not shrink")
+	// ErrStopped: the supervisor is shutting down.
+	ErrStopped = errors.New("qsd: the supervisor is stopping")
+)
+
+// Volume kinds as GET /v1/daemons shows them.
+const (
+	KindImage    = "image"
+	KindTeardown = "teardown"
+)
+
+// Supervisor serves the volumes of one node.
+type Supervisor struct {
+	Store   Store
+	Permits permit.Dir
+	Daemons Daemons
+	Host    Host
+	DM      Mapper
+	// Layout validates the specs.
+	Layout daemon.Layout
+	// Retry overrides DefaultRetry.
+	Retry time.Duration
+	// Poll and FastPoll override the watcher's polls.
+	Poll, FastPoll time.Duration
+	// Log receives what goes wrong in the background; nil discards it.
+	Log *slog.Logger
+
+	mu       sync.Mutex
+	ctx      context.Context //nolint:containedctx // the life of the volumes' actors
+	volumes  map[string]*volume
+	stopping bool
+	actors   sync.WaitGroup
 }
 
-// Handle is a running daemon.
-type Handle interface {
-	Exited() <-chan struct{}
-}
-
-// Driver starts and stops daemons; daemon.Manager is wrapped by
-// ManagerDriver.
-type Driver interface {
-	Attach(ctx context.Context, spec *daemon.Spec) (Handle, error)
-	Detach(ctx context.Context, handle Handle) error
-	// Kill ends a daemon with SIGKILL and leaves its device on the vDPA
-	// bus, as a crash would (D23).
-	Kill(handle Handle) error
-}
-
-// ManagerDriver adapts daemon.Manager to Driver.
-type ManagerDriver struct {
-	Manager *daemon.Manager
-}
-
-// Attach starts the daemon and exposes its disk; on a device still on
-// the vDPA bus it is the reattach of 7.4.
-func (d ManagerDriver) Attach(ctx context.Context, spec *daemon.Spec) (Handle, error) {
-	started, _, err := d.Manager.Attach(ctx, spec)
+// Start loads the recorded volumes and brings each up concurrently: an
+// image daemon where its permit exists, a teardown where a kill was
+// recorded (5.5). The volumes' actors live until ctx ends or Shutdown.
+func (s *Supervisor) Start(ctx context.Context) error {
+	records, err := s.Store.Load()
 	if err != nil {
-		return nil, errors.WithStack(err)
+		return err
 	}
 
-	return started, nil
-}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
-// Detach tears the daemon down in order.
-func (d ManagerDriver) Detach(ctx context.Context, handle Handle) error {
-	running, ok := handle.(*daemon.Daemon)
-	if !ok {
-		return errors.Wrapf(ErrForeignHandle, "%T", handle)
+	s.ctx = ctx
+	s.volumes = map[string]*volume{}
+
+	for i := range records {
+		s.spawn(&records[i]).post(request{op: opConverge})
 	}
-
-	return errors.WithStack(d.Manager.Detach(ctx, running))
-}
-
-// Kill implements Driver.
-func (d ManagerDriver) Kill(handle Handle) error {
-	running, ok := handle.(*daemon.Daemon)
-	if !ok {
-		return errors.Wrapf(ErrForeignHandle, "%T", handle)
-	}
-
-	d.Manager.Kill(running)
 
 	return nil
 }
 
-type entry struct {
-	spec     daemon.Spec
-	handle   Handle
-	restarts int
-}
-
-// Supervisor converges the daemons of one node.
-type Supervisor struct {
-	Source Source
-	Driver Driver
-
-	mu      sync.Mutex
-	running map[string]*entry
-}
-
-// Status is what the supervisor knows about one volume.
-type Status struct {
-	Name     string
-	Running  bool
-	Restarts int
-}
-
-// Reconcile makes one pass: start what is desired and not running,
-// restart what died, stop what is no longer desired. The spec of a
-// running daemon is updated in place, not applied: the satellite
-// changes a live graph over QMP and records the result in the spec, so
-// that the next restart reproduces it. Errors of single volumes do not
-// stop the pass; they are returned together.
-func (s *Supervisor) Reconcile(ctx context.Context) error {
-	specs, err := s.Source.Desired(ctx)
+// Put asks for spec to be served, or for an attached volume to grow to
+// a larger virtual size, and returns the consumer's device path once it
+// exists.
+func (s *Supervisor) Put(ctx context.Context, spec *VolumeSpec) (string, error) {
+	err := spec.Validate(s.Layout)
 	if err != nil {
-		return errors.Wrap(err, "qsd: desired daemons")
+		return "", err
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if s.running == nil {
-		s.running = map[string]*entry{}
+	vol, err := s.volume(spec.Name, true)
+	if err != nil {
+		return "", err
 	}
 
-	var errs []error
+	res := vol.call(ctx, request{op: opPut, spec: spec})
 
-	desired := make(map[string]bool, len(specs))
-
-	for i := range specs {
-		desired[specs[i].Name] = true
-
-		err := s.ensure(ctx, &specs[i])
-		if err != nil {
-			errs = append(errs, err)
-		}
-	}
-
-	for name, ent := range s.running {
-		if desired[name] {
-			continue
-		}
-
-		err := s.Driver.Detach(ctx, ent.handle)
-		if err != nil {
-			errs = append(errs, errors.Wrapf(err, "qsd: stop %s", name))
-
-			continue
-		}
-
-		delete(s.running, name)
-	}
-
-	return errors.Join(errs...)
+	return res.path, res.err
 }
 
-// Kill ends the daemon of name at once and forgets it, without the
-// orderly teardown of Detach: a node that was overruled must stop
-// writing now, and a graceful close would flush through a writer that
-// is no longer allowed to write (D23). The caller removes name from the
-// desired set first, or the next pass starts it again.
-func (s *Supervisor) Kill(name string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	ent := s.running[name]
-	if ent == nil {
+// Stop tears the volume down in order: the consumer's device, the bus,
+// the export, quit. It answers only when no daemon has the image open.
+func (s *Supervisor) Stop(ctx context.Context, name string) error {
+	vol, err := s.volume(name, false)
+	if errors.Is(err, ErrNotFound) {
 		return nil
 	}
 
-	err := s.Driver.Kill(ent.handle)
 	if err != nil {
-		return errors.Wrapf(err, "qsd: kill %s", name)
+		return err
 	}
 
-	delete(s.running, name)
-
-	return nil
+	return vol.call(ctx, request{op: opStop}).err
 }
 
-// Handle returns the handle of the running daemon of name.
-func (s *Supervisor) Handle(name string) (Handle, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	ent := s.running[name]
-	if ent == nil {
-		return nil, false
+// Kill takes the image away at once: SIGKILL to the daemon, a drain
+// daemon behind the device, the error target for the consumer; the rest
+// of the teardown follows when the consumer closes the device (8.4). It
+// answers once no daemon has the image open.
+func (s *Supervisor) Kill(ctx context.Context, name string) error {
+	vol, err := s.volume(name, false)
+	if errors.Is(err, ErrNotFound) {
+		return nil
 	}
 
-	return ent.handle, true
+	if err != nil {
+		return err
+	}
+
+	return vol.call(ctx, request{op: opKill}).err
 }
 
-// Statuses lists the volumes the supervisor runs.
-func (s *Supervisor) Statuses() []Status {
+// Shutdown quits every daemon in parallel and waits: a planned restart
+// leaks no clusters and leaves nothing in flight; the kernel devices
+// stay and the next supervisor reattaches (Q7). The recorded set stays.
+func (s *Supervisor) Shutdown(ctx context.Context) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.stopping = true
+	vols := make([]*volume, 0, len(s.volumes))
 
-	out := make([]Status, 0, len(s.running))
-
-	for name, ent := range s.running {
-		running := true
-
-		select {
-		case <-ent.handle.Exited():
-			running = false
-		default:
-		}
-
-		out = append(out, Status{Name: name, Running: running, Restarts: ent.restarts})
+	for _, vol := range s.volumes {
+		vols = append(vols, vol)
 	}
+	s.mu.Unlock()
+
+	var wg sync.WaitGroup
+
+	for _, vol := range vols {
+		wg.Go(func() { vol.call(ctx, request{op: opShutdown}) })
+	}
+
+	wg.Wait()
+
+	// A quit that hangs does not hold the process past ctx: the
+	// container's end kills what is left.
+	done := make(chan struct{})
+
+	go func() {
+		s.actors.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-ctx.Done():
+	}
+}
+
+// Statuses reports every volume, sorted by name.
+func (s *Supervisor) Statuses(ctx context.Context) []Status {
+	s.mu.Lock()
+	vols := make([]*volume, 0, len(s.volumes))
+
+	for _, vol := range s.volumes {
+		vols = append(vols, vol)
+	}
+	s.mu.Unlock()
+
+	out := make([]Status, 0, len(vols))
+	for _, vol := range vols {
+		out = append(out, vol.status(ctx))
+	}
+
+	slices.SortFunc(out, func(a, b Status) int { return strings.Compare(a.Name, b.Name) })
 
 	return out
 }
 
-// Run reconciles every interval until ctx ends. A failed pass is
-// reported to onError and retried at the next tick; a daemon that died
-// is therefore restarted within one interval.
-func (s *Supervisor) Run(ctx context.Context, interval time.Duration, onError func(error)) {
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
+// volume returns the actor of name, creating one when create is set.
+func (s *Supervisor) volume(name string, create bool) (*volume, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
-	for {
-		err := s.Reconcile(ctx)
-		if err != nil && onError != nil {
-			onError(err)
+	if s.stopping || s.ctx == nil {
+		return nil, ErrStopped
+	}
+
+	vol := s.volumes[name]
+	if vol != nil {
+		return vol, nil
+	}
+
+	if !create {
+		return nil, errors.Wrap(ErrNotFound, name)
+	}
+
+	return s.spawn(&Record{Spec: VolumeSpec{Spec: daemon.Spec{Name: name}}}), nil
+}
+
+// spawn starts the actor of rec; called with mu held.
+func (s *Supervisor) spawn(rec *Record) *volume {
+	vol := &volume{sup: s, rec: *rec, known: rec.Spec.Size > 0, reqs: make(chan request)}
+	s.volumes[rec.Spec.Name] = vol
+
+	s.actors.Go(func() {
+		vol.run(s.ctx)
+
+		s.mu.Lock()
+		if s.volumes[rec.Spec.Name] == vol {
+			delete(s.volumes, rec.Spec.Name)
+		}
+		s.mu.Unlock()
+	})
+
+	return vol
+}
+
+func (s *Supervisor) retry() time.Duration {
+	if s.Retry > 0 {
+		return s.Retry
+	}
+
+	return DefaultRetry
+}
+
+func (s *Supervisor) logf(msg string, args ...any) {
+	if s.Log != nil {
+		s.Log.Warn(msg, args...)
+	}
+}
+
+// Status is a volume as GET /v1/daemons shows it.
+type Status struct {
+	Name string `json:"name"`
+	// Kind is KindImage or KindTeardown.
+	Kind     string `json:"kind"`
+	Running  bool   `json:"running"`
+	Restarts int    `json:"restarts"`
+	// DevicePath is the consumer's device once it exists.
+	DevicePath string `json:"devicePath,omitempty"`
+	Disk       string `json:"disk,omitempty"`
+	OpenCount  int    `json:"openCount"`
+	// LVSize, Highest and Requested are the growth loop's view, in
+	// bytes: the LV now, the highest written offset (the allocation)
+	// and the LV size asked for.
+	LVSize    int64 `json:"lvSize"`
+	Highest   int64 `json:"highest"`
+	Requested int64 `json:"requested"`
+	Suspended bool  `json:"suspended"`
+	Permit    bool  `json:"permit"`
+	// Inflight is the number of requests below the device; with no
+	// daemon running they wait for one.
+	Inflight int64 `json:"inflight"`
+	// Blocked says why no daemon runs although one is asked for.
+	Blocked string `json:"blocked,omitempty"`
+	Error   string `json:"error,omitempty"`
+}
+
+type op int
+
+const (
+	opConverge op = iota
+	opPut
+	opStop
+	opKill
+	opShutdown
+)
+
+type request struct {
+	op    op
+	spec  *VolumeSpec
+	reply chan result
+}
+
+type result struct {
+	path string
+	err  error
+}
+
+// volume is the actor of one volume. Its permit checks, starts, stops
+// and kills run one after the other on its own goroutine, so that a
+// permit cannot be removed between the check and the start of a request
+// that a stop then would not see (5.3).
+type volume struct {
+	sup   *Supervisor
+	reqs  chan request
+	rec   Record
+	known bool // rec.Spec came from the satellite or the store
+
+	handle   Handle
+	disk     string
+	ready    bool // the consumer's device is in place
+	started  time.Time
+	restarts int
+	watcher  *Watcher
+	stopW    func()
+	done     bool
+
+	// mu guards what the status reads from other goroutines: the
+	// snapshot the actor publishes after every step, and the note.
+	mu      sync.Mutex
+	snap    snapshot
+	blocked string
+	lastErr error
+}
+
+// snapshot is the actor's state as status reads it.
+type snapshot struct {
+	rec      Record
+	handle   Handle
+	disk     string
+	restarts int
+	watcher  *Watcher
+}
+
+// publish makes the actor's state visible to status.
+func (v *volume) publish() {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+
+	v.snap = snapshot{rec: v.rec, handle: v.handle, disk: v.disk, restarts: v.restarts, watcher: v.watcher}
+}
+
+// post queues a request without waiting for the answer.
+func (v *volume) post(req request) {
+	go func() { v.reqs <- req }()
+}
+
+// call runs a request on the actor and waits for its answer.
+func (v *volume) call(ctx context.Context, req request) result {
+	req.reply = make(chan result, 1)
+
+	select {
+	case v.reqs <- req:
+	case <-ctx.Done():
+		return result{err: errors.WithStack(ctx.Err())}
+	case <-v.sup.ctx.Done():
+		return result{err: ErrStopped}
+	}
+
+	select {
+	case res := <-req.reply:
+		return res
+	case <-ctx.Done():
+		return result{err: errors.WithStack(ctx.Err())}
+	}
+}
+
+func (v *volume) run(ctx context.Context) {
+	defer v.stopWatcher()
+
+	for !v.done {
+		var exited <-chan struct{}
+		if v.handle != nil {
+			exited = v.handle.Exited()
+		}
+
+		var retry <-chan time.Time
+		if v.wantsRetry() {
+			retry = time.After(v.sup.retry())
 		}
 
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case req := <-v.reqs:
+			res := v.handleRequest(ctx, &req)
+			v.publish()
+
+			if req.reply != nil {
+				req.reply <- res
+			}
+		case <-exited:
+			v.exited(ctx)
+		case <-retry:
+			_ = v.converge(ctx)
 		}
+
+		v.publish()
 	}
 }
 
-func (s *Supervisor) ensure(ctx context.Context, spec *daemon.Spec) error {
-	ent := s.running[spec.Name]
-	if ent != nil {
-		ent.spec = *spec
+func (v *volume) handleRequest(ctx context.Context, req *request) result {
+	switch req.op {
+	case opConverge:
+		// What is left is noted and retried.
+		_ = v.converge(ctx)
 
-		select {
-		case <-ent.handle.Exited():
-		default:
-			return nil
+		return result{}
+	case opPut:
+		return v.put(ctx, req.spec)
+	case opStop:
+		return result{err: v.stop(ctx)}
+	case opKill:
+		return result{err: v.kill(ctx)}
+	case opShutdown:
+		v.shutdown(ctx)
+
+		return result{}
+	}
+
+	return result{}
+}
+
+// wantsRetry reports whether the volume is not yet what was asked for.
+func (v *volume) wantsRetry() bool {
+	if !v.known {
+		return false
+	}
+
+	return v.rec.Teardown || v.handle == nil || !v.ready
+}
+
+// put records the spec and brings the volume up, or resizes it.
+func (v *volume) put(ctx context.Context, spec *VolumeSpec) result {
+	if v.rec.Teardown {
+		return result{err: ErrTearingDown}
+	}
+
+	if v.known && spec.Size < v.rec.Spec.Size {
+		return result{err: errors.Wrapf(ErrShrink, "%d to %d", v.rec.Spec.Size, spec.Size)}
+	}
+
+	next := Record{Spec: *spec}
+
+	err := v.sup.Store.Put(&next)
+	if err != nil {
+		return result{err: err}
+	}
+
+	changed := v.known && next.Spec != v.rec.Spec
+	v.rec, v.known = next, true
+
+	if changed && v.handle != nil {
+		// A larger virtual size or a new policy: the watcher stops
+		// first, its state on disk, and the device is brought to the
+		// spec with nothing else suspending or resuming it.
+		v.stopWatcher()
+		v.ready = false
+	}
+
+	err = v.converge(ctx)
+	if err != nil {
+		return result{err: err}
+	}
+
+	return result{path: v.rec.Spec.DevicePath()}
+}
+
+// converge brings the volume one step towards what was asked for and
+// returns why it is not there yet.
+func (v *volume) converge(ctx context.Context) error {
+	if !v.known {
+		return nil
+	}
+
+	if v.rec.Teardown {
+		return v.note(v.teardown(ctx))
+	}
+
+	if v.handle == nil {
+		err := v.startImage(ctx)
+		if err != nil {
+			return v.note(err)
 		}
 	}
 
-	handle, err := s.Driver.Attach(ctx, spec)
-	if err != nil {
-		return errors.Wrapf(err, "qsd: start %s", spec.Name)
+	if !v.ready {
+		err := v.prepare(ctx)
+		if err != nil {
+			return v.note(err)
+		}
+
+		v.ready = true
+		v.startWatcher(ctx)
 	}
 
-	if ent == nil {
-		s.running[spec.Name] = &entry{spec: *spec, handle: handle}
-	} else {
-		ent.handle = handle
-		ent.restarts++
+	return v.note(nil)
+}
+
+// startImage starts the image daemon if the permit and the room allow.
+func (v *volume) startImage(ctx context.Context) error {
+	name := v.rec.Spec.Name
+
+	held, err := v.sup.Permits.Held(name)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+
+	if !held {
+		return errors.Wrap(ErrNoPermit, name)
+	}
+
+	err = v.room()
+	if err != nil {
+		return err
+	}
+
+	handle, disk, err := v.sup.Daemons.Attach(ctx, &v.rec.Spec.Spec)
+	if err != nil {
+		return errors.Wrapf(err, "qsd: start %s", name)
+	}
+
+	v.handle, v.disk, v.ready, v.started = handle, disk, false, time.Now()
+
+	return nil
+}
+
+// room is the start rule of 9.2: an image daemon does not start on a
+// device with requests waiting while the LV has less than the second
+// mark free above the allocation. Those requests are below the
+// device-mapper device, where no suspend holds them, and a daemon would
+// write them past the end of the LV. A growth request is recorded
+// instead, and the start is tried again.
+func (v *volume) room() error {
+	spec := &v.rec.Spec
+
+	exists, err := v.sup.Host.VDUSEExists(spec.Name)
+	if err != nil || !exists {
+		return errors.WithStack(err)
+	}
+
+	disk, err := v.sup.Host.Disk(spec.Name)
+	if errors.Is(err, vdpa.ErrNoDisk) {
+		return nil
+	}
+
+	if err != nil {
+		return errors.WithStack(err)
+	}
+
+	waiting, err := v.sup.Host.Inflight(disk)
+	if err != nil || waiting == 0 {
+		return errors.WithStack(err)
+	}
+
+	lvSize, err := v.sup.Host.DeviceBytes(spec.Image)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+
+	st, err := v.sup.Store.Watch(spec.Name)
+	if err != nil {
+		return err
+	}
+
+	allocated := max(st.Highest, spec.Allocated)
+	if spec.Policy.HasRoom(allocated, lvSize) {
+		return nil
+	}
+
+	now := Sample{Highest: allocated, At: time.Now()}
+	if st.Last.At.IsZero() {
+		st.Last = now
+	}
+
+	want, ask := spec.Policy.Request(st.Last, now, lvSize)
+	if ask && want > st.Requested {
+		st.Requested, st.Last = want, now
+	}
+
+	st.Highest, st.LVSize = allocated, lvSize
+
+	err = v.sup.Store.SaveWatch(spec.Name, &st)
+	if err != nil {
+		return err
+	}
+
+	return errors.Wrapf(ErrNoRoom, "%s: %d requests wait, %d of %d bytes allocated", spec.Name, waiting,
+		allocated, lvSize)
+}
+
+// prepare puts the consumer's device in place over the running daemon:
+// the request size limit, the image's virtual size, the device-mapper
+// device and the recorded suspend.
+func (v *volume) prepare(ctx context.Context) error {
+	spec := &v.rec.Spec
+
+	err := v.limitRequests()
+	if err != nil {
+		return err
+	}
+
+	size, err := v.sup.Host.DiskBytes(v.disk)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+
+	if size < spec.Size {
+		err = v.handle.QMP().BlockResize(ctx, daemon.NodeFormat, spec.Size)
+		if err != nil {
+			return errors.Wrapf(err, "qsd: resize the image of %s", spec.Name)
+		}
+	}
+
+	st, err := v.sup.Store.Watch(spec.Name)
+	if err != nil {
+		return err
+	}
+
+	err = v.mapConsumer(ctx, st.Suspended)
+	if err != nil {
+		return err
+	}
+
+	return v.syncSuspend(ctx, st.Suspended)
+}
+
+// limitRequests lowers the largest request of the disk so that what
+// can be below the device after a suspend fits into three quarters of
+// the second mark (7.4). The limit is set before the device-mapper
+// device is created, which inherits it.
+func (v *volume) limitRequests() error {
+	limit, err := v.rec.Spec.requestLimitKiB()
+	if err != nil {
+		return err
+	}
+
+	current, err := v.sup.Host.MaxSectorsKiB(v.disk)
+	if err != nil || current <= limit {
+		return errors.WithStack(err)
+	}
+
+	return errors.WithStack(v.sup.Host.SetMaxSectorsKiB(v.disk, limit))
+}
+
+// mapConsumer creates the dm-linear over the disk, or grows it to the
+// virtual size. A device held for growth keeps the new table loaded and
+// stays suspended.
+func (v *volume) mapConsumer(ctx context.Context, held bool) error {
+	spec := &v.rec.Spec
+	table := dm.LinearTable(v.disk, spec.Size)
+
+	_, err := v.sup.DM.Info(ctx, spec.DMName)
+	if errors.Is(err, dm.ErrNotFound) {
+		return errors.WithStack(v.sup.DM.Create(ctx, spec.DMName, table))
+	}
+
+	if err != nil {
+		return errors.WithStack(err)
+	}
+
+	current, err := v.sup.DM.Table(ctx, spec.DMName)
+	if err != nil || current == table {
+		return errors.WithStack(err)
+	}
+
+	err = v.sup.DM.Reload(ctx, spec.DMName, table)
+	if err != nil || held {
+		return errors.WithStack(err)
+	}
+
+	return errors.WithStack(v.sup.DM.Resume(ctx, spec.DMName))
+}
+
+// syncSuspend makes the device's state the recorded one: a suspend
+// survives the daemon and the supervisor in the kernel, and a device
+// that was recorded as held stays held (5.4).
+func (v *volume) syncSuspend(ctx context.Context, held bool) error {
+	info, err := v.sup.DM.Info(ctx, v.rec.Spec.DMName)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+
+	switch {
+	case held && !info.Suspended:
+		err = v.sup.DM.Suspend(ctx, v.rec.Spec.DMName)
+	case !held && info.Suspended:
+		err = v.sup.DM.Resume(ctx, v.rec.Spec.DMName)
+	}
+
+	return errors.WithStack(err)
+}
+
+// startWatcher runs the growth loop for the running image daemon.
+func (v *volume) startWatcher(ctx context.Context) {
+	v.stopWatcher()
+
+	spec := v.rec.Spec
+
+	st, err := v.sup.Store.Watch(spec.Name)
+	if err != nil {
+		v.sup.logf("read the watch state", "volume", spec.Name, "err", err)
+	}
+
+	w := &Watcher{
+		Policy:   spec.Policy,
+		Monitor:  v.handle.QMP(),
+		LVSize:   func() (int64, error) { return v.sup.Host.DeviceBytes(spec.Image) },
+		Suspend:  v.suspendFunc(spec.DMName),
+		Save:     func(st WatchState) error { return v.sup.Store.SaveWatch(spec.Name, &st) },
+		Poll:     v.sup.Poll,
+		FastPoll: v.sup.FastPoll,
+	}
+	w.Seed(st, spec.Allocated)
+
+	wctx, cancel := context.WithCancel(ctx)
+	events, unsubscribe := v.handle.Subscribe()
+
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+		defer unsubscribe()
+
+		_ = w.Run(wctx, events)
+	}()
+
+	// The stop waits for the loop, so that no save of the watch state
+	// lands after the volume was forgotten.
+	v.watcher = w
+	v.stopW = func() {
+		cancel()
+		<-done
+	}
+}
+
+func (v *volume) suspendFunc(dmName string) func(context.Context, bool) error {
+	return func(ctx context.Context, hold bool) error {
+		if hold {
+			return errors.WithStack(v.sup.DM.Suspend(ctx, dmName))
+		}
+
+		return errors.WithStack(v.sup.DM.Resume(ctx, dmName))
+	}
+}
+
+func (v *volume) stopWatcher() {
+	if v.stopW != nil {
+		v.stopW()
+	}
+
+	v.stopW = nil
+}
+
+// exited handles the end of the running daemon: an image daemon is
+// started again at once, under the same name and TMPDIR, if the permit
+// still exists (5.4); one that died within the retry interval of its
+// start waits for the next retry.
+func (v *volume) exited(ctx context.Context) {
+	v.stopWatcher()
+	v.handle, v.ready = nil, false
+	v.restarts++
+
+	if v.rec.Teardown || time.Since(v.started) < v.sup.retry() {
+		return
+	}
+
+	_ = v.converge(ctx)
+}
+
+// stop is the orderly teardown of 8.3, step 2.
+func (v *volume) stop(ctx context.Context) error {
+	if v.rec.Teardown {
+		return v.teardown(ctx)
+	}
+
+	spec := &v.rec.Spec
+
+	info, err := v.sup.DM.Info(ctx, spec.DMName)
+	found := err == nil
+
+	if err != nil && !errors.Is(err, dm.ErrNotFound) {
+		return errors.WithStack(err)
+	}
+
+	if found && info.OpenCount > 0 {
+		return errors.Wrapf(ErrInUse, "%s is open %d times", spec.DMName, info.OpenCount)
+	}
+
+	v.stopWatcher()
+
+	if found {
+		// Nothing has the device open, so nothing waits behind a
+		// growth suspend.
+		if info.Suspended {
+			err = v.sup.DM.Resume(ctx, spec.DMName)
+			if err != nil {
+				return errors.WithStack(err)
+			}
+		}
+
+		err = v.sup.DM.Remove(ctx, spec.DMName)
+		if err != nil {
+			return errors.WithStack(err)
+		}
+	}
+
+	err = v.release(ctx)
+	if err != nil {
+		return err
+	}
+
+	return v.forget()
+}
+
+// release takes the kernel device down: through the running daemon, or
+// through a drain daemon when none runs.
+func (v *volume) release(ctx context.Context) error {
+	if v.handle == nil {
+		exists, err := v.sup.Host.VDUSEExists(v.rec.Spec.Name)
+		if err != nil || !exists {
+			return errors.WithStack(err)
+		}
+
+		err = v.startDrain(ctx)
+		if err != nil {
+			return err
+		}
+	}
+
+	err := v.sup.Daemons.Detach(ctx, v.handle)
+	if err != nil {
+		return errors.Wrapf(err, "qsd: tear down %s", v.rec.Spec.Name)
+	}
+
+	v.handle, v.ready = nil, false
+
+	return nil
+}
+
+func (v *volume) forget() error {
+	err := v.sup.Store.Remove(v.rec.Spec.Name)
+	if err != nil {
+		return err
+	}
+
+	v.done = true
+
+	return nil
+}
+
+// kill is 8.4, steps 3 to 5: the kind change is on disk before the
+// signal, the image daemon dies without a flush, and a drain daemon
+// fails what was in flight so that the error swap and the teardown can
+// complete. The answer is given once the image daemon is gone; the
+// teardown goes on in the background until the consumer closes.
+func (v *volume) kill(ctx context.Context) error {
+	if !v.rec.Teardown {
+		next := v.rec
+		next.Teardown = true
+
+		err := v.sup.Store.Put(&next)
+		if err != nil {
+			return err
+		}
+
+		v.rec = next
+	}
+
+	v.stopWatcher()
+
+	if v.handle != nil && !isDrain(v.handle) {
+		v.sup.Daemons.Kill(v.handle)
+		v.handle, v.ready = nil, false
+	}
+
+	err := v.teardown(ctx)
+	if err != nil {
+		// The image is closed; what is left is retried.
+		v.sup.logf("tear down a killed volume", "volume", v.rec.Spec.Name, "err", err)
+		_ = v.note(err)
 	}
 
 	return nil
+}
+
+// drainHandle marks a handle of a drain daemon.
+type drainHandle struct {
+	Handle
+}
+
+// Unwrap returns the handle the Daemons gave.
+func (d drainHandle) Unwrap() Handle { return d.Handle }
+
+func isDrain(h Handle) bool {
+	_, ok := h.(drainHandle)
+
+	return ok
+}
+
+// startDrain puts a drain daemon behind the existing device.
+func (v *volume) startDrain(ctx context.Context) error {
+	drain := v.rec.Spec.Drain()
+
+	handle, disk, err := v.sup.Daemons.Attach(ctx, &drain)
+	if err != nil {
+		return errors.Wrapf(err, "qsd: start the drain daemon of %s", drain.Name)
+	}
+
+	v.handle, v.disk = drainHandle{handle}, disk
+
+	return nil
+}
+
+// teardown takes one step of the teardown after a kill: a drain daemon
+// behind the device, the error target for the consumer, and once the
+// consumer closed it, the device-mapper device and the kernel device
+// removed in order.
+func (v *volume) teardown(ctx context.Context) error {
+	spec := &v.rec.Spec
+
+	exists, err := v.sup.Host.VDUSEExists(spec.Name)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+
+	if exists && v.handle == nil {
+		err = v.startDrain(ctx)
+		if err != nil {
+			return err
+		}
+	}
+
+	err = v.failConsumer(ctx)
+	if err != nil {
+		return err
+	}
+
+	if v.handle != nil {
+		err = v.release(ctx)
+		if err != nil {
+			return err
+		}
+	}
+
+	return v.forget()
+}
+
+// failConsumer puts the error target under the consumer's device and
+// removes the device once the consumer has closed it.
+func (v *volume) failConsumer(ctx context.Context) error {
+	name := v.rec.Spec.DMName
+
+	info, err := v.sup.DM.Info(ctx, name)
+	if errors.Is(err, dm.ErrNotFound) {
+		return nil
+	}
+
+	if err != nil {
+		return errors.WithStack(err)
+	}
+
+	table, err := v.sup.DM.Table(ctx, name)
+	if err != nil {
+		return errors.WithStack(err)
+	}
+
+	if !strings.HasSuffix(table, " error") {
+		err = v.sup.DM.ReplaceWithError(ctx, name)
+		if err != nil {
+			return errors.WithStack(err)
+		}
+	}
+
+	if info.OpenCount > 0 {
+		return errors.Wrapf(ErrInUse, "%s is open %d times", name, info.OpenCount)
+	}
+
+	return errors.WithStack(v.sup.DM.Remove(ctx, name))
+}
+
+// shutdown quits the running daemon and keeps its kernel device and the
+// recorded state, for the next supervisor.
+func (v *volume) shutdown(ctx context.Context) {
+	v.stopWatcher()
+
+	if v.handle != nil {
+		err := v.sup.Daemons.Quit(ctx, v.handle)
+		if err != nil {
+			v.sup.logf("quit", "volume", v.rec.Spec.Name, "err", err)
+		}
+	}
+
+	v.handle, v.done = nil, true
+}
+
+// note records why the volume is not what was asked for, and returns
+// err.
+func (v *volume) note(err error) error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+
+	v.lastErr, v.blocked = err, ""
+
+	switch {
+	case errors.Is(err, ErrNoPermit):
+		v.blocked = "NoPermit"
+	case errors.Is(err, ErrNoRoom):
+		v.blocked = "WaitingForSpace"
+	case errors.Is(err, ErrInUse):
+		v.blocked = "InUse"
+	}
+
+	if err != nil && v.blocked == "" {
+		v.sup.logf("volume", "name", v.rec.Spec.Name, "err", err)
+	}
+
+	return err
+}
+
+// status reads the volume's state; the device's open count and what
+// waits below it are read live.
+func (v *volume) status(ctx context.Context) Status {
+	v.mu.Lock()
+	snap := v.snap
+	spec, rec, handle, disk, w := snap.rec.Spec, snap.rec, snap.handle, snap.disk, snap.watcher
+	st := Status{
+		Name: spec.Name, Kind: KindImage, Restarts: snap.restarts, Disk: disk, Blocked: v.blocked,
+	}
+
+	if v.lastErr != nil {
+		st.Error = v.lastErr.Error()
+	}
+	v.mu.Unlock()
+
+	if rec.Teardown {
+		st.Kind = KindTeardown
+	}
+
+	if handle != nil {
+		select {
+		case <-handle.Exited():
+		default:
+			st.Running = true
+		}
+	}
+
+	st.Permit, _ = v.sup.Permits.Held(spec.Name)
+
+	var watch WatchState
+	if w != nil {
+		watch = w.State()
+	} else {
+		watch, _ = v.sup.Store.Watch(spec.Name)
+	}
+
+	st.LVSize, st.Highest, st.Requested, st.Suspended = watch.LVSize, watch.Highest, watch.Requested,
+		watch.Suspended
+
+	if spec.DMName != "" {
+		info, err := v.sup.DM.Info(ctx, spec.DMName)
+		if err == nil {
+			st.DevicePath, st.OpenCount = spec.DevicePath(), info.OpenCount
+		}
+	}
+
+	if disk == "" {
+		disk, _ = v.sup.Host.Disk(spec.Name)
+	}
+
+	if disk != "" {
+		st.Inflight, _ = v.sup.Host.Inflight(disk)
+	}
+
+	return st
 }

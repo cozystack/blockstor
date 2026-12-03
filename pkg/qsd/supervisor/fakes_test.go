@@ -1,0 +1,425 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package supervisor_test
+
+import (
+	"context"
+	"errors"
+	"strconv"
+	"strings"
+	"sync"
+
+	"github.com/cozystack/blockstor/pkg/qsd/daemon"
+	"github.com/cozystack/blockstor/pkg/qsd/dm"
+	"github.com/cozystack/blockstor/pkg/qsd/qmp"
+	"github.com/cozystack/blockstor/pkg/qsd/supervisor"
+	"github.com/cozystack/blockstor/pkg/qsd/vdpa"
+)
+
+var errFake = errors.New("fake failure")
+
+// world is the fake kernel and daemons of one node.
+type world struct {
+	mu sync.Mutex
+
+	// kernel
+	vduse     map[string]bool   // VDUSE devices
+	disks     map[string]string // VDUSE name -> disk
+	diskBytes map[string]int64
+	inflight  map[string]int64
+	maxKiB    map[string]int64
+	lvBytes   map[string]int64 // image path -> size
+	dms       map[string]*fakeDM
+
+	// daemons
+	attached []daemon.Spec
+	killed   []string
+	detached []string
+	quit     []string
+	handles  []*fakeHandle
+	failOn   daemon.Kind
+	onKill   func(name string)
+	quitGate chan struct{}
+
+	calls []string
+}
+
+type fakeDM struct {
+	table     string
+	suspended bool
+	open      int
+}
+
+func newWorld() *world {
+	return &world{
+		vduse: map[string]bool{}, disks: map[string]string{}, diskBytes: map[string]int64{},
+		inflight: map[string]int64{}, maxKiB: map[string]int64{}, lvBytes: map[string]int64{},
+		dms: map[string]*fakeDM{},
+	}
+}
+
+// --- Daemons ---
+
+type fakeHandle struct {
+	w      *world
+	name   string
+	kind   daemon.Kind
+	exited chan struct{}
+	once   sync.Once
+	events chan qmp.Event
+	qmp    *fakeQMP
+}
+
+func (h *fakeHandle) Exited() <-chan struct{} { return h.exited }
+
+func (h *fakeHandle) QMP() supervisor.QMP { return h.qmp }
+
+func (h *fakeHandle) Subscribe() (<-chan qmp.Event, func()) { return h.events, func() {} }
+
+func (h *fakeHandle) die() {
+	h.once.Do(func() {
+		close(h.exited)
+		close(h.events)
+	})
+}
+
+func (w *world) Attach(_ context.Context, spec *daemon.Spec) (supervisor.Handle, string, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	full := spec.WithDefaults()
+	w.log("attach " + string(full.Kind))
+
+	if full.Kind == w.failOn {
+		return nil, "", errFake
+	}
+
+	w.attached = append(w.attached, *spec)
+	w.vduse[spec.Name] = true
+
+	if w.disks[spec.Name] == "" {
+		w.disks[spec.Name] = "/dev/vdz"
+		w.diskBytes["/dev/vdz"] = full.Size
+		w.maxKiB["/dev/vdz"] = 1280
+	}
+
+	h := &fakeHandle{
+		w: w, name: spec.Name, kind: full.Kind, exited: make(chan struct{}), events: make(chan qmp.Event),
+		qmp: &fakeQMP{w: w, disk: w.disks[spec.Name]},
+	}
+	w.handles = append(w.handles, h)
+
+	return h, w.disks[spec.Name], nil
+}
+
+func (w *world) Detach(_ context.Context, handle supervisor.Handle) error {
+	h := handle.(interface{ Exited() <-chan struct{} })
+	fh := unwrapHandle(h)
+
+	w.mu.Lock()
+	w.log("detach " + string(fh.kind))
+	w.detached = append(w.detached, fh.name)
+	delete(w.vduse, fh.name)
+	delete(w.disks, fh.name)
+	w.mu.Unlock()
+
+	fh.die()
+
+	return nil
+}
+
+func (w *world) Quit(_ context.Context, handle supervisor.Handle) error {
+	fh := unwrapHandle(handle)
+
+	w.mu.Lock()
+	gate := w.quitGate
+	w.log("quit " + string(fh.kind))
+	w.quit = append(w.quit, fh.name)
+	w.mu.Unlock()
+
+	if gate != nil {
+		<-gate
+	}
+
+	fh.die()
+
+	return nil
+}
+
+func (w *world) Kill(handle supervisor.Handle) {
+	fh := unwrapHandle(handle)
+
+	w.mu.Lock()
+	w.log("kill " + string(fh.kind))
+	w.killed = append(w.killed, fh.name)
+	onKill := w.onKill
+	w.mu.Unlock()
+
+	if onKill != nil {
+		onKill(fh.name)
+	}
+
+	fh.die()
+}
+
+// unwrapHandle finds the fake inside the supervisor's drain wrapper.
+func unwrapHandle(h any) *fakeHandle {
+	if fh, ok := h.(*fakeHandle); ok {
+		return fh
+	}
+
+	if inner, ok := h.(interface{ Unwrap() supervisor.Handle }); ok {
+		return unwrapHandle(inner.Unwrap())
+	}
+
+	panic("foreign handle")
+}
+
+// --- QMP ---
+
+type fakeQMP struct {
+	w         *world
+	disk      string
+	highest   int64
+	threshold []int64
+	resized   []int64
+}
+
+func (q *fakeQMP) QueryNodeStats(context.Context) ([]qmp.BlockStats, error) {
+	q.w.mu.Lock()
+	defer q.w.mu.Unlock()
+
+	var st qmp.BlockStats
+
+	st.NodeName = daemon.NodeProtocol
+	st.Stats.WrHighestOffset = q.highest
+
+	return []qmp.BlockStats{st}, nil
+}
+
+func (q *fakeQMP) SetWriteThreshold(_ context.Context, _ string, threshold int64) error {
+	q.w.mu.Lock()
+	defer q.w.mu.Unlock()
+
+	q.threshold = append(q.threshold, threshold)
+
+	return nil
+}
+
+func (q *fakeQMP) BlockResize(_ context.Context, _ string, size int64) error {
+	q.w.mu.Lock()
+	defer q.w.mu.Unlock()
+
+	q.resized = append(q.resized, size)
+	q.w.diskBytes[q.disk] = size
+	q.w.log("block_resize " + strconv.FormatInt(size, 10))
+
+	return nil
+}
+
+// --- Host ---
+
+func (w *world) VDUSEExists(name string) (bool, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	return w.vduse[name], nil
+}
+
+func (w *world) Disk(name string) (string, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if d := w.disks[name]; d != "" {
+		return d, nil
+	}
+
+	return "", vdpa.ErrNoDisk
+}
+
+func (w *world) Inflight(disk string) (int64, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	return w.inflight[disk], nil
+}
+
+func (w *world) DiskBytes(disk string) (int64, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	return w.diskBytes[disk], nil
+}
+
+func (w *world) MaxSectorsKiB(disk string) (int64, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	return w.maxKiB[disk], nil
+}
+
+func (w *world) SetMaxSectorsKiB(disk string, kib int64) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	w.maxKiB[disk] = kib
+	w.log("max_sectors_kb " + strconv.FormatInt(kib, 10))
+
+	return nil
+}
+
+func (w *world) DeviceBytes(path string) (int64, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	size, ok := w.lvBytes[path]
+	if !ok {
+		return 0, errFake
+	}
+
+	return size, nil
+}
+
+// --- Mapper ---
+
+func (w *world) Create(_ context.Context, name, table string) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	w.log("dm create " + table)
+	w.dms[name] = &fakeDM{table: table}
+
+	return nil
+}
+
+func (w *world) Remove(_ context.Context, name string) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	w.log("dm remove")
+	delete(w.dms, name)
+
+	return nil
+}
+
+func (w *world) Info(_ context.Context, name string) (dm.Info, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	d := w.dms[name]
+	if d == nil {
+		return dm.Info{}, dm.ErrNotFound
+	}
+
+	return dm.Info{Suspended: d.suspended, OpenCount: d.open}, nil
+}
+
+func (w *world) Table(_ context.Context, name string) (string, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if d := w.dms[name]; d != nil {
+		return d.table, nil
+	}
+
+	return "", dm.ErrNotFound
+}
+
+func (w *world) Reload(_ context.Context, name, table string) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	w.log("dm reload " + table)
+	w.dms[name].table = table
+
+	return nil
+}
+
+func (w *world) Suspend(_ context.Context, name string) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	w.log("dm suspend")
+	w.dms[name].suspended = true
+
+	return nil
+}
+
+func (w *world) Resume(_ context.Context, name string) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	w.log("dm resume")
+	w.dms[name].suspended = false
+
+	return nil
+}
+
+func (w *world) ReplaceWithError(_ context.Context, name string) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	w.log("dm error")
+
+	d := w.dms[name]
+	fields := strings.Fields(d.table)
+	d.table = fields[0] + " " + fields[1] + " error"
+	d.suspended = false
+
+	return nil
+}
+
+func (w *world) log(call string) {
+	w.calls = append(w.calls, call)
+}
+
+func (w *world) callLog() []string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	return append([]string(nil), w.calls...)
+}
+
+func (w *world) attachedKinds() []daemon.Kind {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	out := make([]daemon.Kind, 0, len(w.attached))
+	for _, s := range w.attached {
+		out = append(out, s.WithDefaults().Kind)
+	}
+
+	return out
+}
+
+func (w *world) lastHandle() *fakeHandle {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	return w.handles[len(w.handles)-1]
+}
+
+func (w *world) dm(name string) fakeDM {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if d := w.dms[name]; d != nil {
+		return *d
+	}
+
+	return fakeDM{table: "<none>"}
+}
+
+func (w *world) setOpen(name string, n int) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	w.dms[name].open = n
+}
+
+func (w *world) set(m map[string]int64, key string, val int64) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	m[key] = val
+}

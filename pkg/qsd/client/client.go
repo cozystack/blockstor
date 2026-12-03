@@ -31,12 +31,28 @@ import (
 	"net/http"
 	"net/url"
 
-	"github.com/cozystack/blockstor/pkg/qsd/daemon"
 	"github.com/cozystack/blockstor/pkg/qsd/server"
+	"github.com/cozystack/blockstor/pkg/qsd/supervisor"
 )
 
 // ErrAPI is a call the pod answered with an error.
 var ErrAPI = errors.New("qsd")
+
+// Error is a call the pod answered with an error; it unwraps to ErrAPI.
+type Error struct {
+	Method, Path string
+	// Status is the HTTP status: 400 for a bad request, 409 for one that
+	// conflicts with the volume's state, 503 for one that may pass later.
+	Status  int
+	Message string
+}
+
+func (e *Error) Error() string {
+	return fmt.Sprintf("qsd: %s %s: %d %s", e.Method, e.Path, e.Status, e.Message)
+}
+
+// Unwrap makes errors.Is(err, ErrAPI) hold.
+func (*Error) Unwrap() error { return ErrAPI }
 
 // Client calls the API on one socket.
 type Client struct {
@@ -54,46 +70,42 @@ func New(path string) *Client {
 	}}}
 }
 
-// Start runs the daemon of spec, or finds it running, and returns the
-// host disk of its VDUSE device.
-func (c *Client) Start(ctx context.Context, spec *daemon.Spec) (string, error) {
-	var out server.Daemon
+// Put serves the volume of spec, or grows it to a larger virtual size,
+// and returns the consumer's device path.
+func (c *Client) Put(ctx context.Context, spec *supervisor.VolumeSpec) (string, error) {
+	var out server.Volume
 
 	err := c.call(ctx, http.MethodPut, "/v1/daemons/"+url.PathEscape(spec.Name), spec, &out)
 
-	return out.Disk, err
+	return out.DevicePath, err
 }
 
-// Stop stops the daemon of name in order: the image is flushed and
-// closed. A daemon that does not run is not an error.
+// Stop tears the volume down in order: the image is flushed and closed.
+// A volume the pod does not serve is not an error.
 func (c *Client) Stop(ctx context.Context, name string) error {
 	return c.call(ctx, http.MethodDelete, "/v1/daemons/"+url.PathEscape(name), nil, nil)
 }
 
-// Kill ends the daemon of name with SIGKILL (D23).
+// Kill takes the image away at once (8.4).
 func (c *Client) Kill(ctx context.Context, name string) error {
 	return c.call(ctx, http.MethodDelete, "/v1/daemons/"+url.PathEscape(name)+"?kill=true", nil, nil)
 }
 
-// Highest returns the highest offset written to the LV of name's daemon.
-func (c *Client) Highest(ctx context.Context, name string) (int64, error) {
-	var out server.Highest
-
-	err := c.call(ctx, http.MethodGet, "/v1/daemons/"+url.PathEscape(name)+"/highest", nil, &out)
-
-	return out.Bytes, err
-}
-
-// Resize grows the virtual size of name's image to size bytes.
-func (c *Client) Resize(ctx context.Context, name string, size int64) error {
-	return c.call(ctx, http.MethodPost, "/v1/daemons/"+url.PathEscape(name)+"/resize", server.Resize{Bytes: size}, nil)
-}
-
-// List returns the daemons the pod runs.
-func (c *Client) List(ctx context.Context) ([]server.Daemon, error) {
-	var out []server.Daemon
+// List returns the volumes the pod serves.
+func (c *Client) List(ctx context.Context) ([]supervisor.Status, error) {
+	var out []supervisor.Status
 
 	err := c.call(ctx, http.MethodGet, "/v1/daemons", nil, &out)
+
+	return out, err
+}
+
+// Health reports whether the node can serve qcow2 volumes. A node that
+// cannot is answered with a Health and an error.
+func (c *Client) Health(ctx context.Context) (server.Health, error) {
+	var out server.Health
+
+	err := c.call(ctx, http.MethodGet, "/v1/health", nil, &out)
 
 	return out, err
 }
@@ -127,21 +139,31 @@ func (c *Client) call(ctx context.Context, method, path string, body, out any) e
 
 	defer func() { _ = resp.Body.Close() }()
 
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return fmt.Errorf("qsd: read %s %s: %w", method, path, err)
+	}
+
 	if resp.StatusCode >= http.StatusBadRequest {
 		var failure struct {
 			Error string `json:"error"`
 		}
 
-		_ = json.NewDecoder(resp.Body).Decode(&failure)
+		_ = json.Unmarshal(raw, &failure)
 
-		return fmt.Errorf("%w: %s %s: %d %s", ErrAPI, method, path, resp.StatusCode, failure.Error)
+		// A health answer carries its body with the error.
+		if out != nil {
+			_ = json.Unmarshal(raw, out)
+		}
+
+		return &Error{Method: method, Path: path, Status: resp.StatusCode, Message: failure.Error}
 	}
 
 	if out == nil || resp.StatusCode == http.StatusNoContent {
 		return nil
 	}
 
-	err = json.NewDecoder(resp.Body).Decode(out)
+	err = json.Unmarshal(raw, out)
 	if err != nil {
 		return fmt.Errorf("qsd: decode %s %s: %w", method, path, err)
 	}
