@@ -407,9 +407,12 @@ func (a *Attacher) reportActive(ctx context.Context, res *crdv1alpha1.Resource, 
 		ReleasedEpoch: releasedEpoch, RefreshedSizeKib: logical.SizeKib,
 	}
 
+	// The volume is reported as the satellite reports a local
+	// STORAGE-only one (stampVolumeStatus): a device and the size it
+	// applied, no DRBD disk state, so `linstor r l` shows it Created.
 	return a.report(ctx, res, vn, &report, &crdv1alpha1.ResourceVolumeStatus{
 		VolumeNumber: vn, StoragePool: res.Spec.StoragePool, DevicePath: "/dev/" + sp.vgName + "/" + logical.Name,
-		AllocatedKib: logical.SizeKib, UsableKib: logical.SizeKib, AppliedSizeKib: logical.SizeKib, DiskState: "UpToDate",
+		AppliedSizeKib: logical.SizeKib,
 	})
 }
 
