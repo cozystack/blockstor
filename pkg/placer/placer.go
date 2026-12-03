@@ -1562,7 +1562,7 @@ func matchesPoolFilter(pool *apiv1.StoragePool, filter *apiv1.AutoSelectFilter, 
 	// a replica there is an attachment of one copy, without DRBD, so an
 	// autoplace that did not ask for the space must not land in it
 	// (docs/shared-lun.md 10.2).
-	if apiv1.IsSharedPoolKind(pool.ProviderKind) && !namesPool(filter, pool) {
+	if apiv1.IsSharedPoolKind(pool.ProviderKind) && !FilterNamesPool(filter, pool) {
 		return false
 	}
 
@@ -1587,8 +1587,13 @@ func matchesPoolFilter(pool *apiv1.StoragePool, filter *apiv1.AutoSelectFilter, 
 	return true
 }
 
-// namesPool reports whether filter names pool by its name or its kind.
-func namesPool(filter *apiv1.AutoSelectFilter, pool *apiv1.StoragePool) bool {
+// FilterNamesPool reports whether filter names pool by its name or its
+// kind. A pool of a shared kind is a candidate only when it is named.
+func FilterNamesPool(filter *apiv1.AutoSelectFilter, pool *apiv1.StoragePool) bool {
+	if filter == nil {
+		return false
+	}
+
 	if filter.StoragePool != "" && naming.Same(pool.StoragePoolName, filter.StoragePool) {
 		return true
 	}

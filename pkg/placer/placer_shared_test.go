@@ -129,3 +129,52 @@ func TestPlaceSharedKindFollowsExistingSpace(t *testing.T) {
 		t.Fatalf("placed %d, replicas on %v; a definition in san-b must not get a replica in san-a", placed, on)
 	}
 }
+
+func TestDedupSpaces(t *testing.T) {
+	t.Parallel()
+
+	pools := []apiv1.StoragePool{
+		{NodeName: "n1", StoragePoolName: "san", ProviderKind: apiv1.StoragePoolKindSharedLVM, SharedSpaceID: "san-a", FreeCapacity: 500},
+		{NodeName: "n2", StoragePoolName: "san", ProviderKind: apiv1.StoragePoolKindSharedLVM, SharedSpaceID: "san-a", FreeCapacity: 500},
+		{NodeName: "n3", StoragePoolName: "san", ProviderKind: apiv1.StoragePoolKindSharedLVM, SharedSpaceID: "san-b", FreeCapacity: 900},
+		{NodeName: "n1", StoragePoolName: "thin", ProviderKind: apiv1.StoragePoolKindLVMThin, SharedSpaceID: "lun-1", FreeCapacity: 800},
+		{NodeName: "n2", StoragePoolName: "thin", ProviderKind: apiv1.StoragePoolKindLVMThin, SharedSpaceID: "lun-1", FreeCapacity: 800},
+		{NodeName: "n3", StoragePoolName: "thin", ProviderKind: apiv1.StoragePoolKindLVMThin, FreeCapacity: 100},
+	}
+
+	names := func(got []apiv1.StoragePool) []string {
+		out := make([]string, 0, len(got))
+		for i := range got {
+			out = append(out, got[i].NodeName+"/"+got[i].StoragePoolName)
+		}
+
+		return out
+	}
+
+	// Two replicas: san-b has one node and drops out, san-a keeps both
+	// of its nodes, and the local pools of LUN lun-1 collapse to one.
+	want := []string{"n1/san", "n2/san", "n1/thin", "n3/thin"}
+	if got := names(placer.DedupSpaces(pools, 2)); !equalStrings(got, want) {
+		t.Errorf("DedupSpaces(2) = %v, want %v", got, want)
+	}
+
+	// One replica: every space can hold it.
+	want = []string{"n1/san", "n2/san", "n3/san", "n1/thin", "n3/thin"}
+	if got := names(placer.DedupSpaces(pools, 1)); !equalStrings(got, want) {
+		t.Errorf("DedupSpaces(1) = %v, want %v", got, want)
+	}
+}
+
+func equalStrings(left, right []string) bool {
+	if len(left) != len(right) {
+		return false
+	}
+
+	for i := range left {
+		if left[i] != right[i] {
+			return false
+		}
+	}
+
+	return true
+}

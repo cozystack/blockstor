@@ -30,6 +30,7 @@ import (
 
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/naming"
+	"github.com/cozystack/blockstor/pkg/placer"
 	"github.com/cozystack/blockstor/pkg/store"
 
 	"github.com/cozystack/blockstor/internal/cli/command"
@@ -309,6 +310,10 @@ func resourceGroupQuerySizeInfo(ctx context.Context, run *runContext) error {
 		return err
 	}
 
+	// Pools sharing a space id hold one replica on the local kinds and
+	// all of them on the shared kinds; see placer.DedupSpaces.
+	pools = placer.DedupSpaces(pools, max(int(group.SelectFilter.PlaceCount), 1))
+
 	maxKib := maxVolumeSizeKib(pools, int(group.SelectFilter.PlaceCount))
 
 	if run.Flags.Machine {
@@ -370,6 +375,9 @@ func candidatePools(ctx context.Context, run *runContext, group *apiv1.ResourceG
 		case pool.PoolMissing:
 			continue
 		case !matchesAny(wanted, pool.StoragePoolName):
+			continue
+		// The placer takes a shared pool only when the group names it.
+		case apiv1.IsSharedPoolKind(pool.ProviderKind) && !placer.FilterNamesPool(&group.SelectFilter, pool):
 			continue
 		case seen[naming.Key(pool.NodeName)]:
 			continue

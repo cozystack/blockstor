@@ -25,6 +25,7 @@ import (
 
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/naming"
+	"github.com/cozystack/blockstor/pkg/placer"
 )
 
 // registerQuerySizeInfo wires `linstor query-size-info` and the
@@ -132,7 +133,7 @@ func (s *Server) computeSizeInfo(ctx context.Context, filter *apiv1.AutoSelectFi
 	candidates, totalCapacity, availableSum := collectCandidates(pools, disabled, filter)
 
 	replicas := replicaCount(filter)
-	deduped := dedupShared(candidates)
+	deduped := placer.DedupSpaces(candidates, replicas)
 	ctrlProps := s.readCtrlPropsOrEmpty(ctx)
 	maxVolKib := worstMaxVolOfTopN(deduped, replicas, ctrlProps)
 	spawn := nextSpawnResult(deduped, replicas, ctrlProps)
@@ -185,6 +186,11 @@ func collectCandidates(pools []apiv1.StoragePool, disabled map[string]struct{}, 
 		}
 
 		if filter != nil && filter.StoragePool != "" && !naming.Same(pool.StoragePoolName, filter.StoragePool) {
+			continue
+		}
+
+		// The placer takes a shared pool only when the filter names it.
+		if apiv1.IsSharedPoolKind(pool.ProviderKind) && !placer.FilterNamesPool(filter, &pool) {
 			continue
 		}
 
@@ -290,30 +296,6 @@ func unsatisfiableReason(filter *apiv1.AutoSelectFilter, pools []apiv1.StoragePo
 	}
 
 	return ""
-}
-
-// dedupShared collapses pools that share a backing LUN to a single
-// representative. The placer's anti-affinity already prevents 2 of N
-// replicas from landing on the same SharedSpaceID; the n-th-largest
-// computation must reflect that, otherwise it would overcount the
-// shared LUN as N independent pools.
-func dedupShared(pools []apiv1.StoragePool) []apiv1.StoragePool {
-	out := make([]apiv1.StoragePool, 0, len(pools))
-	seen := map[string]struct{}{}
-
-	for i := range pools {
-		if pools[i].SharedSpaceID != "" {
-			if _, dup := seen[pools[i].SharedSpaceID]; dup {
-				continue
-			}
-
-			seen[pools[i].SharedSpaceID] = struct{}{}
-		}
-
-		out = append(out, pools[i])
-	}
-
-	return out
 }
 
 // worstMaxVolOfTopN sorts pools by their per-pool MaxVolumeSize

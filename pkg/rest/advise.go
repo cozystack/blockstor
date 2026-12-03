@@ -24,6 +24,7 @@ import (
 
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/naming"
+	"github.com/cozystack/blockstor/pkg/placer"
 )
 
 // registerAdvise wires `linstor advise resource` and the cluster-wide
@@ -155,6 +156,11 @@ func pickAdvicePools(pools []apiv1.StoragePool, filter *apiv1.AutoSelectFilter, 
 			continue
 		}
 
+		// The placer takes a shared pool only when the filter names it.
+		if apiv1.IsSharedPoolKind(pool.ProviderKind) && !placer.FilterNamesPool(filter, &pool) {
+			continue
+		}
+
 		candidates = append(candidates, pool)
 	}
 
@@ -167,8 +173,9 @@ func pickAdvicePools(pools []apiv1.StoragePool, filter *apiv1.AutoSelectFilter, 
 	// Shared-LUN anti-affinity: the placer would refuse to put two
 	// replicas on pools sharing a backing LUN, so the advice surface
 	// must mirror that — otherwise we'd recommend a layout the
-	// resource-create would then reject.
-	candidates = dedupShared(candidates)
+	// resource-create would then reject. On the shared kinds the rule
+	// inverts and a space that cannot hold want replicas drops out.
+	candidates = placer.DedupSpaces(candidates, want)
 
 	if want > len(candidates) {
 		want = len(candidates)
