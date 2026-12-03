@@ -27,12 +27,15 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	"github.com/cozystack/blockstor/internal/controller"
 	"github.com/cozystack/blockstor/pkg/sharedlun/coordinator"
 	"github.com/cozystack/blockstor/pkg/sharedlun/vg"
 	"github.com/cozystack/blockstor/pkg/store"
@@ -259,4 +262,81 @@ func TestCoordinatorVoluntaryRelease(t *testing.T) {
 	if took := time.Since(start); took >= shortTimings().LeaseDuration {
 		t.Fatalf("handover took %s, no faster than the Lease expiring", took)
 	}
+}
+
+// 5.3 and D12 against the API server: a SharedVolume is created as an LV,
+// grows with its spec, and on delete its LV is removed before the object
+// goes, the finalizer dropped by the controller on the coordinator's
+// Removed condition. The CRD's CEL keeps the physical size from shrinking.
+func TestSharedVolumeLifecycle(t *testing.T) {
+	e := startCoordinatorEnv(t)
+
+	stop := e.candidate(t, "node-a")
+	defer stop()
+
+	err := e.cli.Create(t.Context(), &crdv1alpha1.SharedVolume{
+		ObjectMeta: metav1.ObjectMeta{Name: "pvc-1-00000", Finalizers: []string{crdv1alpha1.SharedVolumeFinalizer}},
+		Spec: crdv1alpha1.SharedVolumeSpec{
+			SharedSpaceID: "san-a", ResourceDefinition: "pvc-1", Format: crdv1alpha1.SharedVolumeFormatRaw,
+			VirtualSizeKib: 4096, PhysicalSizeKib: 4096,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	lvName := vg.LVName("pvc-1", 0)
+
+	eventually(t, 10*time.Second, "the LV is created", func() bool {
+		lv, ok := e.lvm.LV(lvName)
+
+		return e.ready(t, "pvc-1-00000") && ok && lv.SizeKib >= 4096
+	})
+
+	var vol crdv1alpha1.SharedVolume
+
+	err = e.cli.Get(t.Context(), client.ObjectKey{Name: "pvc-1-00000"}, &vol)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	vol.Spec.PhysicalSizeKib = 8192
+	vol.Spec.VirtualSizeKib = 8192
+
+	err = e.cli.Update(t.Context(), &vol)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	eventually(t, 10*time.Second, "the LV grows", func() bool {
+		lv, ok := e.lvm.LV(lvName)
+
+		return ok && lv.SizeKib >= 8192
+	})
+
+	_ = e.cli.Get(t.Context(), client.ObjectKey{Name: "pvc-1-00000"}, &vol)
+	vol.Spec.PhysicalSizeKib = 4096
+
+	if err = e.cli.Update(t.Context(), &vol); err == nil {
+		t.Fatal("the physical size shrank")
+	}
+
+	err = e.cli.Delete(t.Context(), &vol)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	finalizer := &controller.SharedVolumeReconciler{Client: e.cli}
+
+	eventually(t, 10*time.Second, "the LV is removed and the object goes", func() bool {
+		_, err := finalizer.ReconcileSharedVolume(t.Context(), reconcile.Request{NamespacedName: client.ObjectKey{Name: "pvc-1-00000"}})
+		if err != nil {
+			return false
+		}
+
+		_, lvLeft := e.lvm.LV(lvName)
+		getErr := e.cli.Get(t.Context(), client.ObjectKey{Name: "pvc-1-00000"}, &crdv1alpha1.SharedVolume{})
+
+		return !lvLeft && apierrors.IsNotFound(getErr)
+	})
 }
