@@ -296,31 +296,34 @@ Volumes are thick (raw LVs). Thin volumes, snapshots, clones, LUKS and DRBD on a
 ### Requirements
 
 - Every node of the pool sees the LUN as a local block device. Single-path devices only; multipath is not supported yet.
-- The device carries no signature before the pool is initialised. blockstor never runs `pvcreate` or `vgcreate` with `--force` on it.
+- blockstor never writes a PV label or a volume group on the LUN: you create the volume group once (step 1). `physical-storage create-device-pool` with a shared space is refused, and a plain one on the LUN is refused once the volume group is there.
 - Every satellite runs a release that serves the `SHARED_LVM` kind: a pool is refused on a node whose satellite does not advertise it.
 - On Talos, or any host that activates LVM volume groups on its own, the host's LVM `global_filter` rejects the LVs of the shared VG, so that a guest's volume group inside a VM disk is not activated on the host.
 
-### 1. Initialise the LUN, once
+### 1. Create the volume group, once
 
-Use the native `blockstor` CLI (it talks to the Kubernetes API directly, see [`cli-design.md`](cli-design.md)) on one node:
+Run on one node that sees the LUN, with `lvm2` and access to the device. On Talos the host has no LVM tools; use the blockstor satellite pod on that node, which has them:
 
 ```sh
-blockstor physical-storage create-device-pool lvm worker-1 /dev/sdc \
-    --pool-name san_a --storage-pool san --shared-space san-a
+kubectl -n blockstor-system exec <satellite pod on worker-1> -c satellite -- \
+    pvcreate --metadatasize 64m --pvmetadatacopies 2 /dev/sdc
+kubectl -n blockstor-system exec <satellite pod on worker-1> -c satellite -- \
+    vgcreate --setautoactivation n --physicalextentsize 4m san_a /dev/sdc
 ```
 
-The shared space id (`san-a`) names the LUN: it is a lowercase DNS-1123 name, at most 63 characters. The call creates a `SharedSpace` object for it and registers the pool on `worker-1`; that node's satellite then creates the PV and the VG (with autoactivation off). A second `create-device-pool` for the same space id initialises nothing. Over REST the same is `POST /v1/physical-storage/worker-1` with `"provider_kind": "LVM"` and `"with_storage_pool": {"name": "san", "shared_space": "san-a"}`.
+`--setautoactivation n` is required: blockstor refuses to adopt a volume group with autoactivation on, since the host would activate every LV of it at boot. The metadata area cannot be grown later; 64 MiB in two copies leaves room for many thousands of volumes. Do not run these commands again on another node: the volume group already exists on the LUN.
 
-`lvmthin` here is refused: it would make the thin kind, which is not served yet.
-
-### 2. Register every other node
+### 2. Register every node
 
 ```sh
+blockstor storage-pool create shared-lvm worker-1 san san_a --shared-space san-a
 blockstor storage-pool create shared-lvm worker-2 san san_a --shared-space san-a
 blockstor storage-pool create shared-lvm worker-3 san san_a --shared-space san-a
 ```
 
-This writes nothing to the LUN. The node's satellite checks that it sees the VG with the UUID recorded in the `SharedSpace`; a node that sees another VG under that name reports the pool `Faulty`. A volume group created by hand can be adopted the same way, without step 1, if it was created with `vgcreate --setautoactivation n`.
+This writes nothing to the LUN. The shared space id (`san-a`) names the LUN: it is a lowercase DNS-1123 name, at most 63 characters. The first call creates a `SharedSpace` object for it, and that node's satellite adopts the volume group it sees under `san_a`, recording its UUID. On every later node the satellite checks that it sees the volume group with that UUID; a node that sees another VG under that name reports the pool `Faulty`. Over REST the same is `POST /v1/nodes/<node>/storage-pools` with `"provider_kind": "SHARED_LVM"`, `"shared_space": "san-a"` and `"props": {"StorDriver/LvmVg": "san_a"}`.
+
+`shared-lvm-thin` is refused: it would make the thin kind, which is not served yet. `physical-storage create-device-pool ... --shared-space` is refused with the commands of steps 1 and 2.
 
 Each node with a pool of the space gets the node property `Aux/topology/shared-space.blockstor.org/san-a`; the StorageClass below uses it as the topology key `shared-space.blockstor.org/san-a`. `Aux/topology` is the namespace piraeus-operator starts linstor-csi with; it is set by the flag `--csi-topology-namespace` of the apiserver and the controller (or the variable `BLOCKSTOR_CSI_TOPOLOGY_NAMESPACE`, also read by the native `blockstor` CLI) and must equal linstor-csi's `--property-namespace`. A node registered by an earlier build, or under another namespace, carries the property under another name; blockstor still counts it in the space and moves it under the namespace in use when the apiserver starts. Restart the csi-node pod of such a node afterwards so linstor-csi reports the key.
 
