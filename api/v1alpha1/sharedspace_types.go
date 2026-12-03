@@ -34,6 +34,32 @@ const (
 	SharedSpaceFencingManual SharedSpaceFencing = "Manual"
 )
 
+// Annotations and conditions of a SharedSpace (docs/shared-lun.md 4.3, 5.2).
+const (
+	// SharedSpaceInitNodeAnnotation names the one node allowed to put the
+	// volume group on the LUN. `ps cdp` writes it when its create of the
+	// SharedSpace is the claim; no other node ever initialises the LUN.
+	SharedSpaceInitNodeAnnotation = "blockstor.org/initialize-node"
+	// SharedSpaceInitDeviceAnnotation is the device path, on that node,
+	// to initialise.
+	SharedSpaceInitDeviceAnnotation = "blockstor.org/initialize-device"
+	// SharedSpaceAdoptNodeAnnotation names the node whose view of a VG
+	// created by hand the SharedSpace is filled from (`sp create` with no
+	// SharedSpace yet).
+	SharedSpaceAdoptNodeAnnotation = "blockstor.org/adopt-node"
+
+	// SharedSpaceConditionInitialized is True once vgUUID and pvUUIDs
+	// are recorded.
+	SharedSpaceConditionInitialized = "Initialized"
+	// SharedSpaceConditionCoordinatorReady is True while a coordinator
+	// holds the Lease and may write.
+	SharedSpaceConditionCoordinatorReady = "CoordinatorReady"
+	// SharedSpaceConditionMetadataConsistent is False when the on-disk
+	// metadata differs from what the last coordinator wrote; nobody
+	// writes until it is True again (5.2).
+	SharedSpaceConditionMetadataConsistent = "MetadataConsistent"
+)
+
 // SharedSpaceThick is the policy for thick volumes of a shared space.
 type SharedSpaceThick struct {
 	// zeroOnCreate zeroes a new thick LV before it is handed out, so a

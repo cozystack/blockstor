@@ -160,6 +160,15 @@ type SharedVolumeSpec struct {
 	Attach SharedVolumeAttach `json:"attach"`
 }
 
+// SharedVolumeFinalizer holds a SharedVolume until its coordinator has
+// removed the LV.
+const SharedVolumeFinalizer = "blockstor.org/shared-volume"
+
+// SharedVolumeConditionCreated is False with a reason while the LV cannot
+// be created yet, for example a qcow2 volume before thin volumes are
+// served.
+const SharedVolumeConditionCreated = "Created"
+
 // SharedVolumePhase is the lifecycle phase of a shared volume.
 // +kubebuilder:validation:Enum=Creating;Ready;Deleting;Failed
 type SharedVolumePhase string
