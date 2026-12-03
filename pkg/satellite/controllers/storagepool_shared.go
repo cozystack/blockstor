@@ -137,7 +137,19 @@ func addSharedRunner(mgr manager.Manager, cfg *Config, swept *member.Swept) erro
 		Reader:       cfg.APIReader,
 		Events:       cfg.Recorder,
 		Swept:        swept,
+		Wake:         make(chan struct{}, 1),
 	}
 
-	return errors.Wrap(mgr.Add(runner), "add the shared-space runner")
+	err = mgr.Add(runner)
+	if err != nil {
+		return errors.Wrap(err, "add the shared-space runner")
+	}
+
+	// A reservation conflict in the kernel log runs the registration
+	// check at once; without the log the period is the bound.
+	watcher := &member.ConflictWatcher{
+		Open: member.OpenKmsg, Names: runner.ConflictNames, Wake: runner.Wake, Log: runner.Log,
+	}
+
+	return errors.Wrap(mgr.Add(watcher), "add the reservation-conflict watcher")
 }

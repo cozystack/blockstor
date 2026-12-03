@@ -268,6 +268,11 @@ type Runner struct {
 	// Swept tells whether the orphan sweep of a space finished since
 	// start; nil counts every space as swept.
 	Swept *Swept
+	// Wake runs a pass at once, outside the interval: the kernel logged
+	// a reservation conflict on a shared device (ConflictWatcher).
+	Wake chan struct{}
+	// SysBlock is /sys/class/block; tests point it elsewhere.
+	SysBlock string
 
 	// keyHash replaces reservation.NodeHash in tests, which cannot find
 	// a real collision of the hash in reasonable time.
@@ -275,6 +280,9 @@ type Runner struct {
 
 	mu      sync.Mutex
 	running map[string]context.CancelFunc
+
+	devMu   sync.Mutex
+	devices map[string][]string
 }
 
 // NeedLeaderElection implements manager.LeaderElectionRunnable: every
@@ -293,8 +301,41 @@ func (r *Runner) Start(ctx context.Context) error {
 		case <-ctx.Done():
 			return nil
 		case <-ticker.C:
+		case <-r.Wake:
 		}
 	}
+}
+
+// ConflictNames are the kernel's names of the shared spaces' devices on
+// this node, for ConflictWatcher.
+func (r *Runner) ConflictNames() []string {
+	r.devMu.Lock()
+
+	var devs []string
+	for _, d := range r.devices {
+		devs = append(devs, d...)
+	}
+
+	r.devMu.Unlock()
+
+	sysBlock := r.SysBlock
+	if sysBlock == "" {
+		sysBlock = "/sys/class/block"
+	}
+
+	return kernelNames(sysBlock, devs)
+}
+
+// noteDevices remembers the devices of a space for ConflictNames.
+func (r *Runner) noteDevices(spaceID string, devs []string) {
+	r.devMu.Lock()
+	defer r.devMu.Unlock()
+
+	if r.devices == nil {
+		r.devices = map[string][]string{}
+	}
+
+	r.devices[spaceID] = devs
 }
 
 // sync starts a candidate for each space of this node's shared pools that

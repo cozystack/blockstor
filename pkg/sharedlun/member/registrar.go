@@ -110,6 +110,8 @@ func (r *Runner) register(ctx context.Context, spaceID string) error {
 		return fmt.Errorf("resolve the PV of %s: %w", spaceID, err)
 	}
 
+	r.noteDevices(spaceID, devs)
+
 	dev, err := r.Reservations.Open(devs[0])
 	if err != nil {
 		return fmt.Errorf("open %s: %w", devs[0], err)
