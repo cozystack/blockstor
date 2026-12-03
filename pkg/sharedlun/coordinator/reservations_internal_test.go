@@ -431,14 +431,51 @@ func ptr[T any](v T) *T { return &v }
 func TestADeviceMapperDeviceMakesTheSpaceUnsupported(t *testing.T) {
 	t.Parallel()
 
-	// A1 of review r2: the coordinator's own device is a dm device.
+	// M2 of review r4: the coordinator's own dm device decides nothing
+	// while another member has not reported one; the coordinator is
+	// unfit while that member is ONLINE, and steps down.
+	single := newPRWorld(t, nil)
+	single.target.DeviceMapper = map[string]bool{self: true}
+	mustPass(t, single)
+
+	if got := single.state(t); got != "" || !strings.Contains(single.coord.unfit(t.Context()), peer) {
+		t.Fatalf("want no decision and the coordinator unfit for %s, got %q %q", peer, got, single.coord.unfit(t.Context()))
+	}
+
+	// With that member offline there is no better node: it stays.
+	var peerNode crdv1alpha1.Node
+
+	err := single.cli.Get(t.Context(), client.ObjectKey{Name: naming.Key(peer)}, &peerNode)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	peerNode.Status.ConnectionStatus = crdv1alpha1.NodeConnectionStatusOffline
+
+	err = single.cli.Status().Update(t.Context(), &peerNode)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if reason := single.coord.unfit(t.Context()); reason != "" {
+		t.Fatalf("with no better node online the coordinator stays, got %q", reason)
+	}
+
+	// A1 of review r2: every member's device is a dm device.
 	w := newPRWorld(t, nil)
 	w.target.DeviceMapper = map[string]bool{self: true}
+	w.setObserved(t, crdv1alpha1.SharedSpaceNodeReservation{
+		Node: peer, State: crdv1alpha1.SharedSpaceNodeUnregistered, KeyEpoch: 1, Reason: reservation.ReasonDeviceMapper,
+	})
 	mustPass(t, w)
 
-	if got := getSpace(t, w.cli).Status.Reservations; got.State != crdv1alpha1.SharedSpaceReservationsUnsupported ||
-		got.Reason != reservation.ReasonDeviceMapper {
+	got := getSpace(t, w.cli).Status.Reservations
+	if got.State != crdv1alpha1.SharedSpaceReservationsUnsupported || !strings.HasSuffix(got.Reason, reservation.ReasonDeviceMapper) {
 		t.Fatalf("want Unsupported with the device-mapper reason, got %+v", got)
+	}
+
+	if len(got.Nodes) != 1 || got.Nodes[0].Node != peer || w.coord.unfit(t.Context()) != "" {
+		t.Fatalf("want the device reports kept and the coordinator fit, got %+v", got.Nodes)
 	}
 
 	if len(w.target.Log) != 0 {
@@ -495,6 +532,9 @@ func TestUnsupportedIsProbedAgain(t *testing.T) {
 	// The probe records who set Unsupported, and when.
 	w := newPRWorld(t, nil)
 	w.target.DeviceMapper = map[string]bool{self: true}
+	w.setObserved(t, crdv1alpha1.SharedSpaceNodeReservation{
+		Node: peer, State: crdv1alpha1.SharedSpaceNodeUnregistered, KeyEpoch: 1, Reason: reservation.ReasonDeviceMapper,
+	})
 	mustPass(t, w)
 
 	if r := getSpace(t, w.cli).Status.Reservations; r.ProbedBy != self || r.ProbedAt == nil {

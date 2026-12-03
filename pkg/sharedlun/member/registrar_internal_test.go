@@ -690,6 +690,29 @@ func TestADeviceMapperDeviceDoesNotRegister(t *testing.T) {
 		e.Reason != reservation.ReasonDeviceMapper {
 		t.Fatalf("a node on a dm device must not register and must say why, entry %+v", e)
 	}
+
+	// M2 of review r4: the device kind is reported on a space that
+	// registers no keys too, and withdrawn once it no longer holds.
+	for _, state := range []crdv1alpha1.SharedSpaceReservationsState{"", crdv1alpha1.SharedSpaceReservationsUnsupported} {
+		idle := newRegWorld(t, 1, func(s *crdv1alpha1.SharedSpace) {
+			s.Status.Reservations = crdv1alpha1.SharedSpaceReservations{State: state}
+		})
+		idle.target.DeviceMapper = map[string]bool{node: true}
+
+		_ = idle.register(t)
+
+		if e := idle.entry(t); e.Reason != reservation.ReasonDeviceMapper || isRegistered(idle.target) {
+			t.Fatalf("state %q: want the device reported and nothing registered, entry %+v", state, e)
+		}
+
+		idle.target.DeviceMapper = nil
+
+		_ = idle.register(t)
+
+		if e := idle.entry(t); e.Node != "" || isRegistered(idle.target) {
+			t.Fatalf("state %q: want the report withdrawn and nothing registered", state)
+		}
+	}
 }
 
 // The coordinator's Fenced entry is not overwritten by the node.

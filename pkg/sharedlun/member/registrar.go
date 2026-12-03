@@ -106,6 +106,12 @@ func (r *Runner) register(ctx context.Context, spaceID string) error {
 	}
 
 	space, member, err := r.ownMember(ctx, spaceID)
+	if errors.Is(err, errNoEntry) {
+		r.reportDevice(ctx, space)
+
+		return err
+	}
+
 	if err != nil || member.Fenced {
 		return err
 	}
@@ -399,6 +405,55 @@ func (r *Runner) check(ctx context.Context, spaceID string, dev reservation.Devi
 		"key", reservation.FormatKey(key))
 
 	return r.writeEntry(ctx, spaceID, member, crdv1alpha1.SharedSpaceNodeUnregistered, reservation.ReasonRegistrationLost)
+}
+
+// reportDevice tells, on a space that registers no keys now (not probed
+// yet, Unsupported), whether this node's device is one reservation
+// commands are not sent through, so the coordinator can tell its own
+// device from everyone's (M2 of review r4). A report that no longer holds
+// is removed.
+func (r *Runner) reportDevice(ctx context.Context, space *crdv1alpha1.SharedSpace) {
+	if space == nil || space.Spec.Reservations == crdv1alpha1.SharedSpaceReservationsDisabled ||
+		len(space.Status.PVUUIDs) != 1 {
+		return
+	}
+
+	member, ok := attach.Member(space, r.Node)
+	if !ok || member.Fenced {
+		return
+	}
+
+	devs, err := r.Devices.Resolve(ctx, space.Status.PVUUIDs)
+	if err != nil || len(devs) != 1 {
+		return
+	}
+
+	dev, err := r.Reservations.Open(devs[0])
+	if errors.Is(err, reservation.ErrDeviceMapper) {
+		err = r.writeEntry(ctx, space.Name, member, crdv1alpha1.SharedSpaceNodeUnregistered, reservation.ReasonDeviceMapper)
+		if err != nil {
+			r.Log.Info("report the device kind", "space", space.Name, "err", err)
+		}
+
+		return
+	}
+
+	if err != nil {
+		return
+	}
+
+	_ = dev.Close()
+
+	if seen, ok := attach.Observed(space, r.Node); ok && reservation.DeviceUnsupported(seen.Reason) {
+		err = r.updateSpace(ctx, space.Name, func(s *crdv1alpha1.SharedSpaceStatus) {
+			s.Reservations.Nodes = slices.DeleteFunc(s.Reservations.Nodes, func(e crdv1alpha1.SharedSpaceNodeReservation) bool {
+				return naming.Same(e.Node, r.Node) && reservation.DeviceUnsupported(e.Reason)
+			})
+		})
+		if err != nil {
+			r.Log.Info("withdraw the device report", "space", space.Name, "err", err)
+		}
+	}
 }
 
 // noteCheck records in this node's Registered entry why its check reached

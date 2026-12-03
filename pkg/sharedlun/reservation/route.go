@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // ReasonDeviceMapper is the reason of a space, or of a node's entry,
@@ -37,6 +38,14 @@ const ReasonDeviceMapper = "device-mapper device: reservations through a multipa
 // down would be unregistered by its own check and could not register
 // again until the path is back.
 var ErrDeviceMapper = errors.New(ReasonDeviceMapper)
+
+// DeviceUnsupported reports whether a node's entry reason says its device
+// takes no reservation commands (Route refused it). It is the one test of
+// a device kind outside Route, so a route added there (per-path commands
+// on a multipath map) changes both together.
+func DeviceUnsupported(reason string) bool {
+	return strings.HasPrefix(reason, ReasonDeviceMapper)
+}
 
 // Route is the one place that decides how reservation commands reach the
 // LUN through dev: through the device itself (nil), or not at all

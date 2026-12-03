@@ -141,10 +141,8 @@ func (c *Coordinator) reservations(ctx context.Context, space *crdv1alpha1.Share
 	}
 
 	dev, err := c.cfg.Reservations.Open(devs[0])
-	if errors.Is(err, reservation.ErrDeviceMapper) && state != crdv1alpha1.SharedSpaceReservationsEnabled {
-		c.setReservations(ctx, crdv1alpha1.SharedSpaceReservationsUnsupported, false, reservation.ReasonDeviceMapper)
-
-		return nil
+	if errors.Is(err, reservation.ErrDeviceMapper) {
+		return c.onDeviceMapper(ctx, space, state, devs[0], err)
 	}
 
 	if err != nil {
@@ -170,6 +168,48 @@ func (c *Coordinator) reservations(ctx context.Context, space *crdv1alpha1.Share
 	default:
 		return nil
 	}
+}
+
+// onDeviceMapper handles this node's device being one reservation
+// commands are not sent through (M2 of review r4). The space is
+// Unsupported only when every member that is not fenced reports such a
+// device: the coordinator's own device says nothing about the others'.
+// Otherwise this node is unfit and steps down, so a node with a usable
+// device probes; on an Enabled space it cannot keep the reservation.
+func (c *Coordinator) onDeviceMapper(ctx context.Context, space *crdv1alpha1.SharedSpace,
+	state crdv1alpha1.SharedSpaceReservationsState, dev string, err error,
+) error {
+	if state != crdv1alpha1.SharedSpaceReservationsEnabled && everyMemberUnsupported(space, c.cfg.Node) {
+		c.setReservations(ctx, crdv1alpha1.SharedSpaceReservationsUnsupported, false,
+			"every member: "+reservation.ReasonDeviceMapper)
+
+		return nil
+	}
+
+	c.unsupportedDevice = true
+
+	if state == crdv1alpha1.SharedSpaceReservationsEnabled {
+		return fmt.Errorf("open %s: %w", dev, err)
+	}
+
+	return nil
+}
+
+// everyMemberUnsupported: every member other than self that is not
+// fenced reports a device reservation commands are not sent through.
+func everyMemberUnsupported(space *crdv1alpha1.SharedSpace, self string) bool {
+	for _, m := range space.Spec.Members {
+		if naming.Same(m.Node, self) || m.Fenced {
+			continue
+		}
+
+		seen, ok := attach.Observed(space, m.Node)
+		if !ok || !reservation.DeviceUnsupported(seen.Reason) {
+			return false
+		}
+	}
+
+	return true
 }
 
 // ReprobeAfter is how long an Unsupported space waits before the same
@@ -398,7 +438,11 @@ func (c *Coordinator) setReservations(ctx context.Context, state crdv1alpha1.Sha
 		r.State, r.PersistThroughPowerLoss, r.Reason = state, persist, reason
 
 		if state == crdv1alpha1.SharedSpaceReservationsUnsupported {
-			r.Nodes = nil
+			// The members' reports of their device kind are kept: they
+			// decide the next probe (M2 of review r4).
+			r.Nodes = slices.DeleteFunc(r.Nodes, func(e crdv1alpha1.SharedSpaceNodeReservation) bool {
+				return !reservation.DeviceUnsupported(e.Reason)
+			})
 
 			if !changed && naming.Same(r.ProbedBy, c.cfg.Node) && r.ProbedAt != nil {
 				return meta.SetStatusCondition(&space.Status.Conditions, cond)

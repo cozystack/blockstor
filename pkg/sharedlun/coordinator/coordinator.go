@@ -39,6 +39,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	"github.com/cozystack/blockstor/pkg/naming"
 	"github.com/cozystack/blockstor/pkg/sharedlun/attach"
 	"github.com/cozystack/blockstor/pkg/sharedlun/reservation"
 	"github.com/cozystack/blockstor/pkg/sharedlun/vg"
@@ -113,6 +114,9 @@ type Coordinator struct {
 	// is fit; steppedDown says the term ended for it.
 	unfitSince  time.Time
 	steppedDown bool
+	// unsupportedDevice is set by a pass that found this node's device
+	// one reservation commands are not sent through.
+	unsupportedDevice bool
 }
 
 // SteppedDown reports whether the term ended because this node was unfit
@@ -223,12 +227,43 @@ func (c *Coordinator) unfit(ctx context.Context) string {
 	}
 
 	if !attach.Enforced(&space) {
+		if c.unsupportedDevice && space.Spec.Reservations != crdv1alpha1.SharedSpaceReservationsDisabled {
+			if other := c.betterCandidate(ctx, &space); other != "" {
+				return "reservation commands are not sent through its device (" + reservation.ReasonDeviceMapper +
+					"), and node " + other + " can coordinate"
+			}
+		}
+
 		return ""
 	}
 
 	err = attach.Registered(&space, c.cfg.Node)
 	if err != nil {
 		return "its key is not registered on a space whose reservation is enforced: " + err.Error()
+	}
+
+	return ""
+}
+
+// betterCandidate names a member that is not fenced, reports no device
+// that reservation commands are refused on, and is ONLINE: a node that
+// can probe and fence where this one cannot.
+func (c *Coordinator) betterCandidate(ctx context.Context, space *crdv1alpha1.SharedSpace) string {
+	for _, m := range space.Spec.Members {
+		if naming.Same(m.Node, c.cfg.Node) || m.Fenced {
+			continue
+		}
+
+		if seen, ok := attach.Observed(space, m.Node); ok && reservation.DeviceUnsupported(seen.Reason) {
+			continue
+		}
+
+		var node crdv1alpha1.Node
+
+		err := c.reader().Get(ctx, client.ObjectKey{Name: naming.Key(m.Node)}, &node)
+		if err == nil && node.Status.ConnectionStatus == crdv1alpha1.NodeConnectionStatusOnline {
+			return m.Node
+		}
 	}
 
 	return ""
