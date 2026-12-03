@@ -122,7 +122,9 @@ func conflictOn(line string, names []string) bool {
 
 	return slices.ContainsFunc(names, func(name string) bool {
 		name = strings.ToLower(name)
-		for _, form := range []string{" " + name + ":", " dev " + name + ",", " " + name + " "} {
+		// ";name:" is a record that starts with the device, as the NVMe
+		// driver's nvme_log_error prints it (m4 of review r4).
+		for _, form := range []string{";" + name + ":", " " + name + ":", " dev " + name + ",", " " + name + " "} {
 			if strings.Contains(line, form) {
 				return true
 			}

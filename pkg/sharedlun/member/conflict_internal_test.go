@@ -36,17 +36,18 @@ import (
 func TestConflictOn(t *testing.T) {
 	t.Parallel()
 
-	names := []string{"dm-3", "sda", "7:0:0:0", "sdb"}
+	names := []string{"dm-3", "sda", "7:0:0:0", "sdb", "nvme0n1"}
 
 	for line, want := range map[string]bool{
-		"4,1001,1234,-;sd 7:0:0:0: reservation conflict":                                      true,
-		"3,1002,1235,-;reservation conflict error, dev sdb, sector 2048 op 0x1:(WRITE) flags": true,
-		"4,1003,1236,-;sd 8:0:0:0: reservation conflict":                                      false,
-		"3,1004,1237,-;reservation conflict error, dev sdc, sector 0 op 0x1:(WRITE) flags":    false,
-		"6,1005,1238,-;sd 7:0:0:0: [sda] Attached SCSI disk":                                  false,
-		"3,1006,1239,-;reservation conflict error, dev sda1, sector 0":                        false,
-		"3,1007,1240,-;Reservation Conflict error, dev sdb, sector 0":                         true,
-		"4,1008,1241,-;nvme0n1: I/O Cmd(0x1) @ LBA 0, 8 blocks, Reservation Conflict":         false,
+		"4,1001,1234,-;sd 7:0:0:0: reservation conflict":                                                   true,
+		"3,1002,1235,-;reservation conflict error, dev sdb, sector 2048 op 0x1:(WRITE) flags":              true,
+		"4,1003,1236,-;sd 8:0:0:0: reservation conflict":                                                   false,
+		"3,1004,1237,-;reservation conflict error, dev sdc, sector 0 op 0x1:(WRITE) flags":                 false,
+		"6,1005,1238,-;sd 7:0:0:0: [sda] Attached SCSI disk":                                               false,
+		"3,1006,1239,-;reservation conflict error, dev sda1, sector 0":                                     false,
+		"3,1007,1240,-;Reservation Conflict error, dev sdb, sector 0":                                      true,
+		"4,1008,1241,-;nvme0n1: I/O Cmd(0x1) @ LBA 0, 8 blocks, Reservation Conflict (sct 0x0 / sc 0x83) ": true,
+		"4,1009,1242,-;nvme1n1: I/O Cmd(0x1) @ LBA 0, 8 blocks, Reservation Conflict (sct 0x0 / sc 0x83) ": false,
 	} {
 		if got := conflictOn(line, names); got != want {
 			t.Errorf("conflictOn(%q) = %v, want %v", line, got, want)
