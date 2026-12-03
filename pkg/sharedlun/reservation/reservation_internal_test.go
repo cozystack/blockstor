@@ -21,6 +21,7 @@ package reservation
 import (
 	"encoding/binary"
 	"errors"
+	"os"
 	"slices"
 	"testing"
 )
@@ -165,5 +166,25 @@ func TestFakeTargetFollowsTheMeasuredRules(t *testing.T) {
 
 	if !errors.Is(b.Register(kb, kb), ErrConflict) {
 		t.Fatal("the check must see through the stale registration")
+	}
+}
+
+// M9 of review r1: a dm device (dm-multipath) is refused.
+func TestDeviceMapper(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+
+	err := os.Symlink("/dev/dm-3", dir+"/mpatha")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for path, want := range map[string]bool{
+		"/dev/mapper/mpatha": true, "/dev/dm-0": true, dir + "/mpatha": true, "/dev/sdb": false, "/dev/nvme0n1": false,
+	} {
+		if got := DeviceMapper(path); got != want {
+			t.Errorf("DeviceMapper(%q) = %v, want %v", path, got, want)
+		}
 	}
 }

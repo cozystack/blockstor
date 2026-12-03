@@ -40,13 +40,6 @@ const (
 	iocPRReadKeys        = 0xC01070CE // _IOWR('p', 206, struct pr_read_keys)
 	iocPRReadReservation = 0x801070CF // _IOR('p', 207, struct pr_read_reservation)
 
-	// prWriteExclusiveAllRegs is the kernel's number of SCSI type 7.
-	prWriteExclusiveAllRegs = 5
-
-	// prStatusReservationConflict is PR_STS_RESERVATION_CONFLICT, which
-	// the ioctls return as a positive value.
-	prStatusReservationConflict = 0x18
-
 	// sgIO is the SG_IO ioctl; sgDxferFromDev its read direction.
 	sgIO           = 0x2285
 	sgDxferFromDev = -3
@@ -55,43 +48,6 @@ const (
 
 	// readKeysMax bounds the kernel read of the keys.
 	readKeysMax = 8190
-)
-
-// struct pr_registration, pr_reservation, pr_preempt, pr_clear,
-// pr_read_keys and pr_read_reservation.
-type (
-	prRegistration struct {
-		OldKey uint64
-		NewKey uint64
-		Flags  uint32
-		_      uint32
-	}
-	prReservation struct {
-		Key   uint64
-		Type  uint32
-		Flags uint32
-	}
-	prPreempt struct {
-		OldKey uint64
-		NewKey uint64
-		Type   uint32
-		Flags  uint32
-	}
-	prClear struct {
-		Key   uint64
-		Flags uint32
-		_     uint32
-	}
-	prReadKeys struct {
-		Generation uint32
-		NumKeys    uint32
-		KeysPtr    uint64
-	}
-	prReadReservation struct {
-		Key        uint64
-		Generation uint32
-		Type       uint32
-	}
 )
 
 // sgIOHdr is struct sg_io_hdr of <scsi/sg.h> on a 64-bit kernel; Go's
@@ -144,25 +100,25 @@ func (d *blockDevice) Close() error {
 }
 
 func (d *blockDevice) Register(oldKey, newKey uint64) error {
-	arg := prRegistration{OldKey: oldKey, NewKey: newKey}
+	arg := registerArg(oldKey, newKey)
 
 	return d.ioctl(iocPRRegister, unsafe.Pointer(&arg))
 }
 
 func (d *blockDevice) Reserve(key uint64) error {
-	arg := prReservation{Key: key, Type: prWriteExclusiveAllRegs}
+	arg := reserveArg(key)
 
 	return d.ioctl(iocPRReserve, unsafe.Pointer(&arg))
 }
 
 func (d *blockDevice) PreemptAbort(key, victim uint64) error {
-	arg := prPreempt{OldKey: key, NewKey: victim, Type: prWriteExclusiveAllRegs}
+	arg := preemptArg(key, victim)
 
 	return d.ioctl(iocPRPreemptAbort, unsafe.Pointer(&arg))
 }
 
 func (d *blockDevice) Clear(key uint64) error {
-	arg := prClear{Key: key}
+	arg := clearArg(key)
 
 	return d.ioctl(iocPRClear, unsafe.Pointer(&arg))
 }
@@ -218,18 +174,7 @@ func (d *blockDevice) ioctl(req uintptr, arg unsafe.Pointer) error {
 	status, _, errno := unix.Syscall(unix.SYS_IOCTL, d.f.Fd(), req, uintptr(arg))
 	runtime.KeepAlive(d.f)
 
-	switch {
-	case errno == unix.ENOTTY || errno == unix.EOPNOTSUPP || errno == unix.EINVAL:
-		return fmt.Errorf("%w: %w", ErrNotSupported, errno)
-	case errno != 0:
-		return errno
-	case status == prStatusReservationConflict:
-		return ErrConflict
-	case status != 0:
-		return fmt.Errorf("reservation command failed with status 0x%x", status) //nolint:err113 // a device answer
-	default:
-		return nil
-	}
+	return result(status, errno)
 }
 
 func (d *blockDevice) scsi() scsiReader {
@@ -273,15 +218,4 @@ func (d *blockDevice) sgio(cdb, buf []byte) (byte, []byte, int, error) {
 	}
 
 	return hdr.Status, sense[:hdr.SbLenWr], int(hdr.Resid), nil
-}
-
-// scsiType maps the kernel's enum pr_type (1 to 6) to the SCSI type
-// code (1, 3, 5, 6, 7, 8).
-func scsiType(kernel uint32) uint8 {
-	codes := [...]uint8{0, 1, 3, 5, 6, TypeWriteExclusiveAllRegistrants, 8}
-	if int(kernel) >= len(codes) {
-		return 0
-	}
-
-	return codes[kernel]
 }

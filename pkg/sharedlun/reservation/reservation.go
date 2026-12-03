@@ -29,6 +29,8 @@ import (
 	"fmt"
 	"hash/fnv"
 	"math"
+	"os"
+	"path/filepath"
 	"strings"
 )
 
@@ -138,6 +140,26 @@ func KeyHash(key uint64) uint32 { return uint32(key >> 24 & math.MaxUint32) }
 
 // KeyEpoch is the epoch part of key.
 func KeyEpoch(key uint64) int64 { return int64(key & MaxEpoch) }
+
+// DeviceMapper reports whether path is, or links to, a device-mapper
+// device such as a dm-multipath map. The kernel passes a reservation
+// command on such a device down one path only and registers no key on
+// the others, so the shared spaces serve reservations on a single path
+// and call a dm device unsupported (docs/shared-lun.md 9.3).
+func DeviceMapper(path string) bool {
+	target, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		target, _ = os.Readlink(path)
+	}
+
+	for _, p := range []string{path, target} {
+		if strings.HasPrefix(p, "/dev/mapper/") || strings.HasPrefix(filepath.Base(p), "dm-") {
+			return true
+		}
+	}
+
+	return false
+}
 
 // FormatKey prints a key the way sg_persist does, for messages.
 func FormatKey(key uint64) string {
