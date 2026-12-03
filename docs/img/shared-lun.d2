@@ -1,0 +1,63 @@
+vars: {
+  d2-config: {
+    layout-engine: elk
+    theme-id: 0
+  }
+}
+direction: down
+grid-rows: 2
+horizontal-gap: 80
+vertical-gap: 90
+
+classes: {
+  api: {style: {fill: "#eef3fb"; stroke: "#3b6fb6"}}
+  node: {style: {fill: "#f4f8ee"; stroke: "#5b8a2d"}}
+  proc: {style: {fill: "#ffffff"; stroke: "#5b8a2d"}}
+  dev: {style: {fill: "#fff7e6"; stroke: "#b9770e"}}
+  san: {style: {fill: "#fbeeee"; stroke: "#a33"}}
+}
+
+a: "Node A: coordinator, writer of the thin volume" {
+  class: node
+  sat: "satellite\nholds the Lease: lvcreate / lvextend / lvremove\nits own attachments: lvchange -ay / -an / --refresh" {class: proc}
+  qsd: "blockstor-qsd pod\none qemu-storage-daemon per thin volume\nqcow2 on the LV, vduse-blk export" {class: proc}
+  dm: "thin: /dev/mapper/bs-<rd>_00000 (dm-linear over the VDUSE disk)\nthick: /dev/<vg>/<rd>_00000 (the LV itself)" {class: dev}
+  sat -> qsd: QMP
+  qsd -> dm
+}
+
+b: "Node B: attachment only" {
+  class: node
+  sat: "satellite\nnever writes VG metadata\nlvchange -ay / -an / --refresh only" {class: proc}
+  qsd: "blockstor-qsd pod\nduring a thin migration: NBD client of A's daemon\nafter the handover: qcow2 on the LV" {class: proc}
+  dm: "thin: /dev/mapper/bs-<rd>_00000\nthick: /dev/<vg>/<rd>_00000" {class: dev}
+  sat -> qsd: QMP
+  qsd -> dm
+}
+
+kube: "Kubernetes API" {
+  class: api
+  objs: |md
+    **SharedSpace**: VG identity, capacity, thin policy\
+    **Lease** blockstor-shared-ID: who is the coordinator\
+    **SharedVolume** per LV: format, sizes, writer node and epoch\
+    **Resource** per node: INACTIVE flag is the permission,\
+    status.shared is the confirmation
+  |
+}
+
+lun: "Shared LUN\none PV, one VG, autoactivation off" {
+  class: san
+  shape: cylinder
+}
+
+legend: |md
+  blue: watch and status through the API; green: volume data from every attached node,\
+  VG metadata writes from the coordinator only; dashed: NBD over TLS-PSK, only while a thin migration is prepared
+| {near: bottom-center}
+
+kube -> a: {style.stroke: "#3b6fb6"}
+kube -> b: {style.stroke: "#3b6fb6"}
+b.qsd -> a.qsd: {style: {stroke: "#b9770e"; stroke-dash: 4}}
+a -> lun: {style.stroke: "#5b8a2d"}
+b -> lun: {style.stroke: "#5b8a2d"}
