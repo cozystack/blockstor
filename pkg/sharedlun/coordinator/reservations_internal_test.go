@@ -425,7 +425,8 @@ func TestADeviceMapperDeviceMakesTheSpaceUnsupported(t *testing.T) {
 		t.Fatalf("no reservation command may reach a dm device, got %v", w.target.Log)
 	}
 
-	// Another member reports a dm device while the space is enabling.
+	// M2 of review r3: another member on a dm device is only left out;
+	// the space is enabled for the others.
 	o := newPRWorld(t, nil)
 	mustPass(t, o)
 	o.registerNode(t, self)
@@ -434,8 +435,50 @@ func TestADeviceMapperDeviceMakesTheSpaceUnsupported(t *testing.T) {
 	})
 	mustPass(t, o)
 
-	if o.state(t) != crdv1alpha1.SharedSpaceReservationsUnsupported || o.target.Reserved() {
-		t.Fatalf("a member on a dm device must leave the space without reservations, got %q", o.state(t))
+	if o.state(t) != crdv1alpha1.SharedSpaceReservationsEnabled || o.target.CanWrite(peer) {
+		t.Fatalf("a member on a dm device must be left out of an enabled space, got %q", o.state(t))
+	}
+}
+
+// M2 of review r3: Unsupported is probed again by another coordinator,
+// or by the same one after ReprobeAfter, not only after Disabled.
+func TestUnsupportedIsProbedAgain(t *testing.T) {
+	t.Parallel()
+
+	recent, old := metav1.Now(), metav1.NewTime(time.Now().Add(-ReprobeAfter-time.Minute))
+
+	for name, tc := range map[string]struct {
+		by    string
+		at    *metav1.Time
+		probe bool
+	}{
+		"by this node, recently": {by: self, at: &recent},
+		"by another node":        {by: peer, at: &recent, probe: true},
+		"long ago":               {by: self, at: &old, probe: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			w := newPRWorld(t, func(s *crdv1alpha1.SharedSpace) {
+				s.Status.Reservations = crdv1alpha1.SharedSpaceReservations{
+					State: crdv1alpha1.SharedSpaceReservationsUnsupported, Reason: "earlier", ProbedBy: tc.by, ProbedAt: tc.at,
+				}
+			})
+			mustPass(t, w)
+
+			if probed := w.state(t) == crdv1alpha1.SharedSpaceReservationsEnabling; probed != tc.probe {
+				t.Fatalf("probed %v, want %v (state %q)", probed, tc.probe, w.state(t))
+			}
+		})
+	}
+
+	// The probe records who set Unsupported, and when.
+	w := newPRWorld(t, nil)
+	w.target.DeviceMapper = map[string]bool{self: true}
+	mustPass(t, w)
+
+	if r := getSpace(t, w.cli).Status.Reservations; r.ProbedBy != self || r.ProbedAt == nil {
+		t.Fatalf("want probedBy and probedAt recorded, got %+v", r)
 	}
 }
 

@@ -294,6 +294,17 @@ type SharedSpaceReservations struct {
 	// +optional
 	Reason string `json:"reason,omitempty"`
 
+	// probedBy is the coordinator node that last set the state to
+	// Unsupported; another coordinator probes again.
+	// +kubebuilder:validation:MaxLength=253
+	// +optional
+	ProbedBy string `json:"probedBy,omitempty"`
+
+	// probedAt is when the state was last set to Unsupported; the probe
+	// is repeated after a while (D47).
+	// +optional
+	ProbedAt *metav1.Time `json:"probedAt,omitempty"`
+
 	// nodes are the member nodes' entries.
 	// +kubebuilder:validation:MaxItems=256
 	// +listType=map

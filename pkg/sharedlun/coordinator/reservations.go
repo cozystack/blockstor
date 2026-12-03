@@ -25,6 +25,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -123,7 +124,11 @@ func (c *Coordinator) reservations(ctx context.Context, space *crdv1alpha1.Share
 
 	state := space.Status.Reservations.State
 	if state == crdv1alpha1.SharedSpaceReservationsUnsupported {
-		return nil // probed again only after Disabled and back (D47)
+		if !c.reprobe(&space.Status.Reservations) {
+			return nil
+		}
+
+		state = "" // probed again by another coordinator or after a while (M2 of review r3)
 	}
 
 	if len(devs) != 1 {
@@ -165,6 +170,16 @@ func (c *Coordinator) reservations(ctx context.Context, space *crdv1alpha1.Share
 	default:
 		return nil
 	}
+}
+
+// ReprobeAfter is how long an Unsupported space waits before the same
+// coordinator probes it again.
+const ReprobeAfter = 10 * time.Minute
+
+// reprobe reports whether an Unsupported state is probed again: it was
+// set by another coordinator, or long enough ago.
+func (c *Coordinator) reprobe(r *crdv1alpha1.SharedSpaceReservations) bool {
+	return !naming.Same(r.ProbedBy, c.cfg.Node) || r.ProbedAt == nil || time.Since(r.ProbedAt.Time) >= ReprobeAfter
 }
 
 // probe is D47, read-only: the keys, the reservation and the target's
@@ -244,21 +259,11 @@ func (c *Coordinator) ownKey(ctx context.Context, dev reservation.Device, space 
 	return key, nil
 }
 
-// onDeviceMapper names a member whose satellite reported its device a
-// device-mapper device (A1 of review r2).
-func onDeviceMapper(space *crdv1alpha1.SharedSpace) string {
-	for _, seen := range space.Status.Reservations.Nodes {
-		if _, ok := attach.Member(space, seen.Node); ok && strings.HasPrefix(seen.Reason, reservation.ReasonDeviceMapper) {
-			return seen.Node
-		}
-	}
-
-	return ""
-}
-
-// cannotEnable handles the reports that stop the switch on: a register
-// refused for persistence on this node, and a member on a device-mapper
-// device.
+// cannotEnable handles the report that stops the switch on: a register
+// refused for persistence on this node. A member on a device-mapper
+// device is only left out (M2 of review r3): it cannot register, gets no
+// volume, and a volume it has mapped keeps the space Enabling until it
+// is detached.
 func (c *Coordinator) cannotEnable(ctx context.Context, dev reservation.Device, space *crdv1alpha1.SharedSpace) bool {
 	// A refused register alone is not enough to give up (M4 of review
 	// r2): the target's capabilities have to say it cannot persist.
@@ -272,15 +277,6 @@ func (c *Coordinator) cannotEnable(ctx context.Context, dev reservation.Device, 
 
 		c.setCondition(ctx, crdv1alpha1.SharedSpaceConditionReservations, metav1.ConditionFalse, reasonEnabling,
 			"this node's register was refused although the target reports it can persist; retrying: "+seen.Reason)
-
-		return true
-	}
-
-	// A member on a device-mapper device can never register: the space
-	// stays without reservations rather than leave the node out.
-	if node := onDeviceMapper(space); node != "" {
-		c.setReservations(ctx, crdv1alpha1.SharedSpaceReservationsUnsupported, false,
-			"node "+node+": "+reservation.ReasonDeviceMapper)
 
 		return true
 	}
@@ -403,6 +399,13 @@ func (c *Coordinator) setReservations(ctx context.Context, state crdv1alpha1.Sha
 
 		if state == crdv1alpha1.SharedSpaceReservationsUnsupported {
 			r.Nodes = nil
+
+			if !changed && naming.Same(r.ProbedBy, c.cfg.Node) && r.ProbedAt != nil {
+				return meta.SetStatusCondition(&space.Status.Conditions, cond)
+			}
+
+			now := metav1.Now()
+			r.ProbedBy, r.ProbedAt, changed = c.cfg.Node, &now, true
 		}
 
 		return meta.SetStatusCondition(&space.Status.Conditions, cond) || changed

@@ -368,6 +368,18 @@ spec:
                       persistThroughPowerLoss is true when the target reports that the
                       reservation survives its restart (PTPL_A).
                     type: boolean
+                  probedAt:
+                    description: |-
+                      probedAt is when the state was last set to Unsupported; the probe
+                      is repeated after a while (D47).
+                    format: date-time
+                    type: string
+                  probedBy:
+                    description: |-
+                      probedBy is the coordinator node that last set the state to
+                      Unsupported; another coordinator probes again.
+                    maxLength: 253
+                    type: string
                   reason:
                     description: reason explains the state.
                     maxLength: 1024
