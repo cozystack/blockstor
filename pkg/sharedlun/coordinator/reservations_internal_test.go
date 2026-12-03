@@ -308,6 +308,24 @@ func TestProbeReportsAnUnsupportedLUN(t *testing.T) {
 	}
 }
 
+// Shared pools are created over an existing VG (sp c --shared-space):
+// the probe runs in the coordinator's pass on the VG's device, with no
+// initialising node involved.
+func TestTheProbeRunsOnTheExistingVolumeGroup(t *testing.T) {
+	t.Parallel()
+
+	w := newPRWorld(t, nil)
+
+	err := w.coord.pass(t.Context())
+	if err != nil {
+		t.Logf("pass: %v", err)
+	}
+
+	if w.state(t) != crdv1alpha1.SharedSpaceReservationsEnabling {
+		t.Fatalf("want Enabling after the first pass over the existing VG, got %q", w.state(t))
+	}
+}
+
 // The device is opaque: a dm-multipath map is probed like any device.
 func TestProbeTakesAMultipathMapAsItIs(t *testing.T) {
 	t.Parallel()

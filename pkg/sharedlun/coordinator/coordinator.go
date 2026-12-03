@@ -266,12 +266,6 @@ func (c *Coordinator) pass(ctx context.Context) error {
 			return nil
 		}
 
-		// The probe of D47 runs before anything is written to the LUN.
-		err = c.reservations(ctx, &space, []string{space.Annotations[crdv1alpha1.SharedSpaceInitDeviceAnnotation]})
-		if err != nil {
-			return fmt.Errorf("persistent reservations of %s: %w", space.Name, err)
-		}
-
 		return c.initialize(ctx, &space)
 	}
 
@@ -283,8 +277,10 @@ func (c *Coordinator) pass(ctx context.Context) error {
 		return fmt.Errorf("resolve the devices of %s: %w", space.Name, err)
 	}
 
-	// A coordinator whose own key is not registered cannot write on a
-	// space with reservations; one that was fenced stops (9.5).
+	// The probe of D47 runs here, on the existing VG's device, the first
+	// time; afterwards a coordinator whose own key is not registered
+	// cannot write on a space with reservations, and one that was fenced
+	// stops (9.5).
 	err = c.reservations(ctx, &space, devs)
 	if err != nil {
 		c.setCondition(ctx, crdv1alpha1.SharedSpaceConditionCoordinatorReady, metav1.ConditionFalse,
