@@ -206,7 +206,10 @@ func run() int {
 		Providers:    providers,
 		LocalAddress: localAddress,
 		Logger:       logger,
-		RESTConfig:   restCfg,
+
+		CloneTransformMaxKeyAge:   opts.cloneTransformMaxKeyAge,
+		CloneTransformConcurrency: opts.cloneTransformConcurrency,
+		RESTConfig:                restCfg,
 		ManagerFactory: mgrFactory(ready, logger, ueventListener, controllerNamespace, streamTLS,
 			opts.resourceWorkers, opts.workarounds),
 		HealthProbeBindAddress: probeAddr,

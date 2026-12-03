@@ -30,6 +30,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"time"
 
 	"github.com/cockroachdb/errors"
 	"k8s.io/client-go/rest"
@@ -80,6 +81,11 @@ type Config struct {
 	// time, which works on the dev stand but may surprise on
 	// multi-NIC hosts.
 	LocalAddress string
+
+	// CloneTransformMaxKeyAge and CloneTransformConcurrency are
+	// ReconcilerConfig's.
+	CloneTransformMaxKeyAge   time.Duration
+	CloneTransformConcurrency int
 
 	// Logger is the structured logger used by the agent and its sub-loops.
 	// Defaults to slog.Default if nil.
@@ -194,6 +200,9 @@ func (a *Agent) newReconciler() *Reconciler {
 		StateDir:     a.cfg.StateDir,
 		NodeName:     a.cfg.NodeName,
 		LocalAddress: a.cfg.LocalAddress,
+
+		CloneTransformMaxKeyAge:   a.cfg.CloneTransformMaxKeyAge,
+		CloneTransformConcurrency: a.cfg.CloneTransformConcurrency,
 	})
 }
 
@@ -228,7 +237,7 @@ func (a *Agent) startStreamServer(ctx context.Context, rec *Reconciler) {
 	}
 
 	addr := fmt.Sprintf("0.0.0.0:%d", stream.Port)
-	srv := stream.NewServer(poolResolverAdapter{rec: rec})
+	srv := stream.NewServer(poolResolverAdapter{rec: rec}).WithTransformVault(rec.CloneTransformVault())
 
 	go func() {
 		err := stream.ListenAndServe(ctx, addr, srv, a.cfg.StreamTLS)

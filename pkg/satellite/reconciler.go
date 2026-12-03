@@ -84,6 +84,14 @@ type ReconcilerConfig struct {
 	// learns each satellite's pod IP).
 	LocalAddress string
 
+	// CloneTransformMaxKeyAge bounds how long clone transform keys are
+	// kept (clonetransform.DefaultMaxKeyAge when zero), and
+	// CloneTransformConcurrency how many transform copies run at once on
+	// this node (1 when zero): each formats an Argon2id keyslot, which
+	// takes up to its PBKDF memory.
+	CloneTransformMaxKeyAge   time.Duration
+	CloneTransformConcurrency int
+
 	// ShipExec runs the snapshot-ship subprocess (zfs send|recv,
 	// thin-send-recv, …). Production wires storage.RealExec; tests
 	// inject FakeExec to assert the command line without spinning up
@@ -303,6 +311,9 @@ type SkipDiskClearer interface {
 // pass the pool on every call.
 type Reconciler struct {
 	cfg ReconcilerConfig
+
+	// transform holds the keys and the copy slots of clone transforms.
+	transform cloneTransformState
 
 	// ensureDeviceNode creates /dev/drbd<minor> where no udev does;
 	// drbd.EnsureDeviceNode, swapped out by tests.

@@ -186,6 +186,13 @@ func setupReconcilers(mgr manager.Manager, cfg *Config) error {
 		return errors.Wrap(err, "setup PhysicalDeviceReconciler")
 	}
 
+	err = (&CloneTransformReconciler{
+		Client: mgr.GetClient(), Reader: cfg.APIReader, NodeName: cfg.NodeName, Runner: cfg.Apply,
+	}).SetupWithManager(mgr)
+	if err != nil {
+		return errors.Wrap(err, "setup CloneTransformReconciler")
+	}
+
 	return nil
 }
 

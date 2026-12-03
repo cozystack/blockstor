@@ -21,9 +21,11 @@ package main
 import (
 	"flag"
 	"os"
+	"time"
 
 	"github.com/cockroachdb/errors"
 
+	"github.com/cozystack/blockstor/pkg/clonetransform"
 	"github.com/cozystack/blockstor/pkg/satellite/controllers"
 	"github.com/cozystack/blockstor/pkg/satellite/stream"
 )
@@ -41,6 +43,9 @@ type options struct {
 	streamTLS           stream.TLSFiles
 	resourceWorkers     int
 	workarounds         controllers.WorkaroundsConfig
+
+	cloneTransformMaxKeyAge   time.Duration
+	cloneTransformConcurrency int
 }
 
 // parseFlags registers the satellite's flags on flagSet, parses args and
@@ -69,6 +74,11 @@ func parseFlags(flagSet *flag.FlagSet, args []string) (options, error) {
 
 	flagSet.IntVar(&opts.resourceWorkers, "resource-workers", controllers.DefaultResourceWorkers,
 		"How many local resources the satellite applies at once, for instance when it brings every replica of the node up after a reboot.")
+
+	flagSet.DurationVar(&opts.cloneTransformMaxKeyAge, "clone-transform-max-key-age", clonetransform.DefaultMaxKeyAge,
+		"How long the keys of a clone transform are kept at most; a copy still running then fails.")
+	flagSet.IntVar(&opts.cloneTransformConcurrency, "clone-transform-concurrency", 1,
+		"How many clone transform copies run at once on this node; each takes up to its keyslot's Argon2id memory.")
 
 	registerWorkaroundFlags(flagSet, &opts.workarounds)
 
