@@ -397,6 +397,12 @@ func setupSharedVolumes(mgr ctrl.Manager, st store.Store) {
 		setupLog.Error(err, "Failed to create controller", "controller", "shared-volume")
 		os.Exit(1)
 	}
+
+	err = (&controller.SharedAttachReconciler{Client: mgr.GetClient(), Store: st}).SetupWithManager(mgr)
+	if err != nil {
+		setupLog.Error(err, "Failed to create controller", "controller", "shared-attach")
+		os.Exit(1)
+	}
 }
 
 func resolveControllerNamespace(flagValue string) string {
