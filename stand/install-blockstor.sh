@@ -129,6 +129,7 @@ kubectl apply -f "$REPO_ROOT/stand/blockstor-apiserver-tls.yaml" 2>&1 | tail -5
 echo ">> wait for apiserver server + client certs to be issued"
 kubectl -n blockstor-system wait --for=condition=Ready \
     certificate/blockstor-apiserver-server certificate/blockstor-apiserver-client \
+    certificate/blockstor-apiserver-stream \
     --timeout=120s
 
 echo ">> apply apiserver + RBAC"
