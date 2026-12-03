@@ -256,6 +256,13 @@ spec:
                           maxLength: 253
                           minLength: 1
                           type: string
+                        preempted:
+                          description: |-
+                            preempted is set on a Fenced entry once the coordinator verified
+                            that the key of keyEpoch is gone from the LUN and the reservation
+                            is held: from then on the node's writes are refused, and the
+                            controller releases its volumes (D45).
+                          type: boolean
                         reason:
                           description: reason says why the node is not registered,
                             when it is not.

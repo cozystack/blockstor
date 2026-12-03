@@ -198,6 +198,13 @@ type SharedSpaceNodeReservation struct {
 	// +required
 	KeyEpoch int64 `json:"keyEpoch"`
 
+	// preempted is set on a Fenced entry once the coordinator verified
+	// that the key of keyEpoch is gone from the LUN and the reservation
+	// is held: from then on the node's writes are refused, and the
+	// controller releases its volumes (D45).
+	// +optional
+	Preempted bool `json:"preempted,omitempty"`
+
 	// reason says why the node is not registered, when it is not.
 	// +kubebuilder:validation:MaxLength=1024
 	// +optional
