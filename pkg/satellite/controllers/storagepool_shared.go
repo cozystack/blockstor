@@ -32,6 +32,7 @@ import (
 	blockstoriov1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	"github.com/cozystack/blockstor/pkg/sharedlun/coordinator"
 	"github.com/cozystack/blockstor/pkg/sharedlun/member"
+	"github.com/cozystack/blockstor/pkg/sharedlun/reservation"
 	"github.com/cozystack/blockstor/pkg/sharedlun/vg"
 )
 
@@ -101,9 +102,23 @@ func (r *StoragePoolReconciler) writeSharedCapacity(ctx context.Context, pool *b
 	}
 }
 
+// addSharedRunnables registers the shared spaces' runner and orphan
+// sweep. The runner registers a node's reservation key only after the
+// sweep cleared the mappings it may not hold (docs/shared-lun.md D44).
+func addSharedRunnables(mgr manager.Manager, cfg *Config) error {
+	swept := &member.Swept{}
+
+	err := addSharedRunner(mgr, cfg, swept)
+	if err != nil {
+		return err
+	}
+
+	return addSharedSweep(mgr, cfg, swept)
+}
+
 // addSharedRunner registers the runnable that stands this node as a
 // candidate for its shared spaces' coordinators.
-func addSharedRunner(mgr manager.Manager, cfg *Config) error {
+func addSharedRunner(mgr manager.Manager, cfg *Config, swept *member.Swept) error {
 	clientset, err := kubernetes.NewForConfig(mgr.GetConfig())
 	if err != nil {
 		return errors.Wrap(err, "coordination client for shared spaces")
@@ -117,6 +132,11 @@ func addSharedRunner(mgr manager.Manager, cfg *Config) error {
 		Timings:   coordinator.DefaultTimings(),
 		BackupDir: coordinator.DefaultBackupDir,
 		Interval:  sharedRunnerInterval,
+
+		Reservations: reservation.BlockOpener{},
+		Reader:       cfg.APIReader,
+		Events:       cfg.Recorder,
+		Swept:        swept,
 	}
 
 	return errors.Wrap(mgr.Add(runner), "add the shared-space runner")

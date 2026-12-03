@@ -632,13 +632,15 @@ func (c *Coordinator) reconcileEntry(ctx context.Context, dev reservation.Device
 			return err
 		}
 
-		if rec.State == crdv1alpha1.SharedSpaceNodeUnregistered && rec.Reason == ReasonRegistrationLost &&
-			slices.Contains(keys, key) {
-			// The node says it is not registered while its key is
-			// listed: a registration left behind under another port.
-			err = dev.PreemptAbort(own, key)
-			if err != nil && !errors.Is(err, reservation.ErrConflict) {
-				return fmt.Errorf("preempt the stale key %s of %s: %w", reservation.FormatKey(key), rec.Node, err)
+		if rec.State == crdv1alpha1.SharedSpaceNodeUnregistered && rec.Reason == ReasonRegistrationLost {
+			// The node found its key gone from its path. A key still
+			// listed is a registration left behind under another port:
+			// it goes, and the node gets the next epoch.
+			if slices.Contains(keys, key) {
+				err = dev.PreemptAbort(own, key)
+				if err != nil && !errors.Is(err, reservation.ErrConflict) {
+					return fmt.Errorf("preempt the stale key %s of %s: %w", reservation.FormatKey(key), rec.Node, err)
+				}
 			}
 
 			next := rec

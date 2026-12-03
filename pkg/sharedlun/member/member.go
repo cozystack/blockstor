@@ -34,6 +34,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	coordinationv1client "k8s.io/client-go/kubernetes/typed/coordination/v1"
+	"k8s.io/client-go/tools/events"
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -41,6 +42,7 @@ import (
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/naming"
 	"github.com/cozystack/blockstor/pkg/sharedlun/coordinator"
+	"github.com/cozystack/blockstor/pkg/sharedlun/reservation"
 	"github.com/cozystack/blockstor/pkg/sharedlun/vg"
 )
 
@@ -255,6 +257,21 @@ type Runner struct {
 	BackupDir string
 	// Interval is how often the pools are looked at.
 	Interval time.Duration
+	// Reservations opens the LUN for the persistent reservation of
+	// section 9; nil leaves reservations alone.
+	Reservations reservation.Opener
+	// Reader reads the space directly from the API server before the
+	// node registers its key; nil reads through Client.
+	Reader client.Reader
+	// Events records the coordinator's preempts; nil records none.
+	Events events.EventRecorder
+	// Swept tells whether the orphan sweep of a space finished since
+	// start; nil counts every space as swept.
+	Swept *Swept
+
+	// keyHash replaces reservation.NodeHash in tests, which cannot find
+	// a real collision of the hash in reasonable time.
+	keyHash func(string) uint32
 
 	mu      sync.Mutex
 	running map[string]context.CancelFunc
@@ -305,6 +322,11 @@ func (r *Runner) sync(ctx context.Context) {
 	}
 
 	for spaceID := range spaces {
+		err = r.register(ctx, spaceID)
+		if err != nil && !errors.Is(err, errNoEntry) {
+			r.Log.Info("persistent reservation of this node", "space", spaceID, "err", err)
+		}
+
 		if _, ok := r.running[spaceID]; ok || !r.candidate(ctx, spaceID) {
 			continue
 		}
@@ -376,5 +398,6 @@ func (r *Runner) config(spaceID string) coordinator.Config {
 	return coordinator.Config{
 		Node: r.Node, SpaceID: spaceID, Client: r.Client, LVM: r.LVM, Devices: r.Devices,
 		BackupDir: r.BackupDir, Timings: r.Timings, Log: r.Log.WithValues("space", spaceID),
+		Reservations: r.Reservations, Reader: r.Reader, Events: r.Events,
 	}
 }

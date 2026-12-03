@@ -450,6 +450,30 @@ func TestALostRegistrationGetsANewEpoch(t *testing.T) {
 	}
 }
 
+func TestALostRegistrationWhoseKeyIsGoneGetsANewEpoch(t *testing.T) {
+	t.Parallel()
+
+	w := newPRWorld(t, nil)
+	mustPass(t, w)
+
+	// node-b registered, then lost its key, and said so before the
+	// coordinator noticed.
+	e := w.entry(t, peer)
+	next := e
+	next.Reason = ReasonRegistrationLost
+
+	_, err := w.coord.transition(t.Context(), peer, e, next)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mustPass(t, w)
+
+	if got := w.entry(t, peer); got.KeyEpoch != 2 || got.Reason != "" {
+		t.Fatalf("want the next epoch granted, got %+v", got)
+	}
+}
+
 func TestAFencedNodeIsAdmittedAgainOnlyWhenBackAndClean(t *testing.T) {
 	t.Parallel()
 

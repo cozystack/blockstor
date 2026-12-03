@@ -34,6 +34,7 @@ import (
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/naming"
 	"github.com/cozystack/blockstor/pkg/sharedlun/attacher"
+	"github.com/cozystack/blockstor/pkg/sharedlun/member"
 )
 
 // sharedSweepInterval is how often the satellite looks for mappings of
@@ -128,7 +129,7 @@ func (r *ResourceReconciler) enqueueForSharedVolume(_ context.Context, obj clien
 
 // addSharedSweep registers the orphan sweep of D23. Runnables start once
 // the caches synced; every kill rests on a direct read on top of that.
-func addSharedSweep(mgr manager.Manager, cfg *Config) error {
+func addSharedSweep(mgr manager.Manager, cfg *Config, swept *member.Swept) error {
 	att := sharedAttacher(mgr.GetClient(), cfg)
 	logger := log.Log.WithName("shared-sweep")
 
@@ -154,7 +155,11 @@ func addSharedSweep(mgr manager.Manager, cfg *Config) error {
 			err = att.Sweep(ctx, pool.Spec.SharedSpaceID)
 			if err != nil {
 				logger.Info("sweep", "space", pool.Spec.SharedSpaceID, "err", err.Error())
+
+				continue
 			}
+
+			swept.Mark(pool.Spec.SharedSpaceID)
 		}
 	}
 

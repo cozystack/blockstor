@@ -319,12 +319,7 @@ func addBackgroundRunnables(mgr manager.Manager, cfg *Config) error {
 		return errors.Wrap(err, "register DiscoveredStorageRunnable")
 	}
 
-	err = addSharedRunner(mgr, cfg)
-	if err != nil {
-		return err
-	}
-
-	err = addSharedSweep(mgr, cfg)
+	err = addSharedRunnables(mgr, cfg)
 	if err != nil {
 		return err
 	}
