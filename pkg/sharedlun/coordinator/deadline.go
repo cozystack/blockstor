@@ -44,6 +44,30 @@ type Timings struct {
 	CommandTimeout time.Duration
 	// Resync is how often the coordinator reconciles its space.
 	Resync time.Duration
+	// StepDownAfter is how long a coordinator stays in its term while it
+	// is unfit to coordinate (M1 of review r4); zero is two Lease
+	// durations, the few passes a fresh registration needs.
+	StepDownAfter time.Duration
+	// HoldOff is how long a node that stepped down for being unfit does
+	// not stand again, so another node takes the Lease; zero is three
+	// Lease durations.
+	HoldOff time.Duration
+}
+
+func (t *Timings) stepDownAfter() time.Duration {
+	if t.StepDownAfter > 0 {
+		return t.StepDownAfter
+	}
+
+	return 2 * t.LeaseDuration //nolint:mnd // documented above
+}
+
+func (t *Timings) holdOff() time.Duration {
+	if t.HoldOff > 0 {
+		return t.HoldOff
+	}
+
+	return 3 * t.LeaseDuration //nolint:mnd // documented above
 }
 
 // DefaultTimings are D10's: lease 30 s, retry 4 s, the holder's own

@@ -49,6 +49,10 @@ type Elector struct {
 	Namespace string
 	// Leases is the coordination client the Lease lock uses.
 	Leases coordinationv1client.LeasesGetter
+
+	// holdUntil is when a node whose term stepped down for being unfit
+	// stands again (Unix nanoseconds).
+	holdUntil atomic.Int64
 }
 
 // Run is a candidate until ctx ends. After a term it waits until the term
@@ -85,6 +89,10 @@ func (e *Elector) Run(ctx context.Context) error {
 // eligible reports whether this node may stand for the Lease. A space
 // that cannot be read lets it stand; the term then finds out.
 func (e *Elector) eligible(ctx context.Context) bool {
+	if time.Now().UnixNano() < e.holdUntil.Load() {
+		return false
+	}
+
 	if e.Config.Client == nil || e.Config.Reservations == nil {
 		return true
 	}
@@ -121,6 +129,11 @@ func (e *Elector) runOnce(ctx context.Context) error {
 
 	var started atomic.Bool
 
+	// A term that steps down ends the election run, so the Lease is
+	// released after the step-down, in D30's order.
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
 	elector, err := leaderelection.NewLeaderElector(leaderelection.LeaderElectionConfig{
 		Lock:          lock,
 		LeaseDuration: e.Config.Timings.LeaseDuration,
@@ -132,7 +145,13 @@ func (e *Elector) runOnce(ctx context.Context) error {
 
 				defer close(termDone)
 
-				New(&e.Config, deadline).Lead(termCtx)
+				term := New(&e.Config, deadline)
+				term.Lead(termCtx)
+
+				if term.SteppedDown() {
+					e.holdUntil.Store(time.Now().Add(e.Config.Timings.holdOff()).UnixNano())
+					cancel()
+				}
 			},
 			OnStoppedLeading: func() {},
 		},
@@ -142,7 +161,7 @@ func (e *Elector) runOnce(ctx context.Context) error {
 		return fmt.Errorf("leader election for shared space %s: %w", e.Config.SpaceID, err)
 	}
 
-	elector.Run(ctx)
+	elector.Run(runCtx)
 
 	// Run returns once renewing stopped. OnStartedLeading runs in its own
 	// goroutine, launched whenever the Lease was won, and may not have

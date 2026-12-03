@@ -39,6 +39,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	"github.com/cozystack/blockstor/pkg/sharedlun/attach"
 	"github.com/cozystack/blockstor/pkg/sharedlun/reservation"
 	"github.com/cozystack/blockstor/pkg/sharedlun/vg"
 )
@@ -108,7 +109,15 @@ type Coordinator struct {
 	backedUp bool
 	// lastBackup is the path of the newest copy this term wrote.
 	lastBackup string
+	// unfitSince is when this term was first found unfit, zero while it
+	// is fit; steppedDown says the term ended for it.
+	unfitSince  time.Time
+	steppedDown bool
 }
+
+// SteppedDown reports whether the term ended because this node was unfit
+// to coordinate (M1 of review r4); the elector then holds off.
+func (c *Coordinator) SteppedDown() bool { return c.steppedDown }
 
 // New returns a coordinator whose commands are bounded by deadline.
 func New(cfg *Config, deadline *Deadline) *Coordinator {
@@ -160,12 +169,69 @@ func (c *Coordinator) Lead(ctx context.Context) {
 			c.cfg.Log.Info("shared space pass failed", "space", c.cfg.SpaceID, "err", err)
 		}
 
+		if c.stepDownDue(ctx) {
+			c.steppedDown = true
+
+			return
+		}
+
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
 		}
 	}
+}
+
+// stepDownDue reports whether the term has been unfit for StepDownAfter:
+// a term won is kept only while the node could have stood for it.
+func (c *Coordinator) stepDownDue(ctx context.Context) bool {
+	reason := c.unfit(ctx)
+	if reason == "" {
+		c.unfitSince = time.Time{}
+
+		return false
+	}
+
+	if c.unfitSince.IsZero() {
+		c.unfitSince = time.Now()
+	}
+
+	if time.Since(c.unfitSince) < c.cfg.Timings.stepDownAfter() {
+		return false
+	}
+
+	c.cfg.Log.Info("stepping down as coordinator", "space", c.cfg.SpaceID, "reason", reason)
+
+	return true
+}
+
+// unfit says why this node should not coordinate the space now: on a
+// space whose reservation is enforced its key is not registered, so it
+// can neither fence nor take the reservation again, and the other nodes
+// may be waiting for it (9.5). "" when it is fit.
+func (c *Coordinator) unfit(ctx context.Context) string {
+	if c.cfg.Reservations == nil {
+		return ""
+	}
+
+	var space crdv1alpha1.SharedSpace
+
+	err := c.cfg.Client.Get(ctx, client.ObjectKey{Name: c.cfg.SpaceID}, &space)
+	if err != nil {
+		return ""
+	}
+
+	if !attach.Enforced(&space) {
+		return ""
+	}
+
+	err = attach.Registered(&space, c.cfg.Node)
+	if err != nil {
+		return "its key is not registered on a space whose reservation is enforced: " + err.Error()
+	}
+
+	return ""
 }
 
 // takeOver is D30: a new holder writes only when coordinator.node is empty

@@ -31,6 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	kubefake "k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -865,6 +866,42 @@ func TestAFencedCoordinatorKeepsCoordinatorNode(t *testing.T) {
 	}
 }
 
+// M1 of review r4: a live coordinator whose own key is lost on an
+// enforced space ends its term after StepDownAfter, clears
+// coordinator.node and says so to the elector; a registered one stays.
+func TestAnUnregisteredCoordinatorStepsDown(t *testing.T) {
+	t.Parallel()
+
+	for name, lost := range map[string]bool{"registered": false, "key lost": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			w := enabled(t)
+			w.coord.cfg.Timings.StepDownAfter, w.coord.cfg.Timings.Resync = 100*time.Millisecond, 20*time.Millisecond
+
+			if lost {
+				w.setObserved(t, crdv1alpha1.SharedSpaceNodeReservation{
+					Node: self, State: crdv1alpha1.SharedSpaceNodeUnregistered, KeyEpoch: 1,
+					Reason: reservation.ReasonRegistrationLost,
+				})
+			}
+
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+
+			w.coord.Lead(ctx)
+
+			if w.coord.SteppedDown() != lost || (ctx.Err() == nil) != lost {
+				t.Fatalf("stepped down %v (term ended early %v), want %v", w.coord.SteppedDown(), ctx.Err() == nil, lost)
+			}
+
+			if got := getSpace(t, w.cli).Status.Coordinator.Node; got != "" {
+				t.Fatalf("coordinator.node %q, want it cleared at the end of the term", got)
+			}
+		})
+	}
+}
+
 // D44, B4 of review r1: keys that are not the current key of a member
 // that is not fenced are preempted: older epochs and nodes that are no
 // member. Other layouts are left alone.
@@ -1033,6 +1070,53 @@ func TestTheNextCoordinatorFencesThePreviousOne(t *testing.T) {
 
 	if e := w.observed(t, peer); !e.Preempted || w.target.CanWrite(peer) {
 		t.Fatalf("the previous coordinator must be preempted before the claim, got %+v", e)
+	}
+}
+
+// M1 of review r4: a term that steps down ends the election run, the
+// Lease is released after coordinator.node was cleared, and the node
+// holds off before it stands again.
+func TestASteppedDownTermReleasesTheLease(t *testing.T) {
+	t.Parallel()
+
+	w := enabled(t)
+	w.setObserved(t, crdv1alpha1.SharedSpaceNodeReservation{
+		Node: self, State: crdv1alpha1.SharedSpaceNodeUnregistered, KeyEpoch: 1, Reason: reservation.ReasonRegistrationLost,
+	})
+
+	cfg := w.coord.cfg
+	cfg.Timings = Timings{
+		LeaseDuration: time.Second, RenewDeadline: 800 * time.Millisecond, RetryPeriod: 100 * time.Millisecond,
+		HolderDeadline: 800 * time.Millisecond, CommandTimeout: 100 * time.Millisecond, Resync: 20 * time.Millisecond,
+		StepDownAfter: 100 * time.Millisecond,
+	}
+	leases := kubefake.NewClientset().CoordinationV1()
+	e := &Elector{Config: cfg, Namespace: "ns", Leases: leases}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	err := e.runOnce(ctx)
+	if err != nil || ctx.Err() != nil {
+		t.Fatalf("the run must end with the term: %v %v", err, ctx.Err())
+	}
+
+	lease, err := leases.Leases("ns").Get(t.Context(), LeaseName(spaceID), metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if d := lease.Spec.LeaseDurationSeconds; d == nil || *d != 1 {
+		t.Fatalf("want the Lease released, got %+v", lease.Spec)
+	}
+
+	// Registered again, it still holds off for HoldOff.
+	w.setObserved(t, crdv1alpha1.SharedSpaceNodeReservation{
+		Node: self, State: crdv1alpha1.SharedSpaceNodeRegistered, KeyEpoch: 1,
+	})
+
+	if e.eligible(t.Context()) {
+		t.Fatal("a node that stepped down must hold off")
 	}
 }
 
