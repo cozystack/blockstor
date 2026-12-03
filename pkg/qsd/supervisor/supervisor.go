@@ -193,6 +193,19 @@ func (s *Supervisor) Kill(name string) error {
 	return nil
 }
 
+// Handle returns the handle of the running daemon of name.
+func (s *Supervisor) Handle(name string) (Handle, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	ent := s.running[name]
+	if ent == nil {
+		return nil, false
+	}
+
+	return ent.handle, true
+}
+
 // Statuses lists the volumes the supervisor runs.
 func (s *Supervisor) Statuses() []Status {
 	s.mu.Lock()

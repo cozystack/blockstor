@@ -27,6 +27,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -37,6 +38,7 @@ import (
 	"time"
 
 	"github.com/cozystack/blockstor/pkg/qsd/daemon"
+	"github.com/cozystack/blockstor/pkg/qsd/qmp"
 	"github.com/cozystack/blockstor/pkg/qsd/supervisor"
 	"github.com/cozystack/blockstor/pkg/storage"
 )
@@ -189,6 +191,24 @@ type Daemon struct {
 	Disk string `json:"disk,omitempty"`
 }
 
+// Highest is the highest offset written to a daemon's LV.
+type Highest struct {
+	Bytes int64 `json:"bytes"`
+}
+
+// Resize is a virtual resize of a daemon's image.
+type Resize struct {
+	Bytes int64 `json:"bytes"`
+}
+
+// Monitor is the part of a daemon's QMP connection the API passes on.
+// A daemon's monitor serves one client at a time and the supervisor
+// holds it, so the satellite asks here instead of dialling the socket.
+type Monitor interface {
+	QueryNodeStats(ctx context.Context) ([]qmp.BlockStats, error)
+	BlockResize(ctx context.Context, node string, size int64) error
+}
+
 // Image is a format request.
 type Image struct {
 	Path         string `json:"path"`
@@ -201,6 +221,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/daemons", s.list)
 	mux.HandleFunc("PUT /v1/daemons/{name}", s.start)
 	mux.HandleFunc("DELETE /v1/daemons/{name}", s.stop)
+	mux.HandleFunc("GET /v1/daemons/{name}/highest", s.highest)
+	mux.HandleFunc("POST /v1/daemons/{name}/resize", s.resize)
 	mux.HandleFunc("POST /v1/images", s.format)
 
 	return mux
@@ -297,6 +319,85 @@ func (s *Server) stop(w http.ResponseWriter, r *http.Request) {
 
 	w.WriteHeader(http.StatusNoContent)
 }
+
+// highest answers the highest written offset of the protocol node, the
+// input of the growth policy (6.3).
+func (s *Server) highest(w http.ResponseWriter, r *http.Request) {
+	mon, ok := s.monitor(w, r.PathValue("name"))
+	if !ok {
+		return
+	}
+
+	stats, err := mon.QueryNodeStats(r.Context())
+	if err != nil {
+		fail(w, http.StatusServiceUnavailable, err)
+
+		return
+	}
+
+	var out Highest
+
+	for i := range stats {
+		if stats[i].NodeName == daemon.NodeProtocol {
+			out.Bytes = max(out.Bytes, stats[i].Stats.WrHighestOffset)
+		}
+	}
+
+	answer(w, http.StatusOK, out)
+}
+
+// resize grows the image's virtual size; the export announces the new
+// capacity on its own (6.3).
+func (s *Server) resize(w http.ResponseWriter, r *http.Request) {
+	var req Resize
+
+	err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBodySize)).Decode(&req)
+	if err != nil || req.Bytes <= 0 {
+		fail(w, http.StatusBadRequest, fmt.Errorf("a size is expected: %w", err))
+
+		return
+	}
+
+	mon, ok := s.monitor(w, r.PathValue("name"))
+	if !ok {
+		return
+	}
+
+	err = mon.BlockResize(r.Context(), daemon.NodeFormat, req.Bytes)
+	if err != nil {
+		fail(w, http.StatusServiceUnavailable, err)
+
+		return
+	}
+
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) monitor(w http.ResponseWriter, name string) (Monitor, bool) {
+	handle, ok := s.Supervisor.Handle(name)
+	if !ok {
+		fail(w, http.StatusNotFound, fmt.Errorf("%w: %s", errNotRunning, name))
+
+		return nil, false
+	}
+
+	withQMP, ok := handle.(interface{ Monitor() Monitor })
+	if ok {
+		return withQMP.Monitor(), true
+	}
+
+	running, ok := handle.(*daemon.Daemon)
+	if !ok || running.QMP() == nil {
+		fail(w, http.StatusServiceUnavailable, fmt.Errorf("%w: %s has no monitor", errNotRunning, name))
+
+		return nil, false
+	}
+
+	return running.QMP(), true
+}
+
+// errNotRunning is a call for a daemon the supervisor does not run.
+var errNotRunning = errors.New("qsd: the daemon does not run")
 
 func (s *Server) format(w http.ResponseWriter, r *http.Request) {
 	var img Image

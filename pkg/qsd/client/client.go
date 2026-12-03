@@ -75,6 +75,20 @@ func (c *Client) Kill(ctx context.Context, name string) error {
 	return c.call(ctx, http.MethodDelete, "/v1/daemons/"+url.PathEscape(name)+"?kill=true", nil, nil)
 }
 
+// Highest returns the highest offset written to the LV of name's daemon.
+func (c *Client) Highest(ctx context.Context, name string) (int64, error) {
+	var out server.Highest
+
+	err := c.call(ctx, http.MethodGet, "/v1/daemons/"+url.PathEscape(name)+"/highest", nil, &out)
+
+	return out.Bytes, err
+}
+
+// Resize grows the virtual size of name's image to size bytes.
+func (c *Client) Resize(ctx context.Context, name string, size int64) error {
+	return c.call(ctx, http.MethodPost, "/v1/daemons/"+url.PathEscape(name)+"/resize", server.Resize{Bytes: size}, nil)
+}
+
 // List returns the daemons the pod runs.
 func (c *Client) List(ctx context.Context) ([]server.Daemon, error) {
 	var out []server.Daemon

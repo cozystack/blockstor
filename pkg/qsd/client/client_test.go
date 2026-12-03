@@ -21,6 +21,7 @@ package client_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"os"
@@ -31,23 +32,49 @@ import (
 
 	"github.com/cozystack/blockstor/pkg/qsd/client"
 	"github.com/cozystack/blockstor/pkg/qsd/daemon"
+	"github.com/cozystack/blockstor/pkg/qsd/qmp"
 	"github.com/cozystack/blockstor/pkg/qsd/server"
 	"github.com/cozystack/blockstor/pkg/qsd/supervisor"
 )
 
-type handle struct{ exited chan struct{} }
+type handle struct {
+	exited chan struct{}
+	mon    *monitor
+}
 
 func (h *handle) Exited() <-chan struct{} { return h.exited }
+
+func (h *handle) Monitor() server.Monitor { return h.mon }
+
+type monitor struct{ resized []string }
+
+func (*monitor) QueryNodeStats(context.Context) ([]qmp.BlockStats, error) {
+	var proto, other qmp.BlockStats
+
+	proto.NodeName = daemon.NodeProtocol
+	proto.Stats.WrHighestOffset = 7 << 20
+	other.NodeName = daemon.NodeFormat
+	other.Stats.WrHighestOffset = 9 << 20
+
+	return []qmp.BlockStats{other, proto}, nil
+}
+
+func (m *monitor) BlockResize(_ context.Context, node string, size int64) error {
+	m.resized = append(m.resized, fmt.Sprintf("%s=%d", node, size))
+
+	return nil
+}
 
 type driver struct {
 	mu     sync.Mutex
 	events []string
+	mon    *monitor
 }
 
 func (d *driver) Attach(_ context.Context, spec *daemon.Spec) (supervisor.Handle, error) {
 	d.log("attach " + spec.Name)
 
-	return &handle{exited: make(chan struct{})}, nil
+	return &handle{exited: make(chan struct{}), mon: d.mon}, nil
 }
 
 func (d *driver) Detach(context.Context, supervisor.Handle) error {
@@ -97,7 +124,7 @@ func serve(t *testing.T) (*client.Client, *driver, *images, string) {
 
 	t.Cleanup(func() { _ = os.RemoveAll(root) })
 
-	drv := &driver{}
+	drv := &driver{mon: &monitor{}}
 	img := &images{}
 	src := server.DirSource{Root: root}
 	srv := &server.Server{
@@ -145,9 +172,24 @@ func TestStartStopKill(t *testing.T) {
 		t.Fatalf("list %+v %v", list, err)
 	}
 
+	// 6.3: the growth loop reads the protocol node, not the qcow2 one.
+	highest, err := cli.Highest(ctx, spec.Name)
+	if err != nil || highest != 7<<20 {
+		t.Fatalf("highest %d %v", highest, err)
+	}
+
+	err = cli.Resize(ctx, spec.Name, 2<<30)
+	if err != nil || !slices.Equal(drv.mon.resized, []string{"fmt=2147483648"}) {
+		t.Fatalf("resize %v %v", drv.mon.resized, err)
+	}
+
 	err = cli.Stop(ctx, spec.Name)
 	if err != nil {
 		t.Fatal(err)
+	}
+
+	if _, err := cli.Highest(ctx, spec.Name); !errors.Is(err, client.ErrAPI) {
+		t.Fatalf("a stopped daemon answered: %v", err)
 	}
 
 	_, err = cli.Start(ctx, spec)
