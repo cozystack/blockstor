@@ -35,25 +35,29 @@ import (
 var (
 	// ErrDeviceNotFound: no device on this node carries a recorded PV.
 	ErrDeviceNotFound = errors.New("no device on this node carries the PV")
-	// ErrAmbiguousDevice: two devices carry one PV UUID. It is what a
-	// multipath LUN looks like without its dm device, which is not
-	// supported yet (D8), and what a copied label looks like; neither is
-	// guessed at.
+	// ErrAmbiguousDevice: two devices carry one PV UUID and neither is
+	// stacked on the other, which is what a copied label looks like; it
+	// is not guessed at.
 	ErrAmbiguousDevice = errors.New("more than one device carries the PV")
 )
 
 // skippedPrefixes are block devices that are never a shared LUN's PV:
-// device-mapper (active LVs, whose content a guest controls), DRBD, ZFS
-// volumes, NBD and RAM disks. A PV label inside one of them is a guest's,
-// or a copy, and must not be taken for the LUN's.
+// DRBD, ZFS volumes, NBD and RAM disks. A PV label inside one of them is a
+// guest's, or a copy, and must not be taken for the LUN's.
 //
 //nolint:gochecknoglobals // a fixed table
-var skippedPrefixes = []string{"dm-", "drbd", "zd", "nbd", "ram", "zram", "sr", "fd"}
+var skippedPrefixes = []string{"drbd", "zd", "nbd", "ram", "zram", "sr", "fd"}
+
+// lvUUIDPrefix starts the device-mapper UUID of an LVM logical volume.
+// An active LV holds a consumer's data, so a label in it is a guest's.
+const lvUUIDPrefix = "LVM-"
 
 // SysfsDevices finds the devices of a space's PVs among this node's block
-// devices (D8): it reads PV labels with blkid and matches their UUIDs. It
-// does not look inside device-mapper or VDUSE devices, which hold
-// consumers' data.
+// devices (D8): it reads PV labels with blkid and matches their UUIDs.
+// The device is taken as the node presents it: when the label is seen on
+// several devices stacked on one another (the paths of a multipath map
+// and the map), the topmost one is the PV. It does not look inside LVM
+// logical volumes or VDUSE exports, which hold consumers' data.
 type SysfsDevices struct {
 	Exec storage.Exec
 	// SysBlock is /sys/class/block; tests point it elsewhere.
@@ -85,7 +89,7 @@ func (s *SysfsDevices) Resolve(ctx context.Context, pvUUIDs []string) ([]string,
 	devs = make([]string, 0, len(pvUUIDs))
 
 	for _, uuid := range pvUUIDs {
-		matches := found[uuid]
+		matches := s.topmost(found[uuid])
 
 		switch len(matches) {
 		case 0:
@@ -110,10 +114,7 @@ func (s *SysfsDevices) Resolve(ctx context.Context, pvUUIDs []string) ([]string,
 
 // Scan returns, by PV UUID, the devices that carry a PV label.
 func (s *SysfsDevices) Scan(ctx context.Context) (map[string][]string, error) {
-	sysBlock := s.SysBlock
-	if sysBlock == "" {
-		sysBlock = "/sys/class/block"
-	}
+	sysBlock := s.sysBlock()
 
 	entries, err := os.ReadDir(sysBlock)
 	if err != nil {
@@ -141,6 +142,32 @@ func (s *SysfsDevices) Scan(ctx context.Context) (map[string][]string, error) {
 	return found, nil
 }
 
+// topmost keeps the devices of matches that no other device of matches
+// is stacked on: of a multipath map's paths and the map, the map. Holders
+// that are not among matches (the LVs of the VG, active on the PV) do not
+// count, so the PV is found while its LVs are active.
+func (s *SysfsDevices) topmost(matches []string) []string {
+	if len(matches) < 2 {
+		return matches
+	}
+
+	names := map[string]bool{}
+	for _, dev := range matches {
+		names[filepath.Base(dev)] = true
+	}
+
+	var top []string
+
+	for _, dev := range matches {
+		holders, _ := os.ReadDir(filepath.Join(s.sysBlock(), filepath.Base(dev), "holders"))
+		if !slices.ContainsFunc(holders, func(h os.DirEntry) bool { return names[h.Name()] }) {
+			top = append(top, dev)
+		}
+	}
+
+	return top
+}
+
 // cached returns the remembered devices when every one still carries its
 // UUID.
 func (s *SysfsDevices) cached(ctx context.Context, pvUUIDs []string) ([]string, bool) {
@@ -165,6 +192,14 @@ func (s *SysfsDevices) cached(ctx context.Context, pvUUIDs []string) ([]string, 
 	}
 
 	return devs, true
+}
+
+func (s *SysfsDevices) sysBlock() string {
+	if s.SysBlock == "" {
+		return "/sys/class/block"
+	}
+
+	return s.SysBlock
 }
 
 func (s *SysfsDevices) devDir() string {
@@ -200,10 +235,18 @@ func (s *SysfsDevices) probe(ctx context.Context, dev string) (string, string, e
 }
 
 // skipped reports a device that is never probed: one of skippedPrefixes,
-// or a VDUSE export, whose sysfs path runs through the vdpa bus.
+// an LVM logical volume or a device-mapper device whose UUID cannot be
+// read, or a VDUSE export, whose sysfs path runs through the vdpa bus.
 func skipped(sysBlock, name string) bool {
 	if slices.ContainsFunc(skippedPrefixes, func(prefix string) bool { return strings.HasPrefix(name, prefix) }) {
 		return true
+	}
+
+	if strings.HasPrefix(name, "dm-") {
+		uuid, err := os.ReadFile(filepath.Join(sysBlock, name, "dm", "uuid"))
+		if err != nil || strings.HasPrefix(string(uuid), lvUUIDPrefix) {
+			return true
+		}
 	}
 
 	target, err := os.Readlink(filepath.Join(sysBlock, name))
