@@ -166,6 +166,12 @@ type Config struct {
 	// SharedDevices finds a shared space's PVs on this node. Production
 	// wires vg.SysfsDevices over Exec.
 	SharedDevices member.Devices
+
+	// QSDStateDir is the state directory of the node's blockstor-qsd
+	// pod: its socket and the permit files (docs/shared-lun-qcow2.md
+	// 5.3). Empty means qcow2 volumes are neither created nor served on
+	// this node.
+	QSDStateDir string
 }
 
 // DefaultResourceWorkers is how many local Resources the satellite applies

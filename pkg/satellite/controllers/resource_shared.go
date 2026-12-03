@@ -20,6 +20,7 @@ package controllers
 
 import (
 	"context"
+	"path/filepath"
 	"slices"
 	"time"
 
@@ -33,9 +34,34 @@ import (
 	blockstoriov1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/naming"
+	qsdclient "github.com/cozystack/blockstor/pkg/qsd/client"
+	"github.com/cozystack/blockstor/pkg/qsd/permit"
+	"github.com/cozystack/blockstor/pkg/qsd/server"
 	"github.com/cozystack/blockstor/pkg/sharedlun/attacher"
 	"github.com/cozystack/blockstor/pkg/sharedlun/member"
+	"github.com/cozystack/blockstor/pkg/sharedlun/thin"
 )
+
+// qsdClient is the node's blockstor-qsd pod, or nil when the satellite
+// was not given its state directory.
+func qsdClient(cfg *Config) *qsdclient.Client {
+	if cfg.QSDStateDir == "" {
+		return nil
+	}
+
+	return qsdclient.New(filepath.Join(cfg.QSDStateDir, server.SocketName))
+}
+
+// thinPath is the qcow2 data path of this node, or nil when qcow2
+// volumes are not served here.
+func thinPath(cfg *Config) attacher.Thin {
+	pod := qsdClient(cfg)
+	if pod == nil {
+		return nil
+	}
+
+	return &thin.Exporter{QSD: pod, Permits: permit.In(cfg.QSDStateDir)}
+}
 
 // sharedSweepInterval is how often the satellite looks for mappings of
 // its shared spaces' LVs that nothing accounts for (D23).
@@ -50,7 +76,7 @@ func sharedAttacher(cli client.Client, cfg *Config) *attacher.Attacher {
 
 	return &attacher.Attacher{
 		Node: cfg.NodeName, Client: cli, Reader: reader, LVM: cfg.SharedLVM, Devices: cfg.SharedDevices,
-		Exec: sharedExec(cfg), Log: log.Log.WithName("shared-attach"),
+		Exec: sharedExec(cfg), Thin: thinPath(cfg), Log: log.Log.WithName("shared-attach"),
 	}
 }
 

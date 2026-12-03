@@ -140,6 +140,10 @@ func addSharedRunner(mgr manager.Manager, cfg *Config, swept *member.Swept) erro
 		Wake:         make(chan struct{}, 1),
 	}
 
+	if pod := qsdClient(cfg); pod != nil {
+		runner.Images = pod
+	}
+
 	err = mgr.Add(runner)
 	if err != nil {
 		return errors.Wrap(err, "add the shared-space runner")
