@@ -215,9 +215,10 @@ func (r *SharedVolumeReconciler) createVolume(
 	return nil
 }
 
-// thinSizes is D14 for a thin volume of virtualKib in space: the initial
-// LV size, one step or the whole volume when smaller, and the fully
-// allocated size, both in KiB.
+// thinSizes are the sizes of a qcow2 volume of virtualKib in space
+// (docs/shared-lun-qcow2.md 4.2): the initial LV size, the first mark
+// plus the smallest step or the cap when smaller, and the cap, both in
+// KiB.
 func (r *SharedVolumeReconciler) thinSizes(ctx context.Context, spaceID string, virtualKib int64) (int64, int64, error) {
 	var space blockstoriov1alpha1.SharedSpace
 
@@ -228,14 +229,14 @@ func (r *SharedVolumeReconciler) thinSizes(ctx context.Context, spaceID string, 
 
 	extent := space.Status.ExtentSizeKib << kibShift
 
-	step := space.Spec.Thin.ExtendStepMiB << mibShift
-	if step <= 0 {
-		step = supervisor.DefaultExtendStep
-	}
-
 	maxBytes := thin.FullyAllocated(virtualKib<<kibShift, extent)
 
-	return thin.InitialSize(maxBytes, step, extent) >> kibShift, maxBytes >> kibShift, nil
+	pol := supervisor.DefaultPolicy(maxBytes, extent)
+	if space.Spec.Thin.ExtendBelowMiB > 0 {
+		pol.ExtendBelow = space.Spec.Thin.ExtendBelowMiB << mibShift
+	}
+
+	return supervisor.InitialSize(&pol) >> kibShift, maxBytes >> kibShift, nil
 }
 
 const (

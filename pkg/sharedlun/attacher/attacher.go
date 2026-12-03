@@ -625,7 +625,10 @@ func (a *Attacher) keepThin(ctx context.Context, res *crdv1alpha1.Resource, sp s
 // kib is a kibibyte in bytes.
 const kib = int64(1) << 10
 
-// policy is D14 for vol in the space sp.
+// policy is the growth policy of vol in the space sp: the defaults of
+// docs/shared-lun-qcow2.md 7.2 with the two marks of spec.thin. The
+// step bounds wait for the API decision (QN1); spec.thin.extendStepMiB
+// is not read.
 func policy(sp space, vol *crdv1alpha1.SharedVolume) supervisor.Policy {
 	maxPhysical := vol.Spec.MaxPhysicalSizeKib * kib
 	if maxPhysical <= 0 {
@@ -633,10 +636,6 @@ func policy(sp space, vol *crdv1alpha1.SharedVolume) supervisor.Policy {
 	}
 
 	pol := supervisor.DefaultPolicy(maxPhysical, sp.extentKib*kib)
-	if sp.thin.ExtendStepMiB > 0 {
-		pol.ExtendStep = sp.thin.ExtendStepMiB * supervisor.MiB
-	}
-
 	if sp.thin.ExtendBelowMiB > 0 {
 		pol.ExtendBelow = sp.thin.ExtendBelowMiB * supervisor.MiB
 	}

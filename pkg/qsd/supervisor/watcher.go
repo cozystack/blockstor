@@ -21,6 +21,7 @@ package supervisor
 import (
 	"context"
 	"encoding/json"
+	"sync"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -29,9 +30,13 @@ import (
 	"github.com/cozystack/blockstor/pkg/qsd/qmp"
 )
 
-// DefaultPoll is the poll of the highest written offset that stands
-// behind the write-threshold event, as in vdsm (6.3).
-const DefaultPoll = 2 * time.Second
+// The polls that stand behind the write-threshold events (Q12): every
+// DefaultPoll at rest, every FastPoll while a growth request is open or
+// the device is suspended, so that a grown LV is noticed quickly.
+const (
+	DefaultPoll = 2 * time.Second
+	FastPoll    = 250 * time.Millisecond
+)
 
 // Monitor is the part of a daemon's QMP connection the watcher uses.
 type Monitor interface {
@@ -39,55 +44,92 @@ type Monitor interface {
 	SetWriteThreshold(ctx context.Context, node string, threshold int64) error
 }
 
-// Watcher turns a daemon's writes into growth requests and suspend
-// decisions for one thin volume. It runs on the writer's node only.
+// WatchState is what the watcher must not lose with its daemon (5.4):
+// wr_highest_offset restarts at zero in a new process, and a device
+// suspended for growth must stay suspended. The supervisor keeps it in
+// a file of the state directory.
+type WatchState struct {
+	// Highest is the highest written offset ever seen on the LV.
+	Highest int64 `json:"highest"`
+	// Requested is the largest LV size asked for.
+	Requested int64 `json:"requested"`
+	// Suspended is the growth reason of the consumer's device.
+	Suspended bool `json:"suspended"`
+	// Last is the point of the previous growth request, or of the
+	// attach before the first: where the write rate is measured from.
+	Last Sample `json:"last"`
+	// LVSize is the LV size last seen.
+	LVSize int64 `json:"lvSize"`
+}
+
+// Watcher turns a daemon's writes into growth requests and suspends for
+// one qcow2 volume, on the node that has its image open (7.1). Both
+// marks are write thresholds, so that a suspend follows the write that
+// crossed the second mark and not the next poll.
 type Watcher struct {
 	Policy  Policy
 	Monitor Monitor
-	// LVSize returns the current size of the LV.
-	LVSize func() int64
-	// RequestGrowth receives the physical size to ask the coordinator
-	// for (requestedPhysicalSizeKib, in bytes here). It is called again
-	// only with a larger size.
-	RequestGrowth func(size int64)
-	// SetSuspended receives the growth suspend reason's state changes
-	// (dm.ReasonGrowth); it is called on every change, starting with
-	// the first observation.
-	SetSuspended func(suspended bool)
-	// Poll is the interval of the offset poll; zero means DefaultPoll.
-	Poll time.Duration
+	// LVSize returns the current size of the LV, from the device
+	// (BLKGETSIZE64), without an LVM call.
+	LVSize func() (int64, error)
+	// Suspend holds (true) or releases (false) the growth reason of the
+	// consumer's device. It must not wait for another volume.
+	Suspend func(ctx context.Context, hold bool) error
+	// Save persists the state; it is called after every change.
+	Save func(WatchState) error
+	// Now is the clock; nil means time.Now.
+	Now func() time.Time
+	// Poll and FastPoll override DefaultPoll and FastPoll.
+	Poll, FastPoll time.Duration
 
-	requested int64
-	suspended *bool
+	mu    sync.Mutex
+	state WatchState
+	// armed is the threshold set in the daemon; 0 is none. QEMU
+	// disarms a threshold when it fires.
+	armed   int64
+	lastErr error
 }
 
-// Arm sets the write threshold for the current LV size. The satellite
-// calls it after the attach and after every refresh that grew the LV:
-// the event fires once and disarms itself.
-func (w *Watcher) Arm(ctx context.Context) error {
-	threshold, ok := w.Policy.Threshold(w.LVSize())
+// Seed sets the state the watcher starts from: what the supervisor
+// recorded, and allocated, the allocation the satellite last reported,
+// which is all that is left after a reboot (7.4).
+func (w *Watcher) Seed(state WatchState, allocated int64) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
 
-	err := w.Monitor.SetWriteThreshold(ctx, daemon.NodeProtocol, threshold)
-	if err != nil {
-		return errors.Wrapf(err, "qsd: arm the write threshold (needed %v)", ok)
+	state.Highest = max(state.Highest, allocated)
+	if state.Last.At.IsZero() {
+		state.Last = Sample{Highest: state.Highest, At: w.now()}
 	}
 
-	return nil
+	w.state = state
 }
 
-// Run watches until ctx ends or events closes, which is when the
-// daemon's QMP connection ends.
+// State returns a copy of the current state.
+func (w *Watcher) State() WatchState {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	return w.state
+}
+
+// Err is the error of the last observation, nil when it succeeded.
+func (w *Watcher) Err() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	return w.lastErr
+}
+
+// Run observes on every write-threshold event and on the poll until ctx
+// ends or events closes, which is when the daemon's QMP connection
+// ends. A failed observation does not end it: the next poll retries.
 func (w *Watcher) Run(ctx context.Context, events <-chan qmp.Event) error {
-	poll := w.Poll
-	if poll <= 0 {
-		poll = DefaultPoll
-	}
-
-	ticker := time.NewTicker(poll)
-	defer ticker.Stop()
+	timer := time.NewTimer(0)
+	defer timer.Stop()
 
 	for {
-		var eventHighest int64
+		var seen int64
 
 		select {
 		case <-ctx.Done():
@@ -97,56 +139,135 @@ func (w *Watcher) Run(ctx context.Context, events <-chan qmp.Event) error {
 				return nil
 			}
 
-			eventHighest = thresholdHighest(ev)
-			if eventHighest < 0 {
+			seen = thresholdHighest(ev)
+			if seen < 0 {
 				continue
 			}
-		case <-ticker.C:
+
+			w.mu.Lock()
+			w.armed = 0
+			w.mu.Unlock()
+		case <-timer.C:
 		}
 
-		err := w.Observe(ctx, eventHighest)
-		if err != nil {
-			return err
-		}
+		err := w.Observe(ctx, seen)
+
+		w.mu.Lock()
+		w.lastErr = err
+		w.mu.Unlock()
+
+		timer.Reset(w.interval(err))
 	}
 }
 
-// Observe polls the highest written offset of the protocol node, takes
-// the larger of it and seen (an event's offset, or zero), and acts on
-// it. The poll matters even after an event: the event reports the first
-// write past the threshold, and writes go on while the request travels.
+// Observe takes one look: the highest written offset (at least seen,
+// from an event) and the LV's size; it asks for growth, suspends or
+// releases, and arms the mark that comes next.
 func (w *Watcher) Observe(ctx context.Context, seen int64) error {
 	stats, err := w.Monitor.QueryNodeStats(ctx)
 	if err != nil {
 		return errors.Wrap(err, "qsd: poll the highest written offset")
 	}
 
-	highest := seen
+	size, err := w.LVSize()
+	if err != nil {
+		return errors.Wrap(err, "qsd: the size of the LV")
+	}
+
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	before := w.state
+	now := Sample{Highest: max(w.state.Highest, seen), At: w.now()}
 
 	for i := range stats {
 		if stats[i].NodeName == daemon.NodeProtocol {
-			highest = max(highest, stats[i].Stats.WrHighestOffset)
+			now.Highest = max(now.Highest, stats[i].Stats.WrHighestOffset)
 		}
 	}
 
-	size := w.LVSize()
+	w.state.Highest, w.state.LVSize = now.Highest, size
 
-	if want, ok := w.Policy.Request(highest, size); ok && want > w.requested {
-		w.requested = want
-		w.RequestGrowth(want)
+	if want, ok := w.Policy.Request(w.state.Last, now, size); ok && want > w.state.Requested {
+		w.state.Requested, w.state.Last = want, now
 	}
 
-	suspend := w.Policy.ShouldSuspend(highest, size)
-	if w.suspended == nil || *w.suspended != suspend {
-		w.suspended = &suspend
-		w.SetSuspended(suspend)
+	hold := w.Policy.ShouldSuspend(now.Highest, size)
+	if hold != w.state.Suspended {
+		err = w.Suspend(ctx, hold)
+		if err != nil {
+			return w.save(before, errors.Wrap(err, "qsd: suspend for growth"))
+		}
+
+		w.state.Suspended = hold
 	}
+
+	return w.save(before, w.arm(ctx, now.Highest, size))
+}
+
+// interval is the time to the next poll.
+func (w *Watcher) interval(err error) time.Duration {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if err == nil && !w.state.Suspended && w.state.Requested <= w.state.LVSize {
+		return orDefault(w.Poll, DefaultPoll)
+	}
+
+	return orDefault(w.FastPoll, FastPoll)
+}
+
+// arm sets the threshold of the next mark, or clears it when there is
+// none; called with mu held.
+func (w *Watcher) arm(ctx context.Context, highest, size int64) error {
+	threshold, ok := w.Policy.Marks(highest, size)
+	if !ok {
+		threshold = 0
+	}
+
+	if threshold == w.armed {
+		return nil
+	}
+
+	err := w.Monitor.SetWriteThreshold(ctx, daemon.NodeProtocol, threshold)
+	if err != nil {
+		return errors.Wrap(err, "qsd: arm the write threshold")
+	}
+
+	w.armed = threshold
 
 	return nil
 }
 
-// thresholdHighest returns the highest offset of a write-threshold
-// event on the protocol node, or -1 for any other event.
+// save persists the state when it changed; called with mu held. The
+// error of the observation, if any, wins.
+func (w *Watcher) save(before WatchState, err error) error {
+	if w.state != before && w.Save != nil {
+		saveErr := w.Save(w.state)
+		if err == nil && saveErr != nil {
+			err = errors.Wrap(saveErr, "qsd: record the watch state")
+		}
+	}
+
+	return err
+}
+
+func (w *Watcher) now() time.Time {
+	if w.Now != nil {
+		return w.Now()
+	}
+
+	return time.Now()
+}
+
+func orDefault(d, def time.Duration) time.Duration {
+	if d > 0 {
+		return d
+	}
+
+	return def
+}
+
 func thresholdHighest(ev qmp.Event) int64 {
 	if ev.Name != qmp.EventBlockWriteThreshold {
 		return -1

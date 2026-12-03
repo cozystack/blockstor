@@ -281,7 +281,7 @@ func TestObserve(t *testing.T) {
 	daemons.highest = 3 * gib
 
 	want, err = exp.Observe(ctx, volume(4*gib))
-	if err != nil || want != 9*gib || fake.dev("bs-pvc-1_00000").suspended {
+	if err != nil || want != 6*gib || fake.dev("bs-pvc-1_00000").suspended {
 		t.Fatalf("asking: %d %v", want, err)
 	}
 

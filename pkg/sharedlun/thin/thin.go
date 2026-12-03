@@ -202,7 +202,7 @@ func (e *Exporter) Observe(ctx context.Context, vol *Volume) (int64, error) {
 		return 0, fmt.Errorf("read the highest written offset of %s: %w", vol.Image, err)
 	}
 
-	want, ok := vol.Policy.Request(highest, vol.LVBytes)
+	want, ok := vol.Policy.Request(supervisor.Sample{}, supervisor.Sample{Highest: highest}, vol.LVBytes)
 	if !ok {
 		want = 0
 	}

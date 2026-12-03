@@ -64,84 +64,168 @@ func (m *fakeMonitor) set(highest int64) {
 
 type recorder struct {
 	mu       sync.Mutex
-	requests []int64
 	suspends []bool
+	saves    []supervisor.WatchState
 }
 
-func (r *recorder) request(size int64) {
+func (r *recorder) suspend(_ context.Context, hold bool) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	r.requests = append(r.requests, size)
+	r.suspends = append(r.suspends, hold)
+
+	return nil
 }
 
-func (r *recorder) suspend(s bool) {
+func (r *recorder) save(s supervisor.WatchState) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	r.suspends = append(r.suspends, s)
+	r.saves = append(r.saves, s)
+
+	return nil
 }
 
-func (r *recorder) snapshot() ([]int64, []bool) {
+func (r *recorder) snapshot() ([]bool, []supervisor.WatchState) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	return append([]int64(nil), r.requests...), append([]bool(nil), r.suspends...)
+	return append([]bool(nil), r.suspends...), append([]supervisor.WatchState(nil), r.saves...)
 }
 
-func newWatcher(mon *fakeMonitor, rec *recorder, size *int64) *supervisor.Watcher {
-	return &supervisor.Watcher{
-		Policy:        supervisor.DefaultPolicy(100*gib, extent),
-		Monitor:       mon,
-		LVSize:        func() int64 { return *size },
-		RequestGrowth: rec.request,
-		SetSuspended:  rec.suspend,
-		Poll:          time.Hour,
+type clock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func (c *clock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	return c.now
+}
+
+func (c *clock) advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.now = c.now.Add(d)
+}
+
+type lvSize struct {
+	mu   sync.Mutex
+	size int64
+}
+
+func (l *lvSize) get() (int64, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	return l.size, nil
+}
+
+func (l *lvSize) set(size int64) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	l.size = size
+}
+
+func newWatcher(mon *fakeMonitor, rec *recorder, lv *lvSize, clk *clock) *supervisor.Watcher {
+	w := &supervisor.Watcher{
+		Policy:  supervisor.DefaultPolicy(100*gib, extent),
+		Monitor: mon,
+		LVSize:  lv.get,
+		Suspend: rec.suspend,
+		Save:    rec.save,
+		Now:     clk.Now,
+		Poll:    time.Hour,
 	}
+	w.Seed(supervisor.WatchState{}, 0)
+
+	return w
 }
 
-func TestWatcherObserve(t *testing.T) {
+func (m *fakeMonitor) armed() []int64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	return append([]int64(nil), m.thresholds...)
+}
+
+func TestWatcherTwoMarks(t *testing.T) {
 	mon := &fakeMonitor{}
 	rec := &recorder{}
-	size := 4 * gib
-	w := newWatcher(mon, rec, &size)
+	lv := &lvSize{size: 4 * gib}
+	clk := &clock{now: time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)}
+	w := newWatcher(mon, rec, lv, clk)
 	ctx := context.Background()
 
-	if err := w.Arm(ctx); err != nil || len(mon.thresholds) != 1 || mon.thresholds[0] != 2*gib {
-		t.Fatalf("arm: %v %v", err, mon.thresholds)
-	}
-
-	steps := []struct {
-		polled, seen int64
-	}{
-		{1 * gib, 0},           // nothing to do; first observation reports not suspended
-		{2 * gib, 0},           // at the threshold: request 8 GiB
-		{2*gib + mib, 0},       // a larger request
-		{2 * gib, 2*gib + mib}, // same size again, from an event: no duplicate
-		{3*gib + mib, 0},       // into the suspend margin
-	}
-
-	for _, st := range steps {
-		mon.set(st.polled)
-
-		if err := w.Observe(ctx, st.seen); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	size = 12 * gib // extension arrived
+	// At rest: the first mark is armed, nothing asked.
+	mon.set(gib)
 
 	if err := w.Observe(ctx, 0); err != nil {
 		t.Fatal(err)
 	}
 
-	requests, suspends := rec.snapshot()
-	if len(requests) != 2 || requests[0] != 8*gib+extent || requests[1] != 9*gib+extent {
-		t.Fatalf("requests = %v", requests)
+	if got := mon.armed(); len(got) != 1 || got[0] != 2*gib {
+		t.Fatalf("armed = %v", got)
 	}
 
-	if len(suspends) != 3 || suspends[0] || !suspends[1] || suspends[2] {
+	// Past the first mark an hour later: a request at the minimum
+	// step, and the second mark armed.
+	clk.advance(time.Hour)
+	mon.set(2*gib + 1)
+
+	if err := w.Observe(ctx, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := w.State().Requested; got != 5*gib+extent {
+		t.Fatalf("requested = %d", got)
+	}
+
+	if got := mon.armed(); got[len(got)-1] != 3*gib {
+		t.Fatalf("armed = %v", got)
+	}
+
+	// The event of the second mark: suspended, nothing armed.
+	if err := w.Observe(ctx, 3*gib+mib); err != nil {
+		t.Fatal(err)
+	}
+
+	suspends, _ := rec.snapshot()
+	if len(suspends) != 1 || !suspends[0] {
 		t.Fatalf("suspends = %v", suspends)
+	}
+
+	if got := mon.armed(); got[len(got)-1] != 0 {
+		t.Fatalf("armed past the second mark = %v", got)
+	}
+
+	// The polled offset is lower than the event's: the event counts.
+	if got := w.State().Highest; got != 3*gib+mib {
+		t.Fatalf("highest = %d", got)
+	}
+
+	// The LV grew: released, the first mark armed again.
+	lv.set(12 * gib)
+
+	if err := w.Observe(ctx, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	suspends, saves := rec.snapshot()
+	if len(suspends) != 2 || suspends[1] {
+		t.Fatalf("suspends = %v", suspends)
+	}
+
+	if got := mon.armed(); got[len(got)-1] != 10*gib {
+		t.Fatalf("armed = %v", got)
+	}
+
+	if last := saves[len(saves)-1]; last.Suspended || last.Highest != 3*gib+mib || last.LVSize != 12*gib {
+		t.Fatalf("saved = %+v", last)
 	}
 
 	mon.fail = true
@@ -150,55 +234,90 @@ func TestWatcherObserve(t *testing.T) {
 	}
 }
 
-func TestWatcherRunOnEvent(t *testing.T) {
+func TestWatcherKeepsItsStateAcrossARestart(t *testing.T) {
 	mon := &fakeMonitor{}
 	rec := &recorder{}
-	size := 4 * gib
-	w := newWatcher(mon, rec, &size)
+	lv := &lvSize{size: 4 * gib}
+	clk := &clock{now: time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)}
+	w := newWatcher(mon, rec, lv, clk)
+
+	// A new daemon polls 0; the recorded state says the device was
+	// suspended at 3 GiB + 1 MiB. It stays suspended without a new
+	// suspend call, and the request is not repeated smaller.
+	w.Seed(supervisor.WatchState{Highest: 3*gib + mib, Suspended: true, Requested: 9 * gib}, 0)
+
+	if err := w.Observe(context.Background(), 0); err != nil {
+		t.Fatal(err)
+	}
+
+	if suspends, _ := rec.snapshot(); len(suspends) != 0 {
+		t.Fatalf("suspends = %v", suspends)
+	}
+
+	if st := w.State(); !st.Suspended || st.Requested != 9*gib || st.Highest != 3*gib+mib {
+		t.Fatalf("state = %+v", st)
+	}
+
+	// After a reboot only the reported allocation is left: close to the
+	// mark, it asks at once.
+	w2 := newWatcher(mon, rec, lv, clk)
+	w2.Seed(supervisor.WatchState{}, 2*gib+mib)
+
+	if err := w2.Observe(context.Background(), 0); err != nil {
+		t.Fatal(err)
+	}
+
+	if w2.State().Requested == 0 {
+		t.Fatal("no request from the reported allocation")
+	}
+}
+
+func TestWatcherSuspendsOnTheEvent(t *testing.T) {
+	mon := &fakeMonitor{highest: 2*gib + 1}
+	rec := &recorder{}
+	lv := &lvSize{size: 4 * gib}
+	clk := &clock{now: time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)}
+	w := newWatcher(mon, rec, lv, clk)
 
 	events := make(chan qmp.Event, 4)
 	other, _ := json.Marshal(qmp.WriteThresholdEvent{NodeName: daemon.NodeFormat, WriteThreshold: 3 * gib})
-	data, _ := json.Marshal(qmp.WriteThresholdEvent{NodeName: daemon.NodeProtocol, WriteThreshold: 2 * gib, AmountExceeded: mib})
+	data, _ := json.Marshal(qmp.WriteThresholdEvent{NodeName: daemon.NodeProtocol, WriteThreshold: 3 * gib, AmountExceeded: mib})
 
+	done := make(chan error, 1)
+
+	go func() { done <- w.Run(context.Background(), events) }()
+
+	// The poll is an hour away: only the event can suspend.
 	events <- qmp.Event{Name: qmp.EventShutdown}
 	events <- qmp.Event{Name: qmp.EventBlockWriteThreshold, Data: other}
 	events <- qmp.Event{Name: qmp.EventBlockWriteThreshold, Data: data}
 	close(events)
 
-	if err := w.Run(context.Background(), events); err != nil {
+	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
 
-	requests, _ := rec.snapshot()
-	if len(requests) != 1 || requests[0] != 8*gib+extent {
-		t.Fatalf("requests = %v", requests)
+	if suspends, _ := rec.snapshot(); len(suspends) != 1 || !suspends[0] {
+		t.Fatalf("suspends = %v", suspends)
 	}
 }
 
-func TestWatcherRunPollsAndStops(t *testing.T) {
-	mon := &fakeMonitor{highest: 3 * gib}
+func TestWatcherRunSurvivesErrors(t *testing.T) {
+	mon := &fakeMonitor{fail: true}
 	rec := &recorder{}
-	size := 4 * gib
-	w := newWatcher(mon, rec, &size)
-	w.Poll = time.Millisecond
+	lv := &lvSize{size: 4 * gib}
+	clk := &clock{now: time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)}
+	w := newWatcher(mon, rec, lv, clk)
+	w.FastPoll = time.Millisecond
 
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 
 	if err := w.Run(ctx, make(chan qmp.Event)); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("err = %v", err)
 	}
 
-	requests, suspends := rec.snapshot()
-	if len(requests) != 1 || len(suspends) != 1 || suspends[0] {
-		t.Fatalf("requests = %v, suspends = %v", requests, suspends)
-	}
-
-	mon.fail = true
-	w2 := newWatcher(mon, rec, &size)
-	w2.Poll = time.Millisecond
-
-	if err := w2.Run(context.Background(), make(chan qmp.Event)); !errors.Is(err, errQMP) {
-		t.Fatalf("err = %v", err)
+	if !errors.Is(w.Err(), errQMP) {
+		t.Fatalf("last error = %v", w.Err())
 	}
 }

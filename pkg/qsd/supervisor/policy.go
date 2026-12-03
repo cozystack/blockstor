@@ -18,80 +18,180 @@ limitations under the License.
 
 package supervisor
 
+import (
+	"time"
+
+	"github.com/cockroachdb/errors"
+)
+
 // MiB is a mebibyte in bytes.
 const MiB = int64(1) << 20
 
-// The defaults of D14 (docs/shared-lun.md, 6.3).
+// The defaults of docs/shared-lun-qcow2.md 4.1 and 7.2 (Q13).
 const (
-	DefaultExtendBelow  = 2048 * MiB
-	DefaultExtendStep   = 4096 * MiB
-	DefaultSuspendBelow = 1024 * MiB
+	DefaultExtendBelow   = 2048 * MiB
+	DefaultSuspendBelow  = 1024 * MiB
+	DefaultMinExtendStep = 1024 * MiB
+	DefaultMaxExtendStep = 32768 * MiB
+	DefaultHorizon       = 60 * time.Second
 )
 
-// Policy is the size policy of a thin volume's LV (D14), in bytes.
+// inflightShare is the part of SuspendBelow that what is below the
+// device may take; the rest covers what completes between the event and
+// the suspend (7.4): three quarters.
+const (
+	inflightShareNum = 3
+	inflightShareDen = 4
+)
+
+// ErrBadPolicy is returned for a policy that cannot keep its promise.
+var ErrBadPolicy = errors.New("qsd: invalid growth policy")
+
+// Policy is the size policy of a qcow2 volume's LV, in bytes (7.1, 7.2).
+// It is the single place the policy lives; the satellite fills it from
+// the space's settings and the supervisor runs it.
+//
+// Pending QN1: the space-level fields that set it (SharedSpace.spec.qcow2
+// in the design) wait for the owner's decision on the API surface. Until
+// then the satellite passes DefaultPolicy with only the two marks taken
+// from the existing spec.thin.
 type Policy struct {
 	// ExtendBelow: ask for an extension when less than this is free
-	// above the highest written offset.
-	ExtendBelow int64
-	// ExtendStep is added on top of ExtendBelow to the highest offset.
-	ExtendStep int64
+	// above the highest written offset. The first mark.
+	ExtendBelow int64 `json:"extendBelow"`
 	// SuspendBelow: below this much free space the consumer's device is
-	// suspended until the extension arrives (6.4).
-	SuspendBelow int64
-	// MaxPhysical is the size at which the LV holds every cluster of
-	// the image and never grows again.
-	MaxPhysical int64
+	// suspended until the extension arrives. The second mark.
+	SuspendBelow int64 `json:"suspendBelow"`
+	// MinExtendStep and MaxExtendStep bound the step; equal bounds give
+	// a fixed step.
+	MinExtendStep int64 `json:"minExtendStep"`
+	MaxExtendStep int64 `json:"maxExtendStep"`
+	// Horizon is how many seconds of writes at the current rate one
+	// extension is meant to cover.
+	Horizon time.Duration `json:"horizon"`
+	// MaxPhysical is the cap: the LV never needs to be larger (4.3).
+	MaxPhysical int64 `json:"maxPhysical"`
 	// Extent is the VG's extent size; requests are rounded up to it.
-	Extent int64
+	Extent int64 `json:"extent"`
 }
 
-// DefaultPolicy is D14 for a volume whose fully allocated size is
+// DefaultPolicy is the design's policy for a volume whose cap is
 // maxPhysical, in a VG with the given extent size.
 func DefaultPolicy(maxPhysical, extent int64) Policy {
 	return Policy{
-		ExtendBelow:  DefaultExtendBelow,
-		ExtendStep:   DefaultExtendStep,
-		SuspendBelow: DefaultSuspendBelow,
-		MaxPhysical:  maxPhysical,
-		Extent:       extent,
+		ExtendBelow:   DefaultExtendBelow,
+		SuspendBelow:  DefaultSuspendBelow,
+		MinExtendStep: DefaultMinExtendStep,
+		MaxExtendStep: DefaultMaxExtendStep,
+		Horizon:       DefaultHorizon,
+		MaxPhysical:   maxPhysical,
+		Extent:        extent,
 	}
 }
 
-// InitialSize is the LV size a new volume starts with: one step, or the
-// whole volume when it is smaller than a step.
-func (p *Policy) InitialSize() int64 {
-	return min(p.roundUp(p.ExtendStep), p.MaxPhysical)
+// Validate refuses a policy whose marks or steps contradict each other.
+func (p *Policy) Validate() error {
+	switch {
+	case p.MaxPhysical <= 0:
+		return errors.Wrap(ErrBadPolicy, "no cap")
+	case p.SuspendBelow <= 0 || p.ExtendBelow <= p.SuspendBelow:
+		return errors.Wrapf(ErrBadPolicy, "marks %d and %d", p.ExtendBelow, p.SuspendBelow)
+	case p.MinExtendStep <= 0 || p.MaxExtendStep < p.MinExtendStep:
+		return errors.Wrapf(ErrBadPolicy, "steps %d to %d", p.MinExtendStep, p.MaxExtendStep)
+	case p.Horizon < 0 || p.Extent < 0:
+		return errors.Wrap(ErrBadPolicy, "negative horizon or extent")
+	}
+
+	return nil
 }
 
-// Threshold is where the write threshold goes on an LV of lvSize. It
-// reports false when the LV has reached its maximum and needs no
-// threshold.
-func (p *Policy) Threshold(lvSize int64) (int64, bool) {
+// InflightBudget is the most that may be below the consumer's device
+// when it is suspended: three quarters of SuspendBelow (7.4).
+func (p *Policy) InflightBudget() int64 {
+	return p.SuspendBelow / inflightShareDen * inflightShareNum
+}
+
+// InitialSize is the LV size a new volume starts with: the first mark
+// plus the smallest step, or the cap when that is smaller (4.2).
+func InitialSize(p *Policy) int64 {
+	return min(p.roundUp(p.ExtendBelow+p.MinExtendStep), p.MaxPhysical)
+}
+
+// Marks returns the write threshold to arm for an LV of lvSize when the
+// highest written offset is highest: the first mark while the writes are
+// below it, the second once they passed the first, and none (false) at
+// the cap or past the second mark.
+func (p *Policy) Marks(highest, lvSize int64) (int64, bool) {
 	if lvSize >= p.MaxPhysical {
 		return 0, false
 	}
 
-	return max(lvSize-p.ExtendBelow, 0), true
+	first := max(lvSize-p.ExtendBelow, 0)
+	if highest < first {
+		return first, true
+	}
+
+	second := max(lvSize-p.SuspendBelow, 0)
+	if highest < second {
+		return second, true
+	}
+
+	return 0, false
 }
 
-// Request is the physical size to ask for once the highest written
-// offset is highest on an LV of lvSize: highest + ExtendBelow +
-// ExtendStep, rounded up to an extent and capped at MaxPhysical. It
-// reports false when the LV is large enough.
-func (p *Policy) Request(highest, lvSize int64) (int64, bool) {
-	if lvSize >= p.MaxPhysical || lvSize-highest >= p.ExtendBelow {
+// Sample is a point of the write history: the highest written offset
+// at a time.
+type Sample struct {
+	Highest int64     `json:"highest"`
+	At      time.Time `json:"at"`
+}
+
+// Step is how much to ask for beyond the first mark: the write rate
+// between prev and now times the horizon, clamped to the step bounds
+// (Q13).
+func (p *Policy) Step(prev, now Sample) int64 {
+	elapsed := now.At.Sub(prev.At)
+	written := now.Highest - prev.Highest
+
+	if elapsed <= 0 || written <= 0 || p.Horizon <= 0 {
+		return p.MinExtendStep
+	}
+
+	// In floating point: written times the horizon in nanoseconds
+	// overflows int64 for a few GiB.
+	step := int64(float64(written) / float64(elapsed) * float64(p.Horizon))
+
+	return min(max(step, p.MinExtendStep), p.MaxExtendStep)
+}
+
+// Request returns the LV size to ask for when the highest written
+// offset is now.Highest on an LV of lvSize, and whether to ask at all:
+// only past the first mark and below the cap. prev is the point of the
+// previous request, or of the attach for the first one. The size is
+// rounded up to an extent and capped.
+func (p *Policy) Request(prev, now Sample, lvSize int64) (int64, bool) {
+	if lvSize >= p.MaxPhysical || lvSize-now.Highest >= p.ExtendBelow {
 		return 0, false
 	}
 
-	want := min(p.roundUp(highest+p.ExtendBelow+p.ExtendStep), p.MaxPhysical)
+	want := min(p.roundUp(now.Highest+p.ExtendBelow+p.Step(prev, now)), p.MaxPhysical)
 
 	return want, want > lvSize
 }
 
-// ShouldSuspend reports whether the free space above highest is below
-// SuspendBelow on an LV that can still grow.
+// ShouldSuspend reports whether the writes are past the second mark of
+// an LV below its cap.
 func (p *Policy) ShouldSuspend(highest, lvSize int64) bool {
 	return lvSize < p.MaxPhysical && lvSize-highest < p.SuspendBelow
+}
+
+// HasRoom reports whether an image daemon may start on a device with
+// requests waiting: the LV must have at least SuspendBelow free above
+// the allocation, because those requests are already below the
+// device-mapper device where no suspend holds them (9.2). An LV at its
+// cap always has room.
+func (p *Policy) HasRoom(allocated, lvSize int64) bool {
+	return lvSize >= p.MaxPhysical || lvSize-allocated >= p.SuspendBelow
 }
 
 func (p *Policy) roundUp(size int64) int64 {
