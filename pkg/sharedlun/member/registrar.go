@@ -23,23 +23,35 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sort"
 	"sync"
 
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	"github.com/cozystack/blockstor/pkg/naming"
+	"github.com/cozystack/blockstor/pkg/sharedlun/attach"
 	"github.com/cozystack/blockstor/pkg/sharedlun/coordinator"
 	"github.com/cozystack/blockstor/pkg/sharedlun/reservation"
 )
 
-// ReasonKeyCollision is written into a node's entry when the hash of its
-// name equals another member's, so the keys could not tell them apart.
-const ReasonKeyCollision = "KeyCollision: the key of this node would equal the key of node "
+// Reasons this node writes into its own entry.
+const (
+	// ReasonKeyCollision: the hash of this node's name equals another
+	// member's, so the keys could not tell them apart.
+	ReasonKeyCollision = "KeyCollision: the key of this node would equal the key of node "
+	// ReasonDeviceMapper: the LUN is reached through device-mapper here.
+	ReasonDeviceMapper = "DeviceMapper: the LUN is reached through device-mapper (multipath?) on this node; " +
+		"reservations are served on a single path only"
+)
 
-// errNoEntry: the space runs without reservations, or has no entry for
-// this node yet.
-var errNoEntry = errors.New("no reservation entry for this node yet")
+// errNoEntry: the space runs without reservations, or this node is no
+// member of it yet.
+var errNoEntry = errors.New("no reservation member for this node yet")
+
+// errEpochMoved: the controller fenced this node or moved its epoch while
+// it registered; the key was taken back.
+var errEpochMoved = errors.New("the member changed while this node registered")
 
 // Swept records the spaces whose orphan sweep (D23) finished cleanly since
 // this satellite started. A node registers its key only after that, so it
@@ -74,18 +86,22 @@ func (s *Swept) Done(spaceID string) bool {
 	return s.done[spaceID]
 }
 
-// register is this node's part of the fence (D44), on every pass of the
-// runner: it checks that its key is registered through its current path,
-// and registers the key only when a direct read of the space says it may.
-// It never registers again by itself after finding its key gone: it
-// writes Unregistered, and the coordinator grants the next epoch.
+// register is this node's part of the fence (D44, D51), on every pass of
+// the runner. The member entry the controller wrote for this node is its
+// only permission: without one, or fenced, nothing is registered. A key
+// already registered is checked; one found gone is reported and never
+// registered again at the same epoch. A fresh registration on a space
+// whose reservation is held first kills every mapping of the space on
+// this node, and is taken back if the member moved meanwhile (B4 of
+// review r1). The node never unregisters by itself otherwise, not on
+// shutdown either.
 func (r *Runner) register(ctx context.Context, spaceID string) error {
 	if r.Reservations == nil {
 		return nil
 	}
 
-	space, own, err := r.ownEntry(ctx, spaceID)
-	if err != nil || own.State == crdv1alpha1.SharedSpaceNodeFenced {
+	space, member, err := r.ownMember(ctx, spaceID)
+	if err != nil || member.Fenced {
 		return err
 	}
 
@@ -94,72 +110,143 @@ func (r *Runner) register(ctx context.Context, spaceID string) error {
 		return fmt.Errorf("resolve the PV of %s: %w", spaceID, err)
 	}
 
+	if reservation.DeviceMapper(devs[0]) {
+		return r.writeEntry(ctx, spaceID, member, crdv1alpha1.SharedSpaceNodeUnregistered, ReasonDeviceMapper)
+	}
+
 	dev, err := r.Reservations.Open(devs[0])
 	if err != nil {
 		return fmt.Errorf("open %s: %w", devs[0], err)
 	}
 	defer func() { _ = dev.Close() }()
 
-	key := reservation.Key(r.Node, own.KeyEpoch)
+	key := reservation.Key(r.Node, member.KeyEpoch)
 
-	if own.State == crdv1alpha1.SharedSpaceNodeRegistered {
-		return r.check(ctx, spaceID, dev, own, key)
+	seen, _ := attach.Observed(space, r.Node)
+	if seen.KeyEpoch == member.KeyEpoch {
+		switch {
+		case seen.State == crdv1alpha1.SharedSpaceNodeRegistered:
+			return r.check(ctx, spaceID, dev, member, key)
+		case seen.Reason == reservation.ReasonRegistrationLost:
+			return nil // the controller gives the next epoch (D44)
+		}
 	}
 
-	if other := r.collision(space.Status.Reservations.Nodes); other != "" {
-		return r.writeEntry(ctx, spaceID, own, crdv1alpha1.SharedSpaceNodeUnregistered, ReasonKeyCollision+other)
+	if other := collision(space, r.Node, r.hash()); other != "" {
+		return r.writeEntry(ctx, spaceID, member, crdv1alpha1.SharedSpaceNodeUnregistered, ReasonKeyCollision+other)
 	}
 
-	// A node that reported its key lost waits for the next epoch: it
-	// never registers again by itself (D44).
-	if own.Reason == coordinator.ReasonRegistrationLost || !r.Swept.Done(spaceID) {
+	if !r.Swept.Done(spaceID) {
 		return nil
 	}
 
-	err = registerKey(dev, r.Node, own.KeyEpoch)
+	return r.registerFresh(ctx, space, dev, member, devs)
+}
+
+// registerFresh registers the key of the member's epoch through this path.
+func (r *Runner) registerFresh(ctx context.Context, space *crdv1alpha1.SharedSpace, dev reservation.Device,
+	member crdv1alpha1.SharedSpaceMember, devs []string,
+) error {
+	key := reservation.Key(r.Node, member.KeyEpoch)
+
+	// A node without its key could not write while the reservation is
+	// held; whatever it still maps was cut off and is killed before it
+	// can write again.
+	if space.Status.Reservations.State == crdv1alpha1.SharedSpaceReservationsEnabled {
+		err := r.killMappings(ctx, space, devs)
+		if err != nil {
+			return err
+		}
+	}
+
+	err := registerKey(dev, r.Node, member.KeyEpoch)
+	if errors.Is(err, reservation.ErrNotSupported) {
+		return r.writeEntry(ctx, space.Name, member, crdv1alpha1.SharedSpaceNodeUnregistered,
+			coordinator.ReasonNoPersistence+"the register (with APTPL set) was refused: "+err.Error())
+	}
+
 	if err != nil {
 		return fmt.Errorf("register %s: %w", reservation.FormatKey(key), err)
 	}
 
-	r.Log.Info("registered the reservation key", "space", spaceID, "key", reservation.FormatKey(key))
+	// Read the member again: a fence or a new epoch decided while the
+	// key was registered takes it back.
+	fresh, again, err := r.ownMember(ctx, space.Name)
+	if err != nil || again.Fenced || again.KeyEpoch != member.KeyEpoch {
+		undo := dev.Register(key, 0)
+		kill := r.killMappings(ctx, fresh, devs)
 
-	return r.writeEntry(ctx, spaceID, own, crdv1alpha1.SharedSpaceNodeRegistered, "")
+		return errors.Join(fmt.Errorf("%w: %s unregistered", errEpochMoved, reservation.FormatKey(key)), err, undo, kill)
+	}
+
+	r.Log.Info("registered the reservation key", "space", space.Name, "key", reservation.FormatKey(key))
+
+	return r.writeEntry(ctx, space.Name, member, crdv1alpha1.SharedSpaceNodeRegistered, "")
 }
 
-// ownEntry reads the space directly and this node's entry, when the space
-// runs with reservations; a space without them answers errNoEntry.
-func (r *Runner) ownEntry(ctx context.Context, spaceID string) (*crdv1alpha1.SharedSpace,
-	crdv1alpha1.SharedSpaceNodeReservation, error,
+// killMappings kills every active LV of the space on this node (D23's
+// kill, for all of them). space nil kills nothing.
+func (r *Runner) killMappings(ctx context.Context, space *crdv1alpha1.SharedSpace, devs []string) error {
+	if space == nil {
+		return nil
+	}
+
+	lvs, err := r.LVM.LVs(ctx, space.Spec.VGName, devs)
+	if err != nil {
+		return fmt.Errorf("list the LVs of %s: %w", space.Spec.VGName, err)
+	}
+
+	var errs []error
+
+	for i := range lvs {
+		if !lvs[i].Active {
+			continue
+		}
+
+		r.Log.Info("killing a mapping before this node registers its key", "space", space.Name, "lv", lvs[i].Name)
+
+		err = r.LVM.LVKill(ctx, space.Spec.VGName, devs, lvs[i].Name)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("kill %s/%s: %w", space.Spec.VGName, lvs[i].Name, err))
+		}
+	}
+
+	return errors.Join(errs...)
+}
+
+// ownMember reads the space directly and this node's member, when the
+// space has reservations enabled or being enabled; otherwise, or without
+// a member, it answers errNoEntry.
+func (r *Runner) ownMember(ctx context.Context, spaceID string) (*crdv1alpha1.SharedSpace,
+	crdv1alpha1.SharedSpaceMember, error,
 ) {
 	var space crdv1alpha1.SharedSpace
 
 	err := r.reader().Get(ctx, client.ObjectKey{Name: spaceID}, &space)
 	if err != nil {
-		return nil, crdv1alpha1.SharedSpaceNodeReservation{}, fmt.Errorf("get shared space %s: %w", spaceID, err)
+		return nil, crdv1alpha1.SharedSpaceMember{}, fmt.Errorf("get shared space %s: %w", spaceID, err)
 	}
 
 	state := space.Status.Reservations.State
-	if space.Spec.Reservations == crdv1alpha1.SharedSpaceReservationsDisabled ||
-		state == crdv1alpha1.SharedSpaceReservationsUnsupported ||
-		state == crdv1alpha1.SharedSpaceReservationsStateDisabled || len(space.Status.PVUUIDs) != 1 {
-		return nil, crdv1alpha1.SharedSpaceNodeReservation{}, errNoEntry
+	if space.Spec.Reservations == crdv1alpha1.SharedSpaceReservationsDisabled || len(space.Status.PVUUIDs) != 1 ||
+		(state != crdv1alpha1.SharedSpaceReservationsEnabled && state != crdv1alpha1.SharedSpaceReservationsEnabling) {
+		return &space, crdv1alpha1.SharedSpaceMember{}, errNoEntry
 	}
 
-	nodes := space.Status.Reservations.Nodes
-
-	i := slices.IndexFunc(nodes, func(e crdv1alpha1.SharedSpaceNodeReservation) bool { return naming.Same(e.Node, r.Node) })
-	if i < 0 {
-		return nil, crdv1alpha1.SharedSpaceNodeReservation{}, errNoEntry
+	member, ok := attach.Member(&space, r.Node)
+	if !ok {
+		return &space, crdv1alpha1.SharedSpaceMember{}, errNoEntry
 	}
 
-	return &space, nodes[i], nil
+	return &space, member, nil
 }
 
-// check is the registration check: a re-register of the key with itself
-// is refused unless this path registered it. A key found gone is never
-// replaced here: the node writes Unregistered and waits for a new epoch.
+// check is the registration check: a register of the key over itself,
+// with the ignore-existing flag never set, is refused unless this path
+// registered it. A key found gone is never replaced here: the node writes
+// RegistrationLost, and the controller gives it a new epoch.
 func (r *Runner) check(ctx context.Context, spaceID string, dev reservation.Device,
-	own crdv1alpha1.SharedSpaceNodeReservation, key uint64,
+	member crdv1alpha1.SharedSpaceMember, key uint64,
 ) error {
 	err := dev.Register(key, key)
 	if err == nil {
@@ -173,7 +260,7 @@ func (r *Runner) check(ctx context.Context, spaceID string, dev reservation.Devi
 	r.Log.Info("the reservation key is no longer registered through this path", "space", spaceID,
 		"key", reservation.FormatKey(key))
 
-	return r.writeEntry(ctx, spaceID, own, crdv1alpha1.SharedSpaceNodeUnregistered, coordinator.ReasonRegistrationLost)
+	return r.writeEntry(ctx, spaceID, member, crdv1alpha1.SharedSpaceNodeUnregistered, reservation.ReasonRegistrationLost)
 }
 
 // registerKey registers the key of epoch through this path. A key of an
@@ -200,38 +287,61 @@ func registerKey(dev reservation.Device, node string, epoch int64) error {
 	return err //nolint:wrapcheck // wrapped by the caller
 }
 
-// collision names another member whose name hashes like this node's.
-func (r *Runner) collision(nodes []crdv1alpha1.SharedSpaceNodeReservation) string {
-	hash := r.keyHash
-	if hash == nil {
-		hash = reservation.NodeHash
+func (r *Runner) hash() func(string) uint32 {
+	if r.keyHash != nil {
+		return r.keyHash
 	}
 
-	for _, e := range nodes {
-		if !naming.Same(e.Node, r.Node) && hash(e.Node) == hash(r.Node) {
-			return e.Node
+	return reservation.NodeHash
+}
+
+// collision names another member whose name hashes like node's.
+func collision(space *crdv1alpha1.SharedSpace, node string, hash func(string) uint32) string {
+	for _, m := range space.Spec.Members {
+		if !naming.Same(m.Node, node) && hash(m.Node) == hash(node) {
+			return m.Node
 		}
 	}
 
 	return ""
 }
 
-// writeEntry moves this node's entry to state, only while it is still at
-// the state and epoch it was read at.
-func (r *Runner) writeEntry(ctx context.Context, spaceID string, from crdv1alpha1.SharedSpaceNodeReservation,
+// writeEntry upserts this node's entry at the member's epoch. An entry
+// the coordinator wrote Fenced at that epoch is left alone.
+func (r *Runner) writeEntry(ctx context.Context, spaceID string, member crdv1alpha1.SharedSpaceMember,
 	state crdv1alpha1.SharedSpaceNodeReservationState, reason string,
 ) error {
-	if from.State == state && from.Reason == reason {
+	next := crdv1alpha1.SharedSpaceNodeReservation{Node: r.Node, State: state, KeyEpoch: member.KeyEpoch, Reason: reason}
+
+	var space crdv1alpha1.SharedSpace
+
+	err := r.Client.Get(ctx, client.ObjectKey{Name: spaceID}, &space)
+	if err != nil {
+		return fmt.Errorf("get shared space %s: %w", spaceID, err)
+	}
+
+	if cur, ok := attach.Observed(&space, r.Node); ok && cur == next {
 		return nil
 	}
 
 	return r.updateSpace(ctx, spaceID, func(s *crdv1alpha1.SharedSpaceStatus) {
-		for i := range s.Reservations.Nodes {
-			e := &s.Reservations.Nodes[i]
-			if naming.Same(e.Node, r.Node) && e.State == from.State && e.KeyEpoch == from.KeyEpoch {
-				e.State, e.Reason = state, reason
-			}
+		nodes := s.Reservations.Nodes
+
+		i := slices.IndexFunc(nodes, func(e crdv1alpha1.SharedSpaceNodeReservation) bool { return naming.Same(e.Node, r.Node) })
+		if i < 0 {
+			nodes = append(nodes, next)
+			sort.Slice(nodes, func(a, b int) bool { return nodes[a].Node < nodes[b].Node })
+			s.Reservations.Nodes = nodes
+
+			return
 		}
+
+		if nodes[i].State == crdv1alpha1.SharedSpaceNodeFenced && nodes[i].KeyEpoch >= member.KeyEpoch {
+			return
+		}
+
+		next.Node = nodes[i].Node
+		nodes[i] = next
 	})
 }
 

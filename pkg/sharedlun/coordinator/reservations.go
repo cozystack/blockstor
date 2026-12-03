@@ -33,17 +33,17 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
-	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/naming"
+	"github.com/cozystack/blockstor/pkg/sharedlun/attach"
 	"github.com/cozystack/blockstor/pkg/sharedlun/reservation"
 )
 
 // OutOfServiceTaint is the taint Kubernetes defines as a statement that a
-// node is shut down; on a space with reservations it is evidence (9.2).
+// node is shut down (9.2).
 const OutOfServiceTaint = "node.kubernetes.io/out-of-service"
 
 // EventNodeFenced is the reason of the Event on the SharedSpace after a
-// node's key was preempted (D45).
+// node's keys were preempted (D45).
 const EventNodeFenced = "NodeFenced"
 
 // Reasons of the Reservations condition.
@@ -55,77 +55,45 @@ const (
 	reasonStateLost   = "StateLost"
 )
 
-// ErrFencedSelf: this node was fenced on the space; it cannot coordinate.
+// ReasonNoPersistence starts the reason of a space whose target cannot
+// persist reservations through a power loss: the kernel registers every
+// key with APTPL set, which such a target refuses (D41).
+const ReasonNoPersistence = "NoPersistence: "
+
+// ErrFencedSelf: this node was fenced on the space, or there is evidence
+// against it; it cannot coordinate (9.5).
 var ErrFencedSelf = errors.New("this node is fenced on the shared space")
 
-// errOwnKey: the coordinator could not register its own key.
+// errOwnKey: the coordinator's own key is not registered through its path.
 var errOwnKey = errors.New("the coordinator's own key is not registered")
 
-// membership is what the API says about the nodes of a space.
-type membership struct {
-	// members are the nodes with a live pool of the space, by naming.Key.
-	members map[string]string
-	// holders may map an LV of the space: in nodes or releasing of a
-	// volume, or creating one.
-	holders map[string]string
-	// named appear anywhere in a volume's attach or creatingNode.
-	named map[string]bool
-}
+// errPreempt: keys of a fenced node are still on the LUN after a preempt.
+var errPreempt = errors.New("the preempt did not take")
 
-func (m membership) isMember(node string) bool {
-	_, ok := m.members[naming.Key(node)]
-
-	return ok
-}
-
-// spaceMembership reads the pools and volumes of the space.
-func (c *Coordinator) spaceMembership(ctx context.Context, space *crdv1alpha1.SharedSpace) (membership, error) {
-	out := membership{members: map[string]string{}, holders: map[string]string{}, named: map[string]bool{}}
-
-	var pools crdv1alpha1.StoragePoolList
-
-	err := c.cfg.Client.List(ctx, &pools)
-	if err != nil {
-		return out, fmt.Errorf("list storage pools: %w", err)
-	}
-
-	for i := range pools.Items {
-		pool := &pools.Items[i]
-		if pool.Spec.SharedSpaceID == space.Name && apiv1.IsSharedPoolKind(pool.Spec.ProviderKind) &&
-			pool.DeletionTimestamp.IsZero() {
-			out.members[naming.Key(pool.Spec.NodeName)] = pool.Spec.NodeName
-		}
-	}
-
+// holders are the nodes that may map an LV of the space: in nodes or
+// releasing of a volume, or creating one, by naming.Key.
+func (c *Coordinator) holders(ctx context.Context) (map[string]string, error) {
 	var vols crdv1alpha1.SharedVolumeList
 
-	err = c.cfg.Client.List(ctx, &vols)
+	err := c.cfg.Client.List(ctx, &vols)
 	if err != nil {
-		return out, fmt.Errorf("list shared volumes: %w", err)
+		return nil, fmt.Errorf("list shared volumes: %w", err)
 	}
+
+	out := map[string]string{}
 
 	for i := range vols.Items {
 		vol := &vols.Items[i]
-		if vol.Spec.SharedSpaceID != space.Name {
+		if vol.Spec.SharedSpaceID != c.cfg.SpaceID {
 			continue
 		}
 
-		hold := slices.Clone(vol.Spec.Attach.Nodes)
-		for _, r := range vol.Spec.Attach.Releasing {
-			hold = append(hold, r.Node)
+		for _, n := range attach.Holders(&vol.Spec.Attach) {
+			out[naming.Key(n)] = n
 		}
 
 		if vol.Status.CreatingNode != "" {
-			hold = append(hold, vol.Status.CreatingNode)
-		}
-
-		for _, n := range hold {
-			out.holders[naming.Key(n)] = n
-			out.named[naming.Key(n)] = true
-		}
-
-		for _, f := range vol.Spec.Attach.Fenced {
-			out.named[naming.Key(f.Node)] = true
+			out[naming.Key(vol.Status.CreatingNode)] = vol.Status.CreatingNode
 		}
 	}
 
@@ -133,17 +101,12 @@ func (c *Coordinator) spaceMembership(ctx context.Context, space *crdv1alpha1.Sh
 }
 
 // reservations keeps the space's persistent reservation in line with the
-// API (docs/shared-lun.md 9.4 to 9.6). It runs on every pass, before the
+// API (docs/shared-lun.md 9.4 to 9.7). It runs on every pass, before the
 // coordinator writes metadata. A coordinator without an opener (tests of
 // other parts) skips it.
 func (c *Coordinator) reservations(ctx context.Context, space *crdv1alpha1.SharedSpace, devs []string) error {
 	if c.cfg.Reservations == nil {
 		return nil
-	}
-
-	m, err := c.spaceMembership(ctx, space)
-	if err != nil {
-		return err
 	}
 
 	if space.Spec.Reservations == crdv1alpha1.SharedSpaceReservationsDisabled {
@@ -164,189 +127,107 @@ func (c *Coordinator) reservations(ctx context.Context, space *crdv1alpha1.Share
 		return nil
 	}
 
+	if reservation.DeviceMapper(devs[0]) {
+		c.setReservations(ctx, crdv1alpha1.SharedSpaceReservationsUnsupported, false,
+			"the LUN is reached through device-mapper (multipath?); reservations are served on a single path only")
+
+		return nil
+	}
+
 	dev, err := c.cfg.Reservations.Open(devs[0])
 	if err != nil {
 		return fmt.Errorf("open %s: %w", devs[0], err)
 	}
 	defer func() { _ = dev.Close() }()
 
-	err = c.ensureEntries(ctx, m)
+	switch state {
+	case crdv1alpha1.SharedSpaceReservationsEnabled:
+		return c.maintainReservations(ctx, dev, space)
+	case crdv1alpha1.SharedSpaceReservationsEnabling:
+		return c.enableReservations(ctx, dev, space)
+	case "", crdv1alpha1.SharedSpaceReservationsStateDisabled:
+		c.probe(ctx, dev)
+
+		return nil
+	case crdv1alpha1.SharedSpaceReservationsUnsupported:
+		return nil
+	default:
+		return nil
+	}
+}
+
+// probe is D47, read-only: the keys, the reservation and the target's
+// capabilities can be read, and type 7 is offered. Nothing is registered;
+// the nodes register their own keys once the space is Enabling.
+func (c *Coordinator) probe(ctx context.Context, dev reservation.Device) {
+	_, err := dev.ReadKeys()
+	if err == nil {
+		_, err = dev.ReadReservation()
+	}
+
 	if err != nil {
-		return err
+		c.setReservations(ctx, crdv1alpha1.SharedSpaceReservationsUnsupported, false,
+			"the reservation keys cannot be read on this device and kernel: "+err.Error())
+
+		return
 	}
 
-	if state != crdv1alpha1.SharedSpaceReservationsEnabled {
-		return c.enableReservations(ctx, dev, m)
+	caps, err := dev.Capabilities()
+
+	switch {
+	case err == nil && caps.TypeMaskValid && !caps.WriteExclusiveAllRegistrants:
+		c.setReservations(ctx, crdv1alpha1.SharedSpaceReservationsUnsupported, false,
+			"the target does not offer the reservation type Write Exclusive - All Registrants")
+	case err == nil && !caps.PTPLCapable:
+		c.setReservations(ctx, crdv1alpha1.SharedSpaceReservationsUnsupported, false,
+			ReasonNoPersistence+"the target cannot persist reservations through a power loss (PTPL_C is 0)")
+	default:
+		c.setReservations(ctx, crdv1alpha1.SharedSpaceReservationsEnabling, false, "")
+	}
+}
+
+// ownKey is this node's key of its member epoch, checked registered
+// through this path with a register of the key over itself (D44). A node
+// fenced, or with evidence against it, answers ErrFencedSelf.
+func (c *Coordinator) ownKey(ctx context.Context, dev reservation.Device, space *crdv1alpha1.SharedSpace) (uint64, error) {
+	member, ok := attach.Member(space, c.cfg.Node)
+	if !ok {
+		return 0, fmt.Errorf("%w: %s is no member of the space yet", errOwnKey, c.cfg.Node)
 	}
 
-	return c.maintainReservations(ctx, dev, m)
-}
-
-// ensureEntries gives every member an entry, Unregistered at epoch 1, and
-// drops the entries of nodes that are no longer members, hold nothing of
-// the space and are not fenced. A dropped node's key, if still listed,
-// is preempted as stale on the next pass.
-func (c *Coordinator) ensureEntries(ctx context.Context, m membership) error {
-	return c.updateSpace(ctx, func(space *crdv1alpha1.SharedSpace) bool {
-		nodes := space.Status.Reservations.Nodes
-		changed := false
-
-		for key, name := range m.members {
-			if entryIndex(nodes, key) < 0 {
-				nodes = append(nodes, crdv1alpha1.SharedSpaceNodeReservation{
-					Node: name, State: crdv1alpha1.SharedSpaceNodeUnregistered, KeyEpoch: 1,
-				})
-				changed = true
-			}
-		}
-
-		kept := nodes[:0]
-
-		for _, e := range nodes {
-			k := naming.Key(e.Node)
-			if m.isMember(e.Node) || m.named[k] || e.State == crdv1alpha1.SharedSpaceNodeFenced {
-				kept = append(kept, e)
-
-				continue
-			}
-
-			changed = true
-		}
-
-		sort.Slice(kept, func(i, j int) bool { return kept[i].Node < kept[j].Node })
-		space.Status.Reservations.Nodes = kept
-
-		return changed
-	})
-}
-
-// entryIndex finds the entry of node (by naming.Key).
-func entryIndex(nodes []crdv1alpha1.SharedSpaceNodeReservation, key string) int {
-	return slices.IndexFunc(nodes, func(e crdv1alpha1.SharedSpaceNodeReservation) bool { return naming.Key(e.Node) == key })
-}
-
-// entry reads node's entry from a fresh copy of the space.
-func (c *Coordinator) entry(ctx context.Context, node string) (crdv1alpha1.SharedSpaceNodeReservation, crdv1alpha1.SharedSpace, bool, error) {
-	var space crdv1alpha1.SharedSpace
-
-	err := c.cfg.Client.Get(ctx, client.ObjectKey{Name: c.cfg.SpaceID}, &space)
-	if err != nil {
-		return crdv1alpha1.SharedSpaceNodeReservation{}, space, false, fmt.Errorf("get shared space %s: %w", c.cfg.SpaceID, err)
-	}
-
-	i := entryIndex(space.Status.Reservations.Nodes, naming.Key(node))
-	if i < 0 {
-		return crdv1alpha1.SharedSpaceNodeReservation{}, space, false, nil
-	}
-
-	return space.Status.Reservations.Nodes[i], space, true, nil
-}
-
-// transition moves node's entry from its state at epoch to next, only
-// when it is still at that state and epoch: an entry another writer
-// moved meanwhile is left to the next pass.
-func (c *Coordinator) transition(ctx context.Context, node string, from crdv1alpha1.SharedSpaceNodeReservation,
-	next crdv1alpha1.SharedSpaceNodeReservation,
-) (bool, error) {
-	moved := false
-
-	err := c.updateSpace(ctx, func(space *crdv1alpha1.SharedSpace) bool {
-		i := entryIndex(space.Status.Reservations.Nodes, naming.Key(node))
-		if i < 0 {
-			return false
-		}
-
-		cur := &space.Status.Reservations.Nodes[i]
-		if cur.State != from.State || cur.KeyEpoch != from.KeyEpoch || cur.Preempted != from.Preempted {
-			return false
-		}
-
-		next.Node = cur.Node
-		*cur = next
-		moved = true
-
-		return true
-	})
-
-	return moved, err
-}
-
-// registerOwn makes sure this node's key of its entry's epoch is
-// registered through its path: the check of D44, then a registration
-// when the entry allows one. A key lost without a fence is replaced by
-// the next epoch's. It answers the key.
-func (c *Coordinator) registerOwn(ctx context.Context, dev reservation.Device) (uint64, error) {
-	own, _, ok, err := c.entry(ctx, c.cfg.Node)
+	evidence, err := c.evidence(ctx, c.cfg.Node)
 	if err != nil {
 		return 0, err
 	}
 
-	if !ok {
-		return 0, fmt.Errorf("%w: no entry for %s", errOwnKey, c.cfg.Node)
-	}
-
-	if own.State == crdv1alpha1.SharedSpaceNodeFenced {
+	if member.Fenced || evidence != "" {
 		return 0, ErrFencedSelf
 	}
 
-	key := reservation.Key(c.cfg.Node, own.KeyEpoch)
+	key := reservation.Key(c.cfg.Node, member.KeyEpoch)
 
-	if dev.Register(key, key) == nil {
-		return key, c.markRegistered(ctx, own)
-	}
-
-	err = dev.Register(0, key)
-	if err == nil {
-		return key, c.markRegistered(ctx, own)
-	}
-
-	if !errors.Is(err, reservation.ErrConflict) {
-		return 0, err //nolint:wrapcheck // the device's answer
-	}
-
-	// This port holds another key: an older epoch of this node. Move on
-	// to the next epoch over it, which also leaves no stale key of ours.
-	next := own
-	next.KeyEpoch = own.KeyEpoch + 1
-	next.State = crdv1alpha1.SharedSpaceNodeUnregistered
-
-	_, err = c.transition(ctx, c.cfg.Node, own, next)
+	err = dev.Register(key, key)
 	if err != nil {
-		return 0, err
+		return 0, fmt.Errorf("%w: %s: %w", errOwnKey, reservation.FormatKey(key), err)
 	}
 
-	for epoch := own.KeyEpoch - 1; epoch >= 1 && epoch >= own.KeyEpoch-8; epoch-- {
-		old := reservation.Key(c.cfg.Node, epoch)
-		if dev.Register(old, reservation.Key(c.cfg.Node, next.KeyEpoch)) == nil {
-			return reservation.Key(c.cfg.Node, next.KeyEpoch), c.markRegistered(ctx, next)
-		}
-	}
-
-	return 0, fmt.Errorf("%w: register %s: %w", errOwnKey, reservation.FormatKey(key), err)
+	return key, nil
 }
 
-// markRegistered writes own as Registered.
-func (c *Coordinator) markRegistered(ctx context.Context, own crdv1alpha1.SharedSpaceNodeReservation) error {
-	if own.State == crdv1alpha1.SharedSpaceNodeRegistered {
+// enableReservations is the switch on: once this node's key and the key
+// of every node that may map an LV are registered, the reservation is
+// taken, and the persistence read from the target (D47).
+func (c *Coordinator) enableReservations(ctx context.Context, dev reservation.Device, space *crdv1alpha1.SharedSpace) error {
+	if seen, ok := attach.Observed(space, c.cfg.Node); ok && strings.HasPrefix(seen.Reason, ReasonNoPersistence) {
+		c.setReservations(ctx, crdv1alpha1.SharedSpaceReservationsUnsupported, false, seen.Reason)
+
 		return nil
 	}
 
-	next := own
-	next.State, next.Reason, next.Preempted = crdv1alpha1.SharedSpaceNodeRegistered, "", false
-
-	_, err := c.transition(ctx, c.cfg.Node, own, next)
-
-	return err
-}
-
-// enableReservations is the probe of D47 and the switch on: register,
-// read back, ask for the capabilities, and take the reservation once
-// every node that maps an LV of the space is registered.
-func (c *Coordinator) enableReservations(ctx context.Context, dev reservation.Device, m membership) error {
-	key, err := c.registerOwn(ctx, dev)
-	if errors.Is(err, reservation.ErrNotSupported) {
-		c.setReservations(ctx, crdv1alpha1.SharedSpaceReservationsUnsupported, false,
-			"the LUN does not support persistent reservations: "+err.Error())
+	own, err := c.ownKey(ctx, dev, space)
+	if errors.Is(err, errOwnKey) {
+		c.setCondition(ctx, crdv1alpha1.SharedSpaceConditionReservations, metav1.ConditionFalse, reasonEnabling,
+			"waiting for this node's key to be registered: "+err.Error())
 
 		return nil
 	}
@@ -356,35 +237,16 @@ func (c *Coordinator) enableReservations(ctx context.Context, dev reservation.De
 	}
 
 	keys, err := dev.ReadKeys()
-	if err == nil {
-		_, err = dev.ReadReservation()
-	}
-
-	if errors.Is(err, reservation.ErrNotSupported) {
-		c.unsupported(ctx, dev, key, "the reservation keys cannot be read on this device and kernel: "+err.Error())
-
-		return nil
-	}
-
 	if err != nil {
-		return fmt.Errorf("read the reservation: %w", err)
+		return fmt.Errorf("read the keys: %w", err)
 	}
 
-	caps, capsErr := dev.Capabilities()
-	if capsErr == nil && caps.TypeMaskValid && !caps.WriteExclusiveAllRegistrants {
-		c.unsupported(ctx, dev, key, "the target does not offer the reservation type Write Exclusive - All Registrants")
-
-		return nil
-	}
-
-	persist, reason := persistence(caps, capsErr)
-
-	_, space, _, err := c.entry(ctx, c.cfg.Node)
+	holders, err := c.holders(ctx)
 	if err != nil {
 		return err
 	}
 
-	waiting := unregisteredHolders(&space, m, keys, c.cfg.Node)
+	waiting := unregisteredHolders(space, holders, keys, c.cfg.Node)
 	if len(waiting) > 0 {
 		c.setCondition(ctx, crdv1alpha1.SharedSpaceConditionReservations, metav1.ConditionFalse, reasonEnabling,
 			"waiting for nodes "+strings.Join(waiting, ", ")+" that have volumes mapped to register their keys")
@@ -392,27 +254,19 @@ func (c *Coordinator) enableReservations(ctx context.Context, dev reservation.De
 		return nil
 	}
 
-	err = dev.Reserve(key)
+	err = dev.Reserve(own)
 	if err != nil {
 		return fmt.Errorf("take the reservation: %w", err)
 	}
 
+	persist, reason := persistence(dev.Capabilities())
 	c.setReservations(ctx, crdv1alpha1.SharedSpaceReservationsEnabled, persist, reason)
 
 	return nil
 }
 
-// unsupported takes the probe's key back and reports the LUN Unsupported.
-func (c *Coordinator) unsupported(ctx context.Context, dev reservation.Device, key uint64, reason string) {
-	err := dev.Register(key, 0)
-	if err != nil {
-		c.cfg.Log.Info("unregister the probe's key", "space", c.cfg.SpaceID, "err", err)
-	}
-
-	c.setReservations(ctx, crdv1alpha1.SharedSpaceReservationsUnsupported, false, reason)
-}
-
-// persistence reads PTPL_A, with the reason when it cannot be known.
+// persistence reads PTPL_A after the keys were registered, with the
+// reason when it cannot be known.
 func persistence(caps reservation.Capabilities, err error) (bool, string) {
 	switch {
 	case err != nil:
@@ -425,24 +279,17 @@ func persistence(caps reservation.Capabilities, err error) (bool, string) {
 }
 
 // unregisteredHolders are the nodes other than self that may map an LV of
-// the space and whose current key is not registered.
-func unregisteredHolders(space *crdv1alpha1.SharedSpace, m membership, keys []uint64, self string) []string {
+// the space and whose key of the member epoch is not registered.
+func unregisteredHolders(space *crdv1alpha1.SharedSpace, holders map[string]string, keys []uint64, self string) []string {
 	var out []string
 
-	for key, name := range m.holders {
+	for _, name := range holders {
 		if naming.Same(name, self) {
 			continue
 		}
 
-		i := entryIndex(space.Status.Reservations.Nodes, key)
-		if i < 0 {
-			out = append(out, name)
-
-			continue
-		}
-
-		e := space.Status.Reservations.Nodes[i]
-		if e.State != crdv1alpha1.SharedSpaceNodeRegistered || !slices.Contains(keys, reservation.Key(e.Node, e.KeyEpoch)) {
+		member, ok := attach.Member(space, name)
+		if !ok || member.Fenced || !slices.Contains(keys, reservation.Key(name, member.KeyEpoch)) {
 			out = append(out, name)
 		}
 	}
@@ -459,7 +306,9 @@ func (c *Coordinator) setReservations(ctx context.Context, state crdv1alpha1.Sha
 	switch state {
 	case crdv1alpha1.SharedSpaceReservationsEnabled:
 		cond.Status, cond.Reason, cond.Message = metav1.ConditionTrue, reasonEnabled,
-			"a Write Exclusive - All Registrants reservation is held; nodes are fenced by a preempt of their key"
+			"a Write Exclusive - All Registrants reservation is held; nodes are fenced by a preempt of their keys"
+	case crdv1alpha1.SharedSpaceReservationsEnabling:
+		cond.Reason, cond.Message = reasonEnabling, "the LUN supports reservations; waiting for the nodes to register"
 	case crdv1alpha1.SharedSpaceReservationsUnsupported:
 		cond.Reason, cond.Message = reasonUnsupported, reason
 	case crdv1alpha1.SharedSpaceReservationsStateDisabled:
@@ -483,28 +332,20 @@ func (c *Coordinator) setReservations(ctx context.Context, state crdv1alpha1.Sha
 }
 
 // disableReservations is the switch off: one CLEAR removes every
-// registration and the reservation. Fenced entries stay, so fenced nodes
-// stay overruled in the API; the others go back to Unregistered.
+// registration and the reservation. The members stay, so fenced nodes
+// stay overruled in the API; the registered entries go back to
+// Unregistered.
 func (c *Coordinator) disableReservations(ctx context.Context, space *crdv1alpha1.SharedSpace, devs []string) error {
-	if space.Status.Reservations.State == crdv1alpha1.SharedSpaceReservationsStateDisabled {
+	state := space.Status.Reservations.State
+	if state == crdv1alpha1.SharedSpaceReservationsStateDisabled {
 		return nil
 	}
 
-	if space.Status.Reservations.State == crdv1alpha1.SharedSpaceReservationsEnabled && len(devs) == 1 {
-		dev, err := c.cfg.Reservations.Open(devs[0])
-		if err != nil {
-			return fmt.Errorf("open %s: %w", devs[0], err)
-		}
-		defer func() { _ = dev.Close() }()
-
-		key, err := c.registerOwn(ctx, dev)
+	if (state == crdv1alpha1.SharedSpaceReservationsEnabled || state == crdv1alpha1.SharedSpaceReservationsEnabling) &&
+		len(devs) == 1 {
+		err := c.clear(ctx, space, devs[0], state == crdv1alpha1.SharedSpaceReservationsEnabled)
 		if err != nil {
 			return err
-		}
-
-		err = dev.Clear(key)
-		if err != nil {
-			return fmt.Errorf("clear the reservation: %w", err)
 		}
 	}
 
@@ -513,7 +354,6 @@ func (c *Coordinator) disableReservations(ctx context.Context, space *crdv1alpha
 			e := &fresh.Status.Reservations.Nodes[i]
 			if e.State == crdv1alpha1.SharedSpaceNodeRegistered {
 				e.State = crdv1alpha1.SharedSpaceNodeUnregistered
-				e.KeyEpoch++
 			}
 		}
 
@@ -528,10 +368,44 @@ func (c *Coordinator) disableReservations(ctx context.Context, space *crdv1alpha
 	return nil
 }
 
-// maintainReservations is a pass on an Enabled space: own registration,
-// lost state, stale keys, evidence and fences, admission (D44 to D49).
-func (c *Coordinator) maintainReservations(ctx context.Context, dev reservation.Device, m membership) error {
-	own, err := c.registerOwn(ctx, dev)
+// clear runs the CLEAR under this node's key. Without the key registered
+// it fails on an Enabled space; an Enabling one holds no reservation, and
+// the keys left are stale ones the next enabling sweeps.
+func (c *Coordinator) clear(ctx context.Context, space *crdv1alpha1.SharedSpace, path string, required bool) error {
+	dev, err := c.cfg.Reservations.Open(path)
+	if err != nil {
+		return fmt.Errorf("open %s: %w", path, err)
+	}
+	defer func() { _ = dev.Close() }()
+
+	own, err := c.ownKey(ctx, dev, space)
+	if err != nil && !required {
+		return nil
+	}
+
+	if err != nil {
+		return err
+	}
+
+	err = dev.Clear(own)
+	if err != nil {
+		return fmt.Errorf("clear the reservation: %w", err)
+	}
+
+	return nil
+}
+
+// maintainReservations is a pass on an Enabled space: the invariant of
+// M4 (a type 7 reservation exists and this node is registered), the
+// fences the controller decided, keys lost without a fence, and stale
+// keys (D44 to D49).
+func (c *Coordinator) maintainReservations(ctx context.Context, dev reservation.Device, space *crdv1alpha1.SharedSpace) error {
+	own, err := c.ownKey(ctx, dev, space)
+	if err != nil {
+		return err
+	}
+
+	err = c.keepReservation(ctx, dev, own)
 	if err != nil {
 		return err
 	}
@@ -541,117 +415,80 @@ func (c *Coordinator) maintainReservations(ctx context.Context, dev reservation.
 		return fmt.Errorf("read the keys: %w", err)
 	}
 
+	var errs []error
+
+	for _, m := range space.Spec.Members {
+		if naming.Same(m.Node, c.cfg.Node) {
+			continue
+		}
+
+		if m.Fenced {
+			errs = append(errs, c.fence(ctx, dev, own, space, m))
+
+			continue
+		}
+
+		errs = append(errs, c.lostKey(ctx, dev, space, m, keys))
+	}
+
+	errs = append(errs, c.preemptStale(dev, own, keys, space))
+
+	return errors.Join(errs...)
+}
+
+// keepReservation is M4: a reservation of type 7 must exist. One found
+// gone, as after a restart of a target without persistence, is recorded
+// and taken again at once, whether or not the other nodes are registered
+// again yet: a node without its key cannot write until it registers,
+// which is the side to fail on.
+func (c *Coordinator) keepReservation(ctx context.Context, dev reservation.Device, own uint64) error {
 	rsv, err := dev.ReadReservation()
 	if err != nil {
 		return fmt.Errorf("read the reservation: %w", err)
 	}
 
-	_, space, _, err := c.entry(ctx, c.cfg.Node)
-	if err != nil {
-		return err
-	}
-
-	errs := []error{c.restoreReservation(ctx, dev, own, rsv, &space, m, keys)}
-
-	for _, e := range space.Status.Reservations.Nodes {
-		if naming.Same(e.Node, c.cfg.Node) {
-			continue
-		}
-
-		errs = append(errs, c.reconcileEntry(ctx, dev, own, keys, e, m))
-	}
-
-	errs = append(errs, c.preemptStale(dev, own, keys, &space))
-
-	return errors.Join(errs...)
-}
-
-// restoreReservation takes the reservation again when it is gone, as
-// after a restart of a target without persistence, once every node that
-// maps an LV is registered again (D46).
-func (c *Coordinator) restoreReservation(ctx context.Context, dev reservation.Device, own uint64, rsv reservation.Reservation,
-	space *crdv1alpha1.SharedSpace, m membership, keys []uint64,
-) error {
 	if rsv.Held && rsv.Type == reservation.TypeWriteExclusiveAllRegistrants {
 		return nil
 	}
 
-	waiting := unregisteredHolders(space, m, keys, c.cfg.Node)
-	if len(waiting) > 0 {
-		c.setCondition(ctx, crdv1alpha1.SharedSpaceConditionReservations, metav1.ConditionFalse, reasonStateLost,
-			"the reservation is gone from the LUN (a restart of the target?); fenced nodes could write until it "+
-				"is taken again, which waits for nodes "+strings.Join(waiting, ", ")+" to register again")
+	c.setCondition(ctx, crdv1alpha1.SharedSpaceConditionReservations, metav1.ConditionFalse, reasonStateLost,
+		fmt.Sprintf("the reservation was gone from the LUN (held %v, type %d; a restart of the target?); "+
+			"it is taken again", rsv.Held, rsv.Type))
 
-		return nil
-	}
-
-	err := dev.Reserve(own)
+	err = dev.Reserve(own)
 	if err != nil {
 		return fmt.Errorf("take the reservation again: %w", err)
 	}
 
 	c.setCondition(ctx, crdv1alpha1.SharedSpaceConditionReservations, metav1.ConditionTrue, reasonEnabled,
-		"the reservation was taken again")
+		"the reservation was taken again after it was found gone")
 
 	return nil
 }
 
-// reconcileEntry handles one other node: a key lost without a fence, a
-// stale key under an Unregistered entry, evidence, a fence to complete,
-// and admission after a fence.
-func (c *Coordinator) reconcileEntry(ctx context.Context, dev reservation.Device, own uint64, keys []uint64,
-	rec crdv1alpha1.SharedSpaceNodeReservation, m membership,
+// lostKey: a member observed Registered at its epoch whose key is not on
+// the LUN, read twice, lost it without a fence (a target restart, a
+// session change). It is recorded as RegistrationLost, and the controller
+// gives the node the next epoch.
+func (c *Coordinator) lostKey(ctx context.Context, dev reservation.Device, space *crdv1alpha1.SharedSpace,
+	m crdv1alpha1.SharedSpaceMember, keys []uint64,
 ) error {
-	key := reservation.Key(rec.Node, rec.KeyEpoch)
-
-	switch rec.State {
-	case crdv1alpha1.SharedSpaceNodeFenced:
-		if !rec.Preempted {
-			return c.completeFence(ctx, dev, own, rec)
-		}
-
-		return c.admitAgain(ctx, rec, m)
-	case crdv1alpha1.SharedSpaceNodeRegistered, crdv1alpha1.SharedSpaceNodeUnregistered:
-		evidence, err := c.evidence(ctx, rec.Node)
-		if err != nil {
-			return err
-		}
-
-		if evidence != "" {
-			return c.fence(ctx, dev, own, rec, evidence)
-		}
-
-		if rec.State == crdv1alpha1.SharedSpaceNodeRegistered && !slices.Contains(keys, key) && c.stillAbsent(dev, key) {
-			// Lost without a fence: a session change or a target
-			// restart. The node registers again under a new epoch.
-			next := rec
-			next.State, next.KeyEpoch, next.Reason = crdv1alpha1.SharedSpaceNodeUnregistered, rec.KeyEpoch+1,
-				"its key was not found on the LUN"
-			_, err = c.transition(ctx, rec.Node, rec, next)
-
-			return err
-		}
-
-		if rec.State == crdv1alpha1.SharedSpaceNodeUnregistered && rec.Reason == ReasonRegistrationLost {
-			// The node found its key gone from its path. A key still
-			// listed is a registration left behind under another port:
-			// it goes, and the node gets the next epoch.
-			if slices.Contains(keys, key) {
-				err = dev.PreemptAbort(own, key)
-				if err != nil && !errors.Is(err, reservation.ErrConflict) {
-					return fmt.Errorf("preempt the stale key %s of %s: %w", reservation.FormatKey(key), rec.Node, err)
-				}
-			}
-
-			next := rec
-			next.KeyEpoch, next.Reason = rec.KeyEpoch+1, ""
-			_, err = c.transition(ctx, rec.Node, rec, next)
-
-			return err
-		}
+	seen, ok := attach.Observed(space, m.Node)
+	if !ok || seen.State != crdv1alpha1.SharedSpaceNodeRegistered || seen.KeyEpoch != m.KeyEpoch {
+		return nil
 	}
 
-	return nil
+	key := reservation.Key(m.Node, m.KeyEpoch)
+	if slices.Contains(keys, key) || !c.stillAbsent(dev, key) {
+		return nil
+	}
+
+	return c.observe(ctx, crdv1alpha1.SharedSpaceNodeReservation{
+		Node: m.Node, State: crdv1alpha1.SharedSpaceNodeUnregistered, KeyEpoch: m.KeyEpoch,
+		Reason: reservation.ReasonRegistrationLost,
+	}, func(cur crdv1alpha1.SharedSpaceNodeReservation) bool {
+		return cur.State == crdv1alpha1.SharedSpaceNodeRegistered && cur.KeyEpoch == m.KeyEpoch
+	})
 }
 
 // stillAbsent reads the keys again: a node that registered between the
@@ -662,9 +499,185 @@ func (c *Coordinator) stillAbsent(dev reservation.Device, key uint64) bool {
 	return err == nil && !slices.Contains(keys, key)
 }
 
-// ReasonRegistrationLost is what a satellite writes into its entry when
-// its check finds its key not registered and no fence recorded (D44).
-const ReasonRegistrationLost = reservation.ReasonRegistrationLost
+// fence is the coordinator's part of D45 for a member the controller
+// fenced: every key of the node's prefix, of any epoch, is preempted with
+// PREEMPT AND ABORT (M2, M3), and only once a read shows none left is the
+// fence recorded as preempted at the member's epoch and an Event emitted.
+// It is idempotent, so a successor repeats a fence left half done.
+func (c *Coordinator) fence(ctx context.Context, dev reservation.Device, own uint64, space *crdv1alpha1.SharedSpace,
+	m crdv1alpha1.SharedSpaceMember,
+) error {
+	if attach.Preempted(space, m.Node) {
+		return nil
+	}
+
+	if naming.Same(m.Node, c.cfg.Node) || reservation.NodeHash(m.Node) == reservation.NodeHash(c.cfg.Node) {
+		return nil // never its own prefix (M5)
+	}
+
+	if other := collision(space, m.Node); other != "" {
+		return fmt.Errorf("%w: node %s shares its key prefix with node %s; the fence is left to an operator",
+			errPreempt, m.Node, other)
+	}
+
+	c.cfg.Log.Info("fencing a node of the shared space", "space", c.cfg.SpaceID, "node", m.Node, "evidence", m.Evidence)
+
+	err := c.preemptPrefix(dev, own, m.Node)
+	if err != nil {
+		return err
+	}
+
+	err = c.observe(ctx, crdv1alpha1.SharedSpaceNodeReservation{
+		Node: m.Node, State: crdv1alpha1.SharedSpaceNodeFenced, KeyEpoch: m.KeyEpoch, Preempted: true, Reason: m.Evidence,
+	}, nil)
+	if err != nil {
+		return err
+	}
+
+	c.event(ctx, corev1.EventTypeWarning, fmt.Sprintf("node %s fenced: its reservation keys were preempted (%s); "+
+		"its volumes of this space may now be attached on other nodes", m.Node, m.Evidence))
+
+	return nil
+}
+
+// preemptPrefix removes every key of node's prefix. A preempt counts only
+// when the target answered GOOD; a conflict means the key may be gone
+// already, and the read after it decides. A timeout or any other error
+// fails the fence, which the next pass repeats. The coordinator's own
+// key, the reservation and the absence of the node's keys are read back.
+func (c *Coordinator) preemptPrefix(dev reservation.Device, own uint64, node string) error {
+	keys, err := dev.ReadKeys()
+	if err != nil {
+		return fmt.Errorf("read the keys: %w", err)
+	}
+
+	for _, victim := range prefixKeys(keys, node) {
+		err = dev.PreemptAbort(own, victim)
+		if err != nil && !errors.Is(err, reservation.ErrConflict) {
+			return fmt.Errorf("preempt %s of %s: %w", reservation.FormatKey(victim), node, err)
+		}
+	}
+
+	keys, err = dev.ReadKeys()
+	if err != nil {
+		return fmt.Errorf("read the keys: %w", err)
+	}
+
+	if left := prefixKeys(keys, node); len(left) > 0 || !slices.Contains(keys, own) {
+		return fmt.Errorf("%w for node %s: keys %v left", errPreempt, node, formatKeys(left))
+	}
+
+	rsv, err := dev.ReadReservation()
+	if err != nil {
+		return fmt.Errorf("read the reservation: %w", err)
+	}
+
+	if !rsv.Held || rsv.Type != reservation.TypeWriteExclusiveAllRegistrants {
+		return fmt.Errorf("%w for node %s: the reservation is not held", errPreempt, node)
+	}
+
+	return nil
+}
+
+// prefixKeys are the keys of blockstor's layout with node's hash.
+func prefixKeys(keys []uint64, node string) []uint64 {
+	hash := reservation.NodeHash(node)
+
+	var out []uint64
+
+	for _, k := range keys {
+		if reservation.Ours(k) && reservation.KeyHash(k) == hash {
+			out = append(out, k)
+		}
+	}
+
+	return out
+}
+
+func formatKeys(keys []uint64) []string {
+	out := make([]string, len(keys))
+	for i, k := range keys {
+		out[i] = reservation.FormatKey(k)
+	}
+
+	return out
+}
+
+// collision names another member whose name hashes like node's.
+func collision(space *crdv1alpha1.SharedSpace, node string) string {
+	for _, m := range space.Spec.Members {
+		if !naming.Same(m.Node, node) && reservation.NodeHash(m.Node) == reservation.NodeHash(node) {
+			return m.Node
+		}
+	}
+
+	return ""
+}
+
+// preemptStale removes keys of blockstor's layout that are not the
+// current key of a member that is not fenced: older epochs, nodes that
+// are no member. Fenced members' keys go with their fence; keys of this
+// node's prefix and keys of another layout (key 0 included) are left
+// alone, and so are the keys of members whose names collide.
+func (c *Coordinator) preemptStale(dev reservation.Device, own uint64, keys []uint64, space *crdv1alpha1.SharedSpace) error {
+	current := map[uint64]bool{own: true}
+	skip := map[uint32]bool{reservation.NodeHash(c.cfg.Node): true}
+
+	for _, m := range space.Spec.Members {
+		if m.Fenced || collision(space, m.Node) != "" {
+			skip[reservation.NodeHash(m.Node)] = true
+
+			continue
+		}
+
+		current[reservation.Key(m.Node, m.KeyEpoch)] = true
+	}
+
+	var errs []error
+
+	for _, key := range keys {
+		if !reservation.Ours(key) || current[key] || skip[reservation.KeyHash(key)] {
+			continue
+		}
+
+		c.cfg.Log.Info("preempting a stale reservation key", "space", c.cfg.SpaceID, "key", reservation.FormatKey(key))
+
+		err := dev.PreemptAbort(own, key)
+		if err != nil && !errors.Is(err, reservation.ErrConflict) {
+			errs = append(errs, fmt.Errorf("preempt the stale key %s: %w", reservation.FormatKey(key), err))
+		}
+	}
+
+	return errors.Join(errs...)
+}
+
+// observe upserts one node's entry in status.reservations.nodes, when
+// match accepts the current entry (or there is none, or match is nil).
+func (c *Coordinator) observe(ctx context.Context, next crdv1alpha1.SharedSpaceNodeReservation,
+	match func(crdv1alpha1.SharedSpaceNodeReservation) bool,
+) error {
+	return c.updateSpace(ctx, func(space *crdv1alpha1.SharedSpace) bool {
+		nodes := space.Status.Reservations.Nodes
+
+		i := slices.IndexFunc(nodes, func(e crdv1alpha1.SharedSpaceNodeReservation) bool { return naming.Same(e.Node, next.Node) })
+		if i < 0 {
+			nodes = append(nodes, next)
+			sort.Slice(nodes, func(a, b int) bool { return nodes[a].Node < nodes[b].Node })
+			space.Status.Reservations.Nodes = nodes
+
+			return true
+		}
+
+		if (match != nil && !match(nodes[i])) || nodes[i] == next {
+			return false
+		}
+
+		next.Node = nodes[i].Node
+		nodes[i] = next
+
+		return true
+	})
+}
 
 // evidence reads, directly from the API server, the statements that a
 // node is dead (9.2): the out-of-service taint on its Kubernetes Node, or
@@ -705,140 +718,6 @@ func (c *Coordinator) reader() client.Reader {
 	return c.cfg.Client
 }
 
-// fence is D45: the decision is written first, then the key preempted.
-func (c *Coordinator) fence(ctx context.Context, dev reservation.Device, own uint64,
-	rec crdv1alpha1.SharedSpaceNodeReservation, evidence string,
-) error {
-	next := rec
-	next.State, next.Preempted, next.Reason = crdv1alpha1.SharedSpaceNodeFenced, false, evidence
-
-	moved, err := c.transition(ctx, rec.Node, rec, next)
-	if err != nil || !moved {
-		return err
-	}
-
-	c.cfg.Log.Info("fencing a node of the shared space", "space", c.cfg.SpaceID, "node", rec.Node, "evidence", evidence)
-
-	return c.completeFence(ctx, dev, own, next)
-}
-
-// completeFence preempts the key of a Fenced entry and verifies the
-// result: the key gone, the coordinator's own present, the reservation
-// held. Only then the entry is marked preempted and an Event emitted.
-// It is idempotent, so a successor repeats a fence its predecessor left
-// half done.
-func (c *Coordinator) completeFence(ctx context.Context, dev reservation.Device, own uint64, rec crdv1alpha1.SharedSpaceNodeReservation) error {
-	key := reservation.Key(rec.Node, rec.KeyEpoch)
-
-	keys, err := dev.ReadKeys()
-	if err != nil {
-		return fmt.Errorf("read the keys: %w", err)
-	}
-
-	if slices.Contains(keys, key) {
-		err = dev.PreemptAbort(own, key)
-		if err != nil {
-			return fmt.Errorf("preempt %s of %s: %w", reservation.FormatKey(key), rec.Node, err)
-		}
-
-		keys, err = dev.ReadKeys()
-		if err != nil {
-			return fmt.Errorf("read the keys: %w", err)
-		}
-	}
-
-	rsv, err := dev.ReadReservation()
-	if err != nil {
-		return fmt.Errorf("read the reservation: %w", err)
-	}
-
-	if !rsv.Held {
-		err = dev.Reserve(own)
-		if err != nil {
-			return fmt.Errorf("take the reservation: %w", err)
-		}
-	}
-
-	if slices.Contains(keys, key) || !slices.Contains(keys, own) {
-		return fmt.Errorf("the preempt of %s did not take: keys %v", rec.Node, keys) //nolint:err113 // a device answer
-	}
-
-	next := rec
-	next.Preempted = true
-
-	moved, err := c.transition(ctx, rec.Node, rec, next)
-	if err != nil || !moved {
-		return err
-	}
-
-	c.event(ctx, corev1.EventTypeWarning, fmt.Sprintf("node %s fenced: its reservation key %s was preempted (%s); "+
-		"its volumes of this space may now be attached on other nodes", rec.Node, reservation.FormatKey(key), rec.Reason))
-
-	return nil
-}
-
-// admitAgain is D49: a fenced node that is back, untainted, online and
-// holds nothing of the space gets Unregistered under the next epoch.
-func (c *Coordinator) admitAgain(ctx context.Context, rec crdv1alpha1.SharedSpaceNodeReservation, m membership) error {
-	if m.named[naming.Key(rec.Node)] || !m.isMember(rec.Node) {
-		return nil
-	}
-
-	evidence, err := c.evidence(ctx, rec.Node)
-	if err != nil || evidence != "" {
-		return err
-	}
-
-	var bn crdv1alpha1.Node
-
-	err = c.reader().Get(ctx, client.ObjectKey{Name: naming.Key(rec.Node)}, &bn)
-	if err != nil || bn.Status.ConnectionStatus != crdv1alpha1.NodeConnectionStatusOnline {
-		return client.IgnoreNotFound(err) //nolint:wrapcheck // the client's error
-	}
-
-	_, space, _, err := c.entry(ctx, rec.Node)
-	if err != nil || naming.Same(space.Status.Coordinator.Node, rec.Node) {
-		return err
-	}
-
-	next := rec
-	next.State, next.KeyEpoch, next.Preempted, next.Reason = crdv1alpha1.SharedSpaceNodeUnregistered, rec.KeyEpoch+1, false, ""
-
-	_, err = c.transition(ctx, rec.Node, rec, next)
-
-	return err
-}
-
-// preemptStale removes keys of blockstor's layout that are not the
-// current key of a node that may hold one: older epochs, fenced nodes,
-// nodes no longer in the space. Keys of another layout are left alone.
-func (c *Coordinator) preemptStale(dev reservation.Device, own uint64, keys []uint64, space *crdv1alpha1.SharedSpace) error {
-	current := map[uint64]bool{own: true}
-
-	for _, e := range space.Status.Reservations.Nodes {
-		if e.State != crdv1alpha1.SharedSpaceNodeFenced {
-			current[reservation.Key(e.Node, e.KeyEpoch)] = true
-		}
-	}
-
-	var errs []error
-
-	for _, key := range keys {
-		if !reservation.Ours(key) || current[key] {
-			continue
-		}
-
-		c.cfg.Log.Info("preempting a stale reservation key", "space", c.cfg.SpaceID, "key", reservation.FormatKey(key))
-
-		err := dev.PreemptAbort(own, key)
-		if err != nil && !errors.Is(err, reservation.ErrConflict) {
-			errs = append(errs, fmt.Errorf("preempt the stale key %s: %w", reservation.FormatKey(key), err))
-		}
-	}
-
-	return errors.Join(errs...)
-}
-
 // event emits an Event on the space.
 func (c *Coordinator) event(ctx context.Context, kind, note string) {
 	if c.cfg.Events == nil {
@@ -856,18 +735,25 @@ func (c *Coordinator) event(ctx context.Context, kind, note string) {
 }
 
 // fencePrevious is 9.5: on a space with reservations, the holder of the
-// Lease fences a previous coordinator that went away without stepping
-// down, once there is evidence about it. The controller then clears
-// coordinator.node, and the claim succeeds.
+// Lease completes the fence of a previous coordinator that went away
+// without stepping down, once the controller fenced it. The controller
+// then clears coordinator.node, and the claim succeeds.
 func (c *Coordinator) fencePrevious(ctx context.Context, previous string, devs []string) error {
 	if c.cfg.Reservations == nil || len(devs) != 1 {
 		return nil
 	}
 
-	rec, space, ok, err := c.entry(ctx, previous)
-	if err != nil || !ok || space.Status.Reservations.State != crdv1alpha1.SharedSpaceReservationsEnabled ||
+	var space crdv1alpha1.SharedSpace
+
+	err := c.cfg.Client.Get(ctx, client.ObjectKey{Name: c.cfg.SpaceID}, &space)
+	if err != nil {
+		return fmt.Errorf("get shared space %s: %w", c.cfg.SpaceID, err)
+	}
+
+	m, ok := attach.Member(&space, previous)
+	if !ok || !m.Fenced || space.Status.Reservations.State != crdv1alpha1.SharedSpaceReservationsEnabled ||
 		space.Spec.Reservations == crdv1alpha1.SharedSpaceReservationsDisabled {
-		return err
+		return nil
 	}
 
 	dev, err := c.cfg.Reservations.Open(devs[0])
@@ -876,23 +762,10 @@ func (c *Coordinator) fencePrevious(ctx context.Context, previous string, devs [
 	}
 	defer func() { _ = dev.Close() }()
 
-	own, err := c.registerOwn(ctx, dev)
+	own, err := c.ownKey(ctx, dev, &space)
 	if err != nil {
 		return err
 	}
 
-	if rec.State == crdv1alpha1.SharedSpaceNodeFenced {
-		if rec.Preempted {
-			return nil
-		}
-
-		return c.completeFence(ctx, dev, own, rec)
-	}
-
-	evidence, err := c.evidence(ctx, previous)
-	if err != nil || evidence == "" {
-		return err
-	}
-
-	return c.fence(ctx, dev, own, rec, evidence)
+	return c.fence(ctx, dev, own, &space, m)
 }

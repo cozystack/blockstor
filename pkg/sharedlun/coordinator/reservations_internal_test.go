@@ -19,6 +19,7 @@ limitations under the License.
 package coordinator
 
 import (
+	"context"
 	"errors"
 	"slices"
 	"strings"
@@ -36,6 +37,7 @@ import (
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/naming"
+	"github.com/cozystack/blockstor/pkg/sharedlun/attach"
 	"github.com/cozystack/blockstor/pkg/sharedlun/reservation"
 	"github.com/cozystack/blockstor/pkg/sharedlun/vg"
 )
@@ -43,7 +45,8 @@ import (
 const peer = "node-b"
 
 // prWorld is a space of node-a (the coordinator) and node-b on a fake
-// target.
+// target. The test plays the controller (spec.members) and the nodes'
+// registrars (their keys and their entries).
 type prWorld struct {
 	cli    client.Client
 	target *reservation.FakeTarget
@@ -79,6 +82,8 @@ func newPRWorld(t *testing.T, mutate func(*crdv1alpha1.SharedSpace), objs ...cli
 	}
 
 	space := initialised(&vg.Fake{})
+	space.Spec.Members = []crdv1alpha1.SharedSpaceMember{{Node: self, KeyEpoch: 1}, {Node: peer, KeyEpoch: 1}}
+
 	if mutate != nil {
 		mutate(space)
 	}
@@ -110,41 +115,6 @@ func (w *prWorld) pass(t *testing.T) error {
 	return w.coord.reservations(t.Context(), &space, []string{"/dev/sdb"})
 }
 
-func (w *prWorld) entry(t *testing.T, node string) crdv1alpha1.SharedSpaceNodeReservation {
-	t.Helper()
-
-	space := getSpace(t, w.cli)
-
-	i := entryIndex(space.Status.Reservations.Nodes, naming.Key(node))
-	if i < 0 {
-		t.Fatalf("no entry for %s in %+v", node, space.Status.Reservations)
-	}
-
-	return space.Status.Reservations.Nodes[i]
-}
-
-// registerPeer does what node-b's satellite does: register the key of its
-// entry and write Registered.
-func (w *prWorld) registerPeer(t *testing.T) {
-	t.Helper()
-
-	e := w.entry(t, peer)
-	dev, _ := w.target.Opener(peer).Open("")
-
-	err := dev.Register(0, reservation.Key(peer, e.KeyEpoch))
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	next := e
-	next.State = crdv1alpha1.SharedSpaceNodeRegistered
-
-	_, err = w.coord.transition(t.Context(), peer, e, next)
-	if err != nil {
-		t.Fatal(err)
-	}
-}
-
 func mustPass(t *testing.T, w *prWorld) {
 	t.Helper()
 
@@ -154,25 +124,124 @@ func mustPass(t *testing.T, w *prWorld) {
 	}
 }
 
+func (w *prWorld) state(t *testing.T) crdv1alpha1.SharedSpaceReservationsState {
+	t.Helper()
+
+	return getSpace(t, w.cli).Status.Reservations.State
+}
+
+func (w *prWorld) observed(t *testing.T, node string) crdv1alpha1.SharedSpaceNodeReservation {
+	t.Helper()
+
+	space := getSpace(t, w.cli)
+	seen, _ := attach.Observed(&space, node)
+
+	return seen
+}
+
+func (w *prWorld) member(t *testing.T, node string) crdv1alpha1.SharedSpaceMember {
+	t.Helper()
+
+	space := getSpace(t, w.cli)
+	m, _ := attach.Member(&space, node)
+
+	return m
+}
+
+// setMember changes node's member as the controller would.
+func (w *prWorld) setMember(t *testing.T, node string, change func(*crdv1alpha1.SharedSpaceMember)) {
+	t.Helper()
+
+	space := getSpace(t, w.cli)
+	for i := range space.Spec.Members {
+		if space.Spec.Members[i].Node == node {
+			change(&space.Spec.Members[i])
+		}
+	}
+
+	err := w.cli.Update(t.Context(), &space)
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// setObserved writes node's entry as its registrar would.
+func (w *prWorld) setObserved(t *testing.T, e crdv1alpha1.SharedSpaceNodeReservation) {
+	t.Helper()
+
+	err := w.coord.observe(t.Context(), e, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// registerNode does what node's registrar does: register the key of its
+// member epoch through its port and write Registered.
+func (w *prWorld) registerNode(t *testing.T, node string) {
+	t.Helper()
+
+	epoch := w.member(t, node).KeyEpoch
+	dev, _ := w.target.Opener(node).Open("")
+
+	err := dev.Register(0, reservation.Key(node, epoch))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	w.setObserved(t, crdv1alpha1.SharedSpaceNodeReservation{
+		Node: node, State: crdv1alpha1.SharedSpaceNodeRegistered, KeyEpoch: epoch,
+	})
+}
+
 // enabled is a world whose space is Enabled with both nodes registered.
 func enabled(t *testing.T, objs ...client.Object) *prWorld {
 	t.Helper()
 
 	w := newPRWorld(t, nil, objs...)
 	mustPass(t, w)
-	w.registerPeer(t)
+	w.registerNode(t, self)
+	w.registerNode(t, peer)
+	mustPass(t, w)
 
-	if getSpace(t, w.cli).Status.Reservations.State != crdv1alpha1.SharedSpaceReservationsEnabled {
+	if w.state(t) != crdv1alpha1.SharedSpaceReservationsEnabled {
 		t.Fatal("the space did not enable")
 	}
 
 	return w
 }
 
-func TestProbeEnablesASupportedLUN(t *testing.T) {
+func (w *prWorld) fenceMember(t *testing.T, node string) {
+	t.Helper()
+
+	w.setMember(t, node, func(m *crdv1alpha1.SharedSpaceMember) { m.Fenced, m.Evidence = true, "the test says so" })
+}
+
+// M8 of review r1, D47: the probe only reads; the space is Enabling until
+// this node's key is registered by its registrar, then the reservation is
+// taken and the persistence read from PTPL_A.
+func TestProbeIsReadOnlyAndEnablesOnceRegistered(t *testing.T) {
 	t.Parallel()
 
 	w := newPRWorld(t, nil)
+	mustPass(t, w)
+
+	if w.state(t) != crdv1alpha1.SharedSpaceReservationsEnabling || len(w.target.Keys()) != 0 || w.target.Reserved() {
+		t.Fatalf("want Enabling with nothing on the LUN; state %q keys %x", w.state(t), w.target.Keys())
+	}
+
+	for _, entry := range w.target.Log {
+		if !strings.Contains(entry, " read-") && !strings.HasSuffix(entry, " capabilities") {
+			t.Fatalf("the probe sent %q", entry)
+		}
+	}
+
+	mustPass(t, w)
+
+	if w.target.Reserved() {
+		t.Fatal("reserved before this node's key was registered")
+	}
+
+	w.registerNode(t, self)
 	mustPass(t, w)
 
 	space := getSpace(t, w.cli)
@@ -180,11 +249,6 @@ func TestProbeEnablesASupportedLUN(t *testing.T) {
 
 	if r.State != crdv1alpha1.SharedSpaceReservationsEnabled || !r.PersistThroughPowerLoss || !w.target.Reserved() {
 		t.Fatalf("want Enabled, persistent, reserved; got %+v reserved=%v", r, w.target.Reserved())
-	}
-
-	if w.entry(t, self).State != crdv1alpha1.SharedSpaceNodeRegistered ||
-		w.entry(t, peer).State != crdv1alpha1.SharedSpaceNodeUnregistered || w.entry(t, peer).KeyEpoch != 1 {
-		t.Fatalf("entries %+v", r.Nodes)
 	}
 
 	if !meta.IsStatusConditionTrue(space.Status.Conditions, crdv1alpha1.SharedSpaceConditionReservations) {
@@ -195,20 +259,38 @@ func TestProbeEnablesASupportedLUN(t *testing.T) {
 func TestProbeReportsAnUnsupportedLUN(t *testing.T) {
 	t.Parallel()
 
-	for name, setup := range map[string]func(*reservation.FakeTarget){
-		"refused":   func(f *reservation.FakeTarget) { f.Unsupported = true },
-		"type-mask": func(f *reservation.FakeTarget) { f.Caps.WriteExclusiveAllRegistrants = false },
+	for name, tc := range map[string]struct {
+		setup  func(*reservation.FakeTarget)
+		devs   []string
+		reason string
+	}{
+		"refused":     {setup: func(f *reservation.FakeTarget) { f.Unsupported = true }, reason: "cannot be read"},
+		"type-mask":   {setup: func(f *reservation.FakeTarget) { f.Caps.WriteExclusiveAllRegistrants = false }, reason: "Write Exclusive"},
+		"no PTPL_C":   {setup: func(f *reservation.FakeTarget) { f.Caps.PTPLCapable = false }, reason: ReasonNoPersistence},
+		"multipath":   {setup: func(*reservation.FakeTarget) {}, devs: []string{"/dev/mapper/mpatha"}, reason: "device-mapper"},
+		"two devices": {setup: func(*reservation.FakeTarget) {}, devs: []string{"/dev/sdb", "/dev/sdc"}, reason: "2 devices"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
 			w := newPRWorld(t, nil)
-			setup(w.target)
-			mustPass(t, w)
+			tc.setup(w.target)
+
+			devs := tc.devs
+			if devs == nil {
+				devs = []string{"/dev/sdb"}
+			}
+
+			space := getSpace(t, w.cli)
+
+			err := w.coord.reservations(t.Context(), &space, devs)
+			if err != nil {
+				t.Fatal(err)
+			}
 
 			r := getSpace(t, w.cli).Status.Reservations
-			if r.State != crdv1alpha1.SharedSpaceReservationsUnsupported || r.Reason == "" || len(r.Nodes) != 0 {
-				t.Fatalf("want Unsupported with a reason and no entries, got %+v", r)
+			if r.State != crdv1alpha1.SharedSpaceReservationsUnsupported || !strings.Contains(r.Reason, tc.reason) {
+				t.Fatalf("want Unsupported (%s), got %+v", tc.reason, r)
 			}
 
 			if len(w.target.Keys()) != 0 || w.target.Reserved() {
@@ -219,18 +301,40 @@ func TestProbeReportsAnUnsupportedLUN(t *testing.T) {
 			w.target.Unsupported, w.target.Caps = false, reservation.NewFakeTarget().Caps
 			mustPass(t, w)
 
-			if getSpace(t, w.cli).Status.Reservations.State != crdv1alpha1.SharedSpaceReservationsUnsupported {
+			if w.state(t) != crdv1alpha1.SharedSpaceReservationsUnsupported {
 				t.Fatal("Unsupported must change only through Disabled and back")
 			}
 		})
 	}
 }
 
-func TestProbeWithoutPersistenceSaysSo(t *testing.T) {
+// B2 of review r1: the kernel registers with APTPL set; a target that
+// refuses it makes the coordinator's registrar report NoPersistence, and
+// the space Unsupported.
+func TestARegisterRefusedForPersistenceMakesTheSpaceUnsupported(t *testing.T) {
+	t.Parallel()
+
+	w := newPRWorld(t, nil)
+	mustPass(t, w)
+	w.setObserved(t, crdv1alpha1.SharedSpaceNodeReservation{
+		Node: self, State: crdv1alpha1.SharedSpaceNodeUnregistered, KeyEpoch: 1,
+		Reason: ReasonNoPersistence + "the register (with APTPL set) was refused",
+	})
+	mustPass(t, w)
+
+	if r := getSpace(t, w.cli).Status.Reservations; r.State != crdv1alpha1.SharedSpaceReservationsUnsupported ||
+		!strings.HasPrefix(r.Reason, ReasonNoPersistence) {
+		t.Fatalf("want Unsupported with NoPersistence, got %+v", r)
+	}
+}
+
+func TestPersistenceIsReadAfterTheRegister(t *testing.T) {
 	t.Parallel()
 
 	w := newPRWorld(t, nil)
 	w.target.Caps.PTPLActive = false
+	mustPass(t, w)
+	w.registerNode(t, self)
 	mustPass(t, w)
 
 	r := getSpace(t, w.cli).Status.Reservations
@@ -245,17 +349,17 @@ func TestEnablingWaitsForANodeThatHasAVolumeMapped(t *testing.T) {
 	vol := volume("pvc-1", func(v *crdv1alpha1.SharedVolume) {
 		v.Spec.Attach = crdv1alpha1.SharedVolumeAttach{Epoch: 1, Nodes: []string{peer}}
 	})
-	w := newPRWorld(t, func(s *crdv1alpha1.SharedSpace) {
-		s.Status.Reservations.State = crdv1alpha1.SharedSpaceReservationsStateDisabled
-	}, vol)
+	w := newPRWorld(t, nil, vol)
 
 	mustPass(t, w)
+	w.registerNode(t, self)
+	mustPass(t, w)
 
-	if w.target.Reserved() || getSpace(t, w.cli).Status.Reservations.State == crdv1alpha1.SharedSpaceReservationsEnabled {
+	if w.target.Reserved() || w.state(t) == crdv1alpha1.SharedSpaceReservationsEnabled {
 		t.Fatal("reserving now would cut node-b's writes to a mapped volume")
 	}
 
-	w.registerPeer(t)
+	w.registerNode(t, peer)
 	mustPass(t, w)
 
 	if !w.target.Reserved() || !w.target.CanWrite(peer) {
@@ -272,21 +376,24 @@ func taintedNode(node string) *corev1.Node {
 	}
 }
 
-func TestTheTaintFencesANodeInTheStorage(t *testing.T) {
+// D51: the coordinator carries out the controller's decision; evidence
+// alone fences nothing here.
+func TestOnlyTheDecidedFenceIsCarriedOut(t *testing.T) {
 	t.Parallel()
 
-	w := enabled(t)
-
-	err := w.cli.Create(t.Context(), taintedNode(peer))
-	if err != nil {
-		t.Fatal(err)
-	}
-
+	w := enabled(t, taintedNode(peer))
 	mustPass(t, w)
 
-	e := w.entry(t, peer)
-	if e.State != crdv1alpha1.SharedSpaceNodeFenced || !e.Preempted || !strings.Contains(e.Reason, OutOfServiceTaint) {
-		t.Fatalf("want Fenced and preempted by the taint, got %+v", e)
+	if !w.target.CanWrite(peer) || w.observed(t, peer).State != crdv1alpha1.SharedSpaceNodeRegistered {
+		t.Fatalf("the coordinator acted without the controller's decision: %+v", w.observed(t, peer))
+	}
+
+	w.fenceMember(t, peer)
+	mustPass(t, w)
+
+	e := w.observed(t, peer)
+	if e.State != crdv1alpha1.SharedSpaceNodeFenced || !e.Preempted || e.KeyEpoch != 1 || e.Reason != "the test says so" {
+		t.Fatalf("want Fenced and preempted at epoch 1, got %+v", e)
 	}
 
 	if w.target.CanWrite(peer) || !w.target.CanWrite(self) {
@@ -295,248 +402,286 @@ func TestTheTaintFencesANodeInTheStorage(t *testing.T) {
 
 	// The fenced node may not come back by itself.
 	dev, _ := w.target.Opener(peer).Open("")
-	if !errors.Is(dev.Register(reservation.Key(peer, e.KeyEpoch), reservation.Key(peer, e.KeyEpoch)), reservation.ErrConflict) {
+	if !errors.Is(dev.Register(reservation.Key(peer, 1), reservation.Key(peer, 1)), reservation.ErrConflict) {
 		t.Fatal("the fenced node's registration check must fail")
 	}
 }
 
-// failingPreempt is a device whose preempt fails.
+// M3 of review r1: a fence takes every key of the node's prefix, of any
+// epoch and any port, and nothing else: not another layout's keys, not
+// key 0.
+func TestAFenceTakesEveryKeyOfThePrefix(t *testing.T) {
+	t.Parallel()
+
+	w := enabled(t)
+	// Another layout's key with node-b's hash in the same bits.
+	lookalike := reservation.Key(peer, 1)&^(0xFF<<56) | 0xA1<<56
+
+	w.target.RegisterAs("node-b-old-port", reservation.Key(peer, 9))
+	w.target.RegisterAs("someone", 0x1234)
+	w.target.RegisterAs("lookalike", lookalike)
+	w.target.RegisterAs("zero", 0)
+
+	w.fenceMember(t, peer)
+	mustPass(t, w)
+
+	keys := w.target.Keys()
+	if slices.Contains(keys, reservation.Key(peer, 1)) || slices.Contains(keys, reservation.Key(peer, 9)) ||
+		!slices.Contains(keys, 0x1234) || !slices.Contains(keys, lookalike) || !slices.Contains(keys, 0) ||
+		!slices.Contains(keys, reservation.Key(self, 1)) {
+		t.Fatalf("keys after the fence %x", keys)
+	}
+
+	if !w.observed(t, peer).Preempted {
+		t.Fatal("the fence must be recorded")
+	}
+}
+
+// failingPreempt is a device whose preempt times out, as on a stalled path.
 type failingPreempt struct{ reservation.Device }
 
 func (failingPreempt) PreemptAbort(uint64, uint64) error { return errors.New("path stalled") } //nolint:err113 // test
 
-type failingOpener struct{ reservation.Opener }
-
-func (o failingOpener) Open(path string) (reservation.Device, error) {
-	dev, err := o.Opener.Open(path)
-
-	return failingPreempt{dev}, err //nolint:wrapcheck // the fake's answer
-}
-
-func TestTheDecisionIsRecordedBeforeThePreemptAndNotMarkedDoneOnFailure(t *testing.T) {
-	t.Parallel()
-
-	w := enabled(t)
-
-	err := w.cli.Create(t.Context(), taintedNode(peer))
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	w.coord.cfg.Reservations = failingOpener{w.target.Opener(self)}
-
-	if w.pass(t) == nil {
-		t.Fatal("a failed preempt must be an error")
-	}
-
-	e := w.entry(t, peer)
-	if e.State != crdv1alpha1.SharedSpaceNodeFenced || e.Preempted {
-		t.Fatalf("want the decision recorded and not marked preempted, got %+v", e)
-	}
-
-	// The next coordinator repeats the half-done fence.
-	w.coord.cfg.Reservations = w.target.Opener(self)
-	mustPass(t, w)
-
-	if !w.entry(t, peer).Preempted || w.target.CanWrite(peer) {
-		t.Fatal("the fence must be completed by the next pass")
-	}
-}
-
-// silentPreempt answers a preempt with success and does nothing, as a
-// non-conforming target may.
+// silentPreempt answers GOOD and does nothing, as a non-conforming target
+// may.
 type silentPreempt struct{ reservation.Device }
 
 func (silentPreempt) PreemptAbort(uint64, uint64) error { return nil }
 
-type silentOpener struct{ reservation.Opener }
+// lateConflict does the preempt and answers RESERVATION CONFLICT, as a
+// retry of a preempt that took the first time does.
+type lateConflict struct{ reservation.Device }
 
-func (o silentOpener) Open(path string) (reservation.Device, error) {
+func (d lateConflict) PreemptAbort(key, victim uint64) error {
+	_ = d.Device.PreemptAbort(key, victim)
+
+	return reservation.ErrConflict
+}
+
+// lateTimeout does the preempt and answers a timeout: whether the aborted
+// commands are gone is not known, so it must not count.
+type lateTimeout struct{ reservation.Device }
+
+func (d lateTimeout) PreemptAbort(key, victim uint64) error {
+	_ = d.Device.PreemptAbort(key, victim)
+
+	return errors.New("command timed out") //nolint:err113 // test
+}
+
+// noopConflict refuses with RESERVATION CONFLICT and does nothing.
+type noopConflict struct{ reservation.Device }
+
+func (noopConflict) PreemptAbort(uint64, uint64) error { return reservation.ErrConflict }
+
+type wrapOpener struct {
+	reservation.Opener
+
+	wrap func(reservation.Device) reservation.Device
+}
+
+func (o wrapOpener) Open(path string) (reservation.Device, error) {
 	dev, err := o.Opener.Open(path)
 
-	return silentPreempt{dev}, err //nolint:wrapcheck // the fake's answer
+	return o.wrap(dev), err
 }
 
-func TestAPreemptIsVerifiedBeforeItCounts(t *testing.T) {
+// M2 of review r1, decision (4): a preempt counts only on GOOD, or on a
+// conflict after which the keys are read gone. Anything else leaves the
+// fence undone, and the next pass repeats it.
+func TestAPreemptCountsOnlyWhenTheKeysAreReadGone(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		wrap func(reservation.Device) reservation.Device
+		done bool
+	}{
+		"stalled":                    {func(d reservation.Device) reservation.Device { return failingPreempt{d} }, false},
+		"timed out after it took":    {func(d reservation.Device) reservation.Device { return lateTimeout{d} }, false},
+		"GOOD but the key stays":     {func(d reservation.Device) reservation.Device { return silentPreempt{d} }, false},
+		"conflict, the key stays":    {func(d reservation.Device) reservation.Device { return noopConflict{d} }, false},
+		"conflict after it took":     {func(d reservation.Device) reservation.Device { return lateConflict{d} }, true},
+		"GOOD and the key read gone": {func(d reservation.Device) reservation.Device { return d }, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			w := enabled(t)
+			w.fenceMember(t, peer)
+			w.coord.cfg.Reservations = wrapOpener{w.target.Opener(self), tc.wrap}
+
+			err := w.pass(t)
+			if done := w.observed(t, peer).Preempted; done != tc.done || (err == nil) != tc.done {
+				t.Fatalf("preempted %v err %v, want done %v", done, err, tc.done)
+			}
+
+			if tc.done {
+				return
+			}
+
+			// The next pass on a working path completes the fence.
+			w.coord.cfg.Reservations = w.target.Opener(self)
+			mustPass(t, w)
+
+			if !w.observed(t, peer).Preempted || w.target.CanWrite(peer) {
+				t.Fatal("the fence must be completed by the next pass")
+			}
+		})
+	}
+}
+
+// M5 of review r1: the coordinator never preempts its own prefix, not
+// even a stale key of its own; fenced itself, it stops.
+func TestTheCoordinatorNeverPreemptsItsOwnPrefix(t *testing.T) {
+	t.Parallel()
+
+	w := enabled(t)
+	w.target.RegisterAs("node-a-old-port", reservation.Key(self, 7))
+	mustPass(t, w)
+
+	if !slices.Contains(w.target.Keys(), reservation.Key(self, 7)) {
+		t.Fatal("the coordinator preempted a key of its own prefix")
+	}
+
+	w.fenceMember(t, self)
+
+	if !errors.Is(w.pass(t), ErrFencedSelf) || !w.target.CanWrite(self) {
+		t.Fatal("a coordinator fenced in the API must stop without touching its own key")
+	}
+
+	// Asked directly, the fence refuses its own prefix too.
+	space := getSpace(t, w.cli)
+	m, _ := attach.Member(&space, self)
+	dev, _ := w.target.Opener(self).Open("")
+
+	_ = w.coord.fence(t.Context(), dev, reservation.Key(self, 1), &space, m)
+
+	if !slices.Contains(w.target.Keys(), reservation.Key(self, 1)) {
+		t.Fatal("the coordinator preempted its own key")
+	}
+}
+
+func TestEvidenceAgainstItsOwnNodeStopsTheCoordinator(t *testing.T) {
 	t.Parallel()
 
 	w := enabled(t)
 
-	err := w.cli.Create(t.Context(), taintedNode(peer))
+	err := w.cli.Create(t.Context(), taintedNode(self))
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	w.coord.cfg.Reservations = silentOpener{w.target.Opener(self)}
-
-	if w.pass(t) == nil || w.entry(t, peer).Preempted {
-		t.Fatal("a preempt that left the key in place must not count")
+	if !errors.Is(w.pass(t), ErrFencedSelf) {
+		t.Fatal("a coordinator whose node is tainted must stop")
 	}
 }
 
-func TestDeletingTheKubernetesNodeIsNotEvidence(t *testing.T) {
-	t.Parallel()
-
-	w := enabled(t) // no Kubernetes Node object exists for node-b
-	mustPass(t, w)
-
-	if w.entry(t, peer).State != crdv1alpha1.SharedSpaceNodeRegistered || !w.target.CanWrite(peer) {
-		t.Fatal("a missing Kubernetes Node must not fence")
-	}
-}
-
-func TestTheBlockstorNodeGoneFences(t *testing.T) {
+// M5 of review r1: stopping on its own fence leaves coordinator.node set,
+// so nobody writes metadata before the node's keys are preempted.
+func TestAFencedCoordinatorKeepsCoordinatorNode(t *testing.T) {
 	t.Parallel()
 
 	w := enabled(t)
+	w.fenceMember(t, self)
 
-	err := w.cli.Delete(t.Context(), blockstorNode(peer))
-	if err != nil {
-		t.Fatal(err)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	w.coord.Lead(ctx)
+
+	if ctx.Err() != nil {
+		t.Fatal("the term did not stop on its own fence")
 	}
 
-	mustPass(t, w)
-
-	if e := w.entry(t, peer); e.State != crdv1alpha1.SharedSpaceNodeFenced || !e.Preempted || w.target.CanWrite(peer) {
-		t.Fatalf("node lost must fence through the preempt, got %+v", e)
+	if got := getSpace(t, w.cli).Status.Coordinator.Node; got != self {
+		t.Fatalf("coordinator.node %q, want it kept at %s", got, self)
 	}
 }
 
-func TestStaleAndFencedKeysArePreemptedForeignOnesKept(t *testing.T) {
+// D44, B4 of review r1: keys that are not the current key of a member
+// that is not fenced are preempted: older epochs and nodes that are no
+// member. Other layouts are left alone.
+func TestStaleKeysArePreemptedForeignOnesKept(t *testing.T) {
 	t.Parallel()
 
 	w := enabled(t)
-	stale := reservation.Key(peer, 7)
-	foreign := uint64(0x1234)
-
-	w.target.RegisterAs("old-port", stale)
-	w.target.RegisterAs("someone", foreign)
+	w.target.RegisterAs("node-z", reservation.Key("node-z", 1))
+	w.target.RegisterAs("someone", 0x1234)
+	w.setMember(t, peer, func(m *crdv1alpha1.SharedSpaceMember) { m.KeyEpoch = 2 })
 	mustPass(t, w)
 
 	keys := w.target.Keys()
-	if slices.Contains(keys, stale) || !slices.Contains(keys, foreign) || !slices.Contains(keys, reservation.Key(peer, 1)) {
-		t.Fatalf("want the stale key gone, the foreign and current ones kept; keys %x", keys)
+	if slices.Contains(keys, reservation.Key(peer, 1)) || slices.Contains(keys, reservation.Key("node-z", 1)) ||
+		!slices.Contains(keys, 0x1234) {
+		t.Fatalf("want the stale keys gone and the foreign one kept; keys %x", keys)
+	}
+
+	w.registerNode(t, peer)
+	mustPass(t, w)
+
+	if !w.target.CanWrite(peer) || !slices.Contains(w.target.Keys(), reservation.Key(peer, 2)) {
+		t.Fatal("the key of the new epoch is current and stays")
 	}
 }
 
-func TestALostRegistrationGetsANewEpoch(t *testing.T) {
+// D44: a registered key found gone, twice, is recorded RegistrationLost
+// for the controller to give the next epoch.
+func TestAKeyGoneWithoutAFenceIsRecordedLost(t *testing.T) {
 	t.Parallel()
 
 	w := enabled(t)
-	w.target.Relogin(peer) // node-b on a new port; its key is still listed
+	dev, _ := w.target.Opener(self).Open("")
 
-	// node-b's satellite finds itself unregistered and says so.
-	e := w.entry(t, peer)
-	next := e
-	next.State, next.Reason = crdv1alpha1.SharedSpaceNodeUnregistered, ReasonRegistrationLost
-
-	_, err := w.coord.transition(t.Context(), peer, e, next)
+	err := dev.PreemptAbort(reservation.Key(self, 1), reservation.Key(peer, 1))
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	mustPass(t, w)
 
-	got := w.entry(t, peer)
-	if got.State != crdv1alpha1.SharedSpaceNodeUnregistered || got.KeyEpoch != 2 ||
-		slices.Contains(w.target.Keys(), reservation.Key(peer, 1)) {
-		t.Fatalf("want epoch 2 granted and the stale key preempted; entry %+v keys %x", got, w.target.Keys())
-	}
-
-	w.registerPeer(t)
-
-	if !w.target.CanWrite(peer) {
-		t.Fatal("node-b must write again once it registered the new key")
+	e := w.observed(t, peer)
+	if e.State != crdv1alpha1.SharedSpaceNodeUnregistered || e.Reason != reservation.ReasonRegistrationLost || e.KeyEpoch != 1 {
+		t.Fatalf("want RegistrationLost at epoch 1, got %+v", e)
 	}
 }
 
-func TestALostRegistrationWhoseKeyIsGoneGetsANewEpoch(t *testing.T) {
-	t.Parallel()
-
-	w := newPRWorld(t, nil)
-	mustPass(t, w)
-
-	// node-b registered, then lost its key, and said so before the
-	// coordinator noticed.
-	e := w.entry(t, peer)
-	next := e
-	next.Reason = ReasonRegistrationLost
-
-	_, err := w.coord.transition(t.Context(), peer, e, next)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	mustPass(t, w)
-
-	if got := w.entry(t, peer); got.KeyEpoch != 2 || got.Reason != "" {
-		t.Fatalf("want the next epoch granted, got %+v", got)
-	}
-}
-
-func TestAFencedNodeIsAdmittedAgainOnlyWhenBackAndClean(t *testing.T) {
+// M4 of review r1: the reservation found gone is taken again at once,
+// even while a node with a volume mapped is not registered again yet.
+func TestTheReservationIsTakenAgainAtOnce(t *testing.T) {
 	t.Parallel()
 
 	vol := volume("pvc-1", func(v *crdv1alpha1.SharedVolume) {
-		v.Spec.Attach = crdv1alpha1.SharedVolumeAttach{Epoch: 2, Fenced: []crdv1alpha1.SharedVolumeFence{{Node: peer, Epoch: 2}}}
+		v.Spec.Attach = crdv1alpha1.SharedVolumeAttach{Epoch: 1, Nodes: []string{peer}}
 	})
 	w := enabled(t, vol)
+	w.target.Restart()
 
-	err := w.cli.Create(t.Context(), taintedNode(peer))
+	// node-a's registrar registers it again; node-b has not yet.
+	dev, _ := w.target.Opener(self).Open("")
+
+	err := dev.Register(0, reservation.Key(self, 1))
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	mustPass(t, w)
 
-	// Back, but the taint is still there and a volume still names it.
-	mustPass(t, w)
-
-	if w.entry(t, peer).State != crdv1alpha1.SharedSpaceNodeFenced {
-		t.Fatal("not admitted while tainted and named in a volume")
-	}
-
-	err = w.cli.Delete(t.Context(), taintedNode(peer))
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	mustPass(t, w)
-
-	if w.entry(t, peer).State != crdv1alpha1.SharedSpaceNodeFenced {
-		t.Fatal("not admitted while a volume still names it in fenced")
-	}
-
-	fresh := getVolume(t, w.cli, "pvc-1")
-	fresh.Spec.Attach = crdv1alpha1.SharedVolumeAttach{Epoch: 3}
-
-	err = w.cli.Update(t.Context(), &fresh)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	mustPass(t, w)
-
-	if e := w.entry(t, peer); e.State != crdv1alpha1.SharedSpaceNodeUnregistered || e.KeyEpoch != 2 || e.Preempted {
-		t.Fatalf("want admitted under epoch 2, got %+v", e)
+	if !w.target.Reserved() || w.target.CanWrite(peer) {
+		t.Fatal("the reservation must be taken again at once; node-b writes only once registered again")
 	}
 }
 
-func TestTheReservationIsTakenAgainAfterATargetRestart(t *testing.T) {
+// M4 of review r1: without its own key registered the coordinator does
+// nothing on an Enabled space and the pass fails, which stops metadata
+// writes.
+func TestWithoutItsKeyTheCoordinatorDoesNothing(t *testing.T) {
 	t.Parallel()
 
 	w := enabled(t)
-	w.target.Restart()
+	w.target.Relogin(self)
+	w.fenceMember(t, peer)
 
-	mustPass(t, w) // node-b's key is gone: it gets a new epoch; the reservation waits for nothing mapped
-	mustPass(t, w)
-
-	if !w.target.Reserved() || w.entry(t, self).State != crdv1alpha1.SharedSpaceNodeRegistered {
-		t.Fatal("the coordinator must register again and take the reservation again")
-	}
-
-	if e := w.entry(t, peer); e.State != crdv1alpha1.SharedSpaceNodeUnregistered || e.KeyEpoch != 2 {
-		t.Fatalf("node-b must be asked to register under a new epoch, got %+v", e)
+	if !errors.Is(w.pass(t), errOwnKey) || !w.target.CanWrite(peer) {
+		t.Fatal("a coordinator without its key must not act")
 	}
 }
 
@@ -555,64 +700,60 @@ func TestDisablingClearsTheLUN(t *testing.T) {
 
 	mustPass(t, w)
 
-	if len(w.target.Keys()) != 0 || w.target.Reserved() ||
-		getSpace(t, w.cli).Status.Reservations.State != crdv1alpha1.SharedSpaceReservationsStateDisabled {
+	if len(w.target.Keys()) != 0 || w.target.Reserved() || w.state(t) != crdv1alpha1.SharedSpaceReservationsStateDisabled {
 		t.Fatal("Disabled must clear every key and the reservation")
+	}
+
+	if w.observed(t, peer).State != crdv1alpha1.SharedSpaceNodeUnregistered {
+		t.Fatal("the entries must go back to Unregistered")
 	}
 }
 
+// 9.5: the holder of the Lease completes the fence of a previous
+// coordinator only once the controller fenced it.
 func TestTheNextCoordinatorFencesThePreviousOne(t *testing.T) {
 	t.Parallel()
 
-	w := enabled(t)
+	w := enabled(t, taintedNode(peer))
 
-	space := getSpace(t, w.cli)
-	space.Status.Coordinator = crdv1alpha1.SharedSpaceCoordinator{Node: peer}
-
-	err := w.cli.Status().Update(t.Context(), &space)
+	err := w.coord.fencePrevious(t.Context(), peer, []string{"/dev/sdb"})
 	if err != nil {
 		t.Fatal(err)
 	}
+
+	if !w.target.CanWrite(peer) {
+		t.Fatal("no fence without the controller's decision")
+	}
+
+	w.fenceMember(t, peer)
 
 	err = w.coord.fencePrevious(t.Context(), peer, []string{"/dev/sdb"})
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	if w.entry(t, peer).State == crdv1alpha1.SharedSpaceNodeFenced {
-		t.Fatal("no fence without evidence")
-	}
-
-	err = w.cli.Create(t.Context(), taintedNode(peer))
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	err = w.coord.fencePrevious(t.Context(), peer, []string{"/dev/sdb"})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if e := w.entry(t, peer); !e.Preempted || w.target.CanWrite(peer) {
+	if e := w.observed(t, peer); !e.Preempted || w.target.CanWrite(peer) {
 		t.Fatalf("the previous coordinator must be preempted before the claim, got %+v", e)
 	}
 }
 
-func TestAFencedCoordinatorStops(t *testing.T) {
+// M5 of review r1: on a space whose reservation is enforced only a node
+// registered at its member epoch stands for the Lease.
+func TestOnlyARegisteredNodeStands(t *testing.T) {
 	t.Parallel()
 
 	w := enabled(t)
+	e := &Elector{Config: w.coord.cfg}
 
-	e := w.entry(t, self)
-	next := e
-	next.State = crdv1alpha1.SharedSpaceNodeFenced
-
-	_, err := w.coord.transition(t.Context(), self, e, next)
-	if err != nil {
-		t.Fatal(err)
+	if !e.eligible(t.Context()) {
+		t.Fatal("a registered node must stand")
 	}
 
-	if !errors.Is(w.pass(t), ErrFencedSelf) {
-		t.Fatal("a fenced coordinator must stop")
+	w.setObserved(t, crdv1alpha1.SharedSpaceNodeReservation{
+		Node: self, State: crdv1alpha1.SharedSpaceNodeUnregistered, KeyEpoch: 1, Reason: reservation.ReasonRegistrationLost,
+	})
+
+	if e.eligible(t.Context()) {
+		t.Fatal("a node without its key must not stand")
 	}
 }

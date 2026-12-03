@@ -28,8 +28,11 @@ import (
 	coordinationv1client "k8s.io/client-go/kubernetes/typed/coordination/v1"
 	"k8s.io/client-go/tools/leaderelection"
 	"k8s.io/client-go/tools/leaderelection/resourcelock"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	"github.com/cozystack/blockstor/pkg/naming"
+	"github.com/cozystack/blockstor/pkg/sharedlun/attach"
 )
 
 // LeaseName is the Lease of a space's coordinator (D9).
@@ -54,8 +57,22 @@ type Elector struct {
 // callback, and a second term must not start beside a first one stuck in a
 // command. A term stuck for good keeps this node out of the election, and
 // its Lease expires.
+//
+// On a space whose reservation is enforced, only a node whose key is
+// registered at its member epoch stands (M5 of review r1): the coordinator
+// preempts with its own key, so a node without one could not fence.
 func (e *Elector) Run(ctx context.Context) error {
 	for ctx.Err() == nil {
+		if !e.eligible(ctx) {
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-time.After(e.Config.Timings.RetryPeriod):
+			}
+
+			continue
+		}
+
 		err := e.runOnce(ctx)
 		if err != nil {
 			return err
@@ -63,6 +80,30 @@ func (e *Elector) Run(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+// eligible reports whether this node may stand for the Lease. A space
+// that cannot be read lets it stand; the term then finds out.
+func (e *Elector) eligible(ctx context.Context) bool {
+	if e.Config.Client == nil || e.Config.Reservations == nil {
+		return true
+	}
+
+	var space crdv1alpha1.SharedSpace
+
+	err := e.Config.Client.Get(ctx, client.ObjectKey{Name: e.Config.SpaceID}, &space)
+	if err != nil {
+		return true
+	}
+
+	err = attach.Registered(&space, e.Config.Node)
+	if err != nil {
+		e.Config.Log.V(1).Info("not standing for coordinator", "space", e.Config.SpaceID, "reason", err.Error())
+
+		return false
+	}
+
+	return true
 }
 
 func (e *Elector) runOnce(ctx context.Context) error {

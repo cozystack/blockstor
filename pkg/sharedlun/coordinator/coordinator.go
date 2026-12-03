@@ -126,13 +126,22 @@ func New(cfg *Config, deadline *Deadline) *Coordinator {
 // Lead runs the term: it waits until it may write (D30), then reconciles
 // the space every resync until ctx ends, and steps down. It returns only
 // after its last command returned, so a step-down never clears the field
-// while a command of this node may still be running.
+// while a command of this node may still be running. A coordinator that
+// finds itself fenced, or evidence against its node, stops without
+// clearing coordinator.node: the field is cleared by the controller once
+// its keys were preempted (9.5, M5 of review r1).
 func (c *Coordinator) Lead(ctx context.Context) {
 	if !c.takeOver(ctx) {
 		return
 	}
 
-	defer c.stepDown() //nolint:contextcheck // the step-down outlives the term's cancelled ctx
+	fenced := false
+
+	defer func() { //nolint:contextcheck // the step-down outlives the term's cancelled ctx
+		if !fenced {
+			c.stepDown()
+		}
+	}()
 
 	ticker := time.NewTicker(c.cfg.Timings.Resync)
 	defer ticker.Stop()
@@ -140,7 +149,9 @@ func (c *Coordinator) Lead(ctx context.Context) {
 	for {
 		err := c.pass(ctx)
 		if errors.Is(err, ErrFencedSelf) {
-			c.cfg.Log.Info("fenced on the shared space; stepping down", "space", c.cfg.SpaceID)
+			c.cfg.Log.Info("fenced on the shared space; stopping without stepping down", "space", c.cfg.SpaceID)
+
+			fenced = true
 
 			return
 		}

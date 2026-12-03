@@ -19,6 +19,8 @@ limitations under the License.
 package member
 
 import (
+	"context"
+	"errors"
 	"strings"
 	"testing"
 
@@ -26,9 +28,10 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
-	"github.com/cozystack/blockstor/pkg/naming"
+	"github.com/cozystack/blockstor/pkg/sharedlun/attach"
 	"github.com/cozystack/blockstor/pkg/sharedlun/coordinator"
 	"github.com/cozystack/blockstor/pkg/sharedlun/reservation"
+	"github.com/cozystack/blockstor/pkg/sharedlun/vg"
 )
 
 const node = "node-b"
@@ -36,19 +39,27 @@ const node = "node-b"
 type regWorld struct {
 	cli    client.Client
 	target *reservation.FakeTarget
+	lvm    *vg.Fake
 	runner *Runner
 }
 
-func newRegWorld(t *testing.T, entry crdv1alpha1.SharedSpaceNodeReservation, mutate func(*crdv1alpha1.SharedSpace)) *regWorld {
+// newRegWorld is space san-a, Enabled, whose members are node-a and,
+// when epoch is not zero, node-b at epoch.
+func newRegWorld(t *testing.T, epoch int64, mutate func(*crdv1alpha1.SharedSpace)) *regWorld {
 	t.Helper()
 
 	spc := space(func(s *crdv1alpha1.SharedSpace) {
 		s.Status.VGUUID, s.Status.PVUUIDs = "vg-uuid", []string{"pv-uuid"}
+		s.Spec.Members = []crdv1alpha1.SharedSpaceMember{{Node: "node-a", KeyEpoch: 1}}
+
+		if epoch != 0 {
+			s.Spec.Members = append(s.Spec.Members, crdv1alpha1.SharedSpaceMember{Node: node, KeyEpoch: epoch})
+		}
+
 		s.Status.Reservations = crdv1alpha1.SharedSpaceReservations{
 			State: crdv1alpha1.SharedSpaceReservationsEnabled,
 			Nodes: []crdv1alpha1.SharedSpaceNodeReservation{
 				{Node: "node-a", State: crdv1alpha1.SharedSpaceNodeRegistered, KeyEpoch: 1},
-				entry,
 			},
 		}
 
@@ -58,14 +69,21 @@ func newRegWorld(t *testing.T, entry crdv1alpha1.SharedSpaceNodeReservation, mut
 	})
 	cli := newClient(t, spc)
 	target := reservation.NewFakeTarget()
+	lvm := lun()
 
-	return &regWorld{cli: cli, target: target, runner: &Runner{
+	return &regWorld{cli: cli, target: target, lvm: lvm, runner: &Runner{
 		Member: Member{
-			Node: node, Client: cli, LVM: lun(), Devices: devices{"pv-uuid": {"/dev/sdb"}}, Log: logr.Discard(),
+			Node: node, Client: cli, LVM: lvm, Devices: devices{"pv-uuid": {"/dev/sdb"}}, Log: logr.Discard(),
 		},
 		Reservations: target.Opener(node),
 		Swept:        &Swept{},
 	}}
+}
+
+func (w *regWorld) register(t *testing.T) error {
+	t.Helper()
+
+	return w.runner.register(t.Context(), "san-a")
 }
 
 func (w *regWorld) entry(t *testing.T) crdv1alpha1.SharedSpaceNodeReservation {
@@ -78,27 +96,73 @@ func (w *regWorld) entry(t *testing.T) crdv1alpha1.SharedSpaceNodeReservation {
 		t.Fatal(err)
 	}
 
-	for _, e := range spc.Status.Reservations.Nodes {
-		if naming.Same(e.Node, node) {
-			return e
+	e, _ := attach.Observed(&spc, node)
+
+	return e
+}
+
+func (w *regWorld) setEntry(t *testing.T, e crdv1alpha1.SharedSpaceNodeReservation) {
+	t.Helper()
+
+	err := w.runner.updateSpace(t.Context(), "san-a", func(s *crdv1alpha1.SharedSpaceStatus) {
+		s.Reservations.Nodes = append(s.Reservations.Nodes, e)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// mapLV gives node-b an active LV of the space.
+func (w *regWorld) mapLV(t *testing.T, name string, open bool) {
+	t.Helper()
+
+	w.lvm.SetLV(&vg.LVInfo{Name: name, UUID: "lv-" + name, SizeKib: 1024, Active: true, Open: open})
+}
+
+func (w *regWorld) active(t *testing.T, name string) bool {
+	t.Helper()
+
+	lvs, err := w.lvm.LVs(t.Context(), "san_a", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, lv := range lvs {
+		if lv.Name == name {
+			return lv.Active
 		}
 	}
 
-	t.Fatal("no entry")
-
-	return crdv1alpha1.SharedSpaceNodeReservation{}
+	return false
 }
 
-func unregistered(epoch int64) crdv1alpha1.SharedSpaceNodeReservation {
-	return crdv1alpha1.SharedSpaceNodeReservation{Node: node, State: crdv1alpha1.SharedSpaceNodeUnregistered, KeyEpoch: epoch}
+func isRegistered(target *reservation.FakeTarget) bool {
+	_, ok := target.Registered(node)
+
+	return ok
+}
+
+// B5 of review r1: the member entry the controller wrote is the only
+// permission; a node without one, as after a restore of the objects
+// without it, never registers.
+func TestANodeWithoutAMemberDoesNotRegister(t *testing.T) {
+	t.Parallel()
+
+	w := newRegWorld(t, 0, nil)
+	w.runner.Swept.Mark("san-a")
+
+	err := w.register(t)
+	if !errors.Is(err, errNoEntry) || isRegistered(w.target) {
+		t.Fatalf("want no registration without a member: %v", err)
+	}
 }
 
 func TestANodeRegistersOnlyAfterItsSweep(t *testing.T) {
 	t.Parallel()
 
-	w := newRegWorld(t, unregistered(1), nil)
+	w := newRegWorld(t, 1, nil)
 
-	err := w.runner.register(t.Context(), "san-a")
+	err := w.register(t)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -109,25 +173,50 @@ func TestANodeRegistersOnlyAfterItsSweep(t *testing.T) {
 
 	w.runner.Swept.Mark("san-a")
 
-	err = w.runner.register(t.Context(), "san-a")
+	err = w.register(t)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	if !isRegistered(w.target) || w.entry(t).State != crdv1alpha1.SharedSpaceNodeRegistered {
-		t.Fatalf("want registered, entry %+v", w.entry(t))
+	if e := w.entry(t); !isRegistered(w.target) || e.State != crdv1alpha1.SharedSpaceNodeRegistered || e.KeyEpoch != 1 {
+		t.Fatalf("want registered at epoch 1, entry %+v", e)
+	}
+}
+
+func TestNoRegistrationWithoutReservations(t *testing.T) {
+	t.Parallel()
+
+	for name, mutate := range map[string]func(*crdv1alpha1.SharedSpace){
+		"unsupported": func(s *crdv1alpha1.SharedSpace) {
+			s.Status.Reservations.State = crdv1alpha1.SharedSpaceReservationsUnsupported
+		},
+		"not probed": func(s *crdv1alpha1.SharedSpace) { s.Status.Reservations.State = "" },
+		"disabled":   func(s *crdv1alpha1.SharedSpace) { s.Spec.Reservations = crdv1alpha1.SharedSpaceReservationsDisabled },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			w := newRegWorld(t, 1, mutate)
+			w.runner.Swept.Mark("san-a")
+
+			_ = w.register(t)
+
+			if isRegistered(w.target) {
+				t.Fatal("registered on a space without reservations")
+			}
+		})
 	}
 }
 
 func TestAFencedNodeDoesNotRegister(t *testing.T) {
 	t.Parallel()
 
-	fenced := unregistered(1)
-	fenced.State = crdv1alpha1.SharedSpaceNodeFenced
-	w := newRegWorld(t, fenced, nil)
+	w := newRegWorld(t, 1, func(s *crdv1alpha1.SharedSpace) {
+		s.Spec.Members[1].Fenced, s.Spec.Members[1].Evidence = true, "tainted"
+	})
 	w.runner.Swept.Mark("san-a")
 
-	err := w.runner.register(t.Context(), "san-a")
+	err := w.register(t)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -140,54 +229,50 @@ func TestAFencedNodeDoesNotRegister(t *testing.T) {
 func TestALostKeyIsReportedNotReplaced(t *testing.T) {
 	t.Parallel()
 
-	registered := unregistered(1)
-	registered.State = crdv1alpha1.SharedSpaceNodeRegistered
-	w := newRegWorld(t, registered, nil)
+	w := newRegWorld(t, 1, nil)
 	w.runner.Swept.Mark("san-a")
-	w.target.RegisterAs(node, reservation.Key(node, 1))
 
-	err := w.runner.register(t.Context(), "san-a")
+	err := w.register(t)
+	if err != nil || w.entry(t).State != crdv1alpha1.SharedSpaceNodeRegistered {
+		t.Fatalf("register: %v %+v", err, w.entry(t))
+	}
+
+	err = w.register(t)
 	if err != nil || w.entry(t).State != crdv1alpha1.SharedSpaceNodeRegistered {
 		t.Fatalf("a registered key must pass the check: %v %+v", err, w.entry(t))
 	}
 
 	w.target.Relogin(node) // a new session: the key stays with the old port
 
-	err = w.runner.register(t.Context(), "san-a")
+	err = w.register(t)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	e := w.entry(t)
-	if e.State != crdv1alpha1.SharedSpaceNodeUnregistered || e.Reason != coordinator.ReasonRegistrationLost || e.KeyEpoch != 1 {
+	if e.State != crdv1alpha1.SharedSpaceNodeUnregistered || e.Reason != reservation.ReasonRegistrationLost || e.KeyEpoch != 1 {
 		t.Fatalf("want Unregistered with the reason at the same epoch, got %+v", e)
 	}
 
 	// Still at the same epoch: it does not register again by itself.
-	err = w.runner.register(t.Context(), "san-a")
+	err = w.register(t)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	if isRegistered(w.target) {
-		t.Fatal("the node must wait for the coordinator's next epoch")
+		t.Fatal("the node must wait for the controller's next epoch")
 	}
-}
-
-func isRegistered(target *reservation.FakeTarget) bool {
-	_, ok := target.Registered(node)
-
-	return ok
 }
 
 func TestANodeWhoseKeyCollidesRefuses(t *testing.T) {
 	t.Parallel()
 
-	w := newRegWorld(t, unregistered(1), nil)
+	w := newRegWorld(t, 1, nil)
 	w.runner.keyHash = func(string) uint32 { return 1 }
 	w.runner.Swept.Mark("san-a")
 
-	err := w.runner.register(t.Context(), "san-a")
+	err := w.register(t)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -200,11 +285,13 @@ func TestANodeWhoseKeyCollidesRefuses(t *testing.T) {
 func TestRegisteringReplacesAnOlderKeyOfThisPath(t *testing.T) {
 	t.Parallel()
 
-	w := newRegWorld(t, unregistered(3), nil)
+	w := newRegWorld(t, 3, func(s *crdv1alpha1.SharedSpace) {
+		s.Status.Reservations.State = crdv1alpha1.SharedSpaceReservationsEnabling
+	})
 	w.runner.Swept.Mark("san-a")
 	w.target.RegisterAs(node, reservation.Key(node, 2))
 
-	err := w.runner.register(t.Context(), "san-a")
+	err := w.register(t)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -212,5 +299,163 @@ func TestRegisteringReplacesAnOlderKeyOfThisPath(t *testing.T) {
 	keys := w.target.Keys()
 	if len(keys) != 1 || keys[0] != reservation.Key(node, 3) {
 		t.Fatalf("want only the key of epoch 3, got %x", keys)
+	}
+}
+
+// B4 of review r1: a fresh registration on a space whose reservation is
+// held first kills every mapping of the space on this node; one it
+// cannot kill (open) keeps it unregistered. While the space is only
+// being enabled, nothing was cut off and nothing is killed.
+func TestAFreshRegistrationKillsTheMappingsFirst(t *testing.T) {
+	t.Parallel()
+
+	w := newRegWorld(t, 2, nil)
+	w.runner.Swept.Mark("san-a")
+	w.mapLV(t, "pvc-1_00000", true)
+
+	if w.register(t) == nil || isRegistered(w.target) {
+		t.Fatal("a mapping that cannot be killed must keep the node unregistered")
+	}
+
+	w.mapLV(t, "pvc-1_00000", false)
+
+	err := w.register(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if w.active(t, "pvc-1_00000") || !isRegistered(w.target) {
+		t.Fatal("want the mapping killed, then the key registered")
+	}
+
+	enabling := newRegWorld(t, 1, func(s *crdv1alpha1.SharedSpace) {
+		s.Status.Reservations.State = crdv1alpha1.SharedSpaceReservationsEnabling
+	})
+	enabling.runner.Swept.Mark("san-a")
+	enabling.mapLV(t, "pvc-2_00000", false)
+
+	err = enabling.register(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !enabling.active(t, "pvc-2_00000") || !isRegistered(enabling.target) {
+		t.Fatal("while enabling, the node registers and keeps its mappings")
+	}
+}
+
+// movingReader answers the space as stored, and after the first read
+// with node-b's member moved by change.
+type movingReader struct {
+	client.Reader
+
+	reads  int
+	change func(*crdv1alpha1.SharedSpaceMember)
+}
+
+func (r *movingReader) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	err := r.Reader.Get(ctx, key, obj, opts...)
+
+	r.reads++
+	if spc, ok := obj.(*crdv1alpha1.SharedSpace); ok && err == nil && r.reads > 1 {
+		for i := range spc.Spec.Members {
+			if spc.Spec.Members[i].Node == node {
+				r.change(&spc.Spec.Members[i])
+			}
+		}
+	}
+
+	return err //nolint:wrapcheck // the fake's answer
+}
+
+// B4 of review r1: a fence or a new epoch decided while the node
+// registered takes the key back, and the mappings are killed.
+func TestARegistrationRacingAFenceIsTakenBack(t *testing.T) {
+	t.Parallel()
+
+	for name, change := range map[string]func(*crdv1alpha1.SharedSpaceMember){
+		"fenced":    func(m *crdv1alpha1.SharedSpaceMember) { m.Fenced = true },
+		"new epoch": func(m *crdv1alpha1.SharedSpaceMember) { m.KeyEpoch++ },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			w := newRegWorld(t, 1, func(s *crdv1alpha1.SharedSpace) {
+				s.Status.Reservations.State = crdv1alpha1.SharedSpaceReservationsEnabling
+			})
+			w.runner.Swept.Mark("san-a")
+			w.runner.Reader = &movingReader{Reader: w.cli, change: change}
+			w.mapLV(t, "pvc-1_00000", false)
+
+			if !errors.Is(w.register(t), errEpochMoved) {
+				t.Fatal("want the registration taken back")
+			}
+
+			if isRegistered(w.target) || w.active(t, "pvc-1_00000") ||
+				w.entry(t).State == crdv1alpha1.SharedSpaceNodeRegistered {
+				t.Fatalf("want no key, no mapping, not Registered; entry %+v", w.entry(t))
+			}
+		})
+	}
+}
+
+// B2 of review r1: a target that refuses the register (the kernel sets
+// APTPL) leaves the node unregistered with NoPersistence.
+func TestARefusedRegisterSaysNoPersistence(t *testing.T) {
+	t.Parallel()
+
+	w := newRegWorld(t, 1, func(s *crdv1alpha1.SharedSpace) {
+		s.Status.Reservations.State = crdv1alpha1.SharedSpaceReservationsEnabling
+	})
+	w.runner.Swept.Mark("san-a")
+	w.target.Unsupported = true
+
+	err := w.register(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if e := w.entry(t); e.State != crdv1alpha1.SharedSpaceNodeUnregistered ||
+		!strings.HasPrefix(e.Reason, coordinator.ReasonNoPersistence) {
+		t.Fatalf("want NoPersistence, got %+v", e)
+	}
+}
+
+// M9 of review r1: a node that reaches the LUN through device-mapper does
+// not register.
+func TestADeviceMapperPathDoesNotRegister(t *testing.T) {
+	t.Parallel()
+
+	w := newRegWorld(t, 1, nil)
+	w.runner.Devices = devices{"pv-uuid": {"/dev/mapper/mpatha"}}
+	w.runner.Swept.Mark("san-a")
+
+	err := w.register(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if isRegistered(w.target) || w.entry(t).Reason != ReasonDeviceMapper {
+		t.Fatalf("want no registration through device-mapper, entry %+v", w.entry(t))
+	}
+}
+
+// The coordinator's Fenced entry is not overwritten by the node.
+func TestTheNodeDoesNotOverwriteItsFence(t *testing.T) {
+	t.Parallel()
+
+	w := newRegWorld(t, 1, nil)
+	w.setEntry(t, crdv1alpha1.SharedSpaceNodeReservation{
+		Node: node, State: crdv1alpha1.SharedSpaceNodeFenced, KeyEpoch: 1, Preempted: true,
+	})
+
+	err := w.runner.writeEntry(t.Context(), "san-a", crdv1alpha1.SharedSpaceMember{Node: node, KeyEpoch: 1},
+		crdv1alpha1.SharedSpaceNodeRegistered, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if e := w.entry(t); e.State != crdv1alpha1.SharedSpaceNodeFenced || !e.Preempted {
+		t.Fatalf("the fence was overwritten: %+v", e)
 	}
 }
