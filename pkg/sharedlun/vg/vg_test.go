@@ -170,8 +170,9 @@ func TestReadVGAndLVs(t *testing.T) {
 		Stdout: []byte("  Hk3s0V;412;4096.00;1073741824.00;805306368.00;\n"),
 	}
 	fx.Responses["lvs --config "+cfg+" --noheadings --separator ; --units k --nosuffix "+
-		"-o lv_name,lv_uuid,lv_size,lv_tags,lv_active san_a"] = storage.FakeResponse{
-		Stdout: []byte("  pvc-1_00000;0aQ9cF;4096.00;blockstor_rd:pvc-1,blockstor_vol:0;\n"),
+		"-o lv_name,lv_uuid,lv_size,lv_tags,lv_active,lv_device_open san_a"] = storage.FakeResponse{
+		Stdout: []byte("  pvc-1_00000;0aQ9cF;4096.00;blockstor_rd:pvc-1,blockstor_vol:0;;\n" +
+			"  pvc-2_00000;1bR0dG;8192.00;;active;open\n"),
 	}
 
 	lvm := &vg.Commands{Exec: fx}
@@ -182,7 +183,8 @@ func TestReadVGAndLVs(t *testing.T) {
 	}
 
 	lvs, err := lvm.LVs(t.Context(), "san_a", devs)
-	if err != nil || len(lvs) != 1 || !lvs[0].HasTag("blockstor_vol:0") || lvs[0].Active {
+	if err != nil || len(lvs) != 2 || !lvs[0].HasTag("blockstor_vol:0") || lvs[0].Active || lvs[0].Open ||
+		!lvs[1].Active || !lvs[1].Open {
 		t.Fatalf("got %+v, %v", lvs, err)
 	}
 }
@@ -232,5 +234,28 @@ func TestMetadataTextReadsTheBackup(t *testing.T) {
 	text, err := lvm.MetadataText(t.Context(), "san_a", []string{"/dev/sdb"})
 	if err != nil || !strings.HasPrefix(string(text), "san_a {") {
 		t.Fatalf("got %q, %v", text, err)
+	}
+}
+
+// D23: a kill replaces the table with the error target before it
+// deactivates, under the device-mapper name with doubled dashes.
+func TestLVKill(t *testing.T) {
+	t.Parallel()
+
+	fx := storage.NewFakeExec()
+	devs := []string{"/dev/sdb"}
+	lvm := &vg.Commands{Exec: fx}
+
+	err := lvm.LVKill(t.Context(), "san-a", devs, "pvc-1_00000")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	want := []string{
+		"dmsetup wipe_table san--a-pvc--1_00000",
+		"lvchange --config " + vg.Config(devs) + " --activate n san-a/pvc-1_00000",
+	}
+	if got := fx.CommandLines(); !slices.Equal(got, want) {
+		t.Fatalf("commands %q, want %q", got, want)
 	}
 }

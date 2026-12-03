@@ -89,7 +89,10 @@ type LVInfo struct {
 	UUID    string
 	SizeKib int64
 	Tags    []string
-	Active  bool
+	// Active is true when the LV is mapped on this node.
+	Active bool
+	// Open is true when this node's mapping has a non-zero open count.
+	Open bool
 }
 
 // HasTag reports whether the LV carries tag.
@@ -145,6 +148,14 @@ type Activator interface {
 	LVActivate(ctx context.Context, vgName string, devs []string, name string) error
 	// LVDeactivate unmaps the LV on this node.
 	LVDeactivate(ctx context.Context, vgName string, devs []string, name string) error
+	// LVRefresh reloads this node's mapping of an active LV, so it
+	// reflects a size another node changed (6.2).
+	LVRefresh(ctx context.Context, vgName string, devs []string, name string) error
+	// LVKill replaces this node's mapping with the error target, so no
+	// further I/O reaches the LUN even while the device is open, then
+	// deactivates the LV; the deactivation fails while it is still open
+	// (D23).
+	LVKill(ctx context.Context, vgName string, devs []string, name string) error
 	// Wipe erases the signatures on an active LV's device.
 	Wipe(ctx context.Context, device string) error
 }
@@ -321,14 +332,14 @@ func (c *Commands) MetadataText(ctx context.Context, vgName string, devs []strin
 // LVs implements LVM.
 func (c *Commands) LVs(ctx context.Context, vgName string, devs []string) ([]LVInfo, error) {
 	out, err := c.run(ctx, devs, "lvs", "--noheadings", "--separator", ";", "--units", "k", "--nosuffix",
-		"-o", "lv_name,lv_uuid,lv_size,lv_tags,lv_active", vgName)
+		"-o", "lv_name,lv_uuid,lv_size,lv_tags,lv_active,lv_device_open", vgName)
 	if err != nil {
 		return nil, err
 	}
 
 	var lvs []LVInfo
 
-	for _, row := range rows(out, 5) { //nolint:mnd // five columns
+	for _, row := range rows(out, 6) { //nolint:mnd // six columns
 		size, err := parseKib(row[2])
 		if err != nil {
 			return nil, fmt.Errorf("lvs %s: %w", vgName, err)
@@ -339,7 +350,9 @@ func (c *Commands) LVs(ctx context.Context, vgName string, devs []string) ([]LVI
 			tags = strings.Split(row[3], ",")
 		}
 
-		lvs = append(lvs, LVInfo{Name: row[0], UUID: row[1], SizeKib: size, Tags: tags, Active: row[4] == "active"})
+		lvs = append(lvs, LVInfo{
+			Name: row[0], UUID: row[1], SizeKib: size, Tags: tags, Active: row[4] == "active", Open: row[5] == "open",
+		})
 	}
 
 	return lvs, nil
@@ -374,6 +387,29 @@ func (c *Commands) LVDeactivate(ctx context.Context, vgName string, devs []strin
 	_, err := c.run(ctx, devs, "lvchange", "--activate", "n", vgName+"/"+name)
 
 	return err
+}
+
+// LVRefresh implements LVM.
+func (c *Commands) LVRefresh(ctx context.Context, vgName string, devs []string, name string) error {
+	_, err := c.run(ctx, devs, "lvchange", "--refresh", vgName+"/"+name)
+
+	return err
+}
+
+// LVKill implements LVM. dmsetup takes the device-mapper name, in which
+// LVM doubles every dash of the VG and LV names.
+func (c *Commands) LVKill(ctx context.Context, vgName string, devs []string, name string) error {
+	_, err := c.Exec.Run(ctx, "dmsetup", "wipe_table", DMName(vgName, name))
+	if err != nil {
+		return fmt.Errorf("dmsetup wipe_table %s/%s: %w", vgName, name, err)
+	}
+
+	return c.LVDeactivate(ctx, vgName, devs, name)
+}
+
+// DMName is the device-mapper name LVM gives an LV.
+func DMName(vgName, lvName string) string {
+	return strings.ReplaceAll(vgName, "-", "--") + "-" + strings.ReplaceAll(lvName, "-", "--")
 }
 
 // LVRename implements LVM.

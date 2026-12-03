@@ -276,6 +276,30 @@ func (f *Fake) LVDeactivate(_ context.Context, _ string, _ []string, name string
 	return err
 }
 
+// LVRefresh implements LVM.
+func (f *Fake) LVRefresh(_ context.Context, _ string, _ []string, name string) error {
+	return f.record("lvchange --refresh " + name)
+}
+
+// LVKill implements LVM. Like the real one it leaves an open LV active
+// and fails.
+func (f *Fake) LVKill(_ context.Context, _ string, _ []string, name string) error {
+	err := f.record("dmsetup wipe_table " + name)
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if lv, ok := f.lvs[name]; ok && err == nil {
+		if lv.Open {
+			return fmt.Errorf("lvchange -an %s: the LV is open: %w", name, ErrFake)
+		}
+
+		lv.Active = false
+	}
+
+	return err
+}
+
 // LVRename implements LVM.
 func (f *Fake) LVRename(_ context.Context, _ string, _ []string, from, target string) error {
 	return f.write("lvrename "+from+" "+target, func() {
