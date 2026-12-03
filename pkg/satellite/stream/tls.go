@@ -121,9 +121,14 @@ func (f TLSFiles) serverConfig() *tls.Config {
 	}
 }
 
+// APIServerClientName is the name the apiserver's stream client
+// certificate carries. It may only deliver clone transform keys; the
+// snapshot path stays a satellite's.
+const APIServerClientName = "blockstor-apiserver"
+
 // verifyClientName refuses a client certificate that chains to the CA but
-// is not issued for ServerName. The stream CA issues one certificate today;
-// this keeps "a satellite of this cluster" true if it ever issues more.
+// is issued for neither ServerName nor APIServerClientName. Each path then
+// takes only the name it is for (PeerIs).
 //
 //nolint:gocritic // hugeParam: tls.Config.VerifyConnection fixes the signature.
 func verifyClientName(cs tls.ConnectionState) error {
@@ -131,12 +136,19 @@ func verifyClientName(cs tls.ConnectionState) error {
 		return ErrNoClientCertificate
 	}
 
-	err := cs.PeerCertificates[0].VerifyHostname(ServerName)
-	if err != nil {
-		return errors.Wrap(err, "stream client certificate")
+	if peerIs(&cs, ServerName) || peerIs(&cs, APIServerClientName) {
+		return nil
 	}
 
-	return nil
+	err := cs.PeerCertificates[0].VerifyHostname(ServerName)
+
+	return errors.Wrap(err, "stream client certificate")
+}
+
+// peerIs reports whether the verified client certificate of cs is issued
+// for name.
+func peerIs(cs *tls.ConnectionState, name string) bool {
+	return cs != nil && len(cs.PeerCertificates) > 0 && cs.PeerCertificates[0].VerifyHostname(name) == nil
 }
 
 // clientConfig presents this satellite's certificate and verifies the peer's

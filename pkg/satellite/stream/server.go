@@ -30,6 +30,7 @@ import (
 
 	"github.com/cockroachdb/errors"
 
+	"github.com/cozystack/blockstor/pkg/clonetransform"
 	"github.com/cozystack/blockstor/pkg/storage"
 )
 
@@ -60,6 +61,18 @@ type PoolResolver interface {
 // request runs in the caller's goroutine.
 type Server struct {
 	pools PoolResolver
+
+	// vault receives the keys of clone transforms (TransformPath); nil
+	// leaves that path unmounted.
+	vault *clonetransform.Vault
+}
+
+// WithTransformVault makes the server take clone transform keys into
+// vault (TransformPath).
+func (s *Server) WithTransformVault(vault *clonetransform.Vault) *Server {
+	s.vault = vault
+
+	return s
 }
 
 // NewServer wires a Server against the satellite's pool resolver.
@@ -72,6 +85,10 @@ func NewServer(pools PoolResolver) *Server {
 // duplicate pattern, so callers should not Register twice.
 func (s *Server) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET "+PathPrefix+"/{rd}/{snap}/{vol}", s.handleSnapshot)
+
+	if s.vault != nil {
+		mux.HandleFunc("PUT "+TransformPath+"/{target}/{job}", s.handleTransformKeys)
+	}
 }
 
 // handleSnapshot streams the named (rd, snap, vol) snapshot to the
@@ -79,6 +96,14 @@ func (s *Server) Register(mux *http.ServeMux) {
 // 501 when the backing provider can't ship (legacy FILE driver
 // pre-Phase-11 etc.), 500 on any other failure.
 func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
+	// A snapshot is a satellite's to fetch; the apiserver's certificate
+	// only delivers clone transform keys.
+	if r.TLS != nil && !peerIs(r.TLS, ServerName) {
+		http.Error(w, "snapshots are served to satellites only", http.StatusForbidden)
+
+		return
+	}
+
 	rd := r.PathValue("rd")
 	snapName := r.PathValue("snap")
 

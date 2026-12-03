@@ -128,6 +128,8 @@ Note on `--stream-tls-cert-file`, `--stream-tls-key-file` and `--stream-tls-ca-f
 
 Note on `--resource-workers`: how many local resources the satellite applies at once, for instance when it brings every replica of the node up after a reboot. It is a count, carries no controller ADDRESS, and does not change the Outcome B posture either.
 
+Note on `--clone-transform-max-key-age` and `--clone-transform-concurrency`: how long the keys of a clone transform are kept at most, and how many transform copies run at once on the node (docs/clone-transform.md). Neither carries a controller ADDRESS, and neither changes the Outcome B posture.
+
 Note on `--drbd-workarounds-interval` and the `--drbd-workaround-*` flags: they turn the satellite's local DRBD workarounds (the checks the LINSTOR-mode plunger sidecar runs) on and off and set their cadence and thresholds. They carry no controller ADDRESS and do not change the Outcome B posture either.
 
 ---
