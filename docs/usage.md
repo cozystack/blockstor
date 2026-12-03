@@ -287,6 +287,89 @@ linstor volume list                # the backing volume and its device path
 
 A bound PVC plus an `UpToDate` resource in `linstor resource list` confirms the CSI driver is provisioning against blockstor end to end.
 
+## Shared-LUN pools (shared thick LVM)
+
+A shared-LUN pool is one LVM volume group on a block device that several nodes see at once: a SAN LUN, or a cloud volume attached to several instances. There is one copy of the data, no DRBD, and a volume can be attached on any node of the pool. This is what KubeVirt VM disks on a SAN need: an RWX block volume that live-migrates between nodes. The design, with the reasons behind every rule below, is [`shared-lun.md`](shared-lun.md).
+
+Volumes are thick (raw LVs). Thin volumes, snapshots, clones, LUKS and DRBD on a shared pool are not available; the pool kind for thin volumes (`SHARED_LVM_THIN`) is refused.
+
+### Requirements
+
+- Every node of the pool sees the LUN as a local block device. Single-path devices only; multipath is not supported yet.
+- The device carries no signature before the pool is initialised. blockstor never runs `pvcreate` or `vgcreate` with `--force` on it.
+- Every satellite runs a release that serves the `SHARED_LVM` kind: a pool is refused on a node whose satellite does not advertise it.
+- On Talos, or any host that activates LVM volume groups on its own, the host's LVM `global_filter` rejects the LVs of the shared VG, so that a guest's volume group inside a VM disk is not activated on the host.
+
+### 1. Initialise the LUN, once
+
+Use the native `blockstor` CLI (it talks to the Kubernetes API directly, see [`cli-design.md`](cli-design.md)) on one node:
+
+```sh
+blockstor physical-storage create-device-pool lvm worker-1 /dev/sdc \
+    --pool-name san_a --storage-pool san --shared-space san-a
+```
+
+The shared space id (`san-a`) names the LUN: it is a lowercase DNS-1123 name, at most 63 characters. The call creates a `SharedSpace` object for it and registers the pool on `worker-1`; that node's satellite then creates the PV and the VG (with autoactivation off). A second `create-device-pool` for the same space id initialises nothing. Over REST the same is `POST /v1/physical-storage/worker-1` with `"provider_kind": "LVM"` and `"with_storage_pool": {"name": "san", "shared_space": "san-a"}`.
+
+`lvmthin` here is refused: it would make the thin kind, which is not served yet.
+
+### 2. Register every other node
+
+```sh
+blockstor storage-pool create shared-lvm worker-2 san san_a --shared-space san-a
+blockstor storage-pool create shared-lvm worker-3 san san_a --shared-space san-a
+```
+
+This writes nothing to the LUN. The node's satellite checks that it sees the VG with the UUID recorded in the `SharedSpace`; a node that sees another VG under that name reports the pool `Faulty`. A volume group created by hand can be adopted the same way, without step 1, if it was created with `vgcreate --setautoactivation n`.
+
+Each node with a pool of the space gets the node property `Aux/shared-space.blockstor.org/san-a`; the StorageClass below uses it.
+
+`linstor storage-pool create lvm <node> <pool> <vg> --shared-space <id>` keeps its LINSTOR meaning, a local `LVM` pool with a free space manager name, and does not create a shared pool.
+
+Check the pools:
+
+```sh
+linstor storage-pool list
+```
+
+Every node shows `san` with driver `LVM`, the same free space manager name `san-a`, and the same capacity: the space is counted once.
+
+### 3. StorageClass
+
+```yaml
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: blockstor-shared
+provisioner: linstor.csi.linbit.com
+parameters:
+  linstor.csi.linbit.com/storagePool: san
+  linstor.csi.linbit.com/layerList: storage
+  linstor.csi.linbit.com/placementCount: "1"
+  linstor.csi.linbit.com/allowRemoteVolumeAccess: |
+    - fromSame:
+      - shared-space.blockstor.org/san-a
+volumeBindingMode: WaitForFirstConsumer
+allowVolumeExpansion: true
+```
+
+`allowRemoteVolumeAccess` is required. Without it linstor-csi pins a volume without DRBD to the node it was created on, and a PV's node affinity cannot be changed later, so the volume could never move. With `fromSame` on the space's key the PV may be scheduled on every node of the space, including nodes that join later, and on no node outside it. The key exists for linstor-csi only under its property namespace, `Aux` by default.
+
+For KubeVirt disks request `volumeMode: Block` and `accessModes: [ReadWriteMany]`; linstor-csi accepts RWX block without DRBD only on a shared pool. A filesystem volume is `ReadWriteOnce`.
+
+### What you see
+
+```sh
+linstor resource list
+```
+
+A volume has one row per node that has attached it at some point. Rows of nodes that do not have the volume mapped carry `INACTIVE`. The state is `Created`, as for any storage-only resource, and the usage column shows `InUse` while the device is open. `linstor volume list` shows the device path, `/dev/<vg>/<resource>_00000`, on an attached node.
+
+- A move to another node waits until the old node has unmapped the LV. While the old node still has the device open, the attach on the new node is refused with `FAIL_IN_USE`, unless the request is a second RWX consumer (a live migration). At most two nodes have a volume attached at once.
+- A node that is not `ONLINE` and still has a volume attached blocks every attach of that volume elsewhere until it is fenced: the Kubernetes Node gets the `node.kubernetes.io/out-of-service` taint, or `linstor node lost <node>` is run. There is no automatic failover: a LUN has no quorum to stop a writer that is only cut off.
+- Resize waits until every node with the volume attached has refreshed its mapping.
+- The LV is removed when the resource definition is deleted, on a truncate (linstor-csi's DeleteVolume), or when the last replica is deleted with `linstor resource delete`. Deleting one of several replicas, `node lost` and eviction never remove it.
+
 ## Cleanup
 
 Deleting the resource-definition removes every replica, frees the DRBD port, and tears down the backing volumes:
