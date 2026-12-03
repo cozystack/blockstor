@@ -38,10 +38,15 @@ const (
 
 // SharedSpaceReservationsState is the level a shared space's lock runs
 // at (9.2).
-// +kubebuilder:validation:Enum=Enabled;Unsupported;Disabled
+// +kubebuilder:validation:Enum=Enabling;Enabled;Unsupported;Disabled
 type SharedSpaceReservationsState string
 
 const (
+	// SharedSpaceReservationsEnabling: the read-only probe found
+	// persistent reservations; the members register their keys, and the
+	// reservation is taken once the coordinator and every node that maps
+	// an LV of the space are registered. Nobody is fenced yet.
+	SharedSpaceReservationsEnabling SharedSpaceReservationsState = "Enabling"
 	// SharedSpaceReservationsEnabled: a reservation of type Write
 	// Exclusive - All Registrants is held and nodes are fenced by a
 	// preempt of their key.
@@ -54,21 +59,22 @@ const (
 	SharedSpaceReservationsStateDisabled SharedSpaceReservationsState = "Disabled"
 )
 
-// SharedSpaceNodeReservationState is one member node's place in the
-// reservation (D43).
+// SharedSpaceNodeReservationState is what is observed of one member
+// node's key on the LUN (D43).
 // +kubebuilder:validation:Enum=Registered;Fenced;Unregistered
 type SharedSpaceNodeReservationState string
 
 const (
-	// SharedSpaceNodeRegistered: the node's key of keyEpoch is
-	// registered and the node may write.
+	// SharedSpaceNodeRegistered: the node's satellite registered its
+	// key of keyEpoch through its path and found it there on its last
+	// check.
 	SharedSpaceNodeRegistered SharedSpaceNodeReservationState = "Registered"
-	// SharedSpaceNodeFenced: the coordinator decided to take the node
-	// out; its key is or is being preempted, and it must not register
-	// again until it is admitted under a new epoch (D45, D49).
+	// SharedSpaceNodeFenced: the node's member entry in spec is fenced
+	// and the coordinator is preempting its keys; preempted says when it
+	// verified that they are gone (D45).
 	SharedSpaceNodeFenced SharedSpaceNodeReservationState = "Fenced"
-	// SharedSpaceNodeUnregistered: the node may register the key of
-	// keyEpoch, or has not managed to; reason says why.
+	// SharedSpaceNodeUnregistered: the node's key of keyEpoch is not
+	// registered; reason says why.
 	SharedSpaceNodeUnregistered SharedSpaceNodeReservationState = "Unregistered"
 )
 
@@ -135,8 +141,38 @@ type SharedSpaceThin struct {
 	SuspendBelowMiB int64 `json:"suspendBelowMiB"`
 }
 
+// SharedSpaceMember is the fence decision about one node of a shared
+// space (D51).
+type SharedSpaceMember struct {
+	// node is the member node.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +required
+	Node string `json:"node"`
+
+	// keyEpoch is the epoch the node's reservation key is derived from
+	// (D43). It rises when the node is admitted again after a fence and
+	// when its registration was lost.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=16777215
+	// +required
+	KeyEpoch int64 `json:"keyEpoch"`
+
+	// fenced is set on evidence that the node is dead (9.2). The
+	// coordinator then preempts every key of the node, and the node's
+	// volumes go elsewhere only after it verified that.
+	// +optional
+	Fenced bool `json:"fenced,omitempty"`
+
+	// evidence is the statement the fence acted on.
+	// +kubebuilder:validation:MaxLength=1024
+	// +optional
+	Evidence string `json:"evidence,omitempty"`
+}
+
 // SharedSpaceSpec is the desired state of a shared space: one LVM
 // volume group on a block device several nodes see at once.
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.members) || (has(self.members) && oldSelf.members.all(o, self.members.exists(n, n.node == o.node && n.keyEpoch >= o.keyEpoch && (!(has(o.fenced) && o.fenced) || (has(n.fenced) && n.fenced) || n.keyEpoch > o.keyEpoch))))",message="a member cannot be removed, its keyEpoch cannot go down, and fenced is cleared only with a higher keyEpoch"
 type SharedSpaceSpec struct {
 	// vgName is the volume group on the shared device. It names the VG
 	// on every node of the space and cannot change.
@@ -151,6 +187,18 @@ type SharedSpaceSpec struct {
 	// +kubebuilder:default=Auto
 	// +optional
 	Reservations SharedSpaceReservationsMode `json:"reservations,omitempty"`
+
+	// members is the fence decision about each node that ever had a pool
+	// of the space (D51): the epoch of its reservation key and whether
+	// it is fenced. Only the controller writes it; satellites register a
+	// key only for a member entry that is not fenced, at its epoch. An
+	// entry is never removed, its epoch never goes down, and fenced is
+	// cleared only together with a higher epoch.
+	// +kubebuilder:validation:MaxItems=256
+	// +listType=map
+	// +listMapKey=node
+	// +optional
+	Members []SharedSpaceMember `json:"members,omitempty"`
 
 	// thick is the policy for thick volumes.
 	// +optional
@@ -176,10 +224,10 @@ type SharedSpaceCoordinator struct {
 	Since *metav1.Time `json:"since,omitempty"`
 }
 
-// SharedSpaceNodeReservation is one member node's entry in the
-// reservation (D43). The coordinator creates it, fences it and admits it
-// again under a new epoch; the node's satellite moves it between
-// Unregistered and Registered at the same epoch.
+// SharedSpaceNodeReservation is what is observed of one member node's
+// key (D43). The node's satellite writes Registered and Unregistered for
+// the epoch of its member entry; the coordinator writes Fenced and
+// preempted. The decision itself is spec.members.
 type SharedSpaceNodeReservation struct {
 	// node is the member node.
 	// +kubebuilder:validation:MinLength=1
@@ -191,17 +239,17 @@ type SharedSpaceNodeReservation struct {
 	// +required
 	State SharedSpaceNodeReservationState `json:"state"`
 
-	// keyEpoch is the epoch the node's key is derived from; it rises
-	// each time the node is admitted again.
+	// keyEpoch is the member epoch this observation is about.
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=16777215
 	// +required
 	KeyEpoch int64 `json:"keyEpoch"`
 
-	// preempted is set on a Fenced entry once the coordinator verified
-	// that the key of keyEpoch is gone from the LUN and the reservation
-	// is held: from then on the node's writes are refused, and the
-	// controller releases its volumes (D45).
+	// preempted is set on a Fenced entry once the coordinator's preempt
+	// and abort of the node's keys returned GOOD and every key of the
+	// node is gone from the LUN while the reservation is held: from then
+	// on the node's writes are refused, and the controller releases its
+	// volumes (D45).
 	// +optional
 	Preempted bool `json:"preempted,omitempty"`
 
@@ -214,7 +262,7 @@ type SharedSpaceNodeReservation struct {
 // SharedSpaceReservations is the state of the space's persistent
 // reservation (9.6).
 type SharedSpaceReservations struct {
-	// state is Enabled, Unsupported or Disabled.
+	// state is Enabling, Enabled, Unsupported or Disabled.
 	// +optional
 	State SharedSpaceReservationsState `json:"state,omitempty"`
 

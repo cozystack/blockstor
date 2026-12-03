@@ -65,6 +65,52 @@ spec:
           spec:
             description: spec defines the desired state of SharedSpace
             properties:
+              members:
+                description: |-
+                  members is the fence decision about each node that ever had a pool
+                  of the space (D51): the epoch of its reservation key and whether
+                  it is fenced. Only the controller writes it; satellites register a
+                  key only for a member entry that is not fenced, at its epoch. An
+                  entry is never removed, its epoch never goes down, and fenced is
+                  cleared only together with a higher epoch.
+                items:
+                  description: |-
+                    SharedSpaceMember is the fence decision about one node of a shared
+                    space (D51).
+                  properties:
+                    evidence:
+                      description: evidence is the statement the fence acted on.
+                      maxLength: 1024
+                      type: string
+                    fenced:
+                      description: |-
+                        fenced is set on evidence that the node is dead (9.2). The
+                        coordinator then preempts every key of the node, and the node's
+                        volumes go elsewhere only after it verified that.
+                      type: boolean
+                    keyEpoch:
+                      description: |-
+                        keyEpoch is the epoch the node's reservation key is derived from
+                        (D43). It rises when the node is admitted again after a fence and
+                        when its registration was lost.
+                      format: int64
+                      maximum: 16777215
+                      minimum: 1
+                      type: integer
+                    node:
+                      description: node is the member node.
+                      maxLength: 253
+                      minLength: 1
+                      type: string
+                  required:
+                  - keyEpoch
+                  - node
+                  type: object
+                maxItems: 256
+                type: array
+                x-kubernetes-list-map-keys:
+                - node
+                x-kubernetes-list-type: map
               reservations:
                 default: Auto
                 description: |-
@@ -132,6 +178,13 @@ spec:
             required:
             - vgName
             type: object
+            x-kubernetes-validations:
+            - message: a member cannot be removed, its keyEpoch cannot go down, and
+                fenced is cleared only with a higher keyEpoch
+              rule: '!has(oldSelf.members) || (has(self.members) && oldSelf.members.all(o,
+                self.members.exists(n, n.node == o.node && n.keyEpoch >= o.keyEpoch
+                && (!(has(o.fenced) && o.fenced) || (has(n.fenced) && n.fenced) ||
+                n.keyEpoch > o.keyEpoch))))'
           status:
             description: status defines the observed state of SharedSpace
             properties:
@@ -238,15 +291,14 @@ spec:
                     description: nodes are the member nodes' entries.
                     items:
                       description: |-
-                        SharedSpaceNodeReservation is one member node's entry in the
-                        reservation (D43). The coordinator creates it, fences it and admits it
-                        again under a new epoch; the node's satellite moves it between
-                        Unregistered and Registered at the same epoch.
+                        SharedSpaceNodeReservation is what is observed of one member node's
+                        key (D43). The node's satellite writes Registered and Unregistered for
+                        the epoch of its member entry; the coordinator writes Fenced and
+                        preempted. The decision itself is spec.members.
                       properties:
                         keyEpoch:
-                          description: |-
-                            keyEpoch is the epoch the node's key is derived from; it rises
-                            each time the node is admitted again.
+                          description: keyEpoch is the member epoch this observation
+                            is about.
                           format: int64
                           maximum: 16777215
                           minimum: 1
@@ -258,10 +310,11 @@ spec:
                           type: string
                         preempted:
                           description: |-
-                            preempted is set on a Fenced entry once the coordinator verified
-                            that the key of keyEpoch is gone from the LUN and the reservation
-                            is held: from then on the node's writes are refused, and the
-                            controller releases its volumes (D45).
+                            preempted is set on a Fenced entry once the coordinator's preempt
+                            and abort of the node's keys returned GOOD and every key of the
+                            node is gone from the LUN while the reservation is held: from then
+                            on the node's writes are refused, and the controller releases its
+                            volumes (D45).
                           type: boolean
                         reason:
                           description: reason says why the node is not registered,
@@ -295,8 +348,9 @@ spec:
                     maxLength: 1024
                     type: string
                   state:
-                    description: state is Enabled, Unsupported or Disabled.
+                    description: state is Enabling, Enabled, Unsupported or Disabled.
                     enum:
+                    - Enabling
                     - Enabled
                     - Unsupported
                     - Disabled

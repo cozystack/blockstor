@@ -348,6 +348,63 @@ func TestSharedSpaceCEL(t *testing.T) {
 		}
 	})
 
+	// D51: the fence decision only moves forward. A member is never
+	// removed, its epoch never goes down, and fenced is cleared only
+	// together with a higher epoch, so a fenced node cannot be let back
+	// under a key that may still be on the LUN.
+	t.Run("members", func(t *testing.T) {
+		space := newSpace("san-members")
+		space.Spec.Members = []blockstoriov1alpha1.SharedSpaceMember{
+			{Node: "a", KeyEpoch: 2},
+			{Node: "b", KeyEpoch: 1, Fenced: true, Evidence: "taint"},
+		}
+
+		err := env.Client.Create(ctx, space)
+		if err != nil {
+			t.Fatalf("create: %v", err)
+		}
+
+		// In order: the accepted change comes last, so every refusal is
+		// about the one rule it breaks.
+		for _, tc := range []struct {
+			name    string
+			members []blockstoriov1alpha1.SharedSpaceMember
+			ok      bool
+		}{
+			{name: "removed", members: []blockstoriov1alpha1.SharedSpaceMember{{Node: "a", KeyEpoch: 2}}},
+			{name: "all removed"},
+			{name: "epoch down", members: []blockstoriov1alpha1.SharedSpaceMember{
+				{Node: "a", KeyEpoch: 1}, {Node: "b", KeyEpoch: 1, Fenced: true},
+			}},
+			{name: "unfenced at the same epoch", members: []blockstoriov1alpha1.SharedSpaceMember{
+				{Node: "a", KeyEpoch: 2}, {Node: "b", KeyEpoch: 1},
+			}},
+			{name: "unfenced under a new epoch, one added", ok: true, members: []blockstoriov1alpha1.SharedSpaceMember{
+				{Node: "a", KeyEpoch: 2}, {Node: "b", KeyEpoch: 2}, {Node: "c", KeyEpoch: 1},
+			}},
+		} {
+			fresh := &blockstoriov1alpha1.SharedSpace{}
+
+			err = env.Client.Get(ctx, client.ObjectKeyFromObject(space), fresh)
+			if err != nil {
+				t.Fatalf("%s: get: %v", tc.name, err)
+			}
+
+			fresh.Spec.Members = tc.members
+			err = env.Client.Update(ctx, fresh)
+
+			if tc.ok {
+				if err != nil {
+					t.Fatalf("%s: refused: %v", tc.name, err)
+				}
+
+				continue
+			}
+
+			expectRefusal(t, err, "a member cannot be removed")
+		}
+	})
+
 	t.Run("name-too-long", func(t *testing.T) {
 		expectRefusal(t, env.Client.Create(ctx, newSpace(strings.Repeat("a", 64))), "at most 63 characters")
 	})
