@@ -179,13 +179,13 @@ metadata:
   name: san-a
 spec:
   vgName: san_a
-  qcow2:                           # replaces spec.thin; section 7
-    extendBelowMiB: 2048
+  qcow2:                           # replaces spec.thin; section 7, defaults shown
+    extendBelowMiB: 2048           # vdsm's free-space limit
     suspendBelowMiB: 1024
-    minExtendStepMiB: 1024
-    maxExtendStepMiB: 32768
-    extendHorizonSeconds: 60
-    growthReservePercent: 10       # section 10
+    minExtendStepMiB: 2560         # vdsm's chunk; equal bounds give a fixed step
+    maxExtendStepMiB: 2560
+    extendHorizonSeconds: 60       # used only when the step range is widened
+    growthReservePercent: 0        # off; section 10
 ---
 apiVersion: blockstor.org/v1alpha1
 kind: StoragePool
@@ -209,7 +209,7 @@ spec:
   volumeNumber: 0
   format: qcow2
   virtualSizeKib: 104857600        # 100 GiB, what the consumer sees
-  physicalSizeKib: 3145728         # floor of the LV size; starts at 3 GiB
+  physicalSizeKib: 4718592         # floor of the LV size; starts at 4.5 GiB
   maxPhysicalSizeKib: 105922560    # the cap, section 4.3
   attach: {nodes: [node-a], writerNode: node-a}
 status:
@@ -228,7 +228,17 @@ status:
     refreshedSizeKib: 15728640
     requestedPhysicalSizeKib: 15728640
     allocatedKib: 11534336         # new: highest offset the image has written to
+  volumes:
+  - volumeNumber: 0
+    devicePath: /dev/mapper/bs-pvc-6a1f_00000
+    allocatedKib: 15728640         # the LV: what the pool has given up (10)
 ```
+
+The shared report keeps `allocatedKib` across releases, and a new attach on any node seeds its growth loop from the largest value any node reported (7.4, 9.2).
+
+The conditions are `ImageFull` and `Contended` on the `SharedVolume` (4.3, 9) and `GrowthStarved` on the `SharedSpace` (10).
+
+**Decision (QN1): the API surface is as above.** `Resource.status.shared[].allocatedKib` is the one new status field. `SharedSpace.spec.qcow2` replaces `spec.thin` with the six fields of section 7 and 10, each defaulted by the API server and checked by CEL: `suspendBelowMiB < extendBelowMiB`, `minExtendStepMiB <= maxExtendStepMiB`, `suspendBelowMiB >= 64`, `growthReservePercent` between 0 and 90. No object with `spec.thin` holds data (2.1). The satellite turns the fields into the supervisor's policy in one function (`pkg/sharedlun/thin/policy.go`), which the controller uses for the initial size as well.
 
 **Decision (Q1): the kind is `SHARED_LVM_QCOW2`, one pool kind per format over one VG.** The name says what is on the LV; "thin" in LVM's vocabulary means a thin pool, which this is not. A node that wants both formats registers two pools with the same VG and the same `sharedSpaceID`; both report the same free space manager name, so the VG is counted once. Everything in blockstor and LINSTOR that depends on thinness is keyed by pool kind (`pkg/rest/oversubscription.go:56-66`, `pkg/placer/oversub.go:149-158`), and linstor-csi selects by `storagePool`, so a per-volume format property would need a second way to say all of that. The rename touches the enum and its CEL rules (`api/v1alpha1/storagepool_types.go:50-69`), `pkg/api/v1/storage_pool.go:127-170`, `pkg/satellite/factory.go:45-98` and the two oversubscription lists. No object of the old name can hold data: the coordinator never created a qcow2 volume (2.1).
 
@@ -244,14 +254,17 @@ status:
 | `status.physicalSizeKib` | the LV now | the coordinator |
 | `Resource.status.shared[].requestedPhysicalSizeKib` | what the writer asks for | the writer's satellite |
 | `Resource.status.shared[].allocatedKib` | how far into the LV the image has written | the writer's satellite, from the supervisor |
+| `Resource.status.volumes[].allocatedKib` | the LV's size, served as `allocated_size_kib` | the writer's satellite |
 
-The initial size is `min(cap, extendBelowMiB + minExtendStepMiB)`, 3 GiB with the defaults. A volume whose cap is below that is fully allocated from the start and never grows.
+The initial size is `min(cap, extendBelowMiB + minExtendStepMiB)`, 4.5 GiB with the defaults. vdsm starts a new disk at one chunk, 2.5 GiB, and asks for the next chunk after 512 MiB of writes; this start leaves a full step before the first request. A volume whose cap is below that is fully allocated from the start and never grows.
 
 ### 4.3 The cap
 
 **Decision (Q3): the cap is the fully allocated image size plus headroom for leaked clusters, computed in Go.** A fully allocated image needs its data clusters plus L1, L2 and refcount structures. With 64 KiB clusters that is the header, one L2 table per 512 MiB, an L1 table, one refcount block per 2 GiB of image and a refcount table: 107 390 828 544 bytes for 100 GiB, which is what `qemu-img measure` printed (10 GiB: 10 739 318 784; 1 TiB: 1 099 679 662 080; 10 TiB: 10 996 794 392 576). The controller that writes the spec has no `qemu-img`, so the number is computed by a pure function and pinned in a unit test to those four measured values and, on the stand, to `qemu-img measure` over a grid of sizes.
 
-The headroom is `max(1 % of the virtual size, 256 MiB)`, rounded up to an extent. A daemon killed between the write of a refcount and the write of the L2 entry that uses it leaks that cluster: the image stays consistent and the cluster stays taken until a repair. The leak per kill is bounded by the allocations in flight, megabytes in practice. Phase 1 had one extent of headroom, which one kill under load can exceed; vdsm has 10 %, sized for internal snapshots and bitmaps that are not used here. The 1 % is an assumption until X7 measures the leak. A volume that reaches the cap and still needs space is suspended with a condition `ImageFull`, not corrupted; `qemu-img check -r leaks` on the detached volume frees the leaked clusters. Doing that repair automatically is a follow-up.
+The headroom is `max(1 % of the virtual size, 256 MiB)`, rounded up to an extent. A daemon killed between the write of a refcount and the write of the L2 entry that uses it leaks that cluster: the image stays consistent and the cluster stays taken until a repair. The leak per kill is bounded by the allocations in flight, megabytes in practice. Phase 1 had one extent of headroom, which one kill under load can exceed; vdsm has 10 %, sized for internal snapshots and bitmaps that are not used here. The 1 % is an assumption until X7 measures the leak. The coordinator sets the condition `ImageFull` on a volume whose LV is at the cap and whose image has written past the size of a fully allocated image (`allocatedKib` above the measured size): leaked clusters are taking the headroom. `qemu-img check -r leaks` on the detached volume frees them. Doing that repair automatically is a follow-up.
+
+Open: at the cap the supervisor arms no mark (7.1), so a write that needs a cluster beyond the headroom fails with `ENOSPC` instead of pausing. A second mark at the cap cannot be the same `suspendBelowMiB`, because a healthy, fully written image stays only the headroom, 256 MiB for small volumes, below the cap. Closing it needs a headroom of at least `suspendBelowMiB` above the measured size, or a suspend at the cap tied to `ImageFull`; X7 measures how much a kill leaks.
 
 | Alternative | Why not |
 |---|---|
@@ -434,7 +447,7 @@ How much to ask for. The numbers below are for a 200 GiB volume with 10 GiB writ
 
 Extensions are not free in this design. Each is a VG metadata write, and one coordinator performs them for every volume of the space, one at a time, with a metadata check before each. Fifty volumes restoring at 200 MiB/s each with a fixed 4 GiB step ask for an extension every 0.4 s in total; what the coordinator can do per second is not measured (X3), and when it cannot keep up, volumes reach their suspend mark and pause. A fixed step large enough for the fast case wastes space on every idle volume, and thin provisioning exists for the idle ones.
 
-**Decision (Q13): the step follows the write rate, between a small minimum and a bounded maximum.**
+**Decision (Q13): the step can follow the write rate, between a minimum and a bounded maximum.**
 
 ```
 rate    = (highest offset now - highest offset at the previous request) / time since then
@@ -444,13 +457,23 @@ request = round up to an extent(highest offset + extendBelowMiB + step), at most
 
 For the first request after an attach the previous point is the attach. Under a steady load a volume asks about once per horizon whatever its rate, so the coordinator's load is bounded by the number of busy volumes divided by the horizon and not by how fast they write. When the load stops, the next request, whenever it comes, sees a low rate and takes the minimum. The step is a pure function of four numbers and is tested as a table.
 
-Against a doubling step: this one reaches the right size in one extension instead of approaching it through several, and it comes back down when the write rate does. Setting `minExtendStepMiB` equal to `maxExtendStepMiB` gives a fixed step; 2560 with `extendBelowMiB: 2048` is vdsm's behaviour exactly.
+Against a doubling step: this one reaches the right size in one extension instead of approaching it through several, and it comes back down when the write rate does. Setting `minExtendStepMiB` equal to `maxExtendStepMiB` gives a fixed step.
 
-The minimum is 1 GiB, not vdsm's 2.5 or phase 1's 4: with the rate deciding the fast case, the minimum only sets how much an idle volume holds, and a thousand idle volumes at 3 GiB instead of 6 GiB is 3 TiB of the LUN.
+**Decision (QN2): the default is oVirt's policy, a fixed step of 2560 MiB asked for when less than 2048 MiB is free; the rate is an opt-in.** The defaults are `minExtendStepMiB = maxExtendStepMiB = 2560` and `extendBelowMiB = 2048`, so the formula above reduces to vdsm's and the rate and the horizon change nothing until an operator widens the step range. The numbers are vdsm's shipped ones, which oVirt has run on block storage domains for years:
 
-**Needs owner (QN2): the default policy.** Proposed: rate-following as above. The alternative is vdsm's fixed chunk as the default and the rate as an opt-in; the fields are the same either way.
+- `lib/vdsm/common/config.py.in`, section `[irs]`: `volume_utilization_chunk_mb = 2560`, `volume_utilization_percent = 20`. The percent is the utilisation of a chunk, not its free share: the free-space limit is the other 80 %.
+- `lib/vdsm/virt/vmdevices/storage.py`, class `Drive`: `VOLWM_FREE_PCT = 100 - volume_utilization_percent`, `watermarkLimit = VOLWM_FREE_PCT * volExtensionChunk // 100` (2048 MiB), `getNextVolumeSize = round(physical + volExtensionChunk, MiB)`, at most `capacity * 1.1`. `lib/vdsm/virt/thinp.py` extends when `physical - allocation < watermarkLimit`.
+- These defaults date from vdsm commit a90335c (2022-02-22, "config: Increase thin provisioning threshold"), which raised them from 1024 MiB and 50 % (an extension at 512 MiB free). The reason given: an extension took 2.2 to 6.2 s, 3.7 s on average, so a guest writing faster than about 138 MiB/s paused; the cost accepted was that a new empty disk takes 2.5 GiB instead of 1 GiB.
 
-What the step does not change is the time an extension has before the volume pauses: `(extendBelow - suspendBelow) / rate`, 5 s at 200 MiB/s and 1 s at 1 GiB/s. On a LUN that sustains more than a few hundred MiB/s the operator raises `extendBelowMiB`; X3 gives the number to compare against.
+At the first mark the request is `highest + 2048 MiB + 2560 MiB = LV size + 2560 MiB`, vdsm's next size. The difference to vdsm is the second mark: vdsm lets the guest run until the LV is full and relies on QEMU pausing the VM on `ENOSPC`, while here requests already below the device-mapper device cannot be held (7.4), so the device is suspended while there is still room for them.
+
+**`suspendBelowMiB` defaults to 1024, half of the first mark.** Three things bound it. It must stay below `extendBelowMiB`, and the gap between the two is the time an extension has before a volume pauses: `(extendBelow - suspendBelow) / rate`, 1 GiB of writes, so 5 s at 200 MiB/s and about 3.7 s, vdsm's average round trip, at 277 MiB/s. It must exceed what can be in flight below the device: the supervisor keeps that at three quarters of it, 768 MiB, by lowering the disk's `max_sectors_kb` from the kernel's 1280 KiB to 768 KiB for four queues of 256 (7.4). A smaller value, 512, would halve the request size again and buys only 512 MiB more of time before the pause; a larger one, 1536, takes that time away. A LUN that sustains more than a few hundred MiB/s per volume raises `extendBelowMiB`, as vdsm's own commit did; X3 gives the round trip to compare against.
+
+| Alternative | Why not |
+|---|---|
+| Rate-following by default, 1 GiB to 32 GiB over 60 s | less space held by idle volumes (3 GiB instead of 4.5), fewer extensions under a burst, but not run in production anywhere; available by setting the range |
+| vdsm's numbers before 2022, 1024 MiB at 50 % | vdsm itself replaced them because guests paused at 138 MiB/s |
+| An extension at 1280 MiB free (2560 at 50 %) | not a combination vdsm ever shipped |
 
 ### 7.3 The round trip
 
@@ -479,7 +502,7 @@ In both shapes the daemon is told nothing: QEMU writes past the old end of a `ho
 | the Kubernetes API is unreachable | the same, until it is back |
 | this node's satellite is down | the supervisor still suspends; the request leaves when the satellite is back |
 | the VG is full | `ExtendFailed` on the `SharedVolume` and an Event; paused until space appears |
-| the image reached the cap with leaked clusters | `ImageFull`; paused until repaired (4.3) |
+| the image reached the cap with leaked clusters | `ImageFull`; a write past the headroom fails, which is open (4.3) |
 
 In all of them the workload is paused, not corrupted, and not told about an error it would have to handle.
 
@@ -734,7 +757,7 @@ The virtual sizes of a qcow2 pool may exceed the VG. The existing oversubscripti
 
 A full VG does not corrupt anything, and it does pause every growing volume at once. Two pools draw from one VG, and a large raw volume can take the space that existing qcow2 volumes were going to grow into.
 
-**Decision (Q17): new volumes stop before growth does.** The placer and the create path treat `growthReservePercent` of the VG, 10 by default, as unavailable for new volumes of either pool, raw or qcow2, as long as qcow2 volumes below their cap exist. Extensions of existing volumes use everything. The space also reports a condition `GrowthStarved` when free space is below the sum of the open growth requests, and the coordinator emits an Event for each failed extension. Metrics per volume: virtual, LV size, allocated, cap, suspended seconds.
+**Decision (QN5, replaces Q17): as in LINSTOR, a qcow2 pool is governed by the oversubscription ratios alone, exactly like `LVM_THIN`.** `MaxOversubscriptionRatio`, `MaxFreeCapacityOversubscriptionRatio` and `MaxTotalCapacityOversubscriptionRatio` apply to `SHARED_LVM_QCOW2` through the same thin lists as to `LVM_THIN` (`pkg/rest/oversubscription.go`, `isThinProvider`; `pkg/placer/oversub.go`, `isThinForOversub`; both pinned by a test). An operator who wants growth to win over new volumes sets `growthReservePercent`, 0 (off) by default: the placer and the create path then treat that share of the VG as unavailable for new volumes of either pool as long as qcow2 volumes below their cap exist, and extensions use everything. The field is in the API; the placer does not read it yet (13). The space also reports a condition `GrowthStarved` when free space is below the sum of the open growth requests, and the coordinator emits an Event for each failed extension. Metrics per volume: virtual, LV size, allocated, cap, suspended seconds.
 
 ## 11. On the wire
 
@@ -780,7 +803,7 @@ What LINSTOR itself answers for these on a shared `LVM_THIN` pool has not been c
 | the supervisor crashes, or the QSD pod is replaced | every qcow2 volume of the node pauses | the new supervisor restarts every daemon that has a permit (5.5) |
 | the QSD pod is gone for good (image missing, modules missing) | the node's qcow2 volumes stay paused; the pool reports `Faulty`; nothing new is placed or attached there | fix the pod. The node keeps its locks, so nothing else takes the volumes over |
 | the LV runs short and the coordinator is slow, gone, or unreachable | the volume pauses at the second mark | resumes when the LV has grown (7.4) |
-| the VG is full | growing volumes pause one by one; creates were refused earlier (Q17) | free or add space |
+| the VG is full | growing volumes pause one by one; creates are held back by the oversubscription ratios, or earlier with `growthReservePercent` (QN5) | free or add space |
 | the Kubernetes API is unreachable | no create, attach, detach or resize, and with a central LV service no extension; attached volumes run until their margin is used, then pause | everything resumes with the API |
 | a node with a volume open dies | the volume is attachable nowhere while the dead node holds the lock | somebody who may decide that the node is dead has the provider fence it, which frees every volume it held in that space; the next attach opens the image; leaked clusters at most |
 | a node with a volume open is cut off from the API, or its node object is deleted | its workloads keep running on the LUN and it keeps the lock; elsewhere the volume is blocked | on return it carries on. Getting the volume elsewhere means fencing the node, which is not blockstor's |
@@ -821,6 +844,7 @@ Section 6.2. Decided on X11's numbers.
 | Automatic leak repair | `qemu-img check -r leaks` at the first attach after an unclean close |
 | Per-volume upgrade handover between two QSD pods | 5.6, if X1 calls for it |
 | Discard of an LV's extents on delete | for LUNs that are thin themselves; `lvremove` with discards can outlast the coordinator's command timeout |
+| `growthReservePercent` in the placer and the create path | the field is in the API, off by default (QN5); nothing reads it yet |
 | A watchdog on the supervisor | closes the stuck-supervisor case of 7.4 |
 
 ## 14. What changes in the code already written
@@ -837,7 +861,7 @@ Section 6.2. Decided on X11's numbers.
 | `pkg/sharedlun/attacher/attacher.go:317-361` | activate is `lvchange -ay` | for qcow2: lock, activation, permit, then the supervisor call (8.2), and the reverse order on the way out (8.3); standby and takeover (9.2); the cleanup of 8.4 |
 | `pkg/qsd/daemon/spec.go:73-87, 143-193` | one graph: image | kinds `image`, `standby` (a drain daemon, then no daemon, 9.2), `drain`; `backing: null`; `discard=unmap`; device-mapper name, virtual size, policy |
 | `pkg/qsd/daemon/daemon.go:177-204, 388-399` | a dead daemon is revived on the image for teardown | revived as a drain daemon when the stop is a kill |
-| `pkg/qsd/supervisor/policy.go:24-95` | fixed step; initial size one step | rate-following step (Q13); initial size `extendBelow + minStep` |
+| `pkg/qsd/supervisor/policy.go:24-95` | fixed step; initial size one step | a step range (Q13) with a fixed 2560 MiB step by default (QN2); initial size `extendBelow + minStep` |
 | `pkg/qsd/supervisor/watcher.go:67-146` | one threshold; suspend decided on a poll; state in memory | two-stage threshold (Q12); state persisted; LV size from the device |
 | `pkg/qsd/supervisor/supervisor.go:128-264` | restart on a 5 s tick; sequential starts; no watcher run | restart on exit; concurrent starts; a watcher and a suspender per daemon; the permit check before every start on an image; a kind change persisted before `quit`; `msg_timeout` on every device |
 | `pkg/qsd/server/server.go:199-207` | four routes | the routes of 5.3 |
@@ -928,22 +952,22 @@ Stages 1 to 4 are the fixed scope. Stage 2 can start before phase 1 is merged, b
 | Q10 | KubeVirt VMs | the same block device through CSI, opened raw; vhost-vdpa is a follow-up |
 | Q11 | Cache modes | `cache.direct=on` and `writethrough=on`, fixed |
 | Q12 | Growth trigger | two write thresholds, both event-driven, a poll behind them |
-| Q13 | Growth step | write rate times a 60 s horizon, between 1 GiB and 32 GiB; equal bounds give a fixed step |
+| Q13 | Growth step | write rate times a horizon, within a step range; equal bounds give a fixed step |
 | Q14 | No space in time | suspend the device; never an error for lack of space |
 | Q15 | Teardown after a kill | a drain daemon that fails every request and never opens the LV |
 | Q16 | Second node | the second node holds no lock, has no active LV and does not open the image; its device refuses requests until QEMU has opened it, then holds them; the first held request moves the image, by release and acquire of the lock. Growth goes on throughout. NBD forwarding is rejected by the owner |
-| Q17 | A filling VG | new volumes are refused below a growth reserve; extensions use everything |
+| Q17 | A filling VG | replaced by QN5 |
 | Q18 | Who enforces rule 2 where images are opened | a permit file per volume, written by the satellite under the lock and checked by the supervisor before every start |
+| QN1 | API surface | `SharedSpace.spec.qcow2` with six fields in place of `spec.thin`, defaulted and checked by CEL; `Resource.status.shared[].allocatedKib`; the conditions `ImageFull`, `GrowthStarved` and `Contended` (4.1) |
+| QN2 | Default growth policy | oVirt's: a fixed 2560 MiB step asked for below 2048 MiB free (vdsm `volume_utilization_chunk_mb`, `volume_utilization_percent`, commit a90335c); `suspendBelowMiB` 1024; the rate is an opt-in by widening the step range (7.2) |
+| QN5 | A filling VG | as in LINSTOR: the oversubscription ratios alone, as for `LVM_THIN`; `growthReservePercent` optional, 0 by default (10) |
 
 **Needs owner**
 
 | # | Question | Proposed |
 |---|---|---|
-| QN1 | New and changed API surface: `SharedSpace.spec.qcow2` with six fields in place of `spec.thin`; `Resource.status.shared[].allocatedKib`; the conditions `ImageFull` and `GrowthStarved`; a mark of waiting I/O in `Resource.status.shared[]` in place of `forwardStoppedEpoch` and `forwardEndpoint`, and the condition `Contended` (stage 5); the permit directory under `/run/blockstor/qsd` | as in sections 4.1, 7, 9 and 10 |
-| QN2 | Default growth policy: rate-following, or vdsm's fixed 2560 MiB chunk with the rate as an opt-in (7.2) | rate-following |
 | QN3 | Upgrading the QSD image pauses every qcow2 volume of a node for the pod replacement, target under 10 s; the per-volume handover is built only if X1 says the pause is too long (5.6) | accept the pause for the first release |
 | QN4 | Live migration of qcow2 volumes is the last stage and is dropped if X9 fails. It stalls the target guest once, for one takeover after the switchover: 1 to 2.5 s by estimate plus the lock's release and acquire, not measured (9.3). Until then VMs that must migrate live use the raw pool | yes |
-| QN5 | The growth reserve refuses new volumes, raw ones included, when less than 10 % of the VG is free (section 10) | yes, per space, 0 turns it off |
 | QN6 | A stuck supervisor is the one case where a full LV is an I/O error and not a pause (7.4). Closing it needs a watchdog on the supervisor inside the pod | not in this phase |
 | QN7 | Two nodes on a qcow2 volume are not concurrent sharing: one node at a time does I/O and the other waits (9.5) | accept, as a known delta; the raw pool is the one that shares |
 | QN8 | The standby device is armed by a rule about who has it open, not by an event (9.2). If X9 shows it arming too late even once, the fallback arms from the start and every migration then stalls the source guest once, for up to two takeovers | the rule first, the fallback on evidence |
