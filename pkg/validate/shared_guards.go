@@ -149,6 +149,18 @@ func SharedSnapshot(replicas []apiv1.Resource, pools []apiv1.StoragePool) error 
 	return nil
 }
 
+// SharedEffectiveLayerStack is the layer stack of a definition in a
+// shared pool: the explicit one (the definition's, else its group's),
+// else STORAGE. DRBD over one copy replicates nothing, so the default
+// stack of the local kinds does not apply (docs/shared-lun.md 6.5).
+func SharedEffectiveLayerStack(explicit []string) []string {
+	if len(explicit) > 0 {
+		return explicit
+	}
+
+	return []string{apiv1.LayerKindStorage}
+}
+
 // SharedLayerStack refuses DRBD and LUKS in the layer stack of a
 // definition placed in a shared pool.
 func SharedLayerStack(stack []string) error {

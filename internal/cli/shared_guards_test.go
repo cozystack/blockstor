@@ -214,3 +214,23 @@ func TestSharedAutoplaceNativeDoor(t *testing.T) {
 		t.Fatalf("replicas %v; want n1 and n2 in san", flags)
 	}
 }
+
+// docs/shared-lun.md 6.5: a definition with no layer list placed in a
+// shared pool gets STORAGE, not the DRBD default.
+func TestSharedReplicaCreateDefaultsToStorageNativeDoor(t *testing.T) {
+	t.Parallel()
+
+	app, _, errBuf := newApp(t, func(ctx context.Context, backend store.Store) {
+		seedSharedCluster(ctx, backend)
+		_ = backend.ResourceDefinitions().Create(ctx, &apiv1.ResourceDefinition{Name: "pvc-new"})
+	})
+
+	if got := app.Run(t.Context(), []string{"resource", "create", "n1", "pvc-new", "--storage-pool", "san"}); got != 0 {
+		t.Fatalf("create exit %d: %s", got, errBuf.String())
+	}
+
+	rd, err := appStore(t, app).ResourceDefinitions().Get(t.Context(), "pvc-new")
+	if err != nil || !slices.Equal(rd.LayerStack, []string{apiv1.LayerKindStorage}) {
+		t.Fatalf("stack %v (%v); want [STORAGE]", rd.LayerStack, err)
+	}
+}

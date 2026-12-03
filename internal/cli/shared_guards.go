@@ -88,9 +88,9 @@ func refuseSharedSnapshot(ctx context.Context, run *runContext, rdName string) e
 	return nil
 }
 
-// definitionStack returns the layer stack a replica of rdName gets: the
-// definition's, else the one the caller asked for, else its group's,
-// else the default.
+// definitionStack returns the layer stack a replica of rdName is asked
+// to get: the definition's, else the one the caller asked for, else its
+// group's; nil when none names one.
 func definitionStack(ctx context.Context, run *runContext, rdName string, asked []string) []string {
 	def, err := run.Store.ResourceDefinitions().Get(ctx, rdName)
 	if err == nil && len(def.LayerStack) > 0 {
@@ -106,7 +106,26 @@ func definitionStack(ctx context.Context, run *runContext, rdName string, asked 
 		return group.SelectFilter.LayerStack
 	}
 
-	return apiv1.DefaultLayerStack()
+	return nil
+}
+
+// pinSharedLayerStack writes the stack of a definition placed in a shared
+// pool onto it when it has none: the one the caller asked for, else
+// STORAGE (docs/shared-lun.md 6.5). The dispatcher falls back to DRBD.
+func pinSharedLayerStack(ctx context.Context, run *runContext, rdName string, asked []string) error {
+	err := run.Store.ResourceDefinitions().PatchResourceDefinitionSpec(ctx, rdName,
+		func(def *apiv1.ResourceDefinition) error {
+			if len(def.LayerStack) == 0 {
+				def.LayerStack = validate.SharedEffectiveLayerStack(asked)
+			}
+
+			return nil
+		})
+	if err != nil {
+		return fmt.Errorf("set the layer stack of %s: %w", rdName, err)
+	}
+
+	return nil
 }
 
 // refuseSharedReplicaCreate checks a replica about to be created (6.5).
@@ -121,10 +140,15 @@ func refuseSharedReplicaCreate(ctx context.Context, run *runContext, res *apiv1.
 		pool = &named
 	}
 
+	shared := pool != nil && apiv1.IsSharedPoolKind(pool.ProviderKind)
+
 	stack := definitionStack(ctx, run, res.Name, nil)
+	if !shared && len(stack) == 0 {
+		stack = apiv1.DefaultLayerStack()
+	}
 
 	err = validate.SharedReplicaCreate(res, pool, stack, replicas, pools)
-	if err == nil && pool != nil && apiv1.IsSharedPoolKind(pool.ProviderKind) {
+	if err == nil && shared {
 		node, nodeErr := run.Store.Nodes().Get(ctx, res.NodeName)
 		if nodeErr != nil {
 			return fmt.Errorf("get node %s: %w", res.NodeName, nodeErr)
@@ -137,11 +161,16 @@ func refuseSharedReplicaCreate(ctx context.Context, run *runContext, res *apiv1.
 		return fmt.Errorf("create resource %s on %s: %w", res.Name, res.NodeName, err)
 	}
 
+	if shared {
+		return pinSharedLayerStack(ctx, run, res.Name, nil)
+	}
+
 	return nil
 }
 
 // refuseSharedAutoplace checks an autoplace into shared pools: the layer
 // list is STORAGE only and no local pool is named beside a shared one.
+// A definition without a stack gets STORAGE.
 func refuseSharedAutoplace(ctx context.Context, run *runContext, rdName string, filter *apiv1.AutoSelectFilter) error {
 	pools, err := run.Store.StoragePools().List(ctx)
 	if err != nil {
@@ -155,6 +184,10 @@ func refuseSharedAutoplace(ctx context.Context, run *runContext, rdName string, 
 
 	if err != nil {
 		return fmt.Errorf("autoplace %s: %w", rdName, err)
+	}
+
+	if shared {
+		return pinSharedLayerStack(ctx, run, rdName, filter.LayerStack)
 	}
 
 	return nil

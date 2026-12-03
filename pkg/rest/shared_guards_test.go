@@ -382,7 +382,7 @@ func TestSharedAutoplaceGate(t *testing.T) {
 			false, "STORAGE only",
 		},
 		"shared pool with the default stack": {
-			nil, apiv1.AutoSelectFilter{PlaceCount: 2, StoragePool: "san"}, false, "STORAGE only",
+			nil, apiv1.AutoSelectFilter{PlaceCount: 2, StoragePool: "san"}, true, "",
 		},
 		"shared and local pools named": {
 			[]string{apiv1.LayerKindStorage},
@@ -398,6 +398,11 @@ func TestSharedAutoplaceGate(t *testing.T) {
 			rd := apiv1.ResourceDefinition{Name: "pvc-new", LayerStack: tc.stack}
 			rec := httptest.NewRecorder()
 
+			err := st.ResourceDefinitions().Create(t.Context(), &rd)
+			if err != nil {
+				t.Fatalf("seed rd: %v", err)
+			}
+
 			got := srv.refuseAutoplaceMultiPlaceWithoutReplication(t.Context(), rec, &rd, &tc.filter)
 			if got != tc.allow {
 				t.Fatalf("allowed %v, want %v: %d %s", got, tc.allow, rec.Code, rec.Body.String())
@@ -405,6 +410,15 @@ func TestSharedAutoplaceGate(t *testing.T) {
 
 			if !tc.allow && (rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), tc.want)) {
 				t.Fatalf("got %d %s; want 400 naming %q", rec.Code, rec.Body.String(), tc.want)
+			}
+
+			// A definition without a stack placed in a shared pool gets
+			// STORAGE, not the DRBD default (docs/shared-lun.md 6.5).
+			if tc.allow && tc.stack == nil {
+				stored, getErr := st.ResourceDefinitions().Get(t.Context(), "pvc-new")
+				if getErr != nil || !slices.Equal(stored.LayerStack, []string{apiv1.LayerKindStorage}) {
+					t.Fatalf("stored stack %v (%v); want [STORAGE]", stored.LayerStack, getErr)
+				}
 			}
 		})
 	}
@@ -433,5 +447,30 @@ func TestSharedDevicePoolRefused(t *testing.T) {
 				t.Fatalf("got %d %s; want 400", code, got)
 			}
 		})
+	}
+}
+
+// docs/shared-lun.md 6.5: a definition with no layer list whose first
+// replica lands in a shared pool gets STORAGE, not the DRBD default.
+func TestSharedReplicaCreateDefaultsToStorage(t *testing.T) {
+	st := seedSharedDefinition(t)
+
+	err := st.ResourceDefinitions().Create(t.Context(), &apiv1.ResourceDefinition{Name: "pvc-new"})
+	if err != nil {
+		t.Fatalf("seed rd: %v", err)
+	}
+
+	base, stop := startServerWithStore(t, st)
+	defer stop()
+
+	code, body := sharedCall(t, http.MethodPost, base+"/v1/resource-definitions/pvc-new/resources",
+		`{"resource":{"node_name":"n1","props":{"StorPoolName":"san"}}}`)
+	if code >= http.StatusMultipleChoices {
+		t.Fatalf("create: %d %s", code, body)
+	}
+
+	rd, err := st.ResourceDefinitions().Get(t.Context(), "pvc-new")
+	if err != nil || !slices.Equal(rd.LayerStack, []string{apiv1.LayerKindStorage}) {
+		t.Fatalf("stack %v (%v); want [STORAGE]", rd.LayerStack, err)
 	}
 }

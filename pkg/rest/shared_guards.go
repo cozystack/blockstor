@@ -136,15 +136,20 @@ func (s *Server) refuseSharedReplicaCreate(w http.ResponseWriter, r *http.Reques
 		pool = &named
 	}
 
+	shared := pool != nil && apiv1.IsSharedPoolKind(pool.ProviderKind)
+
 	var stack []string
 
 	rd, rdErr := s.Store.ResourceDefinitions().Get(r.Context(), rdName)
 	if rdErr == nil {
-		stack = s.resolveAutoplaceLayerStack(r.Context(), &rd)
+		stack = s.explicitLayerStack(r.Context(), &rd)
+		if !shared && len(stack) == 0 {
+			stack = apiv1.DefaultLayerStack()
+		}
 	}
 
 	err = validate.SharedReplicaCreate(res, pool, stack, replicas, pools)
-	if err == nil && pool != nil && apiv1.IsSharedPoolKind(pool.ProviderKind) {
+	if err == nil && shared {
 		node, nodeErr := s.Store.Nodes().Get(r.Context(), res.NodeName)
 		if nodeErr != nil {
 			return writeSharedRefusal(w, nil, fmt.Errorf("get node %s: %w", res.NodeName, nodeErr))
@@ -153,7 +158,47 @@ func (s *Server) refuseSharedReplicaCreate(w http.ResponseWriter, r *http.Reques
 		err = validate.SharedNodeInSpace(pool, node.Props)
 	}
 
+	if err == nil && shared && len(stack) == 0 {
+		return writeSharedRefusal(w, nil, s.pinSharedLayerStack(r.Context(), rdName))
+	}
+
 	return writeSharedRefusal(w, err, nil)
+}
+
+// explicitLayerStack is the layer stack rd asks for, its own or its
+// group's; nil when neither names one.
+func (s *Server) explicitLayerStack(ctx context.Context, rd *apiv1.ResourceDefinition) []string {
+	if len(rd.LayerStack) > 0 {
+		return rd.LayerStack
+	}
+
+	if rd.ResourceGroupName != "" {
+		rg, err := getRGWithCacheRetry(ctx, s.Store, rd.ResourceGroupName)
+		if err == nil && len(rg.SelectFilter.LayerStack) > 0 {
+			return rg.SelectFilter.LayerStack
+		}
+	}
+
+	return nil
+}
+
+// pinSharedLayerStack writes the shared default stack (STORAGE) onto a
+// definition that names none, so the dispatcher, which falls back to
+// DRBD, renders what the shared pool takes (docs/shared-lun.md 6.5).
+func (s *Server) pinSharedLayerStack(ctx context.Context, rdName string) error {
+	err := s.Store.ResourceDefinitions().PatchResourceDefinitionSpec(ctx, rdName,
+		func(rd *apiv1.ResourceDefinition) error {
+			if len(rd.LayerStack) == 0 {
+				rd.LayerStack = validate.SharedEffectiveLayerStack(nil)
+			}
+
+			return nil
+		})
+	if err != nil {
+		return fmt.Errorf("set the layer stack of %s: %w", rdName, err)
+	}
+
+	return nil
 }
 
 // refuseSharedAutoplace checks an autoplace into shared pools: its
@@ -169,9 +214,25 @@ func (s *Server) refuseSharedAutoplace(ctx context.Context, w http.ResponseWrite
 	}
 
 	shared, err := validate.AutoplaceShared(filter, pools)
-	if err == nil && shared {
-		err = validate.SharedLayerStack(s.resolveAutoplaceLayerStack(ctx, rd))
+	if err != nil || !shared {
+		return shared, writeSharedRefusal(w, err, nil)
 	}
 
-	return shared, writeSharedRefusal(w, err, nil)
+	stack := s.explicitLayerStack(ctx, rd)
+
+	err = validate.SharedLayerStack(stack)
+	if err != nil {
+		return shared, writeSharedRefusal(w, err, nil)
+	}
+
+	if len(stack) == 0 {
+		err = s.pinSharedLayerStack(ctx, rd.Name)
+		if err != nil {
+			return shared, writeSharedRefusal(w, nil, err)
+		}
+
+		rd.LayerStack = validate.SharedEffectiveLayerStack(nil)
+	}
+
+	return shared, true
 }
