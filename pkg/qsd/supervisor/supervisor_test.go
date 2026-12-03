@@ -32,6 +32,7 @@ type fakeDriver struct {
 	mu       sync.Mutex
 	attached []daemon.Spec
 	detached []string
+	killed   []string
 	handles  map[string]*fakeHandle
 	failOn   string
 }
@@ -61,6 +62,15 @@ func (d *fakeDriver) Detach(_ context.Context, h supervisor.Handle) error {
 	defer d.mu.Unlock()
 
 	d.detached = append(d.detached, h.(*fakeHandle).name)
+
+	return nil
+}
+
+func (d *fakeDriver) Kill(h supervisor.Handle) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	d.killed = append(d.killed, h.(*fakeHandle).name)
 
 	return nil
 }
@@ -221,5 +231,38 @@ func TestManagerDriverRejectsForeignHandle(t *testing.T) {
 
 	if err := drv.Detach(context.Background(), &fakeHandle{}); !errors.Is(err, supervisor.ErrForeignHandle) {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+// D23: a killed daemon is not detached, and not started again once it
+// left the desired set.
+func TestKill(t *testing.T) {
+	t.Parallel()
+
+	src := &fakeSource{}
+	src.set(spec("a", "/dev/vg/a"))
+
+	drv := &fakeDriver{}
+	sup := &supervisor.Supervisor{Source: src, Driver: drv}
+
+	if err := sup.Reconcile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	src.set()
+
+	if err := sup.Kill("a"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := sup.Reconcile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	drv.mu.Lock()
+	defer drv.mu.Unlock()
+
+	if !slices.Equal(drv.killed, []string{"a"}) || len(drv.detached) != 0 || len(drv.attached) != 1 {
+		t.Fatalf("killed %v detached %v attached %d", drv.killed, drv.detached, len(drv.attached))
 	}
 }

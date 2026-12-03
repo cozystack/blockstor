@@ -54,6 +54,9 @@ type Handle interface {
 type Driver interface {
 	Attach(ctx context.Context, spec *daemon.Spec) (Handle, error)
 	Detach(ctx context.Context, handle Handle) error
+	// Kill ends a daemon with SIGKILL and leaves its device on the vDPA
+	// bus, as a crash would (D23).
+	Kill(handle Handle) error
 }
 
 // ManagerDriver adapts daemon.Manager to Driver.
@@ -80,6 +83,18 @@ func (d ManagerDriver) Detach(ctx context.Context, handle Handle) error {
 	}
 
 	return errors.WithStack(d.Manager.Detach(ctx, running))
+}
+
+// Kill implements Driver.
+func (d ManagerDriver) Kill(handle Handle) error {
+	running, ok := handle.(*daemon.Daemon)
+	if !ok {
+		return errors.Wrapf(ErrForeignHandle, "%T", handle)
+	}
+
+	d.Manager.Kill(running)
+
+	return nil
 }
 
 type entry struct {
@@ -152,6 +167,30 @@ func (s *Supervisor) Reconcile(ctx context.Context) error {
 	}
 
 	return errors.Join(errs...)
+}
+
+// Kill ends the daemon of name at once and forgets it, without the
+// orderly teardown of Detach: a node that was overruled must stop
+// writing now, and a graceful close would flush through a writer that
+// is no longer allowed to write (D23). The caller removes name from the
+// desired set first, or the next pass starts it again.
+func (s *Supervisor) Kill(name string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	ent := s.running[name]
+	if ent == nil {
+		return nil
+	}
+
+	err := s.Driver.Kill(ent.handle)
+	if err != nil {
+		return errors.Wrapf(err, "qsd: kill %s", name)
+	}
+
+	delete(s.running, name)
+
+	return nil
 }
 
 // Statuses lists the volumes the supervisor runs.
