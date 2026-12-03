@@ -574,10 +574,12 @@ func Offered(space *v1alpha1.SharedSpace, node string) bool {
 	return !slices.ContainsFunc(lasting, func(p string) bool { return strings.HasPrefix(seen.Reason, p) })
 }
 
-// Enforced reports whether space fences with a persistent reservation,
-// as recorded in spec (M5 of review r2): a lost status keeps it.
+// Enforced reports whether space fences with a persistent reservation:
+// as recorded in spec (M5 of review r2), so a lost status keeps it, or as
+// the coordinator reported before the controller recorded it (m2).
 func Enforced(space *v1alpha1.SharedSpace) bool {
-	return space.Spec.Reservations != v1alpha1.SharedSpaceReservationsDisabled && space.Spec.ReservationsEnforced
+	return space.Spec.Reservations != v1alpha1.SharedSpaceReservationsDisabled &&
+		(space.Spec.ReservationsEnforced || space.Status.Reservations.State == v1alpha1.SharedSpaceReservationsEnabled)
 }
 
 // Inactive reports whether a node's row carries the INACTIVE flag on the

@@ -39,6 +39,9 @@ import (
 // type itself.
 type SharedSpaceStore interface {
 	Get(ctx context.Context, id string) (crdv1alpha1.SharedSpace, error)
+	// GetDirect reads the space from the API server, past any cache: for
+	// a decision that releases a node's volumes (m2 of review r2).
+	GetDirect(ctx context.Context, id string) (crdv1alpha1.SharedSpace, error)
 	List(ctx context.Context) ([]crdv1alpha1.SharedSpace, error)
 	// Create creates the object and then writes the status it carries.
 	// ErrAlreadyExists when the id is taken: creating it is the claim of
@@ -173,8 +176,23 @@ func ForgetSharedNode(ctx context.Context, st Store, node string) error {
 	enforced := map[string]bool{}
 
 	for i := range spaces {
-		if attach.Enforced(&spaces[i]) {
-			enforced[spaces[i].Name] = true
+		space := spaces[i]
+		if !attach.Enforced(&space) {
+			// A cached copy may lag a space that has just become
+			// enforced; a release on it is decided on a direct read
+			// (m2 of review r2).
+			space, err = shared.SharedSpaces().GetDirect(ctx, space.Name)
+			if errors.Is(err, ErrNotFound) {
+				continue
+			}
+
+			if err != nil {
+				return fmt.Errorf("read shared space %s: %w", spaces[i].Name, err)
+			}
+		}
+
+		if attach.Enforced(&space) {
+			enforced[space.Name] = true
 		}
 	}
 
@@ -285,6 +303,11 @@ func (s *inMemorySharedSpaces) Get(_ context.Context, spaceID string) (crdv1alph
 	}
 
 	return *space.DeepCopy(), nil
+}
+
+// GetDirect implements SharedSpaceStore; the in-memory store has no cache.
+func (s *inMemorySharedSpaces) GetDirect(ctx context.Context, spaceID string) (crdv1alpha1.SharedSpace, error) {
+	return s.Get(ctx, spaceID)
 }
 
 func (s *inMemorySharedSpaces) List(context.Context) ([]crdv1alpha1.SharedSpace, error) {

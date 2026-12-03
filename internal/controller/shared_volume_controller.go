@@ -287,7 +287,7 @@ func (r *SharedVolumeReconciler) SetupWithManager(mgr ctrlmgr.Manager, st store.
 		Watches(&blockstoriov1alpha1.StoragePool{}, handler.EnqueueRequestsFromMapFunc(r.allSpaces)).
 		Watches(&blockstoriov1alpha1.SharedVolume{}, handler.EnqueueRequestsFromMapFunc(r.allSpaces)).
 		Named("shared-lun-fence").
-		Complete(&FenceReconciler{Client: r.Client, Store: st})
+		Complete(&FenceReconciler{Client: r.Client, Reader: mgr.GetAPIReader(), Store: st})
 	if err != nil {
 		return fmt.Errorf("set up shared-lun-fence: %w", err)
 	}

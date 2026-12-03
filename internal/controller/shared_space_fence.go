@@ -69,7 +69,18 @@ const (
 type FenceReconciler struct {
 	ctrl.Client
 
-	Store store.Store
+	// Reader reads the space past the cache before a decision (m2 of
+	// review r2); the Client when nil.
+	Reader ctrl.Reader
+	Store  store.Store
+}
+
+func (r *FenceReconciler) direct() ctrl.Reader {
+	if r.Reader != nil {
+		return r.Reader
+	}
+
+	return r.Client
 }
 
 // Reconcile implements reconcile.Reconciler for SharedSpaces.
@@ -96,7 +107,7 @@ func (r *FenceReconciler) Reconcile(ctx context.Context, req reconcile.Request) 
 		return reconcile.Result{}, err
 	}
 
-	err = r.Get(ctx, req.NamespacedName, &space)
+	err = r.direct().Get(ctx, req.NamespacedName, &space)
 	if err != nil {
 		return reconcile.Result{}, ctrl.IgnoreNotFound(err)
 	}
@@ -121,7 +132,7 @@ func (r *FenceReconciler) decide(ctx context.Context, spaceID string, pools []st
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		var space blockstoriov1alpha1.SharedSpace
 
-		err := r.Get(ctx, ctrl.ObjectKey{Name: spaceID}, &space)
+		err := r.direct().Get(ctx, ctrl.ObjectKey{Name: spaceID}, &space)
 		if err != nil {
 			return err
 		}

@@ -19,6 +19,7 @@ limitations under the License.
 package store_test
 
 import (
+	"context"
 	"errors"
 	"testing"
 
@@ -186,6 +187,58 @@ func TestUpdateAttachChecksTheRules(t *testing.T) {
 	got, _ := st.SharedVolumes().Get(t.Context(), vol.Name)
 	if got.Spec.Attach.Epoch != 1 {
 		t.Fatalf("a refused write landed: %+v", got.Spec.Attach)
+	}
+}
+
+// staleSpaces lists every space as it was before reservations were
+// enforced, as a lagging cache does; GetDirect answers the truth.
+type staleSpaces struct{ store.SharedSpaceStore }
+
+func (s staleSpaces) List(ctx context.Context) ([]crdv1alpha1.SharedSpace, error) {
+	spaces, err := s.SharedSpaceStore.List(ctx)
+	for i := range spaces {
+		spaces[i].Spec.ReservationsEnforced = false
+		spaces[i].Status.Reservations.State = crdv1alpha1.SharedSpaceReservationsEnabling
+	}
+
+	return spaces, err //nolint:wrapcheck // the fake's answer
+}
+
+type staleStore struct{ *store.InMemory }
+
+func (s staleStore) SharedSpaces() store.SharedSpaceStore {
+	return staleSpaces{s.InMemory.SharedSpaces()}
+}
+
+// m2 of review r2: a space that has just become enforced is not released
+// on a stale cached copy; the release is decided on a direct read.
+func TestForgetSharedNodeReadsTheSpaceDirectly(t *testing.T) {
+	t.Parallel()
+
+	mem := store.NewInMemory()
+
+	space := &crdv1alpha1.SharedSpace{ObjectMeta: metav1.ObjectMeta{Name: "san-a"}}
+	space.Spec.ReservationsEnforced = true
+	space.Status.Reservations.State = crdv1alpha1.SharedSpaceReservationsEnabled
+
+	if err := mem.SharedSpaces().Create(t.Context(), space); err != nil {
+		t.Fatal(err)
+	}
+
+	vol := sharedVolume("pvc-1", 0)
+	vol.Spec.Attach = crdv1alpha1.SharedVolumeAttach{Epoch: 4, Nodes: []string{"node-a"}}
+
+	if err := mem.SharedVolumes().Create(t.Context(), vol); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := store.ForgetSharedNode(t.Context(), staleStore{mem}, "node-a"); err != nil {
+		t.Fatal(err)
+	}
+
+	got, _ := mem.SharedVolumes().Get(t.Context(), vol.Name)
+	if len(got.Spec.Attach.Nodes) != 1 || len(got.Spec.Attach.Fenced) != 0 {
+		t.Fatalf("an enforced space was released on a stale read: %+v", got.Spec.Attach)
 	}
 }
 

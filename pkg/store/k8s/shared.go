@@ -33,12 +33,36 @@ import (
 var _ store.SharedStore = (*Store)(nil)
 
 // SharedSpaces implements store.SharedStore.
-func (s *Store) SharedSpaces() store.SharedSpaceStore { return &sharedSpaces{c: s.c} }
+func (s *Store) SharedSpaces() store.SharedSpaceStore {
+	return &sharedSpaces{c: s.c, apiReader: s.apiReader}
+}
 
 // SharedVolumes implements store.SharedStore.
 func (s *Store) SharedVolumes() store.SharedVolumeStore { return &sharedVolumes{c: s.c} }
 
-type sharedSpaces struct{ c ctrlclient.Client }
+type sharedSpaces struct {
+	c ctrlclient.Client
+	// apiReader is the manager's direct reader, when the store has one;
+	// only GetDirect uses it.
+	apiReader ctrlclient.Reader
+}
+
+// GetDirect implements store.SharedSpaceStore.
+func (s *sharedSpaces) GetDirect(ctx context.Context, spaceID string) (crdv1alpha1.SharedSpace, error) {
+	var reader ctrlclient.Reader = s.c
+	if s.apiReader != nil {
+		reader = s.apiReader
+	}
+
+	var space crdv1alpha1.SharedSpace
+
+	err := reader.Get(ctx, ctrlclient.ObjectKey{Name: spaceID}, &space)
+	if err != nil {
+		return space, sharedErr(err, "shared space", spaceID)
+	}
+
+	return space, nil
+}
 
 func (s *sharedSpaces) Get(ctx context.Context, id string) (crdv1alpha1.SharedSpace, error) {
 	var space crdv1alpha1.SharedSpace

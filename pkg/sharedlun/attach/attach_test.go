@@ -593,6 +593,24 @@ func TestALostStatusFailsClosed(t *testing.T) {
 	}
 }
 
+// m2 of review r2: the coordinator's report of Enabled counts before the
+// controller recorded it in spec.
+func TestEnforcedBeforeTheControllerRecordedIt(t *testing.T) {
+	t.Parallel()
+
+	space := &v1alpha1.SharedSpace{}
+	space.Status.Reservations.State = v1alpha1.SharedSpaceReservationsEnabled
+
+	if !attach.Enforced(space) {
+		t.Fatal("a space reported Enabled must count as enforced")
+	}
+
+	space.Spec.Reservations = v1alpha1.SharedSpaceReservationsDisabled
+	if attach.Enforced(space) {
+		t.Fatal("reservations Disabled are never enforced")
+	}
+}
+
 // D50, D51: a volume goes only to a member that is not fenced and whose
 // key of the member's epoch is registered.
 func TestRegistered(t *testing.T) {
