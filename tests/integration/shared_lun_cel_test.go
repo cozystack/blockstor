@@ -526,7 +526,7 @@ func TestSharedStoragePoolKindCEL(t *testing.T) {
 	})
 
 	t.Run("shared-kind-space-must-be-a-name", func(t *testing.T) {
-		expectRefusal(t, env.Client.Create(ctx, newPool("badspace", "SHARED_LVM_THIN", "San_A")), "require sharedSpaceID")
+		expectRefusal(t, env.Client.Create(ctx, newPool("badspace", "SHARED_LVM_QCOW2", "San_A")), "require sharedSpaceID")
 	})
 
 	t.Run("old-kind-keeps-free-label", func(t *testing.T) {
@@ -563,7 +563,7 @@ func TestSharedStoragePoolKindCEL(t *testing.T) {
 		pool.Spec.ProviderKind = "LVM"
 		expectRefusal(t, env.Client.Update(ctx, pool), "cannot change to or from SHARED_LVM")
 
-		pool.Spec.ProviderKind = "SHARED_LVM_THIN"
+		pool.Spec.ProviderKind = "SHARED_LVM_QCOW2"
 		expectRefusal(t, env.Client.Update(ctx, pool), "cannot change to or from SHARED_LVM")
 	})
 }

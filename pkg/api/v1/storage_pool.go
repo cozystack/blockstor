@@ -138,13 +138,13 @@ const (
 	StoragePoolKindOpenflex   = "OPENFLEX_TARGET" // explicitly out-of-scope (501)
 	StoragePoolKindRemoteSPDK = "REMOTE_SPDK"     // explicitly out-of-scope (501)
 
-	// StoragePoolKindSharedLVM and StoragePoolKindSharedLVMThin are an LVM
+	// StoragePoolKindSharedLVM and StoragePoolKindSharedLVMQcow2 are an LVM
 	// volume group on a LUN several nodes see: thick LVs, and qcow2 images
 	// on LVs (docs/shared-lun.md). They are blockstor's own kinds; LINSTOR
 	// clients see them as LVM and LVM_THIN with shared_space set, see
 	// WireProviderKind.
-	StoragePoolKindSharedLVM     = "SHARED_LVM"
-	StoragePoolKindSharedLVMThin = "SHARED_LVM_THIN"
+	StoragePoolKindSharedLVM      = "SHARED_LVM"
+	StoragePoolKindSharedLVMQcow2 = "SHARED_LVM_QCOW2"
 )
 
 // IsSharedPoolKind reports whether kind is one of the shared-LUN pool
@@ -156,7 +156,7 @@ const (
 // A pool of an old kind that only carries a sharedSpaceID is not shared
 // in this sense: there the id is an anti-affinity label.
 func IsSharedPoolKind(kind string) bool {
-	return kind == StoragePoolKindSharedLVM || kind == StoragePoolKindSharedLVMThin
+	return kind == StoragePoolKindSharedLVM || kind == StoragePoolKindSharedLVMQcow2
 }
 
 // DefaultSharedSpaceTopologyNamespace is the node property namespace the
@@ -271,7 +271,7 @@ func WireProviderKind(kind string) string {
 	switch kind {
 	case StoragePoolKindSharedLVM:
 		return StoragePoolKindLVM
-	case StoragePoolKindSharedLVMThin:
+	case StoragePoolKindSharedLVMQcow2:
 		return StoragePoolKindLVMThin
 	}
 

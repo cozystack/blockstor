@@ -47,9 +47,9 @@ const StoragePoolAnnotationAttachedKNames = "blockstor.org/attached-knames"
 // the space a shared pool belongs to cannot change: what a pool of these
 // kinds does with its volumes depends on both.
 //
-// +kubebuilder:validation:XValidation:rule="!(self.providerKind in ['SHARED_LVM', 'SHARED_LVM_THIN']) || (has(self.sharedSpaceID) && self.sharedSpaceID.size() <= 63 && self.sharedSpaceID.matches('^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$'))",message="providerKind SHARED_LVM and SHARED_LVM_THIN require sharedSpaceID: the name of a SharedSpace, at most 63 lowercase alphanumeric characters, '-' or '.'"
-// +kubebuilder:validation:XValidation:rule="self.providerKind == oldSelf.providerKind || !(self.providerKind in ['SHARED_LVM', 'SHARED_LVM_THIN'] || oldSelf.providerKind in ['SHARED_LVM', 'SHARED_LVM_THIN'])",message="providerKind cannot change to or from SHARED_LVM or SHARED_LVM_THIN"
-// +kubebuilder:validation:XValidation:rule="!(oldSelf.providerKind in ['SHARED_LVM', 'SHARED_LVM_THIN']) || (has(self.sharedSpaceID) && has(oldSelf.sharedSpaceID) && self.sharedSpaceID == oldSelf.sharedSpaceID)",message="sharedSpaceID is immutable on a shared pool"
+// +kubebuilder:validation:XValidation:rule="!(self.providerKind in ['SHARED_LVM', 'SHARED_LVM_QCOW2']) || (has(self.sharedSpaceID) && self.sharedSpaceID.size() <= 63 && self.sharedSpaceID.matches('^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$'))",message="providerKind SHARED_LVM and SHARED_LVM_QCOW2 require sharedSpaceID: the name of a SharedSpace, at most 63 lowercase alphanumeric characters, '-' or '.'"
+// +kubebuilder:validation:XValidation:rule="self.providerKind == oldSelf.providerKind || !(self.providerKind in ['SHARED_LVM', 'SHARED_LVM_QCOW2'] || oldSelf.providerKind in ['SHARED_LVM', 'SHARED_LVM_QCOW2'])",message="providerKind cannot change to or from SHARED_LVM or SHARED_LVM_QCOW2"
+// +kubebuilder:validation:XValidation:rule="!(oldSelf.providerKind in ['SHARED_LVM', 'SHARED_LVM_QCOW2']) || (has(self.sharedSpaceID) && has(oldSelf.sharedSpaceID) && self.sharedSpaceID == oldSelf.sharedSpaceID)",message="sharedSpaceID is immutable on a shared pool"
 type StoragePoolSpec struct {
 	// nodeName is the name of the satellite hosting this pool. Same as the
 	// LINSTOR Node CRD's metadata.name.
@@ -62,11 +62,11 @@ type StoragePoolSpec struct {
 	// +required
 	PoolName string `json:"poolName"`
 
-	// providerKind is the storage backend. SHARED_LVM and SHARED_LVM_THIN
+	// providerKind is the storage backend. SHARED_LVM and SHARED_LVM_QCOW2
 	// are an LVM volume group on a LUN several nodes see (thick LVs and
 	// qcow2-on-LV respectively); LINSTOR clients see them as LVM and
 	// LVM_THIN with shared_space set.
-	// +kubebuilder:validation:Enum=LVM;LVM_THIN;ZFS;ZFS_THIN;FILE;FILE_THIN;DISKLESS;SHARED_LVM;SHARED_LVM_THIN
+	// +kubebuilder:validation:Enum=LVM;LVM_THIN;ZFS;ZFS_THIN;FILE;FILE_THIN;DISKLESS;SHARED_LVM;SHARED_LVM_QCOW2
 	ProviderKind string `json:"providerKind"`
 
 	// sharedSpaceId groups pools that physically share the same backing
@@ -77,7 +77,7 @@ type StoragePoolSpec struct {
 	// On the old kinds (LVM, LVM_THIN, ...) it is an anti-affinity label:
 	// the autoplacer never puts two replicas of a definition on pools of
 	// one group, so a 2-replica RD never lands twice on the same LUN.
-	// On SHARED_LVM and SHARED_LVM_THIN it is required, immutable, and
+	// On SHARED_LVM and SHARED_LVM_QCOW2 it is required, immutable, and
 	// names the SharedSpace; there the autoplacer keeps every attachment
 	// of a definition in that one space.
 	// Empty string = local pool (default).

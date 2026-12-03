@@ -100,7 +100,7 @@ A volume's data belongs to the shared space, not to a node. A `Resource` in a sh
 |---|---|---|---|
 | `SharedSpace` (new) | one per LUN | REST and controller: spec. Coordinator: status | VG identity, capacity, coordinator status |
 | Lease `blockstor-shared-<id>` | one per LUN | satellites, through leader election | who the coordinator is |
-| `StoragePool`, kind `SHARED_LVM` (new; `SHARED_LVM_THIN` is reserved and refused, D37) | one per node and pool name | as today | the wire rows LINSTOR clients list |
+| `StoragePool`, kind `SHARED_LVM` (new; `SHARED_LVM_QCOW2` is reserved and refused, D37) | one per node and pool name | as today | the wire rows LINSTOR clients list |
 | `SharedVolume` (new) | one per LV | REST and controller: spec. Coordinator: status | size, and who may map the LV (`spec.attach`) |
 | `Resource` | one per node and definition | REST and controller: spec. That node's satellite: status | the wire row for the node, and the node's confirmation |
 
@@ -152,7 +152,7 @@ metadata:
 spec:
   nodeName: node-a
   poolName: san
-  providerKind: SHARED_LVM         # new; SHARED_LVM_THIN is reserved and refused (D37)
+  providerKind: SHARED_LVM         # new; SHARED_LVM_QCOW2 is reserved and refused (D37)
   sharedSpaceID: san-a             # required and immutable for the two new kinds (CEL)
   props:
     StorDriver/LvmVg: san_a
@@ -160,13 +160,13 @@ spec:
 
 **Decision (D2): two new provider kinds, not `LVM` plus a non-empty `sharedSpaceID`.** A shared pool differs from a local one in who creates, deletes and activates, and the existing paths listed in section 10.3 must tell them apart. Deriving that from an optional string that existing clusters may already carry as a pure anti-affinity label would change what those pools do on upgrade. An explicit kind changes nothing for them. The cost is two enum values in one more list each (`pkg/rest/storage_pools.go:522-535`, `internal/cli/pool.go:64-72`, `pkg/satellite/factory.go:68-90`, `pkg/placer/oversub.go:146-160`).
 
-**Decision (D3): thick and thin are two pool kinds over one VG, not a per-volume property.** Phase 1 serves only the thick kind; the thin kind is in the enum and refused (D37). A node that wants both registers two pools, for example `san` (`SHARED_LVM`) and `san-thin` (`SHARED_LVM_THIN`), with the same VG and the same `sharedSpaceID`. Everything in blockstor and in LINSTOR that depends on thinness is keyed by pool kind: oversubscription (`pkg/placer/oversub.go:146-160`), `supportsSnapshots`, the capacity gate. linstor-csi selects by `storagePool`. A per-volume format property would need a second way to express all of that. Both pools report the same free space manager name, so the capacity of the VG is still counted once.
+**Decision (D3): thick and thin are two pool kinds over one VG, not a per-volume property.** Phase 1 serves only the thick kind; the thin kind is in the enum and refused (D37). A node that wants both registers two pools, for example `san` (`SHARED_LVM`) and `san-thin` (`SHARED_LVM_QCOW2`), with the same VG and the same `sharedSpaceID`. Everything in blockstor and in LINSTOR that depends on thinness is keyed by pool kind: oversubscription (`pkg/placer/oversub.go:146-160`), `supportsSnapshots`, the capacity gate. linstor-csi selects by `storagePool`. A per-volume format property would need a second way to express all of that. Both pools report the same free space manager name, so the capacity of the VG is still counted once.
 
 **Decision (D4): a cluster-scoped `SharedSpace` object.** Three things belong to the LUN and to no node: the identity of the VG (so that a second node can be checked to see the same one, and so that adoption can be claimed atomically), the capacity, and the thin policy. Alternatives: per-pool props repeated on every node's CR, which can disagree and cannot be claimed atomically; annotations on the Lease, which has no schema and is deleted freely. Rejected for those reasons.
 
 ### 4.2 On the wire
 
-| Wire field | `SHARED_LVM` | `SHARED_LVM_THIN` |
+| Wire field | `SHARED_LVM` | `SHARED_LVM_QCOW2` |
 |---|---|---|
 | `provider_kind` | `LVM` | `LVM_THIN` |
 | `shared_space`, `free_space_mgr_name` | the id | the id |
@@ -175,7 +175,7 @@ spec:
 | `free_capacity`, `total_capacity` | VG free and size, the same numbers on every row of the space | the same |
 | `supports_snapshots` | `false` | `false` until the snapshot follow-up |
 
-The `SHARED_LVM_THIN` column describes the kind the qcow2 design serves; in phase 1 no such pool can be created (D37).
+The `SHARED_LVM_QCOW2` column describes the kind the qcow2 design serves; in phase 1 no such pool can be created (D37).
 
 **Decision (D5): LINSTOR clients see `LVM` and `LVM_THIN`.** golinstor and the python client know a fixed set of kinds, the python `sp create` has one subcommand per kind, and a pool with `shared_space` is how LINSTOR itself presents shared storage. A new kind string on the wire would have to be taught to every client. `kubectl` and the `blockstor` CLI show the real kind.
 
@@ -194,7 +194,7 @@ Then each node is registered with `sp create`: over REST `POST /v1/nodes/<node>/
 
 `ps cdp` with `shared_space` in the body, or with a shared kind, is refused with 400 and the two commands above followed by the `sp create` to run per node (known-deltas row 123). The first version made `ps cdp lvm --shared-space` the door that initialised the LUN: the API created the `SharedSpace` with the initialising node and device and a generated PV UUID, and that node's satellite ran `pvcreate` and `vgcreate` under the space's Lease, refusing any signature but the leftover of its own interrupted run. That machinery existed for one write the operator makes once with two commands, and it gave `ps cdp`, a node-local operation in LINSTOR, a cluster-wide effect. A plain `ps cdp` on the device after the volume group exists is still refused before the device is stamped: discovery marks a device with an LVM signature not free, so the local attach, which wipes and runs `pvcreate --force`, never reaches the LUN.
 
-**Natively**, `blockstor storage-pool create shared-lvm <node> <pool> <vg> --shared-space <id>` (`shared-lvm-thin` is refused in phase 1) or `kubectl apply` of the objects in 4.1; same checks as `sp create`.
+**Natively**, `blockstor storage-pool create shared-lvm <node> <pool> <vg> --shared-space <id>` (`shared-lvm-qcow2` is refused in phase 1) or `kubectl apply` of the objects in 4.1; same checks as `sp create`.
 
 **Decision (D56): `LVM` and `LVM_THIN` with `shared_space` keep their LINSTOR meaning.** `linstor storage-pool create lvm|lvmthin ... --shared-space <id>` creates a local pool whose `shared_space` is a free space manager name, as upstream does; it is not mapped to the shared kinds. Shared pools are created only through the native `blockstor storage-pool create shared-lvm`, REST with `provider_kind: SHARED_LVM`, or `kubectl apply`. The mapping would have let the unmodified `linstor` client create a shared pool, but it changes what an existing call means: a cluster migrated from LINSTOR, or a script written for it, that labels local pools with a shared space would get pools that register on a LUN instead. Nobody using the `linstor` client today has a reason to expect that, so the meaning stays and the shared kinds have their own door.
 
@@ -215,7 +215,7 @@ Each node's satellite keeps writing the VG's size and free space into its own po
 
 A member node is one with the property of D26; a pool on a node without it counts for neither placement nor capacity, so what `query-size-info` reports is what autoplace can use.
 
-For the thin kind of the qcow2 design the existing oversubscription ratio applies, with `SHARED_LVM_THIN` already classified as thin.
+For the thin kind of the qcow2 design the existing oversubscription ratio applies, with `SHARED_LVM_QCOW2` already classified as thin.
 
 ## 5. The metadata coordinator
 
@@ -746,7 +746,7 @@ The node plugin reports its segments when it registers, so a node that gains the
 
 ## 11. Migrations
 
-**CRDs.** Two new kinds, `SharedSpace` and `SharedVolume`; two values added to the `providerKind` enum of `StoragePool` (`SHARED_LVM_THIN` refused until the qcow2 design, D37) with a CEL rule that they require an immutable `sharedSpaceID`; an optional `status.shared` on `Resource`; the field comment of `status.inUse`, which says "DRBD reports the resource as primary" (`api/v1alpha1/resource_types.go:412-414`), is widened to the open count it now also carries. `SharedSpace.spec.reservations` and `status.reservations` (D47, D48) replace `spec.fencing`, whose only value was `Manual`; the field was never in a release, so it is removed rather than deprecated, and an object that still carries it loses it on the next write. All additive otherwise, `v1alpha1` stays. RBAC: only the controller and the API server write `SharedVolume` and `SharedSpace` specs; satellites read both kinds and write their status, read Kubernetes Nodes (the coordinator checks the out-of-service taint on its own node, 9.5), and create Events. `spec.members` is written by the controller alone (D51).
+**CRDs.** Two new kinds, `SharedSpace` and `SharedVolume`; two values added to the `providerKind` enum of `StoragePool` (`SHARED_LVM_QCOW2` refused until the qcow2 design, D37) with a CEL rule that they require an immutable `sharedSpaceID`; an optional `status.shared` on `Resource`; the field comment of `status.inUse`, which says "DRBD reports the resource as primary" (`api/v1alpha1/resource_types.go:412-414`), is widened to the open count it now also carries. `SharedSpace.spec.reservations` and `status.reservations` (D47, D48) replace `spec.fencing`, whose only value was `Manual`; the field was never in a release, so it is removed rather than deprecated, and an object that still carries it loses it on the next write. All additive otherwise, `v1alpha1` stays. RBAC: only the controller and the API server write `SharedVolume` and `SharedSpace` specs; satellites read both kinds and write their status, read Kubernetes Nodes (the coordinator checks the out-of-service taint on its own node, 9.5), and create Events. `spec.members` is written by the controller alone (D51).
 
 **Existing clusters.** A pool with kind `LVM` and a `sharedSpaceID` keeps today's meaning, an anti-affinity label, and is never converted. Nothing changes for a cluster without pools of the new kinds: no Lease is created and no new process runs. A satellite older than this change does not know the new kinds, so a shared pool is created only after every satellite is upgraded; the create call checks the kind against what the node's satellite registered support for and refuses otherwise. The satellite's heartbeat writes the kinds it serves to `Node.status.storageProviders`.
 
@@ -782,7 +782,7 @@ Follow-ups, each its own pull request:
 | A metric for a lost reservation | the condition and the `ReservationLost` Event report it today |
 | Clone of a thick volume | a full copy from a quiesced source |
 
-**Decision (D37): phase 1 is thick only, and the qcow2 kind is refused.** The work ships in two phases. Phase 1 is stages 1 to 4 and the documentation of stage 7: shared thick LVM. Stages 5 and 6 are phase 2. Until phase 2, `SHARED_LVM_THIN` is refused at every door with one error ("provider kind SHARED_LVM_THIN (qcow2 volumes on a shared LUN) is not served yet; use SHARED_LVM for thick volumes"): `sp c` with the kind (400), resource create into such a pool and autoplace that names it (400), and `make-available` or `resource activate` of a definition that already has a qcow2 volume (400, before anything is written). The satellite never maps the LV of a qcow2 volume: mapped raw it would hand the consumer the image's metadata as data, so the attacher reports the replica inactive instead. Satellites still advertise the kind, so the refusal does not depend on a satellite being up to date.
+**Decision (D37): phase 1 is thick only, and the qcow2 kind is refused.** The work ships in two phases. Phase 1 is stages 1 to 4 and the documentation of stage 7: shared thick LVM. Stages 5 and 6 are phase 2. Until phase 2, `SHARED_LVM_QCOW2` is refused at every door with one error ("provider kind SHARED_LVM_QCOW2 (qcow2 volumes on a shared LUN) is not served yet; use SHARED_LVM for thick volumes"): `sp c` with the kind (400), resource create into such a pool and autoplace that names it (400), and `make-available` or `resource activate` of a definition that already has a qcow2 volume (400, before anything is written). The satellite never maps the LV of a qcow2 volume: mapped raw it would hand the consumer the image's metadata as data, so the attacher reports the replica inactive instead. Satellites still advertise the kind, so the refusal does not depend on a satellite being up to date.
 
 **Decision (D28): thick before thin, and no QEMU before stage 5.** Stages 1 to 3 contain every decision about ownership, coordination and fencing, which is where a mistake loses data, and none of the new runtime. Stage 1 is separate because it only removes hazards and can be reviewed without a LUN. Stage 4 is separate from 3 so that single attach is validated on the stand before a second node is allowed in.
 
@@ -905,7 +905,7 @@ The pull request's Testing section names which of these ran and on which pre-rel
 | D34 | What two consumers may do | Their contract, as ReadWriteMany block means; two nodes at most |
 | D35 | A call the gate cannot answer at once | Wait out "not created yet" and "still letting go" inside the 10 s bound; an unconfirmed report of another node counts as in use; refusals write nothing |
 | D36 | A deleted replica | Released by the controller like an unmake; the satellite keeps the finalizer until unmapped and out of `nodes`; 5 s poll, 30 s orphan sweep, `fenced` trimmed oldest first at 64 |
-| D37 | Phase 1 | Thick only; `SHARED_LVM_THIN` refused at pool create, resource create, autoplace and attach; the satellite never maps a qcow2 LV |
+| D37 | Phase 1 | Thick only; `SHARED_LVM_QCOW2` refused at pool create, resource create, autoplace and attach; the satellite never maps a qcow2 LV |
 | D38 | Status of a shared replica | As a local STORAGE-only volume: device and size, no DRBD disk state; `linstor r l` shows Created, InUse while the LV is open |
 | D39 | The attach lock | API state per volume, plus a persistent-reservation fence per node when the LUN has one. Evidence: the out-of-service taint or the blockstor `Node` gone, never the Kubernetes Node's deletion. With a held reservation evidence leads to a preempt; without one it is trusted as given and must follow a power-off |
 | D40 | Why reservations | They stop writes in the target with no daemon on the fenced node; lvmlockd with sanlock was measured to free locks of a dead holder while its mapping stayed writable |
@@ -932,7 +932,7 @@ The pull request's Testing section names which of these ran and on which pre-rel
 |---|---|---|
 | N2 | Is "no failover from an unreachable node until it is fenced" the default (section 9.2) | Decided by the owner on 2026-12-03: yes; with reservations the fence is a preempt on evidence; without them the evidence (the taint or `node lost`) is trusted as given (D39) |
 | N3 | The stand: a paid shareable volume, and how a CSI driver reaches blockstor there (section 14) | Paravirtualized shareable volume; a renamed linstor-csi build as a second driver |
-| N4 | New API surface: the kinds `SharedSpace` and `SharedVolume`, the values `SHARED_LVM` and `SHARED_LVM_THIN` (the second refused in phase 1), `Resource.status.shared`, the node property `<namespace>/shared-space.blockstor.org/<id>` and the flag `--csi-topology-namespace` | As written in sections 4.1, 5.3, 6.1 and 10.4 |
+| N4 | New API surface: the kinds `SharedSpace` and `SharedVolume`, the values `SHARED_LVM` and `SHARED_LVM_QCOW2` (the second refused in phase 1), `Resource.status.shared`, the node property `<namespace>/shared-space.blockstor.org/<id>` and the flag `--csi-topology-namespace` | As written in sections 4.1, 5.3, 6.1 and 10.4 |
 | N5 | Should blockstor check for a KubeVirt migration before admitting a second RWX consumer (section 8.3) | No; same contract as linstor-csi for these stacks |
 | N6 | Zeroing new thick volumes on a LUN shared by tenants (section 5.3) | An option per space, default off |
 | N7 | A timed coordinator takeover as an opt-in exception to rule 4 (section 5.2) | Not offered; metadata stays frozen until the old coordinator is fenced or back |

@@ -30,7 +30,7 @@ import (
 	"github.com/cozystack/blockstor/pkg/store"
 )
 
-// seedSharedPools creates n1..n3 with a SHARED_LVM_THIN pool "san": n1 and
+// seedSharedPools creates n1..n3 with a SHARED_LVM_QCOW2 pool "san": n1 and
 // n2 in space san-a, n3 in space san-b, each node carrying the property
 // of its space.
 func seedSharedPools(t *testing.T, st store.Store) {
@@ -49,9 +49,9 @@ func seedSharedPools(t *testing.T, st store.Store) {
 	}
 
 	for _, sp := range []apiv1.StoragePool{
-		{NodeName: "n1", StoragePoolName: "san", ProviderKind: apiv1.StoragePoolKindSharedLVMThin, FreeCapacity: 3000, SharedSpaceID: "san-a"},
-		{NodeName: "n2", StoragePoolName: "san", ProviderKind: apiv1.StoragePoolKindSharedLVMThin, FreeCapacity: 3000, SharedSpaceID: "san-a"},
-		{NodeName: "n3", StoragePoolName: "san", ProviderKind: apiv1.StoragePoolKindSharedLVMThin, FreeCapacity: 1000, SharedSpaceID: "san-b"},
+		{NodeName: "n1", StoragePoolName: "san", ProviderKind: apiv1.StoragePoolKindSharedLVMQcow2, FreeCapacity: 3000, SharedSpaceID: "san-a"},
+		{NodeName: "n2", StoragePoolName: "san", ProviderKind: apiv1.StoragePoolKindSharedLVMQcow2, FreeCapacity: 3000, SharedSpaceID: "san-a"},
+		{NodeName: "n3", StoragePoolName: "san", ProviderKind: apiv1.StoragePoolKindSharedLVMQcow2, FreeCapacity: 1000, SharedSpaceID: "san-b"},
 	} {
 		err := st.StoragePools().Create(ctx, &sp)
 		if err != nil {

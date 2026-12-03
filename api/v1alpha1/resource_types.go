@@ -487,7 +487,7 @@ type ResourceStatus struct {
 	InUse bool `json:"inUse,omitempty"`
 
 	// shared is the node's report about its attachment of each volume in
-	// a pool of a shared kind (SHARED_LVM, SHARED_LVM_THIN), one entry per
+	// a pool of a shared kind (SHARED_LVM, SHARED_LVM_QCOW2), one entry per
 	// volume number. Each epoch in an entry names the epoch of that
 	// volume's SharedVolume.spec.attach the report answers; a report for
 	// an older epoch confirms nothing (docs/shared-lun.md, 6.1).

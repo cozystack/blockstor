@@ -36,13 +36,13 @@ var ErrExternalLocking = errors.New(
 // ErrSharedQcow2NotServed refuses the qcow2 kind of a shared pool: this
 // release serves thick volumes on a shared LUN only; qcow2 over a shared
 // LUN comes with its own design.
-var ErrSharedQcow2NotServed = errors.New("provider kind " + apiv1.StoragePoolKindSharedLVMThin +
+var ErrSharedQcow2NotServed = errors.New("provider kind " + apiv1.StoragePoolKindSharedLVMQcow2 +
 	" (qcow2 volumes on a shared LUN) is not served yet; use " + apiv1.StoragePoolKindSharedLVM + " for thick volumes")
 
 // SharedPoolKindServed refuses the shared pool kinds this release does
 // not serve.
 func SharedPoolKindServed(kind string) error {
-	if kind == apiv1.StoragePoolKindSharedLVMThin {
+	if kind == apiv1.StoragePoolKindSharedLVMQcow2 {
 		return ErrSharedQcow2NotServed
 	}
 

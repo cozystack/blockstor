@@ -26,7 +26,7 @@ import (
 func TestIsSharedPoolKind(t *testing.T) {
 	t.Parallel()
 
-	for _, kind := range []string{StoragePoolKindSharedLVM, StoragePoolKindSharedLVMThin} {
+	for _, kind := range []string{StoragePoolKindSharedLVM, StoragePoolKindSharedLVMQcow2} {
 		if !IsSharedPoolKind(kind) {
 			t.Errorf("IsSharedPoolKind(%q) = false", kind)
 		}
@@ -67,8 +67,8 @@ func TestStoragePoolWireMappingSharedKinds(t *testing.T) {
 	t.Parallel()
 
 	cases := map[string]string{
-		StoragePoolKindSharedLVM:     StoragePoolKindLVM,
-		StoragePoolKindSharedLVMThin: StoragePoolKindLVMThin,
+		StoragePoolKindSharedLVM:      StoragePoolKindLVM,
+		StoragePoolKindSharedLVMQcow2: StoragePoolKindLVMThin,
 	}
 
 	for kind, wire := range cases {

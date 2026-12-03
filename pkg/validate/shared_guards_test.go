@@ -31,7 +31,7 @@ func guardPools() []apiv1.StoragePool {
 		{NodeName: "n1", StoragePoolName: "san", ProviderKind: apiv1.StoragePoolKindSharedLVM, SharedSpaceID: "san-a"},
 		{NodeName: "n2", StoragePoolName: "san", ProviderKind: apiv1.StoragePoolKindSharedLVM, SharedSpaceID: "san-a"},
 		{NodeName: "n3", StoragePoolName: "san", ProviderKind: apiv1.StoragePoolKindSharedLVM, SharedSpaceID: "san-b"},
-		{NodeName: "n1", StoragePoolName: "san-thin", ProviderKind: apiv1.StoragePoolKindSharedLVMThin, SharedSpaceID: "san-a"},
+		{NodeName: "n1", StoragePoolName: "san-thin", ProviderKind: apiv1.StoragePoolKindSharedLVMQcow2, SharedSpaceID: "san-a"},
 		{NodeName: "n1", StoragePoolName: "thin", ProviderKind: apiv1.StoragePoolKindLVMThin},
 		{NodeName: "n2", StoragePoolName: "thin", ProviderKind: apiv1.StoragePoolKindLVMThin},
 		{NodeName: "n3", StoragePoolName: "thin", ProviderKind: apiv1.StoragePoolKindLVMThin, SharedSpaceID: "label"},
@@ -160,7 +160,7 @@ func TestAutoplaceShared(t *testing.T) {
 		"a shared pool in a list": {apiv1.AutoSelectFilter{StoragePoolList: []string{"san"}}, true, nil},
 		"a shared kind":           {apiv1.AutoSelectFilter{ProviderList: []string{apiv1.StoragePoolKindSharedLVM}}, true, nil},
 		"the qcow2 kind": {
-			apiv1.AutoSelectFilter{ProviderList: []string{apiv1.StoragePoolKindSharedLVMThin}}, false, validate.ErrSharedQcow2NotServed,
+			apiv1.AutoSelectFilter{ProviderList: []string{apiv1.StoragePoolKindSharedLVMQcow2}}, false, validate.ErrSharedQcow2NotServed,
 		},
 		"a local kind": {apiv1.AutoSelectFilter{ProviderList: []string{apiv1.StoragePoolKindLVMThin}}, false, nil},
 		"shared and local pools": {

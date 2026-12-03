@@ -438,7 +438,7 @@ type SharedSpaceStatus struct {
 
 // SharedSpace is one LUN shared by several nodes: the identity of its
 // volume group, its capacity, the thin policy, and who coordinates its
-// metadata. The pools of kinds SHARED_LVM and SHARED_LVM_THIN name it in
+// metadata. The pools of kinds SHARED_LVM and SHARED_LVM_QCOW2 name it in
 // spec.sharedSpaceID. See docs/shared-lun.md, section 4.
 type SharedSpace struct {
 	metav1.TypeMeta `json:",inline"`

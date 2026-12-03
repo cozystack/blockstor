@@ -176,7 +176,7 @@ func (r *SharedVolumeReconciler) createVolume(
 	format := blockstoriov1alpha1.SharedVolumeFormatRaw
 	physicalKib, maxKib := vd.SizeKib, int64(0)
 
-	if pool.Spec.ProviderKind == apiv1.StoragePoolKindSharedLVMThin {
+	if pool.Spec.ProviderKind == apiv1.StoragePoolKindSharedLVMQcow2 {
 		format = blockstoriov1alpha1.SharedVolumeFormatQcow2
 
 		var err error

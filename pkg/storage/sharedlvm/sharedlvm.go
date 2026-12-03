@@ -17,7 +17,7 @@ limitations under the License.
 */
 
 // Package sharedlvm is the satellite's provider for the shared-LUN pool
-// kinds SHARED_LVM and SHARED_LVM_THIN (docs/shared-lun.md).
+// kinds SHARED_LVM and SHARED_LVM_QCOW2 (docs/shared-lun.md).
 //
 // On a shared pool the volume belongs to the shared space, not to the
 // node: the LV is created, extended and removed only by the coordinator
@@ -56,7 +56,7 @@ type Provider struct {
 var _ storage.Provider = (*Provider)(nil)
 
 // New returns the provider for a pool of kind (SHARED_LVM or
-// SHARED_LVM_THIN) on volumeGroup.
+// SHARED_LVM_QCOW2) on volumeGroup.
 func New(kind, volumeGroup string) *Provider {
 	return &Provider{kind: kind, volumeGroup: volumeGroup}
 }

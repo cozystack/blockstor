@@ -127,7 +127,7 @@ func TestSPCreateSharedRefusals(t *testing.T) {
 			"requires a shared space",
 		},
 		"the qcow2 kind": {
-			`{"storage_pool_name":"san","provider_kind":"SHARED_LVM_THIN","shared_space":"san-a","props":{"StorDriver/LvmVg":"san_a"}}`,
+			`{"storage_pool_name":"san","provider_kind":"SHARED_LVM_QCOW2","shared_space":"san-a","props":{"StorDriver/LvmVg":"san_a"}}`,
 			"is not served yet",
 		},
 		"shared kind with a space that cannot name an object": {
@@ -208,8 +208,8 @@ func TestSPModifyRefusesExternalLocking(t *testing.T) {
 }
 
 func TestSharedThinIsThinForOversubscription(t *testing.T) {
-	if !isThinProvider(apiv1.StoragePoolKindSharedLVMThin) {
-		t.Error("SHARED_LVM_THIN must honour the oversubscription ratio")
+	if !isThinProvider(apiv1.StoragePoolKindSharedLVMQcow2) {
+		t.Error("SHARED_LVM_QCOW2 must honour the oversubscription ratio")
 	}
 
 	if isThinProvider(apiv1.StoragePoolKindSharedLVM) {

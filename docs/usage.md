@@ -291,7 +291,7 @@ A bound PVC plus an `UpToDate` resource in `linstor resource list` confirms the 
 
 A shared-LUN pool is one LVM volume group on a block device that several nodes see at once: a SAN LUN, or a cloud volume attached to several instances. There is one copy of the data, no DRBD, and a volume can be attached on any node of the pool. This is what KubeVirt VM disks on a SAN need: an RWX block volume that live-migrates between nodes. The design, with the reasons behind every rule below, is [`shared-lun.md`](shared-lun.md).
 
-Volumes are thick (raw LVs). Thin volumes, snapshots, clones, LUKS and DRBD on a shared pool are not available; the pool kind for thin volumes (`SHARED_LVM_THIN`) is refused.
+Volumes are thick (raw LVs). Thin volumes, snapshots, clones, LUKS and DRBD on a shared pool are not available; the pool kind for thin volumes (`SHARED_LVM_QCOW2`) is refused.
 
 ### Requirements
 
@@ -323,7 +323,7 @@ blockstor storage-pool create shared-lvm worker-3 san san_a --shared-space san-a
 
 This writes nothing to the LUN. The shared space id (`san-a`) names the LUN: it is a lowercase DNS-1123 name, at most 63 characters. The first call creates a `SharedSpace` object for it, and that node's satellite adopts the volume group it sees under `san_a`, recording its UUID. On every later node the satellite checks that it sees the volume group with that UUID; a node that sees another VG under that name reports the pool `Faulty`.
 
-`shared-lvm-thin` is refused: it would make the thin kind, which is not served yet. `physical-storage create-device-pool ... --shared-space` is refused with the commands of steps 1 and 2.
+`shared-lvm-qcow2` is refused: it would make the qcow2 kind, which is not served yet. `physical-storage create-device-pool ... --shared-space` is refused with the commands of steps 1 and 2.
 
 Each node with a pool of the space gets the node property `Aux/topology/shared-space.blockstor.org/san-a`; the StorageClass below uses it as the topology key `shared-space.blockstor.org/san-a`. `Aux/topology` is the namespace piraeus-operator starts linstor-csi with; it is set by the flag `--csi-topology-namespace` of the apiserver and the controller (or the variable `BLOCKSTOR_CSI_TOPOLOGY_NAMESPACE`, also read by the native `blockstor` CLI) and must equal linstor-csi's `--property-namespace`. A node registered by an earlier build, or under another namespace, carries the property under another name; blockstor still counts it in the space and moves it under the namespace in use when the apiserver starts. Restart the csi-node pod of such a node afterwards so linstor-csi reports the key.
 

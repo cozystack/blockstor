@@ -52,7 +52,7 @@ func sharedFixture(t *testing.T, extra ...client.Object) client.Client {
 		&blockstoriov1alpha1.StoragePool{
 			ObjectMeta: metav1.ObjectMeta{Name: "san.n1"},
 			Spec: blockstoriov1alpha1.StoragePoolSpec{
-				NodeName: "n1", PoolName: "san", ProviderKind: apiv1.StoragePoolKindSharedLVMThin, SharedSpaceID: "san-a",
+				NodeName: "n1", PoolName: "san", ProviderKind: apiv1.StoragePoolKindSharedLVMQcow2, SharedSpaceID: "san-a",
 			},
 		},
 		&blockstoriov1alpha1.StoragePool{
