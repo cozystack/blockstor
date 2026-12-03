@@ -258,13 +258,19 @@ type Runner struct {
 
 	mu      sync.Mutex
 	running map[string]context.CancelFunc
+	// candidates are the electors running; Start waits for them.
+	candidates sync.WaitGroup
 }
 
 // NeedLeaderElection implements manager.LeaderElectionRunnable: every
 // satellite runs it.
 func (*Runner) NeedLeaderElection() bool { return false }
 
-// Start implements manager.Runnable.
+// Start implements manager.Runnable. When ctx ends it returns only after
+// every candidate stopped: a coordinator steps down and releases its Lease
+// after its term's last command (5.1), and a runnable that returned at
+// once let the process exit first, so the Lease was never handed back on
+// a clean shutdown and the next coordinator waited out its full duration.
 func (r *Runner) Start(ctx context.Context) error {
 	ticker := time.NewTicker(r.Interval)
 	defer ticker.Stop()
@@ -274,6 +280,8 @@ func (r *Runner) Start(ctx context.Context) error {
 
 		select {
 		case <-ctx.Done():
+			r.candidates.Wait()
+
 			return nil
 		case <-ticker.C:
 		}
@@ -324,12 +332,12 @@ func (r *Runner) sync(ctx context.Context) {
 		r.running[spaceID] = cancel
 		elector := &coordinator.Elector{Config: cfg, Namespace: r.Namespace, Leases: r.Leases}
 
-		go func() {
+		r.candidates.Go(func() {
 			err := elector.Run(termCtx)
 			if err != nil {
 				r.Log.Info("coordinator candidate stopped", "space", spaceID, "err", err)
 			}
-		}()
+		})
 	}
 }
 
