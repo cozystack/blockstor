@@ -511,6 +511,10 @@ The call answers when the node reports a device path under the new epoch, bounde
 
 `unmake-available` and `resource deactivate` on a node: `FAIL_IN_USE` while the device is open, as today. Otherwise the node moves from `nodes` to `releasing`. On an offline node the same write is made and the call succeeds, but the entry stays in `releasing` and keeps blocking; linstor-csi treats both answers as success anyway (section 2.2).
 
+**Decision (D35): what the gate does with a call that cannot be answered at once.** Two situations clear by themselves within seconds: the volume's LV is not created yet (the `SharedVolume` is not `Ready`), and the target is still in `releasing` after its own detach. `make-available` waits both out inside its 10 s bound and only then refuses with `FAIL_IN_USE`, which linstor-csi retries. A report of another node that does not name the current epoch, or that says `Activating` or `Deactivating`, counts as in use: an unknown state is a live one (rule 4), so a stale cache can turn a move into a refusal but never into a grant. A refusal writes nothing. The refusal codes are `FAIL_IN_USE` for "in use", "not fenced yet" and "still letting go", `FAIL_EXISTS_LIVE_MIGRATE` for a third node, `FAIL_INVLD_LAYER_STACK` for a second consumer not served for the format, and `FAIL_INVLD_STOR_POOL_NAME` for a node outside the space (docs/cli-parity-known-deltas.md row 122).
+
+**Decision (D36): the satellite and the controller around a deleted replica.** A replica being deleted is released by the controller like an `unmake-available` (its node leaves `nodes` for `releasing`), and its satellite keeps the replica's finalizer until the node is in no volume's `nodes` and nothing of it is mapped. A replica that is gone counts as released for draining `releasing`, so the finalizer does not have to wait for its own last report to be read. The satellite looks at each shared replica every 5 s, because the open count and the LV size change without any object changing, and sweeps for orphan mappings every 30 s. `fenced` keeps at most 64 entries; the oldest is dropped first when a new one would exceed it.
+
 **Decision (D20): one active node, two only for a second RWX consumer.** For a thin volume a single image writer is rule 3. For a thick volume two idle mappings would do no harm to the data, and the same invariant is kept anyway: one behaviour to test for both formats, and the set that fencing has to reason about stays small.
 
 ### 8.2 The transitions
@@ -872,6 +876,8 @@ The pull request's Testing section names which of these ran and on which pre-rel
 | D32 | State of a new attachment | Inactive, the first one included |
 | D33 | Write cache of thin exports | Write-through; error target on daemon death as the fallback |
 | D34 | What two consumers may do | Their contract, as ReadWriteMany block means; two nodes at most |
+| D35 | A call the gate cannot answer at once | Wait out "not created yet" and "still letting go" inside the 10 s bound; an unconfirmed report of another node counts as in use; refusals write nothing |
+| D36 | A deleted replica | Released by the controller like an unmake; the satellite keeps the finalizer until unmapped and out of `nodes`; 5 s poll, 30 s orphan sweep, `fenced` trimmed oldest first at 64 |
 
 **Needs owner**
 
