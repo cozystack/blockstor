@@ -529,6 +529,30 @@ func TestUnsupportedIsProbedAgain(t *testing.T) {
 		})
 	}
 
+	// m1 of review r4: a probe that ends where it started records its
+	// time too, so the next probe is ReprobeAfter later, not every pass.
+	again := newPRWorld(t, nil)
+	again.target.Unsupported = true
+	mustPass(t, again)
+
+	space := getSpace(t, again.cli)
+	space.Status.Reservations.ProbedAt = &old
+
+	err := again.cli.Status().Update(t.Context(), &space)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mustPass(t, again)
+
+	commands := len(again.target.Log)
+	mustPass(t, again)
+
+	if r := getSpace(t, again.cli).Status.Reservations; r.ProbedAt == nil || time.Since(r.ProbedAt.Time) > time.Minute ||
+		len(again.target.Log) != commands || commands == 0 {
+		t.Fatalf("want one probe and its time recorded, got %+v after %d then %d commands", r, commands, len(again.target.Log))
+	}
+
 	// The probe records who set Unsupported, and when.
 	w := newPRWorld(t, nil)
 	w.target.DeviceMapper = map[string]bool{self: true}
@@ -564,6 +588,30 @@ func TestARegisterRefusedForPersistenceMakesTheSpaceUnsupported(t *testing.T) {
 	}
 
 	w.target.Caps.PTPLCapable = false
+
+	// m6 of review r4: not over a reservation an earlier switch on took
+	// (the write of Enabled lost): that would admit unregistered nodes
+	// whose writes it refuses.
+	w.target.RegisterAs(peer, reservation.Key(peer, 1))
+
+	dev, _ := w.target.Opener(peer).Open("")
+
+	err := dev.Reserve(reservation.Key(peer, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mustPass(t, w)
+
+	if w.state(t) != crdv1alpha1.SharedSpaceReservationsEnabling {
+		t.Fatalf("a held reservation must keep the space Enabling, got %q", w.state(t))
+	}
+
+	err = dev.Register(reservation.Key(peer, 1), 0)
+	if err != nil || w.target.Reserved() {
+		t.Fatalf("release the reservation: %v", err)
+	}
+
 	mustPass(t, w)
 
 	if r := getSpace(t, w.cli).Status.Reservations; r.State != crdv1alpha1.SharedSpaceReservationsUnsupported ||

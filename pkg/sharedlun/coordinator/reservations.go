@@ -310,7 +310,7 @@ func (c *Coordinator) cannotEnable(ctx context.Context, dev reservation.Device, 
 	if seen, ok := attach.Observed(space, c.cfg.Node); ok && strings.HasPrefix(seen.Reason, ReasonNoPersistence) {
 		caps, err := dev.Capabilities()
 		if err == nil && !caps.PTPLCapable {
-			c.setReservations(ctx, crdv1alpha1.SharedSpaceReservationsUnsupported, false, seen.Reason)
+			c.giveUp(ctx, dev, seen.Reason)
 
 			return true
 		}
@@ -322,6 +322,25 @@ func (c *Coordinator) cannotEnable(ctx context.Context, dev reservation.Device, 
 	}
 
 	return false
+}
+
+// giveUp makes an Enabling space Unsupported, unless a reservation is
+// held on the LUN (m6 of review r4): an earlier switch on took it and
+// the write of Enabled was lost. Unsupported admits unregistered nodes,
+// whose writes the reservation would refuse, so the space stays Enabling
+// and a coordinator whose key is registered completes the switch on.
+// This node cannot clear it: its own register was refused.
+func (c *Coordinator) giveUp(ctx context.Context, dev reservation.Device, reason string) {
+	held, err := dev.ReadReservation()
+	if err != nil || held.Held {
+		c.setCondition(ctx, crdv1alpha1.SharedSpaceConditionReservations, metav1.ConditionFalse, reasonEnabling,
+			"this node cannot register ("+reason+"), but a reservation is held on the LUN or cannot be read; "+
+				"the space stays Enabling until a coordinator whose key is registered completes the switch on")
+
+		return
+	}
+
+	c.setReservations(ctx, crdv1alpha1.SharedSpaceReservationsUnsupported, false, reason)
 }
 
 // enableReservations is the switch on: once this node's key and the key
@@ -444,10 +463,9 @@ func (c *Coordinator) setReservations(ctx context.Context, state crdv1alpha1.Sha
 				return !reservation.DeviceUnsupported(e.Reason)
 			})
 
-			if !changed && naming.Same(r.ProbedBy, c.cfg.Node) && r.ProbedAt != nil {
-				return meta.SetStatusCondition(&space.Status.Conditions, cond)
-			}
-
+			// Every probe that ends Unsupported is recorded, the same
+			// outcome too, so the next is ReprobeAfter later (m1 of
+			// review r4).
 			now := metav1.Now()
 			r.ProbedBy, r.ProbedAt, changed = c.cfg.Node, &now, true
 		}
