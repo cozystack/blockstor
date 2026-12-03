@@ -91,6 +91,13 @@ var (
 	// ErrHung: the supervisor no longer does its work; the liveness
 	// probe restarts the container (QN6).
 	ErrHung = errors.New("qsd: the supervisor is hung")
+	// ErrLogNotDrained: a daemon killed while it gave the image up left
+	// requests that the drain daemon has not failed yet; the release is
+	// not answered, so the other node does not take the image (9.2).
+	ErrLogNotDrained = errors.New("qsd: the requests of a killed daemon are not drained yet")
+	// ErrWriteLocked: the device is held with QEMU's write lock, and is
+	// not turned back to refusing (Refuse).
+	ErrWriteLocked = errors.New("qsd: the device is held with QEMU's write lock")
 	// ErrNotNewer: a handover was asked for by a supervisor that is not
 	// newer than this one; volumes move only to a newer pod.
 	ErrNotNewer = errors.New("qsd: volumes are handed only to a newer supervisor")
@@ -159,6 +166,8 @@ type Supervisor struct {
 	// Locks reads who holds the consumers' devices and QEMU's image
 	// locks on them (9.2, QN8); nil leaves Status.Holder empty.
 	Locks Locks
+	// LogDrainWait overrides DefaultLogDrainWait.
+	LogDrainWait time.Duration
 	// HolderPoll, HolderScan, LocklessAfter and HolderConfirm override
 	// DefaultHolderPoll, DefaultHolderScan, DefaultLocklessAfter and
 	// DefaultHolderConfirm.
@@ -1467,17 +1476,30 @@ func (v *volume) shutdown(ctx context.Context) {
 // not quit is killed: the image must be closed before the ownership
 // goes, or two daemons could have it open.
 func (v *volume) quit(ctx context.Context) {
+	v.quitOrKill(ctx)
+}
+
+// quitOrKill is quit, and reports whether the daemon had to be killed:
+// then requests it had in flight are left in its reconnect log, and the
+// next daemon on the device resubmits them.
+func (v *volume) quitOrKill(ctx context.Context) bool {
 	if v.handle == nil {
-		return
+		return false
 	}
+
+	killed := false
 
 	err := v.sup.Daemons.Quit(ctx, v.handle)
 	if err != nil {
 		v.sup.logf("quit", "volume", v.rec.Spec.Name, "err", err)
 		v.sup.Daemons.Kill(v.handle)
+
+		killed = true
 	}
 
 	v.handle, v.ready = nil, false
+
+	return killed
 }
 
 // handOut gives the volume to the peer that asked for it (5.6): the

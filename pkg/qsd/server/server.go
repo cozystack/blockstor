@@ -389,7 +389,7 @@ func code(err error) int {
 		return http.StatusBadRequest
 	case errors.Is(err, supervisor.ErrShrink), errors.Is(err, supervisor.ErrTearingDown),
 		errors.Is(err, supervisor.ErrInUse), errors.Is(err, supervisor.ErrNoPermit),
-		errors.Is(err, supervisor.ErrNotNewer):
+		errors.Is(err, supervisor.ErrNotNewer), errors.Is(err, supervisor.ErrWriteLocked):
 		return http.StatusConflict
 	default:
 		return http.StatusServiceUnavailable

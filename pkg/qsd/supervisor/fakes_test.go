@@ -54,6 +54,9 @@ type world struct {
 	failOn   daemon.Kind
 	onKill   func(name string)
 	quitGate chan struct{}
+	// quitFail makes a quit of daemons of this kind fail, as one that
+	// does not stop within the timeout.
+	quitFail daemon.Kind
 	// qmpGate holds every query of the write offsets until it closes.
 	qmpGate chan struct{}
 	// doubleOpen lists the volumes a daemon was started on while
@@ -163,6 +166,14 @@ func (w *world) Quit(_ context.Context, handle supervisor.Handle) error {
 
 	if gate != nil {
 		<-gate
+	}
+
+	w.mu.Lock()
+	fail := w.quitFail != "" && fh.kind == w.quitFail
+	w.mu.Unlock()
+
+	if fail {
+		return errFake
 	}
 
 	fh.die()

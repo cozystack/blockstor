@@ -5,11 +5,13 @@ package supervisor_test
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/cozystack/blockstor/pkg/qsd/daemon"
 	"github.com/cozystack/blockstor/pkg/qsd/holders"
 	"github.com/cozystack/blockstor/pkg/qsd/supervisor"
 )
@@ -216,6 +218,99 @@ func TestHolderPendingAndArmAtStart(t *testing.T) {
 
 	if n := r.w.scanCount(); n != 0 {
 		t.Fatalf("%d walks with ArmAtStart", n)
+	}
+}
+
+// m2: a refuse is decided on a report that may be old; when it runs, a
+// holder with the write lock keeps the device armed: its requests are
+// a guest's after the switchover.
+func TestRefuseKeepsAWriteLockedDeviceArmed(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		poll time.Duration
+	}{
+		{"the watch saw the lock", 0},
+		{"only the walk at the refuse sees it", time.Hour},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRig(t)
+			r.holderPoll = tc.poll
+			r.reboot()
+			r.standby()
+			r.w.setOpen(dmName, 1)
+			eventually(t, "armed", func() bool { return r.status().Standby == supervisor.StandbyArmed })
+
+			r.w.setHolders(qemu(100, true))
+
+			if tc.poll == 0 {
+				eventually(t, "write locked", func() bool { return r.status().Holder == supervisor.HolderWriteLocked })
+			}
+
+			err := r.sup.Refuse(t.Context(), name)
+			if !errors.Is(err, supervisor.ErrWriteLocked) {
+				t.Fatalf("refuse: %v", err)
+			}
+
+			if got := r.status().Standby; got != supervisor.StandbyArmed {
+				t.Fatalf("after the refuse: %s", got)
+			}
+		})
+	}
+}
+
+// m6: a daemon killed while it gives the image up leaves its requests in
+// its reconnect log. A drain daemon fails them before the release is
+// answered; while they stay, it is not answered at all.
+func TestGiveUpAfterAKillDrainsTheLog(t *testing.T) {
+	for _, drained := range []bool{true, false} {
+		t.Run(map[bool]string{true: "drained", false: "never drained"}[drained], func(t *testing.T) {
+			r := newRig(t)
+			r.grant()
+
+			if _, err := r.sup.Put(context.Background(), &r.spec); err != nil {
+				t.Fatal(err)
+			}
+
+			r.w.setOpen(dmName, 1)
+			r.w.set(r.w.inflight, "/dev/vdz", 1)
+			r.w.mu.Lock()
+			r.w.quitFail = daemon.KindImage
+			r.w.mu.Unlock()
+			r.sup.LogDrainWait = 80 * time.Millisecond
+
+			done := make(chan error, 1)
+
+			go func() {
+				_, err := r.sup.Standby(context.Background(), &r.spec)
+				done <- err
+			}()
+
+			eventually(t, "the drain daemon", func() bool { return slices.Contains(r.w.callLog(), "attach drain") })
+
+			select {
+			case err := <-done:
+				t.Fatalf("answered with requests in flight: %v", err)
+			case <-time.After(20 * time.Millisecond):
+			}
+
+			if drained {
+				r.w.set(r.w.inflight, "/dev/vdz", 0)
+			}
+
+			err := <-done
+			if drained != (err == nil) || (!drained && !errors.Is(err, supervisor.ErrLogNotDrained)) {
+				t.Fatalf("standby: %v", err)
+			}
+
+			calls := strings.Join(r.w.callLog(), "|")
+			if !strings.Contains(calls, "kill image|attach drain") {
+				t.Fatalf("calls %s", calls)
+			}
+
+			if drained && !strings.Contains(calls, "attach drain|quit drain") {
+				t.Fatalf("the drain daemon did not quit: %s", calls)
+			}
+		})
 	}
 }
 

@@ -86,12 +86,26 @@ func (v *volume) standby(ctx context.Context, spec *VolumeSpec) result {
 	return result{path: v.rec.Spec.DevicePath()}
 }
 
+// DefaultLogDrainWait bounds the wait for a drain daemon to fail what a
+// daemon killed during a give-up left in its reconnect log.
+const DefaultLogDrainWait = 5 * time.Second
+
 // giveUp closes the image and keeps the device: the watcher stops, the
-// daemon quits or is killed, and a growth suspend is lifted.
+// daemon quits or is killed, and a growth suspend is lifted. A daemon
+// that had to be killed left its requests in flight in its reconnect
+// log, which the next daemon on the device would resubmit, perhaps after
+// the other node wrote: a drain daemon fails them first.
 func (v *volume) giveUp(ctx context.Context) error {
 	v.stopWatcher()
-	v.quit(ctx)
+	killed := v.quitOrKill(ctx)
 	v.ready, v.watcher = false, nil
+
+	if killed {
+		err := v.drainLog(ctx)
+		if err != nil {
+			return err
+		}
+	}
 
 	spec := &v.rec.Spec
 
@@ -119,6 +133,61 @@ func (v *volume) giveUp(ctx context.Context) error {
 	}
 
 	return errors.WithStack(v.sup.DM.Resume(ctx, spec.DMName))
+}
+
+// drainLog puts a drain daemon behind the device until nothing is in
+// flight on it, and quits it. A drain daemon that does not quit, or
+// requests that stay, fail the give-up.
+func (v *volume) drainLog(ctx context.Context) error {
+	err := v.startDrain(ctx)
+	if err != nil {
+		return err
+	}
+
+	wait := v.sup.LogDrainWait
+	if wait <= 0 {
+		wait = DefaultLogDrainWait
+	}
+
+	deadline := time.Now().Add(wait)
+
+	for v.inFlight() {
+		if time.Now().After(deadline) {
+			return errors.Wrapf(ErrLogNotDrained, "%s", v.rec.Spec.Name)
+		}
+
+		select {
+		case <-ctx.Done():
+			return errors.WithStack(ctx.Err())
+		case <-time.After(v.sup.armPoll()):
+		}
+	}
+
+	if v.quitOrKill(ctx) {
+		return errors.Wrapf(ErrLogNotDrained, "%s: the drain daemon was killed", v.rec.Spec.Name)
+	}
+
+	return nil
+}
+
+// inFlight reports whether requests are in flight on the volume's disk;
+// a count that cannot be read counts as some.
+func (v *volume) inFlight() bool {
+	if v.disk == "" {
+		return false
+	}
+
+	n, err := v.sup.Host.Inflight(v.disk)
+	if err != nil {
+		return true
+	}
+
+	flushes, err := v.sup.Host.Flushes(v.disk)
+	if err == nil {
+		n += flushes
+	}
+
+	return n > 0
 }
 
 // convergeStandby brings a standby device one step towards its state.
@@ -309,12 +378,47 @@ func (v *volume) stopArming() {
 // refuse turns an armed device back to refusing even while it is held:
 // the satellite's bound on a request that waits without a holder that
 // may write (Supervisor.Refuse).
+//
+// The satellite decided on a report that may be a few passes old; the
+// write lock is read again here, by a walk of the processes, and a
+// device whose holder has it is left armed: its requests are a guest's
+// after the switchover (m2 of the implementation review).
 func (v *volume) refuse(ctx context.Context) error {
 	if !v.known || v.rec.Teardown || v.rec.Standby != StandbyArmed {
 		return nil
 	}
 
+	if v.writeLocked() {
+		return errors.Wrapf(ErrWriteLocked, "%s", v.rec.Spec.Name)
+	}
+
 	return v.turn(ctx, StandbyRefusing)
+}
+
+// writeLocked reports whether a holder of the volume's device has QEMU's
+// write lock now, by a walk of the processes.
+func (v *volume) writeLocked() bool {
+	if !v.sup.readsLocks() {
+		return false
+	}
+
+	rdev, err := v.sup.Locks.Rdev(v.rec.Spec.DevicePath())
+	if err != nil {
+		return false
+	}
+
+	found, err := v.sup.Locks.Scan(map[uint64]bool{rdev: true})
+	if err != nil {
+		return false
+	}
+
+	for _, fd := range found.FDs[rdev] {
+		if fd.WriteLocked() {
+			return true
+		}
+	}
+
+	return false
 }
 
 // watchRule is what waitForOpener waits for: held, an opener for
