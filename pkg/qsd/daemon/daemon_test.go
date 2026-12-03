@@ -327,7 +327,7 @@ func TestReattachAfterCrash(t *testing.T) {
 	}
 }
 
-func TestDetachOfDeadDaemonCleansBus(t *testing.T) {
+func TestDetachOfDeadDaemonRevivesIt(t *testing.T) {
 	h := newHarness(t, behaviour{})
 	ctx := context.Background()
 
@@ -336,19 +336,58 @@ func TestDetachOfDeadDaemonCleansBus(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	srv := h.launcher.lastServer()
+	// The kernel keeps the VDUSE device of a daemon that died.
+	if err := os.MkdirAll(filepath.Join(h.dev, "vduse"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(filepath.Join(h.dev, "vduse", "bsq-v"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	dead := h.launcher.lastServer()
 	h.mgr.Kill(d)
 
 	if err := h.mgr.Detach(ctx, d); err != nil {
 		t.Fatal(err)
 	}
 
-	if slices.Contains(srv.Commands(), "block-export-del") {
+	if slices.Contains(dead.Commands(), "block-export-del") {
 		t.Fatal("talked to a dead daemon")
+	}
+
+	// A new daemon was started and torn down in order.
+	if got := h.launcher.lastServer().Commands(); strings.Join(got, ",") !=
+		"qmp_capabilities,query-block-exports,block-export-del,quit" {
+		t.Fatalf("revived daemon got %v", got)
 	}
 
 	if exists, _ := h.mgr.Bus.Exists("bsq-v"); exists {
 		t.Fatal("device left on the bus")
+	}
+}
+
+func TestDetachOfDeadDaemonWithoutDevice(t *testing.T) {
+	h := newHarness(t, behaviour{})
+	ctx := context.Background()
+
+	d, err := h.mgr.Start(ctx, &h.spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	h.mgr.Kill(d)
+
+	if err := h.mgr.Detach(ctx, d); err != nil {
+		t.Fatal(err)
+	}
+
+	if len(h.launcher.commands) != 1 {
+		t.Fatal("revived a daemon without a device")
+	}
+
+	if _, err := os.Stat(h.mgr.Layout.SpecFile("bsq-v")); !os.IsNotExist(err) {
+		t.Fatalf("spec file left: %v", err)
 	}
 }
 

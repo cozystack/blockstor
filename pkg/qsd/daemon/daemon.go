@@ -167,22 +167,33 @@ func (m *Manager) Attach(ctx context.Context, spec *Spec) (*Daemon, string, erro
 // kernel refuses while it is on the bus), then quit flushes and closes
 // the image. The device-mapper device above the disk must be gone
 // before; that is the caller's (7.3). A daemon that does not exit in
-// time is killed. Detach of a daemon that already exited only cleans
-// the bus.
+// time is killed.
+//
+// A daemon that died is started again first, under the same name, and
+// then torn down the same way. Removing the vDPA device of a dead
+// daemon hangs: the kernel waits for requests in flight to the device,
+// which only a daemon completes, and while `vdpa dev del` hangs the vdpa
+// netlink of the whole host is blocked (seen on the stand).
 func (m *Manager) Detach(ctx context.Context, daemon *Daemon) error {
+	select {
+	case <-daemon.exited:
+		live, err := m.revive(ctx, daemon)
+		if err != nil || live == nil {
+			return err
+		}
+
+		daemon = live
+	default:
+	}
+
 	err := m.Bus.Del(ctx, daemon.Spec.Name)
 	if err != nil {
 		return errors.WithStack(err)
 	}
 
-	select {
-	case <-daemon.exited:
-		err = m.destroyOrphan(daemon.Spec.Name)
-	default:
-		err = m.deleteExport(ctx, daemon)
-		if err == nil {
-			err = m.Quit(ctx, daemon)
-		}
+	err = m.deleteExport(ctx, daemon)
+	if err == nil {
+		err = m.Quit(ctx, daemon)
 	}
 
 	if err != nil {
@@ -371,19 +382,20 @@ func (m *Manager) deleteExport(ctx context.Context, daemon *Daemon) error {
 	}
 }
 
-// destroyOrphan removes the VDUSE device of a daemon that died: with
-// the device off the bus and no daemon holding it, the kernel lets it go.
-func (m *Manager) destroyOrphan(name string) error {
+// revive starts a daemon in place of one that died, so that its kernel
+// device can be torn down. Without a VDUSE device there is nothing to
+// serve; the state files are removed and nil is returned.
+func (m *Manager) revive(ctx context.Context, dead *Daemon) (*Daemon, error) {
 	names, err := m.Bus.VDUSEDevices()
 	if err != nil {
-		return errors.WithStack(err)
+		return nil, errors.WithStack(err)
 	}
 
-	if !slices.Contains(names, name) {
-		return nil
+	if !slices.Contains(names, dead.Spec.Name) {
+		return nil, m.forget(dead.Spec.Name)
 	}
 
-	return errors.WithStack(m.Bus.Destroy(name))
+	return m.Start(ctx, &dead.Spec)
 }
 
 // forget removes the files of a volume that is detached, so that the
