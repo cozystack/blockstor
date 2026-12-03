@@ -148,19 +148,35 @@ func IsSharedPoolKind(kind string) bool {
 
 // SharedSpaceNodePropPrefix prefixes the node property that says a node
 // belongs to a shared space (docs/shared-lun.md 10.4, D26): every node
-// with a pool of space <id> carries `Aux/shared-space.blockstor.org/<id>`
-// set to "true". linstor-csi turns it into a topology segment.
-const SharedSpaceNodePropPrefix = "Aux/shared-space.blockstor.org/"
+// with a pool of space <id> carries
+// `Aux/topology/shared-space.blockstor.org/<id>` set to "true".
+// linstor-csi turns the properties under its property namespace into
+// topology segments, and piraeus-operator starts it with
+// `--property-namespace=Aux/topology`, so the segment key is
+// `shared-space.blockstor.org/<id>`.
+const SharedSpaceNodePropPrefix = "Aux/topology/shared-space.blockstor.org/"
+
+// LegacySharedSpaceNodePropPrefix is where nodes registered before the
+// property moved under Aux/topology carry it. It is still read, so those
+// nodes stay in their space, and removed with the node's last pool of
+// the space; it is no longer written.
+const LegacySharedSpaceNodePropPrefix = "Aux/shared-space.blockstor.org/"
 
 // SharedSpaceNodeProp returns the node property of the shared space id.
 func SharedSpaceNodeProp(id string) string {
 	return SharedSpaceNodePropPrefix + id
 }
 
+// LegacySharedSpaceNodeProp returns the property of the shared space id
+// as nodes registered before Aux/topology carry it.
+func LegacySharedSpaceNodeProp(id string) string {
+	return LegacySharedSpaceNodePropPrefix + id
+}
+
 // NodeInSharedSpace reports whether a node with props belongs to the
-// shared space id.
+// shared space id, under either property.
 func NodeInSharedSpace(props map[string]string, id string) bool {
-	return id != "" && props[SharedSpaceNodeProp(id)] == "true"
+	return id != "" && (props[SharedSpaceNodeProp(id)] == "true" || props[LegacySharedSpaceNodeProp(id)] == "true")
 }
 
 // WireProviderKind is the provider kind LINSTOR clients see for kind:

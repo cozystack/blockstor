@@ -191,6 +191,7 @@ func RegisterSharedPool(ctx context.Context, st Store, node *apiv1.Node, pool *a
 
 	err = st.Nodes().PatchProps(ctx, node.Name, func(props map[string]string) error {
 		props[apiv1.SharedSpaceNodeProp(pool.SharedSpaceID)] = sharedNodePropValue
+		delete(props, apiv1.LegacySharedSpaceNodeProp(pool.SharedSpaceID))
 
 		return nil
 	})
@@ -267,6 +268,7 @@ func UnregisterSharedPool(ctx context.Context, st Store, node, spaceID string) e
 
 	err = st.Nodes().PatchProps(ctx, node, func(props map[string]string) error {
 		delete(props, apiv1.SharedSpaceNodeProp(spaceID))
+		delete(props, apiv1.LegacySharedSpaceNodeProp(spaceID))
 
 		return nil
 	})

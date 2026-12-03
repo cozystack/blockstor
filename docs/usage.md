@@ -322,7 +322,7 @@ blockstor storage-pool create shared-lvm worker-3 san san_a --shared-space san-a
 
 This writes nothing to the LUN. The node's satellite checks that it sees the VG with the UUID recorded in the `SharedSpace`; a node that sees another VG under that name reports the pool `Faulty`. A volume group created by hand can be adopted the same way, without step 1, if it was created with `vgcreate --setautoactivation n`.
 
-Each node with a pool of the space gets the node property `Aux/shared-space.blockstor.org/san-a`; the StorageClass below uses it.
+Each node with a pool of the space gets the node property `Aux/topology/shared-space.blockstor.org/san-a`; the StorageClass below uses it as the topology key `shared-space.blockstor.org/san-a`. A node registered by an earlier build carries `Aux/shared-space.blockstor.org/san-a` instead; blockstor still counts it in the space, but linstor-csi does not see that name: set `linstor node set-property <node> Aux/topology/shared-space.blockstor.org/san-a true` on such a node and restart its csi-node pod.
 
 `linstor storage-pool create lvm <node> <pool> <vg> --shared-space <id>` keeps its LINSTOR meaning, a local `LVM` pool with a free space manager name, and does not create a shared pool.
 
@@ -353,7 +353,7 @@ volumeBindingMode: WaitForFirstConsumer
 allowVolumeExpansion: true
 ```
 
-`allowRemoteVolumeAccess` is required. Without it linstor-csi pins a volume without DRBD to the node it was created on, and a PV's node affinity cannot be changed later, so the volume could never move. With `fromSame` on the space's key the PV may be scheduled on every node of the space, including nodes that join later, and on no node outside it. The key exists for linstor-csi only under its property namespace, `Aux` by default.
+`allowRemoteVolumeAccess` is required. Without it linstor-csi pins a volume without DRBD to the node it was created on, and a PV's node affinity cannot be changed later, so the volume could never move. With `fromSame` on the space's key the PV may be scheduled on every node of the space, including nodes that join later, and on no node outside it. The key exists for linstor-csi only under its property namespace: piraeus-operator (and so Cozystack) starts the driver with `--property-namespace=Aux/topology`, which is what the property is written for. A linstor-csi deployed without piraeus has to be started with the same flag; under its default, `Aux`, the key is not a valid topology key. A csi-node plugin reads its node's keys when it registers, so a node that joins a space while the plugin runs needs its csi-node pod restarted before new PVs can be scheduled there.
 
 For KubeVirt disks request `volumeMode: Block` and `accessModes: [ReadWriteMany]`; linstor-csi accepts RWX block without DRBD only on a shared pool. A filesystem volume is `ReadWriteOnce`; it is formatted with the class's filesystem by the node it is first attached on.
 
