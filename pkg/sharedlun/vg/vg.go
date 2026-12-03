@@ -363,10 +363,15 @@ func (c *Commands) LVs(ctx context.Context, vgName string, devs []string) ([]LVI
 			continue
 		}
 
-		lvs[i].Killed, err = c.killed(ctx, vgName, lvs[i].Name)
+		var present bool
+
+		lvs[i].Killed, present, err = c.killed(ctx, vgName, lvs[i].Name)
 		if err != nil {
 			return nil, err
 		}
+
+		// Deactivated between lvs and dmsetup (m3 of review r4).
+		lvs[i].Active = lvs[i].Active && present
 	}
 
 	return lvs, nil
@@ -420,7 +425,7 @@ func (c *Commands) LVDeactivate(ctx context.Context, vgName string, devs []strin
 // refresh would load the linear table again and undo the kill without the
 // permission check of 6.1 (B1 of review r3).
 func (c *Commands) LVRefresh(ctx context.Context, vgName string, devs []string, name string) error {
-	killed, err := c.killed(ctx, vgName, name)
+	killed, _, err := c.killed(ctx, vgName, name)
 	if err != nil {
 		return err
 	}
@@ -488,8 +493,20 @@ func (c *Commands) LVTags(ctx context.Context, vgName string, devs []string, nam
 }
 
 // LVExtend implements LVM.
+// An LV active here with its mapping killed is refused: lvextend would
+// load the linear table again (m2 of review r4); the extend is retried
+// once the attacher deactivated it.
 func (c *Commands) LVExtend(ctx context.Context, vgName string, devs []string, name string, sizeKib int64) error {
-	_, err := c.run(ctx, devs, "lvextend", "--size", storage.SizeArg(sizeKib), vgName+"/"+name)
+	killed, _, err := c.killed(ctx, vgName, name)
+	if err != nil {
+		return err
+	}
+
+	if killed {
+		return fmt.Errorf("extend %s/%s: %w", vgName, name, ErrKilled)
+	}
+
+	_, err = c.run(ctx, devs, "lvextend", "--size", storage.SizeArg(sizeKib), vgName+"/"+name)
 
 	return err
 }
@@ -514,13 +531,19 @@ func (c *Commands) Wipe(ctx context.Context, device string) error {
 
 // killed reads this node's table of an active LV: the error target, or
 // no table at all, is a killed mapping.
-func (c *Commands) killed(ctx context.Context, vgName, name string) (bool, error) {
+// killed reads this node's table of the LV: whether it is killed, and
+// whether the device exists at all; a device that does not is neither.
+func (c *Commands) killed(ctx context.Context, vgName, name string) (bool, bool, error) {
 	out, err := c.Exec.Run(ctx, "dmsetup", "table", DMName(vgName, name))
-	if err != nil {
-		return false, fmt.Errorf("dmsetup table %s/%s: %w", vgName, name, err)
+	if err != nil && (strings.Contains(err.Error(), "does not exist") || strings.Contains(err.Error(), "No such device")) {
+		return false, false, nil
 	}
 
-	return KilledTable(string(out)), nil
+	if err != nil {
+		return false, false, fmt.Errorf("dmsetup table %s/%s: %w", vgName, name, err)
+	}
+
+	return KilledTable(string(out)), true, nil
 }
 
 func (c *Commands) run(ctx context.Context, devs []string, name string, args ...string) ([]byte, error) {

@@ -130,10 +130,37 @@ func TestAKilledMappingIsNotRefreshed(t *testing.T) {
 		t.Fatalf("want ErrKilled, got %v", err)
 	}
 
+	// m2 of review r4: nor does an extend.
+	err = lvm.LVExtend(t.Context(), "san_a", []string{"/dev/sdb"}, "pvc-1_00000", 16384)
+	if !errors.Is(err, vg.ErrKilled) {
+		t.Fatalf("want ErrKilled from the extend, got %v", err)
+	}
+
 	for _, call := range fx.CallsSnapshot() {
-		if call.Name == "lvchange" {
-			t.Fatalf("a killed mapping was refreshed: %v", call.Args)
+		if call.Name == "lvchange" || call.Name == "lvextend" {
+			t.Fatalf("a killed mapping was reloaded: %s %v", call.Name, call.Args)
 		}
+	}
+
+	// m3 of review r4: an LV whose device went away between lvs and
+	// dmsetup is listed inactive, and an inactive one extends.
+	fx.Responses["lvs --config "+vg.Config([]string{"/dev/sdb"})+
+		" --noheadings --separator ; --units k --nosuffix -o lv_name,lv_uuid,lv_size,lv_tags,lv_active,lv_device_open san_a"] = storage.FakeResponse{
+		Stdout: []byte("  pvc-1_00000;u1;8192.00;;active;\n  pvc-2_00000;u2;8192.00;;active;\n"),
+	}
+	fx.Responses["dmsetup table san_a-pvc--1_00000"] = storage.FakeResponse{
+		Err: errNoDevice,
+	}
+	fx.Responses["dmsetup table san_a-pvc--2_00000"] = storage.FakeResponse{Stdout: []byte("0 8192 linear 8:16 0\n")}
+
+	lvs, err := lvm.LVs(t.Context(), "san_a", []string{"/dev/sdb"})
+	if err != nil || len(lvs) != 2 || lvs[0].Active || !lvs[1].Active {
+		t.Fatalf("want the vanished LV inactive and the listing kept, got %+v %v", lvs, err)
+	}
+
+	err = lvm.LVExtend(t.Context(), "san_a", []string{"/dev/sdb"}, "pvc-1_00000", 16384)
+	if err != nil {
+		t.Fatalf("an inactive LV extends: %v", err)
 	}
 }
 
@@ -291,3 +318,6 @@ func TestLVKill(t *testing.T) {
 		t.Fatalf("commands %q, want %q", got, want)
 	}
 }
+
+// errNoDevice is what dmsetup answers for a device that is gone.
+var errNoDevice = errors.New("dmsetup table san_a-pvc--1_00000: device does not exist")
