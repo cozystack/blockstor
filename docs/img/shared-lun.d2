@@ -40,9 +40,10 @@ kube: "Kubernetes API" {
   objs: |md
     **SharedSpace**: VG identity, capacity, thin policy\
     **Lease** blockstor-shared-ID: who is the coordinator\
-    **SharedVolume** per LV: format, sizes, writer node and epoch\
-    **Resource** per node: INACTIVE flag is the permission,\
-    status.shared is the confirmation
+    **SharedVolume** per LV: format, sizes, and spec.attach:\
+    which nodes may map it, the writer, the epoch\
+    **Resource** per node: the wire row and the node's report,\
+    which names the epoch it answers
   |
 }
 
