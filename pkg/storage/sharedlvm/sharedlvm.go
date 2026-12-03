@@ -27,10 +27,12 @@ limitations under the License.
 // satellite calls when a replica is deleted or toggled to diskless, is a
 // deactivation.
 //
-// Nothing of a shared pool is served yet: the coordinator and attaching
-// come in later stages. Until then every operation that would touch the
-// LUN reports ErrNotServed, the pool reads as missing, and nothing is
-// ever mapped, so a deactivation has nothing to do.
+// The satellite does not route a replica of a shared pool through this
+// provider: the coordinator creates and extends the LVs, and
+// pkg/sharedlun/attacher maps and unmaps them as the volume's attach
+// value permits. The provider stays as the guard for any path that still
+// reaches it: every operation that would touch the LUN reports
+// ErrNotServed, and a deletion maps nothing, so it has nothing to do.
 package sharedlvm
 
 import (

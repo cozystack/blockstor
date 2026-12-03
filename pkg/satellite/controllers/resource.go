@@ -299,6 +299,8 @@ func (r *ResourceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			builder.WithPredicates(siblingWatchPredicate())).
 		Watches(&blockstoriov1alpha1.ResourceDefinition{},
 			handler.EnqueueRequestsFromMapFunc(r.passes.mapFunc(passDefinition, r.enqueueResourcesForRD))).
+		Watches(&blockstoriov1alpha1.SharedVolume{},
+			handler.EnqueueRequestsFromMapFunc(r.passes.mapFunc(passDefinition, r.enqueueForSharedVolume))).
 		Named("satellite-resource").
 		WithOptions(controller.Options{
 			MaxConcurrentReconciles: r.Config.resourceWorkers(),
@@ -405,7 +407,18 @@ func (r *ResourceReconciler) reconcileResource(ctx context.Context, req ctrl.Req
 		r.bringUp.start(res.Name)
 	}
 
+	// docs/shared-lun.md 6.1: a replica of a shared pool is an
+	// attachment; the attacher alone maps and unmaps it.
+	shared, err := r.sharedPoolOf(ctx, &res)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+
 	if !res.DeletionTimestamp.IsZero() {
+		if shared {
+			return r.deleteShared(ctx, &res)
+		}
+
 		return r.handleDelete(ctx, &res)
 	}
 
@@ -425,6 +438,10 @@ func (r *ResourceReconciler) reconcileResource(ctx context.Context, req ctrl.Req
 	// the normal apply path so a cancel issued mid-conversion
 	// unwinds partial state instead of racing the same apply that
 	// caused the cancel.
+	if shared {
+		return r.reconcileShared(ctx, &res)
+	}
+
 	if res.Spec.ToggleDiskCancel {
 		return r.handleToggleDiskCancel(ctx, &res, logger)
 	}

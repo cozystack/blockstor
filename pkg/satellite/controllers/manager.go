@@ -324,6 +324,11 @@ func addBackgroundRunnables(mgr manager.Manager, cfg *Config) error {
 		return err
 	}
 
+	err = addSharedSweep(mgr, cfg)
+	if err != nil {
+		return err
+	}
+
 	return registerMetadataCreatedBackfill(mgr, cfg)
 }
 
