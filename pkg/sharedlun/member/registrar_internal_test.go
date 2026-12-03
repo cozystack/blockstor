@@ -337,7 +337,7 @@ func TestANodeWhoseKeyCollidesRefuses(t *testing.T) {
 	}
 }
 
-func TestRegisteringReplacesAnOlderKeyOfThisPath(t *testing.T) {
+func TestAnOlderKeyOfThisPathIsLeftToTheCoordinator(t *testing.T) {
 	t.Parallel()
 
 	w := newRegWorld(t, 3, func(s *crdv1alpha1.SharedSpace) {
@@ -346,14 +346,21 @@ func TestRegisteringReplacesAnOlderKeyOfThisPath(t *testing.T) {
 	w.runner.Swept.Mark("san-a")
 	w.target.RegisterAs(node, reservation.Key(node, 2))
 
-	err := w.register(t)
-	if err != nil {
-		t.Fatal(err)
+	if w.register(t) == nil {
+		t.Fatal("a register over an older key of this nexus must fail")
 	}
 
 	keys := w.target.Keys()
-	if len(keys) != 1 || keys[0] != reservation.Key(node, 3) {
-		t.Fatalf("want only the key of epoch 3, got %x", keys)
+	if len(keys) != 1 || keys[0] != reservation.Key(node, 2) {
+		t.Fatalf("the registrar must not replace the older key itself, got %x", keys)
+	}
+
+	// The coordinator preempts the stale key; the next pass registers.
+	w.target.Restart()
+
+	err := w.register(t)
+	if err != nil || !isRegistered(w.target) {
+		t.Fatalf("want the key of epoch 3 once the stale one is gone: %v", err)
 	}
 }
 

@@ -334,23 +334,10 @@ func registerKey(dev reservation.Device, node string, epoch int64) error {
 		return nil
 	}
 
-	err = dev.Register(0, key)
-	if err == nil || !errors.Is(err, reservation.ErrConflict) {
-		return err //nolint:wrapcheck // wrapped by the caller
-	}
-
-	for _, old := range keys {
-		if old == key || reservation.KeyHash(old) != reservation.NodeHash(node) || !reservation.Ours(old) ||
-			reservation.KeyEpoch(old) >= epoch {
-			continue
-		}
-
-		if dev.Register(old, key) == nil {
-			return nil
-		}
-	}
-
-	return err //nolint:wrapcheck // wrapped by the caller
+	// An older key of this node still on the nexus makes the register a
+	// conflict. It is not replaced here: the coordinator preempts it as
+	// stale, and the next pass registers (m4 of review r2).
+	return dev.Register(0, key) //nolint:wrapcheck // wrapped by the caller
 }
 
 func (r *Runner) hash() func(string) uint32 {
