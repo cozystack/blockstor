@@ -56,12 +56,19 @@ type fakeThin struct {
 	// when the requests started to wait.
 	holder       crdv1alpha1.ResourceSharedHolder
 	waitingSince time.Time
-	// refused counts the Refuse calls.
-	refused int
+	// refused counts the Refuse calls; keptArmed makes the pod answer
+	// that a holder has the write lock.
+	refused   int
+	keptArmed bool
 }
 
 func (f *fakeThin) Refuse(context.Context, string, int32) error {
 	f.events = append(f.events, "refuse")
+
+	if f.keptArmed {
+		return thin.ErrNotRefused
+	}
+
 	f.refused++
 	f.waiting = false
 

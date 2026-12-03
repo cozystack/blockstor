@@ -27,11 +27,14 @@ package thin
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
 	"slices"
 	"time"
 
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	"github.com/cozystack/blockstor/pkg/qsd/client"
 	"github.com/cozystack/blockstor/pkg/qsd/daemon"
 	"github.com/cozystack/blockstor/pkg/qsd/hostdev"
 	"github.com/cozystack/blockstor/pkg/qsd/supervisor"
@@ -194,6 +197,10 @@ func (e *Exporter) Observe(ctx context.Context, rdName string, vn int32) (Usage,
 	return usage, nil
 }
 
+// ErrNotRefused: the pod kept the device armed, because a holder has
+// QEMU's write lock on it when the refuse ran.
+var ErrNotRefused = errors.New("thin: the device is held with QEMU's write lock and stays armed")
+
 // Refuse turns the volume's armed standby device back to refusing: what
 // waits on it fails (9.2). The bound on a request that waits without a
 // holder that may write.
@@ -201,6 +208,12 @@ func (e *Exporter) Refuse(ctx context.Context, rdName string, vn int32) error {
 	name := VDUSEName(rdName, vn)
 
 	err := e.QSD.Refuse(ctx, name)
+
+	var answer *client.Error
+	if errors.As(err, &answer) && answer.Status == http.StatusConflict {
+		return fmt.Errorf("%w: %s: %s", ErrNotRefused, name, answer.Message)
+	}
+
 	if err != nil {
 		return fmt.Errorf("refuse on %s: %w", name, err)
 	}

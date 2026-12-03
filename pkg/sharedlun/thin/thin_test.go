@@ -21,11 +21,13 @@ package thin_test
 import (
 	"context"
 	"errors"
+	"net/http"
 	"slices"
 	"testing"
 	"time"
 
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	"github.com/cozystack/blockstor/pkg/qsd/client"
 	"github.com/cozystack/blockstor/pkg/qsd/daemon"
 	"github.com/cozystack/blockstor/pkg/qsd/permit"
 	"github.com/cozystack/blockstor/pkg/qsd/supervisor"
@@ -278,5 +280,24 @@ func TestObserveHolderAndRefuse(t *testing.T) {
 
 	if err := exp.Refuse(t.Context(), "pvc-1", 0); err != nil || p.log[len(p.log)-1] != "refuse "+name {
 		t.Fatalf("refuse: %v %v", err, p.log)
+	}
+}
+
+// m2: the pod's conflict on a refuse is the device kept armed for a
+// write-locked holder, not a failure.
+func TestRefuseKeptArmed(t *testing.T) {
+	t.Parallel()
+
+	exp, p := setup(t)
+	p.fail = &client.Error{Method: "POST", Path: "/v1/daemons/x/refuse", Status: http.StatusConflict, Message: "write lock"}
+
+	if err := exp.Refuse(t.Context(), "pvc-1", 0); !errors.Is(err, thin.ErrNotRefused) {
+		t.Fatalf("conflict: %v", err)
+	}
+
+	p.fail = &client.Error{Method: "POST", Path: "/v1/daemons/x/refuse", Status: http.StatusServiceUnavailable}
+
+	if err := exp.Refuse(t.Context(), "pvc-1", 0); err == nil || errors.Is(err, thin.ErrNotRefused) {
+		t.Fatalf("unavailable: %v", err)
 	}
 }

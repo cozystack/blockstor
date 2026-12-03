@@ -21,6 +21,7 @@ const (
 	writeReleased = crdv1alpha1.ResourceSharedHolderWriteReleased
 	unlocked      = crdv1alpha1.ResourceSharedHolderUnlocked
 	noHolder      = crdv1alpha1.ResourceSharedHolderNone
+	unknownHolder = crdv1alpha1.ResourceSharedHolderUnknown
 )
 
 // pair is a two-node qcow2 volume: self (A) the writer, serving, and
@@ -292,6 +293,8 @@ func TestStuckProbeIsDrained(t *testing.T) {
 		{"a probe within the bound", unlocked, writeLocked, 10 * time.Second, false},
 		{"inside the switchover", unlocked, writeReleased, time.Minute, false},
 		{"the target locked", writeLocked, writeLocked, time.Minute, false},
+		{"M2: the probe's locks cannot be read", unknownHolder, writeLocked, time.Minute, true},
+		{"M2: the writer's locks cannot be read", unlocked, unknownHolder, time.Minute, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -318,5 +321,128 @@ func TestStuckProbeIsDrained(t *testing.T) {
 				t.Fatalf("B's report %+v after drained=%v", rep, tc.drained)
 			}
 		})
+	}
+}
+
+// m2: the pod keeps the device armed when a holder has the write lock
+// by the time the refuse runs; the requests stay reported as waiting.
+func TestRefuseKeptArmed(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now()
+	p := newPair(t)
+	p.attB.Now = func() time.Time { return now }
+	p.fb.keptArmed = true
+	p.fb.holder, p.fb.waiting, p.fb.waitingSince = unlocked, true, now.Add(-time.Minute)
+	p.syncB(t)
+
+	if !slices.Contains(p.fb.events, "refuse") || p.fb.refused != 0 {
+		t.Fatalf("events %v", p.fb.events)
+	}
+
+	if rep := sharedOf(p.e.replica(t, other)); !rep.Waiting {
+		t.Fatalf("B's report %+v", rep)
+	}
+}
+
+// m5: a writer that gave the image up is served again only through the
+// intent and the direct read, even when its pod lost the standby record
+// and says the device is not standing by.
+func TestRetakeAfterALostRecordChecks(t *testing.T) {
+	t.Parallel()
+
+	p := newPair(t)
+
+	p.fb.holder = unlocked
+	p.fa.holder = writeReleased
+	p.syncA(t)
+
+	if p.imageA(t) != nil {
+		t.Fatal("the source kept the image")
+	}
+
+	// B holds the image by now; A's pod lost its record; A's QEMU locks.
+	p.e.setReport(t, other, crdv1alpha1.ResourceSharedStatus{
+		ObservedEpoch: 3, State: crdv1alpha1.ResourceSharedStateActive, ImageOpenEpoch: opened(3),
+	})
+
+	before := len(p.fa.events)
+	p.fa.standby, p.fa.holder = false, writeLocked
+	p.syncA(t)
+
+	if slices.Contains(p.fa.events[before:], "attach") || p.imageA(t) != nil {
+		t.Fatalf("served without the check while B has the image: %v, %+v", p.fa.events[before:],
+			sharedOf(p.e.replica(t, self)))
+	}
+}
+
+// The retake/move race: A, which gave the image up, retakes it (a
+// cancelled migration) and writes its intent, while the controller moves
+// the writer to B on reports read before that intent. B is refused by
+// NobodyElse on A's intent, at an older epoch; A, no longer the writer,
+// steps down; then B takes the image. Two nodes never have it open.
+func TestRetakeAndMoveRace(t *testing.T) {
+	t.Parallel()
+
+	p := newPair(t)
+
+	p.fb.holder = unlocked
+	p.fa.holder = writeReleased
+	p.syncA(t)
+
+	// The controller reads the reports now: A gave up, B asks.
+	p.fb.holder, p.fb.waiting, p.fb.waitingSince = writeLocked, true, time.Now()
+	p.syncB(t)
+
+	var vol crdv1alpha1.SharedVolume
+
+	if err := p.e.cli.Get(t.Context(), client.ObjectKey{Name: volKey}, &vol); err != nil {
+		t.Fatal(err)
+	}
+
+	stale := attach.Reports{}
+
+	for _, node := range []string{self, other} {
+		res := p.e.replica(t, node)
+		stale[node] = attach.Report{
+			Node: node, Online: true, Present: true, NodeExists: true, Shared: &res.Status.Shared[0],
+		}
+	}
+
+	// A's QEMU locks again and A writes its intent, as activate does.
+	p.e.setReport(t, self, crdv1alpha1.ResourceSharedStatus{
+		ObservedEpoch: 3, State: crdv1alpha1.ResourceSharedStateActivating, ImageOpenEpoch: opened(3),
+	})
+
+	// The move, on the stale reports.
+	change := attach.MoveWriter(&vol, stale)
+	if !change.Changed {
+		t.Fatal("no move on the stale reports")
+	}
+
+	vol.Spec.Attach = change.Attach
+
+	if err := p.e.cli.Update(t.Context(), &vol); err != nil {
+		t.Fatal(err)
+	}
+
+	p.syncB(t)
+
+	if p.imageB(t) != nil || slices.Contains(p.fb.events, "attach") {
+		t.Fatalf("B took the image while A's intent stands: %+v", sharedOf(p.e.replica(t, other)))
+	}
+
+	// A, no longer the writer, steps down; then B takes the image.
+	p.fa.standby = true
+	p.syncA(t)
+
+	if p.imageA(t) != nil {
+		t.Fatalf("A kept the image as a non-writer: %+v", sharedOf(p.e.replica(t, self)))
+	}
+
+	p.syncB(t)
+
+	if open := p.imageB(t); open == nil || *open != 4 {
+		t.Fatalf("B has no image: %+v", sharedOf(p.e.replica(t, other)))
 	}
 }

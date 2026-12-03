@@ -615,13 +615,19 @@ func (a *Attacher) keepWriter(ctx context.Context, res *crdv1alpha1.Resource, sp
 		return a.standby(ctx, res, sp, vol, logical, vn)
 	}
 
-	if !usage.Standby {
-		return a.keepThin(ctx, res, sp, vol, logical, vn)
+	prev := sharedOf(res, vn)
+	given := gaveUp(&prev, vol.Spec.Attach.Epoch)
+
+	if given && !attach.Retakes(vol, a.Node, usage.Holder, usage.Waiting, reports) {
+		return a.standby(ctx, res, sp, vol, logical, vn)
 	}
 
-	if prev := sharedOf(res, vn); gaveUp(&prev, vol.Spec.Attach.Epoch) &&
-		!attach.Retakes(vol, a.Node, usage.Holder, usage.Waiting, reports) {
-		return a.standby(ctx, res, sp, vol, logical, vn)
+	// Serving goes on without a check only while the report says the
+	// image is open here. A writer that gave the image up, or never
+	// reported it open, takes it through the intent and the direct
+	// read, even if the pod has lost its record of the standby (m5).
+	if !usage.Standby && !given && prev.State == crdv1alpha1.ResourceSharedStateActive && prev.ImageOpenEpoch != nil {
+		return a.keepThin(ctx, res, sp, vol, logical, vn)
 	}
 
 	return a.activate(ctx, res, sp, logical, vn)
@@ -676,6 +682,12 @@ func (a *Attacher) drain(ctx context.Context, rdName string, vn int32, vol *crdv
 		"since", usage.WaitingSince, "holder", usage.Holder, "writerHolder", writerHolder)
 
 	err := a.Thin.Refuse(ctx, rdName, vn)
+	if errors.Is(err, thin.ErrNotRefused) {
+		a.Log.Info("the requests are a guest's: the device stays armed", "resource", rdName, "volume", vn)
+
+		return false, nil
+	}
+
 	if err != nil {
 		return false, fmt.Errorf("refuse on %s/%d: %w", rdName, vn, err)
 	}
