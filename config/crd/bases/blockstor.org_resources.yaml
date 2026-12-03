@@ -865,6 +865,15 @@ spec:
                     volume in a shared pool. It never shows less than the truth: intent is
                     written before the act, release after it.
                   properties:
+                    allocatedKib:
+                      description: |-
+                        allocatedKib is, for the qcow2 writer, how far into the LV its
+                        image has written: the seed of the growth loop of the next attach
+                        and the image's fill. The volume's allocatedKib is the LV's size,
+                        what the pool has given up.
+                      format: int64
+                      minimum: 0
+                      type: integer
                     forwardEndpoint:
                       description: |-
                         forwardEndpoint is, for the qcow2 writer, the address a migration

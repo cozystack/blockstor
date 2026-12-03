@@ -172,8 +172,8 @@ func TestWatcherTwoMarks(t *testing.T) {
 		t.Fatalf("armed = %v", got)
 	}
 
-	// Past the first mark an hour later: a request at the minimum
-	// step, and the second mark armed.
+	// Past the first mark an hour later: a request one fixed step
+	// above the LV (vdsm: physical + chunk), and the second mark armed.
 	clk.advance(time.Hour)
 	mon.set(2*gib + 1)
 
@@ -181,7 +181,7 @@ func TestWatcherTwoMarks(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if got := w.State().Requested; got != 5*gib+extent {
+	if got := w.State().Requested; got != 6656*mib+extent {
 		t.Fatalf("requested = %d", got)
 	}
 

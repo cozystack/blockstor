@@ -24,7 +24,7 @@ func at(highest int64, seconds float64) supervisor.Sample {
 
 func TestInitialSize(t *testing.T) {
 	big := supervisor.DefaultPolicy(100*gib, extent)
-	if got := supervisor.InitialSize(&big); got != 3*gib {
+	if got := supervisor.InitialSize(&big); got != 4608*mib {
 		t.Fatalf("initial = %d, want extendBelow + minStep", got)
 	}
 
@@ -33,16 +33,38 @@ func TestInitialSize(t *testing.T) {
 		t.Fatalf("small initial = %d, want the cap", got)
 	}
 
-	equal := supervisor.DefaultPolicy(3*gib, extent)
-	if got := supervisor.InitialSize(&equal); got != 3*gib {
+	equal := supervisor.DefaultPolicy(4608*mib, extent)
+	if got := supervisor.InitialSize(&equal); got != 4608*mib {
 		t.Fatalf("equal initial = %d", got)
 	}
 }
 
-func TestStep(t *testing.T) {
+// QN2: the default policy is vdsm's, a fixed step of 2560 MiB asked for
+// when less than 2048 MiB is free; the write rate changes nothing.
+func TestDefaultPolicyIsVdsms(t *testing.T) {
 	p := supervisor.DefaultPolicy(1024*gib, extent)
-	fixed := p
-	fixed.MinExtendStep, fixed.MaxExtendStep = 2560*mib, 2560*mib
+
+	if p.ExtendBelow != 2048*mib || p.MinExtendStep != 2560*mib || p.MaxExtendStep != 2560*mib {
+		t.Fatalf("defaults %+v", p)
+	}
+
+	if got := p.Step(at(0, 0), at(100*gib, 10)); got != 2560*mib {
+		t.Fatalf("a busy volume steps %d MiB", got/mib)
+	}
+
+	// Asked at the first mark, the request is one step above the LV:
+	// vdsm's next size, physical + chunk.
+	lv := 40 * gib
+	if got, ok := p.Request(at(0, 0), at(lv-2048*mib+extent, 1), lv); !ok || got != lv+2560*mib+extent {
+		t.Fatalf("request %d MiB above the LV", (got-lv)/mib)
+	}
+}
+
+func TestStep(t *testing.T) {
+	// A widened range: the step follows the write rate.
+	p := supervisor.DefaultPolicy(1024*gib, extent)
+	p.MinExtendStep, p.MaxExtendStep = 1024*mib, 32768*mib
+	fixed := supervisor.DefaultPolicy(1024*gib, extent)
 
 	cases := []struct {
 		name      string
@@ -68,6 +90,7 @@ func TestStep(t *testing.T) {
 
 func TestRequest(t *testing.T) {
 	p := supervisor.DefaultPolicy(100*gib, extent)
+	p.MinExtendStep, p.MaxExtendStep = 1024*mib, 32768*mib
 	attach := at(0, 0)
 
 	cases := []struct {

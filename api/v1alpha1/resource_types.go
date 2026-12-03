@@ -471,6 +471,14 @@ type ResourceSharedStatus struct {
 	// +optional
 	RequestedPhysicalSizeKib int64 `json:"requestedPhysicalSizeKib,omitempty"`
 
+	// allocatedKib is, for the qcow2 writer, how far into the LV its
+	// image has written: the seed of the growth loop of the next attach
+	// and the image's fill. The volume's allocatedKib is the LV's size,
+	// what the pool has given up.
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	AllocatedKib int64 `json:"allocatedKib,omitempty"`
+
 	// forwardEndpoint is, for the qcow2 writer, the address a migration
 	// target reads and writes through.
 	// +kubebuilder:validation:MaxLength=512

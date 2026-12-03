@@ -113,7 +113,7 @@ type Result struct {
 type space struct {
 	vgName    string
 	devs      []string
-	thin      crdv1alpha1.SharedSpaceThin
+	qcow2     *crdv1alpha1.SharedSpaceQcow2
 	extentKib int64
 }
 
@@ -593,7 +593,10 @@ func (a *Attacher) keepThin(ctx context.Context, res *crdv1alpha1.Resource, sp s
 		}
 	}
 
-	allocatedKib := volumeOf(res, vn).AllocatedKib
+	allocatedKib, err := a.allocated(ctx, vol)
+	if err != nil {
+		return err
+	}
 
 	// The permit and the request to serve follow the activation (8.2):
 	// the pod opens the image only while the permit exists.
@@ -618,54 +621,53 @@ func (a *Attacher) keepThin(ctx context.Context, res *crdv1alpha1.Resource, sp s
 		VolumeNumber: vn, ObservedEpoch: epoch, State: crdv1alpha1.ResourceSharedStateActive,
 		ReleasedEpoch: prev.ReleasedEpoch, ImageOpenEpoch: opened, RefreshedSizeKib: logical.SizeKib,
 		RequestedPhysicalSizeKib: max(prev.RequestedPhysicalSizeKib, ceilKib(usage.Requested)),
+		AllocatedKib:             max(allocatedKib, ceilKib(usage.Allocated)),
 	}
 
 	// Reported as a local STORAGE-only volume, as for raw (D38): the
-	// device and the size the consumer sees, no DRBD disk state, and how
-	// much of the LV the image has written (4.2).
+	// device and the size the consumer sees, no DRBD disk state, and as
+	// allocated the LV's size, what the pool has given up (10).
 	return a.report(ctx, res, vn, &report, &crdv1alpha1.ResourceVolumeStatus{
 		VolumeNumber: vn, StoragePool: res.Spec.StoragePool, DevicePath: path,
-		AppliedSizeKib: vol.Spec.VirtualSizeKib, AllocatedKib: max(allocatedKib, ceilKib(usage.Allocated)),
+		AppliedSizeKib: vol.Spec.VirtualSizeKib, AllocatedKib: logical.SizeKib,
 	})
 }
 
 // ceilKib is bytes in KiB, rounded up.
 func ceilKib(bytes int64) int64 { return (bytes + kib - 1) / kib }
 
-// volumeOf is the replica's reported volume vn.
-func volumeOf(res *crdv1alpha1.Resource, vn int32) crdv1alpha1.ResourceVolumeStatus {
-	for i := range res.Status.Volumes {
-		if res.Status.Volumes[i].VolumeNumber == vn {
-			return res.Status.Volumes[i]
+// allocated is the largest allocation any node has reported for the
+// volume: the seed of the growth loop after a reboot or a change of
+// writer (7.4, 9.2).
+func (a *Attacher) allocated(ctx context.Context, vol *crdv1alpha1.SharedVolume) (int64, error) {
+	reports, err := a.reports(ctx, vol)
+	if err != nil {
+		return 0, err
+	}
+
+	var out int64
+
+	for _, report := range reports {
+		if report.Shared != nil {
+			out = max(out, report.Shared.AllocatedKib)
 		}
 	}
 
-	return crdv1alpha1.ResourceVolumeStatus{VolumeNumber: vn}
+	return out, nil
 }
 
 // kib is a kibibyte in bytes.
 const kib = int64(1) << 10
 
-// policy is the growth policy of vol in the space sp: the defaults of
-// docs/shared-lun-qcow2.md 7.2 with the two marks of spec.thin. The
-// step bounds wait for the API decision (QN1); spec.thin.extendStepMiB
-// is not read.
+// policy is the growth policy of vol in the space sp: its spec.qcow2
+// (docs/shared-lun-qcow2.md 7).
 func policy(sp space, vol *crdv1alpha1.SharedVolume) supervisor.Policy {
 	maxPhysical := vol.Spec.MaxPhysicalSizeKib * kib
 	if maxPhysical <= 0 {
 		maxPhysical = thin.Cap(vol.Spec.VirtualSizeKib*kib, sp.extentKib*kib)
 	}
 
-	pol := supervisor.DefaultPolicy(maxPhysical, sp.extentKib*kib)
-	if sp.thin.ExtendBelowMiB > 0 {
-		pol.ExtendBelow = sp.thin.ExtendBelowMiB * supervisor.MiB
-	}
-
-	if sp.thin.SuspendBelowMiB > 0 {
-		pol.SuspendBelow = sp.thin.SuspendBelowMiB * supervisor.MiB
-	}
-
-	return pol
+	return thin.PolicyOf(sp.qcow2, maxPhysical, sp.extentKib*kib)
 }
 
 // reportActive refreshes the mapping when the LV is larger than what the
@@ -827,6 +829,9 @@ func (a *Attacher) report(ctx context.Context, res *crdv1alpha1.Resource, vn int
 ) error {
 	shared := *report
 	shared.VolumeNumber = vn
+	// The image's allocation outlives the attachment: a later writer
+	// seeds its growth loop from it.
+	shared.AllocatedKib = max(shared.AllocatedKib, sharedOf(res, vn).AllocatedKib)
 	next := res.DeepCopy()
 
 	idx := slices.IndexFunc(next.Status.Shared, func(s crdv1alpha1.ResourceSharedStatus) bool { return s.VolumeNumber == vn })
@@ -888,7 +893,7 @@ func (a *Attacher) spaceOf(ctx context.Context, res *crdv1alpha1.Resource) (spac
 		return space{}, fmt.Errorf("resolve the PVs of %s: %w", sp.Name, err)
 	}
 
-	return space{vgName: sp.Spec.VGName, devs: devs, thin: sp.Spec.Thin, extentKib: sp.Status.ExtentSizeKib}, nil
+	return space{vgName: sp.Spec.VGName, devs: devs, qcow2: &sp.Spec.Qcow2, extentKib: sp.Status.ExtentSizeKib}, nil
 }
 
 // volumeNumbers are the definition's volumes, read directly, and every

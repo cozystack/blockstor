@@ -231,18 +231,12 @@ func (r *SharedVolumeReconciler) thinSizes(ctx context.Context, spaceID string, 
 
 	maxBytes := thin.Cap(virtualKib<<kibShift, extent)
 
-	pol := supervisor.DefaultPolicy(maxBytes, extent)
-	if space.Spec.Thin.ExtendBelowMiB > 0 {
-		pol.ExtendBelow = space.Spec.Thin.ExtendBelowMiB << mibShift
-	}
+	pol := thin.PolicyOf(&space.Spec.Qcow2, maxBytes, extent)
 
 	return supervisor.InitialSize(&pol) >> kibShift, maxBytes >> kibShift, nil
 }
 
-const (
-	kibShift = 10
-	mibShift = 20
-)
+const kibShift = 10
 
 // ReconcileSharedVolume drops the finalizer of a deleted SharedVolume once
 // the coordinator reports its LV removed.

@@ -216,10 +216,16 @@ func TestSyncThinGrowthAndInUse(t *testing.T) {
 		t.Fatalf("report %+v", got)
 	}
 
-	// 4.2: the allocation reaches the API, and seeds the growth loop of
-	// the next attach.
-	if len(res.Status.Volumes) != 1 || res.Status.Volumes[0].AllocatedKib != 5<<20 {
-		t.Fatalf("volumes %+v", res.Status.Volumes)
+	// 4.2: the image's allocation reaches the API and seeds the growth
+	// loop of the next attach; the volume's allocated size is the LV's,
+	// what the pool has given up (10).
+	lv, _ := e.lvm.LV(lvName)
+	if got := sharedOf(res); got.AllocatedKib != 5<<20 {
+		t.Fatalf("report %+v", got)
+	}
+
+	if len(res.Status.Volumes) != 1 || res.Status.Volumes[0].AllocatedKib != lv.SizeKib {
+		t.Fatalf("volumes %+v, LV %d KiB", res.Status.Volumes, lv.SizeKib)
 	}
 
 	_, err = e.sync(t)
@@ -239,12 +245,29 @@ func TestSyncThinGrowthAndInUse(t *testing.T) {
 	}
 }
 
+// 9.2: a new writer seeds its growth loop from what the previous writer,
+// on another node, reported the image had written.
+func TestSyncThinSeedsFromAnyNode(t *testing.T) {
+	t.Parallel()
+
+	e, fake := newThinEnv(t, crdv1alpha1.SharedVolumeAttach{Epoch: 3, Nodes: []string{self}, WriterNode: self})
+	e.setReport(t, other, crdv1alpha1.ResourceSharedStatus{
+		ObservedEpoch: 2, State: crdv1alpha1.ResourceSharedStateInactive, ReleasedEpoch: 2, AllocatedKib: 7 << 20,
+	})
+
+	_, err := e.sync(t)
+	if err != nil || fake.got == nil || fake.got.Allocated != 7<<30 {
+		t.Fatalf("seed %+v, %v", fake.got, err)
+	}
+}
+
 // 7.3: detach waits for the consumer, then removes the device and stops
 // the daemon before the LV goes; imageOpenEpoch goes with the release.
 func TestSyncThinReleases(t *testing.T) {
 	t.Parallel()
 
 	e, fake := newThinEnv(t, crdv1alpha1.SharedVolumeAttach{Epoch: 3, Nodes: []string{self}, WriterNode: self})
+	fake.allocated = 3 << 30
 
 	_, err := e.sync(t)
 	if err != nil {
@@ -279,6 +302,11 @@ func TestSyncThinReleases(t *testing.T) {
 
 	if got := sharedOf(e.replica(t, self)); got.ImageOpenEpoch != nil || got.ReleasedEpoch != 4 {
 		t.Fatalf("report %+v", got)
+	}
+
+	// The allocation outlives the release: the next writer needs it.
+	if got := sharedOf(e.replica(t, self)); got.AllocatedKib != 3<<20 {
+		t.Fatalf("allocation lost with the release: %+v", got)
 	}
 }
 

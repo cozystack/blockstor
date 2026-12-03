@@ -309,10 +309,14 @@ func TestSharedSpaceCEL(t *testing.T) {
 			t.Fatalf("get: %v", err)
 		}
 
-		thin := got.Spec.Thin
-		if got.Spec.Reservations != blockstoriov1alpha1.SharedSpaceReservationsAuto ||
-			thin.ExtendStepMiB != 4096 || thin.ExtendBelowMiB != 2048 || thin.SuspendBelowMiB != 1024 {
-			t.Fatalf("defaults not applied: reservations %q thin %+v", got.Spec.Reservations, thin)
+		// QN2: oVirt's policy, a fixed 2560 MiB step asked for below
+		// 2048 MiB free.
+		want := blockstoriov1alpha1.SharedSpaceQcow2{
+			ExtendBelowMiB: 2048, SuspendBelowMiB: 1024, MinExtendStepMiB: 2560, MaxExtendStepMiB: 2560,
+			ExtendHorizonSeconds: 60, GrowthReservePercent: 0,
+		}
+		if got.Spec.Reservations != blockstoriov1alpha1.SharedSpaceReservationsAuto || got.Spec.Qcow2 != want {
+			t.Fatalf("defaults not applied: reservations %q qcow2 %+v", got.Spec.Reservations, got.Spec.Qcow2)
 		}
 	})
 
@@ -450,14 +454,47 @@ func TestSharedSpaceCEL(t *testing.T) {
 		}
 	})
 
+	t.Run("qcow2-partial-defaults", func(t *testing.T) {
+		space := newSpace("san-partial")
+		space.Spec.Qcow2 = blockstoriov1alpha1.SharedSpaceQcow2{MaxExtendStepMiB: 32768}
+
+		err := env.Client.Create(ctx, space)
+		if err != nil {
+			t.Fatalf("create: %v", err)
+		}
+
+		var got blockstoriov1alpha1.SharedSpace
+
+		err = env.Client.Get(ctx, client.ObjectKeyFromObject(space), &got)
+		if err != nil {
+			t.Fatalf("get: %v", err)
+		}
+
+		if q := got.Spec.Qcow2; q.MaxExtendStepMiB != 32768 || q.MinExtendStepMiB != 2560 || q.ExtendBelowMiB != 2048 {
+			t.Fatalf("a widened range lost its defaults: %+v", q)
+		}
+	})
+
 	t.Run("name-too-long", func(t *testing.T) {
 		expectRefusal(t, env.Client.Create(ctx, newSpace(strings.Repeat("a", 64))), "at most 63 characters")
 	})
 
 	t.Run("suspend-above-extend", func(t *testing.T) {
 		space := newSpace("san-thresholds")
-		space.Spec.Thin = blockstoriov1alpha1.SharedSpaceThin{ExtendStepMiB: 4096, ExtendBelowMiB: 1024, SuspendBelowMiB: 1024}
+		space.Spec.Qcow2 = blockstoriov1alpha1.SharedSpaceQcow2{ExtendBelowMiB: 1024, SuspendBelowMiB: 1024}
 		expectRefusal(t, env.Client.Create(ctx, space), "suspendBelowMiB must be below extendBelowMiB")
+	})
+
+	t.Run("step-range-inverted", func(t *testing.T) {
+		space := newSpace("san-steps")
+		space.Spec.Qcow2 = blockstoriov1alpha1.SharedSpaceQcow2{MinExtendStepMiB: 4096, MaxExtendStepMiB: 1024}
+		expectRefusal(t, env.Client.Create(ctx, space), "minExtendStepMiB must not exceed maxExtendStepMiB")
+	})
+
+	t.Run("reserve-out-of-range", func(t *testing.T) {
+		space := newSpace("san-reserve")
+		space.Spec.Qcow2 = blockstoriov1alpha1.SharedSpaceQcow2{GrowthReservePercent: 95}
+		expectRefusal(t, env.Client.Create(ctx, space), "growthReservePercent")
 	})
 
 	t.Run("vg-name-immutable", func(t *testing.T) {

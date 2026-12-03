@@ -27,12 +27,15 @@ import (
 // MiB is a mebibyte in bytes.
 const MiB = int64(1) << 20
 
-// The defaults of docs/shared-lun-qcow2.md 4.1 and 7.2 (Q13).
+// The defaults of docs/shared-lun-qcow2.md 7.1 and 7.2 (QN2): oVirt's.
+// vdsm extends a thin volume by volume_utilization_chunk_mb (2560) when
+// less than (100 - volume_utilization_percent) % of a chunk (2048 MiB)
+// is free. Equal step bounds keep the step fixed, as vdsm's is.
 const (
 	DefaultExtendBelow   = 2048 * MiB
 	DefaultSuspendBelow  = 1024 * MiB
-	DefaultMinExtendStep = 1024 * MiB
-	DefaultMaxExtendStep = 32768 * MiB
+	DefaultMinExtendStep = 2560 * MiB
+	DefaultMaxExtendStep = 2560 * MiB
 	DefaultHorizon       = 60 * time.Second
 )
 
@@ -49,12 +52,8 @@ var ErrBadPolicy = errors.New("qsd: invalid growth policy")
 
 // Policy is the size policy of a qcow2 volume's LV, in bytes (7.1, 7.2).
 // It is the single place the policy lives; the satellite fills it from
-// the space's settings and the supervisor runs it.
-//
-// Pending QN1: the space-level fields that set it (SharedSpace.spec.qcow2
-// in the design) wait for the owner's decision on the API surface. Until
-// then the satellite passes DefaultPolicy with only the two marks taken
-// from the existing spec.thin.
+// the space's spec.qcow2 (pkg/sharedlun/thin.PolicyOf) and the
+// supervisor runs it.
 type Policy struct {
 	// ExtendBelow: ask for an extension when less than this is free
 	// above the highest written offset. The first mark.

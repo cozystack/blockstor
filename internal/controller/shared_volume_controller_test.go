@@ -66,7 +66,10 @@ func sharedFixture(t *testing.T, extra ...client.Object) client.Client {
 		objs = append(objs, &blockstoriov1alpha1.SharedSpace{
 			ObjectMeta: metav1.ObjectMeta{Name: "san-a"},
 			Spec: blockstoriov1alpha1.SharedSpaceSpec{
-				VGName: "san_a", Thin: blockstoriov1alpha1.SharedSpaceThin{ExtendStepMiB: 4096, ExtendBelowMiB: 2048, SuspendBelowMiB: 1024},
+				VGName: "san_a", Qcow2: blockstoriov1alpha1.SharedSpaceQcow2{
+					ExtendBelowMiB: 2048, SuspendBelowMiB: 1024, MinExtendStepMiB: 2560, MaxExtendStepMiB: 2560,
+					ExtendHorizonSeconds: 60, GrowthReservePercent: 0,
+				},
 			},
 			Status: blockstoriov1alpha1.SharedSpaceStatus{ExtentSizeKib: 4096},
 		})

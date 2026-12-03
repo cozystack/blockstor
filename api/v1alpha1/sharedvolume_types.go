@@ -169,6 +169,19 @@ const SharedVolumeFinalizer = "blockstor.org/shared-volume"
 // served.
 const SharedVolumeConditionCreated = "Created"
 
+const (
+	// SharedVolumeConditionImageFull is True while a qcow2 volume's LV is
+	// at its cap and the image has written past the size of a fully
+	// allocated image: leaked clusters take the headroom, and the image
+	// cannot grow until `qemu-img check -r leaks` frees them
+	// (docs/shared-lun-qcow2.md 4.3).
+	SharedVolumeConditionImageFull = "ImageFull"
+	// SharedVolumeConditionContended is True while the image of a qcow2
+	// volume changes hands between nodes more than a few times a minute
+	// (docs/shared-lun-qcow2.md 9). Set from stage 5 on.
+	SharedVolumeConditionContended = "Contended"
+)
+
 // SharedVolumePhase is the lifecycle phase of a shared volume.
 // +kubebuilder:validation:Enum=Creating;Ready;Deleting;Failed
 type SharedVolumePhase string
