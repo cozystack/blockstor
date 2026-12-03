@@ -1,0 +1,131 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/*
+Copyright 2026 Cozystack contributors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package placer_test
+
+import (
+	"testing"
+
+	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
+	"github.com/cozystack/blockstor/pkg/placer"
+	"github.com/cozystack/blockstor/pkg/store"
+)
+
+// seedSharedPools creates n1..n3 with a SHARED_LVM_THIN pool "san": n1 and
+// n2 in space san-a, n3 in space san-b.
+func seedSharedPools(t *testing.T, st store.Store) {
+	t.Helper()
+
+	ctx := t.Context()
+
+	for _, n := range []string{"n1", "n2", "n3"} {
+		err := st.Nodes().Create(ctx, &apiv1.Node{Name: n, Type: apiv1.NodeTypeSatellite})
+		if err != nil {
+			t.Fatalf("seed node: %v", err)
+		}
+	}
+
+	for _, sp := range []apiv1.StoragePool{
+		{NodeName: "n1", StoragePoolName: "san", ProviderKind: apiv1.StoragePoolKindSharedLVMThin, FreeCapacity: 3000, SharedSpaceID: "san-a"},
+		{NodeName: "n2", StoragePoolName: "san", ProviderKind: apiv1.StoragePoolKindSharedLVMThin, FreeCapacity: 3000, SharedSpaceID: "san-a"},
+		{NodeName: "n3", StoragePoolName: "san", ProviderKind: apiv1.StoragePoolKindSharedLVMThin, FreeCapacity: 1000, SharedSpaceID: "san-b"},
+	} {
+		err := st.StoragePools().Create(ctx, &sp)
+		if err != nil {
+			t.Fatalf("seed pool: %v", err)
+		}
+	}
+}
+
+// An autoplace that names no shared pool never lands in one: the
+// definition would get a DRBD replica on one copy of the data.
+func TestPlaceSkipsUnnamedSharedPools(t *testing.T) {
+	t.Parallel()
+
+	st := store.NewInMemory()
+	seedSharedPools(t, st)
+
+	placed, _, err := placer.New(st).Place(t.Context(), "pvc-1", &apiv1.AutoSelectFilter{PlaceCount: 1})
+	if err == nil && placed != 0 {
+		t.Fatalf("placed %d replicas on %v without naming a shared pool", placed, replicaNodes(t, st, "pvc-1"))
+	}
+}
+
+func replicaNodes(t *testing.T, st store.Store, rd string) map[string]bool {
+	t.Helper()
+
+	got, err := st.Resources().ListByDefinition(t.Context(), rd)
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+
+	on := map[string]bool{}
+	for i := range got {
+		on[got[i].NodeName] = true
+	}
+
+	return on
+}
+
+// docs/shared-lun.md 10.2: on the shared kinds the space id is the one
+// copy every replica attaches, so the anti-affinity inverts: two replicas
+// go into the same space, never into two spaces.
+func TestPlaceSharedKindKeepsReplicasInOneSpace(t *testing.T) {
+	t.Parallel()
+
+	st := store.NewInMemory()
+	seedSharedPools(t, st)
+
+	placed, want, err := placer.New(st).Place(t.Context(), "pvc-1", &apiv1.AutoSelectFilter{PlaceCount: 2, StoragePool: "san"})
+	if err != nil {
+		t.Fatalf("Place: %v", err)
+	}
+
+	on := replicaNodes(t, st, "pvc-1")
+	if placed != 2 || want != 2 || !on["n1"] || !on["n2"] || on["n3"] {
+		t.Fatalf("placed %d/%d on %v; want both replicas in space san-a (n1, n2)", placed, want, on)
+	}
+}
+
+// A definition already in a space stays there: a new replica is not put
+// in another space, even when no node of its own space is left.
+func TestPlaceSharedKindFollowsExistingSpace(t *testing.T) {
+	t.Parallel()
+
+	st := store.NewInMemory()
+	seedSharedPools(t, st)
+
+	err := st.Resources().Create(t.Context(), &apiv1.Resource{
+		Name:     "pvc-1",
+		NodeName: "n3",
+		Props:    map[string]string{apiv1.KeyStorPoolName: "san"},
+	})
+	if err != nil {
+		t.Fatalf("seed replica: %v", err)
+	}
+
+	placed, _, err := placer.New(st).Place(t.Context(), "pvc-1", &apiv1.AutoSelectFilter{PlaceCount: 2, StoragePool: "san"})
+	if err != nil {
+		t.Fatalf("Place: %v", err)
+	}
+
+	on := replicaNodes(t, st, "pvc-1")
+	if placed != 1 || on["n1"] || on["n2"] {
+		t.Fatalf("placed %d, replicas on %v; a definition in san-b must not get a replica in san-a", placed, on)
+	}
+}
