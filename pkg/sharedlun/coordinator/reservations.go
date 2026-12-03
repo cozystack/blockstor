@@ -187,7 +187,7 @@ func (c *Coordinator) onDeviceMapper(ctx context.Context, space *crdv1alpha1.Sha
 ) error {
 	if state != crdv1alpha1.SharedSpaceReservationsEnabled && everyMemberUnsupported(space, c.cfg.Node) {
 		c.setReservations(ctx, crdv1alpha1.SharedSpaceReservationsUnsupported, false,
-			"every member: "+reservation.ReasonDeviceMapper)
+			"no member's device takes reservation commands from blockstor; this node's: "+reservation.DeviceReason(err))
 
 		return nil
 	}

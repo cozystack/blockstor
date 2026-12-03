@@ -25,6 +25,8 @@ import "fmt"
 // BlockOpener opens block device nodes; reservations exist on Linux only.
 type BlockOpener struct {
 	SysBlock string
+	DevDir   string
+	Etc      string
 }
 
 // Open implements Opener.

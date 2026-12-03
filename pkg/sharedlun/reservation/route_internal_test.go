@@ -22,31 +22,49 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 )
 
-// A1 of review r2: no reservation command goes through a device-mapper
-// device, found by its sysfs entry through any symlink; a SCSI disk is
-// used directly.
-func TestRouteRefusesADeviceMapperDevice(t *testing.T) {
+func mkdirs(t *testing.T, dirs ...string) {
+	t.Helper()
+
+	for _, dir := range dirs {
+		err := os.MkdirAll(dir, 0o755)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func writeFile(t *testing.T, path, content string) {
+	t.Helper()
+
+	mkdirs(t, filepath.Dir(path))
+
+	err := os.WriteFile(path, []byte(content), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// D52: a multipath map is routed through its paths, found by its sysfs
+// entry through any symlink; any other device-mapper device is refused
+// (A1 of review r2); a SCSI disk is used directly.
+func TestRouteSendsAMultipathMapThroughItsPaths(t *testing.T) {
 	t.Parallel()
 
 	root := t.TempDir()
 	sysBlock := filepath.Join(root, "sys", "block")
 	dev := filepath.Join(root, "dev")
 
-	for _, dir := range []string{filepath.Join(sysBlock, "dm-3", "dm"), filepath.Join(sysBlock, "sdb"), filepath.Join(dev, "mapper")} {
-		err := os.MkdirAll(dir, 0o755)
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
+	writeFile(t, filepath.Join(sysBlock, "dm-3", "dm", "uuid"), "mpath-36001405abcdef\n")
+	writeFile(t, filepath.Join(sysBlock, "dm-4", "dm", "uuid"), "CRYPT-LUKS2-abc\n")
+	mkdirs(t, filepath.Join(sysBlock, "dm-3", "slaves", "sdd"), filepath.Join(sysBlock, "dm-3", "slaves", "sdc"),
+		filepath.Join(sysBlock, "sdb"), filepath.Join(dev, "mapper"))
 
-	for _, name := range []string{"dm-3", "sdb"} {
-		err := os.WriteFile(filepath.Join(dev, name), nil, 0o600)
-		if err != nil {
-			t.Fatal(err)
-		}
+	for _, name := range []string{"dm-3", "dm-4", "sdb"} {
+		writeFile(t, filepath.Join(dev, name), "")
 	}
 
 	err := os.Symlink(filepath.Join(dev, "dm-3"), filepath.Join(dev, "mapper", "mpatha"))
@@ -55,12 +73,80 @@ func TestRouteRefusesADeviceMapperDevice(t *testing.T) {
 	}
 
 	for _, path := range []string{filepath.Join(dev, "dm-3"), filepath.Join(dev, "mapper", "mpatha")} {
-		if err := Route(sysBlock, path); !errors.Is(err, ErrDeviceMapper) {
-			t.Errorf("%s: want ErrDeviceMapper, got %v", path, err)
+		paths, err := Route(sysBlock, path)
+		if err != nil || !slices.Equal(paths, []string{"sdc", "sdd"}) {
+			t.Errorf("%s: want the paths sdc, sdd, got %v %v", path, paths, err)
 		}
 	}
 
-	if err := Route(sysBlock, filepath.Join(dev, "sdb")); err != nil {
-		t.Errorf("a SCSI disk must be used directly: %v", err)
+	_, err = Route(sysBlock, filepath.Join(dev, "dm-4"))
+	if !errors.Is(err, ErrDeviceMapper) || DeviceReason(err) != ReasonDeviceMapper || !DeviceUnsupported(DeviceReason(err)) {
+		t.Errorf("a crypt map must be refused with ReasonDeviceMapper, got %v", err)
+	}
+
+	paths, err := Route(sysBlock, filepath.Join(dev, "sdb"))
+	if err != nil || paths != nil {
+		t.Errorf("a SCSI disk must be used directly: %v %v", paths, err)
+	}
+}
+
+func TestPathLiveReadsTheSCSIDeviceState(t *testing.T) {
+	t.Parallel()
+
+	sysBlock := t.TempDir()
+	writeFile(t, filepath.Join(sysBlock, "sdc", "device", "state"), "running\n")
+	writeFile(t, filepath.Join(sysBlock, "sdd", "device", "state"), "offline\n")
+
+	if !PathLive(sysBlock, "sdc") || PathLive(sysBlock, "sdd") || PathLive(sysBlock, "sde") {
+		t.Fatal("only a running SCSI device is a live path")
+	}
+}
+
+// D52: multipathd that manages reservation keys itself would register and
+// remove keys behind blockstor's back; a host whose configuration cannot
+// be read is refused too.
+func TestMultipathdKeysAreFound(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		files map[string]string
+		want  string // "" for none
+	}{
+		"no configuration": {files: map[string]string{}},
+		"commented out": {files: map[string]string{
+			"multipath.conf": "defaults {\n  # reservation_key 0x1\n  user_friendly_names yes\n}\n",
+		}},
+		"in multipath.conf": {
+			files: map[string]string{"multipath.conf": "defaults {\n\treservation_key file\n}\n"},
+			want:  ReasonMultipathdKeys,
+		},
+		"in conf.d": {
+			files: map[string]string{"multipath/conf.d/pr.conf": "multipaths {\n multipath {\n  reservation_key 0xabc\n }\n}\n"},
+			want:  ReasonMultipathdKeys,
+		},
+		"a prkeys file": {
+			files: map[string]string{"multipath/prkeys": "# Multipath persistent reservation keys\n0x0000000000000abc 36001405abcdef\n"},
+			want:  ReasonMultipathdKeys,
+		},
+		"an empty prkeys file": {files: map[string]string{"multipath/prkeys": "# Multipath persistent reservation keys\n"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			etc := t.TempDir()
+			for path, content := range tc.files {
+				writeFile(t, filepath.Join(etc, path), content)
+			}
+
+			err := MultipathdKeys(etc)
+			if got := DeviceReason(err); got != tc.want || (tc.want == "" && err != nil) {
+				t.Fatalf("want %q, got %v", tc.want, err)
+			}
+		})
+	}
+
+	err := MultipathdKeys(filepath.Join(t.TempDir(), "absent"))
+	if DeviceReason(err) != ReasonMultipathConfigUnreadable {
+		t.Fatalf("an unmounted /etc must refuse, got %v", err)
 	}
 }

@@ -125,7 +125,7 @@ func (r *Runner) register(ctx context.Context, spaceID string) error {
 
 	dev, err := r.Reservations.Open(devs[0])
 	if errors.Is(err, reservation.ErrDeviceMapper) {
-		return r.writeEntry(ctx, spaceID, member, crdv1alpha1.SharedSpaceNodeUnregistered, reservation.ReasonDeviceMapper)
+		return r.writeEntry(ctx, spaceID, member, crdv1alpha1.SharedSpaceNodeUnregistered, reservation.DeviceReason(err))
 	}
 
 	if err != nil {
@@ -461,7 +461,7 @@ func (r *Runner) reportDevice(ctx context.Context, space *crdv1alpha1.SharedSpac
 
 	dev, err := r.Reservations.Open(devs[0])
 	if errors.Is(err, reservation.ErrDeviceMapper) {
-		err = r.writeEntry(ctx, space.Name, member, crdv1alpha1.SharedSpaceNodeUnregistered, reservation.ReasonDeviceMapper)
+		err = r.writeEntry(ctx, space.Name, member, crdv1alpha1.SharedSpaceNodeUnregistered, reservation.DeviceReason(err))
 		if err != nil {
 			r.Log.Info("report the device kind", "space", space.Name, "err", err)
 		}

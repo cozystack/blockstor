@@ -56,6 +56,21 @@ type FakeTarget struct {
 	// DeviceMapper names the nodes whose device is a device-mapper
 	// device: their opener answers ErrDeviceMapper, as Route does.
 	DeviceMapper map[string]bool
+	// Refused names the nodes whose opener refuses the device with the
+	// given reason (ReasonMultipathdKeys, for one).
+	Refused map[string]string
+	// Multipath names the paths of the nodes whose device is a multipath
+	// map: their opener opens one nexus per live path, as BlockOpener
+	// does (D52).
+	Multipath map[string][]string
+	// DownPaths are the paths, as "<node>/<path>", that are not live: the
+	// opener leaves them out, and a command on one opened before answers
+	// ErrTransient.
+	DownPaths map[string]bool
+	// BeforeRegister, when set, runs before every register, outside the
+	// target's lock, with the command's port: a test makes another node
+	// act between two commands of a node.
+	BeforeRegister func(port string, oldKey, newKey uint64)
 	// Caps is what REPORT CAPABILITIES answers; CapsErr replaces it.
 	Caps    Capabilities
 	CapsErr error
@@ -86,6 +101,27 @@ func (t *FakeTarget) Relogin(node string) {
 	defer t.mu.Unlock()
 
 	t.ports[node] = t.port(node) + "'"
+}
+
+// ReloginPath moves one path of a multipath node to a new initiator
+// port, as a new path or a re-login with a new session identifier does:
+// the path is not registered.
+func (t *FakeTarget) ReloginPath(node, path string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	name := node + "/" + path
+	t.ports[name] = t.port(name) + "'"
+}
+
+// RegisteredPath reports the key of one path of a multipath node.
+func (t *FakeTarget) RegisteredPath(node, path string) (uint64, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	key, ok := t.regs[t.port(node+"/"+path)]
+
+	return key, ok
 }
 
 // Restart loses every registration and the reservation, as a target
@@ -169,24 +205,58 @@ type fakeOpener struct {
 
 func (o fakeOpener) Open(path string) (Device, error) {
 	o.t.mu.Lock()
-	dm := o.t.DeviceMapper[o.node]
-	o.t.mu.Unlock()
+	mapper := o.t.DeviceMapper[o.node]
+	refused := o.t.Refused[o.node]
+	names := slices.Clone(o.t.Multipath[o.node])
+	down := map[string]bool{}
 
-	if dm {
-		return nil, fmt.Errorf("%s: %w", path, ErrDeviceMapper)
+	for _, name := range names {
+		down[name] = o.t.DownPaths[o.node+"/"+name]
 	}
 
-	return &fakeDevice{t: o.t, node: o.node}, nil
+	o.t.mu.Unlock()
+
+	if mapper {
+		return nil, RefusedDevice(ReasonDeviceMapper, path)
+	}
+
+	if refused != "" {
+		return nil, RefusedDevice(refused, path)
+	}
+
+	if names == nil {
+		return &fakeDevice{t: o.t, node: o.node}, nil
+	}
+
+	var live []Path
+
+	for _, name := range names {
+		if !down[name] {
+			live = append(live, Path{Name: name, Device: &fakeDevice{t: o.t, node: o.node, path: name}})
+		}
+	}
+
+	return NewMultipath(live)
 }
 
 type fakeDevice struct {
 	t    *FakeTarget
 	node string
+	// path is the path of a multipath node, "" for a single device.
+	path string
 }
 
 func (d *fakeDevice) Close() error { return nil }
 
 func (d *fakeDevice) Register(oldKey, newKey uint64) error {
+	if hook := d.t.BeforeRegister; hook != nil {
+		d.t.mu.Lock()
+		port := d.t.port(d.name())
+		d.t.mu.Unlock()
+
+		hook(port, oldKey, newKey)
+	}
+
 	port, err := d.begin("register", oldKey, newKey)
 	defer d.t.mu.Unlock()
 
@@ -319,6 +389,15 @@ func (d *fakeDevice) Capabilities() (Capabilities, error) {
 	return d.t.Caps, nil
 }
 
+// name is the device's port name before any re-login.
+func (d *fakeDevice) name() string {
+	if d.path == "" {
+		return d.node
+	}
+
+	return d.node + "/" + d.path
+}
+
 // begin locks the target, logs the command and answers ErrNotSupported
 // on an unsupported target.
 func (d *fakeDevice) begin(command string, args ...uint64) (string, error) {
@@ -326,7 +405,7 @@ func (d *fakeDevice) begin(command string, args ...uint64) (string, error) {
 
 	var entry strings.Builder
 
-	entry.WriteString(d.node + " " + command)
+	entry.WriteString(d.name() + " " + command)
 
 	for _, a := range args {
 		entry.WriteString(" " + FormatKey(a))
@@ -346,7 +425,11 @@ func (d *fakeDevice) begin(command string, args ...uint64) (string, error) {
 		return "", d.t.FailRead
 	}
 
-	return d.t.port(d.node), nil
+	if d.path != "" && d.t.DownPaths[d.name()] {
+		return "", fmt.Errorf("%w: path %s is down", ErrTransient, d.name())
+	}
+
+	return d.t.port(d.name()), nil
 }
 
 func (d *fakeDevice) holds(port string, key uint64) bool {

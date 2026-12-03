@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"runtime"
 	"unsafe"
 
@@ -81,22 +82,67 @@ type sgIOHdr struct {
 type BlockOpener struct {
 	// SysBlock is /sys/block when empty.
 	SysBlock string
+	// DevDir is /dev when empty: where the paths of a multipath map are.
+	DevDir string
+	// Etc is the host's /etc as the satellite sees it, HostEtc when
+	// empty.
+	Etc string
 }
 
 // Open implements Opener. The device is opened read-only: the
 // reservation ioctls need no write access, and nothing here writes data.
-// A device Route refuses is not opened.
+// A device Route refuses is not opened. A multipath map is opened as its
+// live paths (D52), unless multipathd on the host manages reservation
+// keys itself.
 func (o BlockOpener) Open(path string) (Device, error) {
-	sysBlock := o.SysBlock
-	if sysBlock == "" {
-		sysBlock = "/sys/block"
-	}
+	sysBlock := orDefault(o.SysBlock, "/sys/block")
 
-	err := Route(sysBlock, path)
+	paths, err := Route(sysBlock, path)
 	if err != nil {
 		return nil, err
 	}
 
+	if paths == nil {
+		return openBlock(path)
+	}
+
+	err = MultipathdKeys(orDefault(o.Etc, HostEtc))
+	if err != nil {
+		return nil, err
+	}
+
+	var live []Path
+
+	for _, name := range paths {
+		if !PathLive(sysBlock, name) {
+			continue
+		}
+
+		dev, err := openBlock(filepath.Join(orDefault(o.DevDir, "/dev"), name))
+		if err != nil {
+			continue // a path that went away since sysfs was read
+		}
+
+		live = append(live, Path{Name: name, Device: dev})
+	}
+
+	mp, err := NewMultipath(live)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+
+	return mp, nil
+}
+
+func orDefault(v, def string) string {
+	if v == "" {
+		return def
+	}
+
+	return v
+}
+
+func openBlock(path string) (*blockDevice, error) {
 	f, err := os.OpenFile(path, os.O_RDONLY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, fmt.Errorf("open %s: %w", path, err)

@@ -231,8 +231,7 @@ func (c *Coordinator) unfit(ctx context.Context) string {
 	if !attach.Enforced(&space) {
 		if c.unsupportedDevice && space.Spec.Reservations != crdv1alpha1.SharedSpaceReservationsDisabled {
 			if other := c.betterCandidate(ctx, &space); other != "" {
-				return "reservation commands are not sent through its device (" + reservation.ReasonDeviceMapper +
-					"), and node " + other + " can coordinate"
+				return "reservation commands are not sent through its device, and node " + other + " can coordinate"
 			}
 		}
 
