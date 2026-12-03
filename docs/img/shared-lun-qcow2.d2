@@ -32,8 +32,8 @@ a: "Node A: writer of the volume" {
     sup -> d: QMP
   }
 
-  sat: "satellite\nlvchange -ay / --refresh / -an\nintent and reports under the attach epoch\nrelays growth requests" {class: proc}
-  lv: "/dev/<vg>/<rd>_00000\nLV; active on one node, on both in shared mode" {class: dev}
+  sat: "satellite\nlvchange -ay / --refresh / -an\nthe volume lock, reports\nrelays growth requests" {class: proc}
+  lv: "/dev/<vg>/<rd>_00000\nLV; active on one node, on both in the shared window" {class: dev}
 
   consumer -> dm: {style.stroke: "#222222"}
   dm -> vd: {style.stroke: "#222222"}
@@ -42,12 +42,12 @@ a: "Node A: writer of the volume" {
   sat -> qsd.sup: "unix socket" {style.stroke: "#3b6fb6"}
 }
 
-b: "Node B: second node of a live migration (shared mode)" {
+b: "Node B: second node of a live migration (shared window)" {
   class: node
 
   consumer: "target QEMU\nsilent until the switchover" {class: proc}
   dm: "/dev/mapper/bs-<rd>_00000" {class: dev}
-  vd: "/dev/vdX\nparked: requests wait in the virtqueue" {class: dev}
+  vd: "/dev/vdX\nrefuses, then parked: requests wait" {class: dev}
   qsd: "blockstor-qsd pod" {
     class: pod
     sup: "supervisor\nnotices waiting I/O" {class: proc}
@@ -56,7 +56,7 @@ b: "Node B: second node of a live migration (shared mode)" {
       style.stroke-dash: 4
     }
   }
-  sat: "satellite\nreports waiting I/O under the epoch\nopens only after A removed imageOpenEpoch" {class: proc}
+  sat: "satellite\nreports waiting I/O \nopens only under the exclusive lock" {class: proc}
   lv: "/dev/<vg>/<rd>_00000\nactive on both nodes, at its cap" {class: dev}
 
   consumer -> dm: {style.stroke: "#222222"}
@@ -72,9 +72,9 @@ kube: "Kubernetes API" {
     **SharedSpace**: VG identity, capacity, qcow2 growth policy\
     **Lease**: which satellite is the coordinator\
     **SharedVolume** per LV: virtual size, LV size, cap, spec.attach\
-    (nodes, writerNode, epoch)\
+    (nodes, writerNode)\
     **Resource** per node: the wire row and the node's report\
-    (epoch, imageOpenEpoch, growth request, allocated size)
+    (state, growth request, allocated size, waiting I/O)
   |
 }
 
