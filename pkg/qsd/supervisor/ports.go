@@ -28,6 +28,7 @@ import (
 
 	"github.com/cozystack/blockstor/pkg/qsd/daemon"
 	"github.com/cozystack/blockstor/pkg/qsd/dm"
+	"github.com/cozystack/blockstor/pkg/qsd/owner"
 	"github.com/cozystack/blockstor/pkg/qsd/qmp"
 	"github.com/cozystack/blockstor/pkg/qsd/vdpa"
 )
@@ -46,6 +47,35 @@ type Handle interface {
 	Exited() <-chan struct{}
 	QMP() QMP
 	Subscribe() (<-chan qmp.Event, func())
+}
+
+// Owners is which supervisor of the node serves a volume (pkg/qsd/owner,
+// 5.6): TryLock returns owner.ErrHeld while another holds it, and the
+// volume is given up when the returned closer is closed or the process
+// ends.
+type Owners interface {
+	TryLock(name string) (io.Closer, error)
+}
+
+// OwnerDir is Owners on a pkg/qsd/owner directory.
+type OwnerDir owner.Dir
+
+// TryLock implements Owners.
+func (d OwnerDir) TryLock(name string) (io.Closer, error) {
+	lock, err := owner.Dir(d).TryLock(name)
+	if err != nil {
+		return nil, err //nolint:wrapcheck // owner.ErrHeld is checked by the caller
+	}
+
+	return lock, nil
+}
+
+// Peers are the other supervisors of the node during an update of the
+// DaemonSet (5.6). HandOver asks each of them to give name up and
+// returns once none serves it; a peer that does not know it is no
+// error.
+type Peers interface {
+	HandOver(ctx context.Context, name string) error
 }
 
 // Daemons starts and stops storage daemons (pkg/qsd/daemon).

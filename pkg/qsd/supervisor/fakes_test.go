@@ -40,6 +40,9 @@ type world struct {
 	failOn   daemon.Kind
 	onKill   func(name string)
 	quitGate chan struct{}
+	// doubleOpen lists the volumes a daemon was started on while
+	// another daemon of the same volume still ran.
+	doubleOpen []string
 
 	calls []string
 }
@@ -92,6 +95,10 @@ func (w *world) Attach(_ context.Context, spec *daemon.Spec) (supervisor.Handle,
 
 	if full.Kind == w.failOn {
 		return nil, "", errFake
+	}
+
+	if w.live(spec.Name) {
+		w.doubleOpen = append(w.doubleOpen, spec.Name)
 	}
 
 	w.attached = append(w.attached, *spec)
@@ -367,6 +374,23 @@ func (w *world) ReplaceWithError(_ context.Context, name string) error {
 	d.suspended = false
 
 	return nil
+}
+
+// live reports whether a daemon of name runs; called with mu held.
+func (w *world) live(name string) bool {
+	for _, h := range w.handles {
+		if h.name != name {
+			continue
+		}
+
+		select {
+		case <-h.exited:
+		default:
+			return true
+		}
+	}
+
+	return false
 }
 
 func (w *world) log(call string) {

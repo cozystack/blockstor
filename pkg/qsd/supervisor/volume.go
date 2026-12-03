@@ -171,6 +171,22 @@ func (s Store) Put(rec *Record) error {
 	return writeJSON(s.path(desiredDir, rec.Spec.Name), rec)
 }
 
+// Get returns the record of name, and false when there is none.
+func (s Store) Get(name string) (Record, bool, error) {
+	var rec Record
+
+	err := readJSON(s.path(desiredDir, name), &rec)
+	if os.IsNotExist(errors.UnwrapAll(err)) {
+		return Record{}, false, nil
+	}
+
+	if err != nil {
+		return Record{}, false, err
+	}
+
+	return rec, rec.Spec.Name == name, nil
+}
+
 // Remove forgets name: its spec and its watch state.
 func (s Store) Remove(name string) error {
 	for _, path := range []string{s.path(desiredDir, name), s.path(watchDir, name)} {

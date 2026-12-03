@@ -27,6 +27,7 @@ package supervisor
 
 import (
 	"context"
+	"io"
 	"log/slog"
 	"slices"
 	"strings"
@@ -37,6 +38,7 @@ import (
 
 	"github.com/cozystack/blockstor/pkg/qsd/daemon"
 	"github.com/cozystack/blockstor/pkg/qsd/dm"
+	"github.com/cozystack/blockstor/pkg/qsd/owner"
 	"github.com/cozystack/blockstor/pkg/qsd/permit"
 	"github.com/cozystack/blockstor/pkg/qsd/vdpa"
 )
@@ -64,6 +66,15 @@ var (
 	ErrShrink = errors.New("qsd: a volume does not shrink")
 	// ErrStopped: the supervisor is shutting down.
 	ErrStopped = errors.New("qsd: the supervisor is stopping")
+	// ErrHeldByPeer: another supervisor of the node serves the volume
+	// and has not handed it over.
+	ErrHeldByPeer = errors.New("qsd: another supervisor serves the volume")
+	// ErrNotNewer: a handover was asked for by a supervisor that is not
+	// newer than this one; volumes move only to a newer pod.
+	ErrNotNewer = errors.New("qsd: volumes are handed only to a newer supervisor")
+	// ErrRetired: the supervisor hands its volumes to a newer one and
+	// takes no new volume.
+	ErrRetired = errors.New("qsd: the supervisor is handing its volumes over")
 )
 
 // Volume kinds as GET /v1/daemons shows them.
@@ -92,8 +103,29 @@ type Supervisor struct {
 	Poll, FastPoll time.Duration
 	// Log receives what goes wrong in the background; nil discards it.
 	Log *slog.Logger
+	// Owners is the ownership of the volumes among the supervisors of
+	// the node (5.6): a daemon starts on an image only with the permit
+	// and the ownership both. Nil when this is the only supervisor.
+	Owners Owners
+	// Peers asks the other supervisors of the node to hand a volume
+	// over; nil asks none.
+	Peers Peers
+	// Generation orders the pods of the node: a pod's is larger than
+	// every pod's before it and stays across restarts of its container.
+	// Volumes are handed only to a larger generation.
+	Generation int64
+	// Retired says that this pod handed volumes to a newer one, or that
+	// a newer one runs: it serves nothing and takes nothing from a peer.
+	Retired bool
+	// OnRetire records the retirement durably; it is called before the
+	// first volume is handed out.
+	OnRetire func() error
 
+	// handing makes the handovers this supervisor asks for one at a
+	// time, so that each volume pauses alone.
+	handing  sync.Mutex
 	mu       sync.Mutex
+	retired  bool
 	ctx      context.Context //nolint:containedctx // the life of the volumes' actors
 	volumes  map[string]*volume
 	stopping bool
@@ -114,6 +146,13 @@ func (s *Supervisor) Start(ctx context.Context) error {
 
 	s.ctx = ctx
 	s.volumes = map[string]*volume{}
+	s.retired = s.Retired
+
+	// A retired pod restarted with its daemons gone: the newer pod
+	// takes those volumes over by the revive path.
+	if s.retired {
+		return nil
+	}
 
 	for i := range records {
 		s.spawn(&records[i]).post(request{op: opConverge})
@@ -209,6 +248,60 @@ func (s *Supervisor) Shutdown(ctx context.Context) {
 	}
 }
 
+// HandOut gives name to the supervisor of generation from that asks for
+// it (5.6), if that one is newer: the watcher stops with its state on
+// disk, the daemon quits cleanly and leaves its kernel device and the
+// consumer's device in place, with the requests that arrive meanwhile
+// waiting in the device, and only then is the ownership given up. From
+// the first handover on this supervisor takes no new volume. A volume
+// it does not serve is no error.
+func (s *Supervisor) HandOut(ctx context.Context, name string, from int64) error {
+	if from <= s.Generation {
+		return errors.Wrapf(ErrNotNewer, "generation %d asked generation %d", from, s.Generation)
+	}
+
+	err := s.retire()
+	if err != nil {
+		return err
+	}
+
+	vol, err := s.volume(name, false)
+	if errors.Is(err, ErrNotFound) {
+		return nil
+	}
+
+	if err != nil {
+		return err
+	}
+
+	return vol.call(ctx, request{op: opHandOut}).err
+}
+
+// Ready reports whether this supervisor serves every volume it knows:
+// none waits for a peer to hand it over. A newer pod is ready once all
+// the volumes are its own, which is when the DaemonSet deletes the
+// older one (5.6).
+func (s *Supervisor) Ready() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.ctx == nil || s.stopping {
+		return false
+	}
+
+	for _, vol := range s.volumes {
+		vol.mu.Lock()
+		waiting := vol.snap.known && !vol.snap.owned
+		vol.mu.Unlock()
+
+		if waiting {
+			return false
+		}
+	}
+
+	return true
+}
+
 // Statuses reports every volume, sorted by name.
 func (s *Supervisor) Statuses(ctx context.Context) []Status {
 	s.mu.Lock()
@@ -229,6 +322,43 @@ func (s *Supervisor) Statuses(ctx context.Context) []Status {
 	return out
 }
 
+func (s *Supervisor) retire() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.retired {
+		return nil
+	}
+
+	if s.OnRetire != nil {
+		err := s.OnRetire()
+		if err != nil {
+			return errors.Wrap(err, "qsd: record the retirement")
+		}
+	}
+
+	s.retired = true
+
+	return nil
+}
+
+// pull asks the peers to hand name over, one volume at a time; false
+// when this supervisor asks none.
+func (s *Supervisor) pull(ctx context.Context, name string) (bool, error) {
+	s.mu.Lock()
+	may := s.Peers != nil && !s.retired
+	s.mu.Unlock()
+
+	if !may {
+		return false, nil
+	}
+
+	s.handing.Lock()
+	defer s.handing.Unlock()
+
+	return true, errors.Wrapf(s.Peers.HandOver(ctx, name), "qsd: hand %s over", name)
+}
+
 // volume returns the actor of name, creating one when create is set.
 func (s *Supervisor) volume(name string, create bool) (*volume, error) {
 	s.mu.Lock()
@@ -247,6 +377,10 @@ func (s *Supervisor) volume(name string, create bool) (*volume, error) {
 		return nil, errors.Wrap(ErrNotFound, name)
 	}
 
+	if s.retired {
+		return nil, errors.Wrap(ErrRetired, name)
+	}
+
 	return s.spawn(&Record{Spec: VolumeSpec{Spec: daemon.Spec{Name: name}}}), nil
 }
 
@@ -254,6 +388,7 @@ func (s *Supervisor) volume(name string, create bool) (*volume, error) {
 func (s *Supervisor) spawn(rec *Record) *volume {
 	vol := &volume{sup: s, rec: *rec, known: rec.Spec.Size > 0, reqs: make(chan request)}
 	s.volumes[rec.Spec.Name] = vol
+	vol.publish()
 
 	s.actors.Go(func() {
 		vol.run(s.ctx)
@@ -317,6 +452,7 @@ const (
 	opStop
 	opKill
 	opShutdown
+	opHandOut
 )
 
 type request struct {
@@ -340,6 +476,7 @@ type volume struct {
 	rec   Record
 	known bool // rec.Spec came from the satellite or the store
 
+	owner    io.Closer // held while this supervisor serves the volume
 	handle   Handle
 	disk     string
 	ready    bool // the consumer's device is in place
@@ -359,6 +496,8 @@ type volume struct {
 
 // snapshot is the actor's state as status reads it.
 type snapshot struct {
+	known    bool
+	owned    bool
 	rec      Record
 	handle   Handle
 	disk     string
@@ -371,7 +510,10 @@ func (v *volume) publish() {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 
-	v.snap = snapshot{rec: v.rec, handle: v.handle, disk: v.disk, restarts: v.restarts, watcher: v.watcher}
+	v.snap = snapshot{
+		known: v.known, owned: v.owner != nil || v.sup.Owners == nil,
+		rec: v.rec, handle: v.handle, disk: v.disk, restarts: v.restarts, watcher: v.watcher,
+	}
 }
 
 // post queues a request without waiting for the answer.
@@ -400,6 +542,7 @@ func (v *volume) call(ctx context.Context, req request) result {
 }
 
 func (v *volume) run(ctx context.Context) {
+	defer v.disown()
 	defer v.stopWatcher()
 
 	for !v.done {
@@ -450,6 +593,10 @@ func (v *volume) handleRequest(ctx context.Context, req *request) result {
 		v.shutdown(ctx)
 
 		return result{}
+	case opHandOut:
+		v.handOut(ctx)
+
+		return result{}
 	}
 
 	return result{}
@@ -466,6 +613,11 @@ func (v *volume) wantsRetry() bool {
 
 // put records the spec and brings the volume up, or resizes it.
 func (v *volume) put(ctx context.Context, spec *VolumeSpec) result {
+	err := v.own(ctx)
+	if err != nil {
+		return result{err: v.note(err)}
+	}
+
 	if v.rec.Teardown {
 		return result{err: ErrTearingDown}
 	}
@@ -476,7 +628,7 @@ func (v *volume) put(ctx context.Context, spec *VolumeSpec) result {
 
 	next := Record{Spec: *spec}
 
-	err := v.sup.Store.Put(&next)
+	err = v.sup.Store.Put(&next)
 	if err != nil {
 		return result{err: err}
 	}
@@ -507,19 +659,32 @@ func (v *volume) converge(ctx context.Context) error {
 		return nil
 	}
 
+	err := v.own(ctx)
+	if err != nil {
+		return v.note(err)
+	}
+
+	// The peer it came from stopped it: nothing left to serve.
+	if !v.known {
+		v.disown()
+		v.done = true
+
+		return nil
+	}
+
 	if v.rec.Teardown {
 		return v.note(v.teardown(ctx))
 	}
 
 	if v.handle == nil {
-		err := v.startImage(ctx)
+		err = v.startImage(ctx)
 		if err != nil {
 			return v.note(err)
 		}
 	}
 
 	if !v.ready {
-		err := v.prepare(ctx)
+		err = v.prepare(ctx)
 		if err != nil {
 			return v.note(err)
 		}
@@ -804,6 +969,15 @@ func (v *volume) exited(ctx context.Context) {
 
 // stop is the orderly teardown of 8.3, step 2.
 func (v *volume) stop(ctx context.Context) error {
+	err := v.own(ctx)
+	if err != nil {
+		return err
+	}
+
+	if !v.known {
+		return nil
+	}
+
 	if v.rec.Teardown {
 		return v.teardown(ctx)
 	}
@@ -889,11 +1063,20 @@ func (v *volume) forget() error {
 // complete. The answer is given once the image daemon is gone; the
 // teardown goes on in the background until the consumer closes.
 func (v *volume) kill(ctx context.Context) error {
+	err := v.own(ctx)
+	if err != nil {
+		return err
+	}
+
+	if !v.known {
+		return nil
+	}
+
 	if !v.rec.Teardown {
 		next := v.rec
 		next.Teardown = true
 
-		err := v.sup.Store.Put(&next)
+		err = v.sup.Store.Put(&next)
 		if err != nil {
 			return err
 		}
@@ -908,7 +1091,7 @@ func (v *volume) kill(ctx context.Context) error {
 		v.handle, v.ready = nil, false
 	}
 
-	err := v.teardown(ctx)
+	err = v.teardown(ctx)
 	if err != nil {
 		// The image is closed; what is left is retried.
 		v.sup.logf("tear down a killed volume", "volume", v.rec.Spec.Name, "err", err)
@@ -1017,15 +1200,104 @@ func (v *volume) failConsumer(ctx context.Context) error {
 // recorded state, for the next supervisor.
 func (v *volume) shutdown(ctx context.Context) {
 	v.stopWatcher()
+	v.quit(ctx)
+	v.disown()
 
-	if v.handle != nil {
-		err := v.sup.Daemons.Quit(ctx, v.handle)
+	v.done = true
+}
+
+// quit stops the daemon and keeps the kernel device. A daemon that does
+// not quit is killed: the image must be closed before the ownership
+// goes, or two daemons could have it open.
+func (v *volume) quit(ctx context.Context) {
+	if v.handle == nil {
+		return
+	}
+
+	err := v.sup.Daemons.Quit(ctx, v.handle)
+	if err != nil {
+		v.sup.logf("quit", "volume", v.rec.Spec.Name, "err", err)
+		v.sup.Daemons.Kill(v.handle)
+	}
+
+	v.handle, v.ready = nil, false
+}
+
+// handOut gives the volume to the peer that asked for it (5.6): the
+// daemon quits, the kernel device and the consumer's device stay with
+// the requests waiting in them, and the ownership goes last.
+func (v *volume) handOut(ctx context.Context) {
+	v.stopWatcher()
+	v.quit(ctx)
+	v.disown()
+
+	v.done = true
+}
+
+// own takes the ownership of the volume before anything is done to it
+// (5.6): at once when it is free, after a peer handed it over when a
+// peer holds it. A volume taken over is read from the store again, as
+// the peer left it.
+func (v *volume) own(ctx context.Context) error {
+	if v.owner != nil || v.sup.Owners == nil {
+		return nil
+	}
+
+	name := v.rec.Spec.Name
+
+	lock, err := v.sup.Owners.TryLock(name)
+	if errors.Is(err, owner.ErrHeld) {
+		var asked bool
+
+		asked, err = v.sup.pull(ctx, name)
 		if err != nil {
-			v.sup.logf("quit", "volume", v.rec.Spec.Name, "err", err)
+			return err
+		}
+
+		err = owner.ErrHeld
+		if asked {
+			lock, err = v.sup.Owners.TryLock(name)
 		}
 	}
 
-	v.handle, v.done = nil, true
+	if errors.Is(err, owner.ErrHeld) {
+		return errors.Wrap(ErrHeldByPeer, name)
+	}
+
+	if err != nil {
+		return errors.WithStack(err)
+	}
+
+	v.owner = lock
+
+	rec, found, err := v.sup.Store.Get(name)
+	if err != nil {
+		return err
+	}
+
+	switch {
+	case found:
+		v.rec, v.known = rec, true
+	case v.known:
+		// Stopped by the peer before it was handed over.
+		v.known = false
+	}
+
+	return nil
+}
+
+// disown gives the ownership up.
+func (v *volume) disown() {
+	if v.owner == nil {
+		return
+	}
+
+	err := v.owner.Close()
+	if err != nil {
+		v.sup.logf("give the ownership up", "volume", v.rec.Spec.Name, "err", err)
+	}
+
+	v.owner = nil
 }
 
 // note records why the volume is not what was asked for, and returns
@@ -1043,6 +1315,8 @@ func (v *volume) note(err error) error {
 		v.blocked = "WaitingForSpace"
 	case errors.Is(err, ErrInUse):
 		v.blocked = "InUse"
+	case errors.Is(err, ErrHeldByPeer):
+		v.blocked = "HeldByPeer"
 	}
 
 	if err != nil && v.blocked == "" {
