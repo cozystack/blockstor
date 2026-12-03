@@ -31,6 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
@@ -468,6 +469,20 @@ func (d lateTimeout) PreemptAbort(key, victim uint64) error {
 	return errors.New("command timed out") //nolint:err113 // test
 }
 
+// istgtRelabel does the preempt and then, as istgt was measured to do,
+// relabels the preempting initiator's registration with the preempted
+// key (experiments (6) of the design review).
+type istgtRelabel struct{ reservation.Device }
+
+func (d istgtRelabel) PreemptAbort(key, victim uint64) error {
+	err := d.Device.PreemptAbort(key, victim)
+	if err == nil {
+		_ = d.Device.Register(key, victim)
+	}
+
+	return err //nolint:wrapcheck // the fake's answer
+}
+
 // noopConflict refuses with RESERVATION CONFLICT and does nothing.
 type noopConflict struct{ reservation.Device }
 
@@ -526,6 +541,36 @@ func TestAPreemptCountsOnlyWhenTheKeysAreReadGone(t *testing.T) {
 				t.Fatal("the fence must be completed by the next pass")
 			}
 		})
+	}
+}
+
+// Decision (4) of review r1: the keys read after a preempt decide. On a
+// target that relabels the preempting initiator with the preempted key,
+// as istgt was measured to do, the read shows the node's key still there
+// and the coordinator's own gone: the fence is never counted, nothing is
+// released, and the coordinator acts on nothing further until an
+// operator repairs the LUN. It fails closed; E12 runs on LIO instead.
+func TestAnIstgtRelabelIsNeverCountedAsAFence(t *testing.T) {
+	t.Parallel()
+
+	w := enabled(t)
+	w.fenceMember(t, peer)
+	w.coord.cfg.Reservations = wrapOpener{w.target.Opener(self), func(d reservation.Device) reservation.Device {
+		return istgtRelabel{d}
+	}}
+
+	if w.pass(t) == nil || w.observed(t, peer).Preempted {
+		t.Fatal("a relabelled preempt must not count")
+	}
+
+	w.coord.cfg.Reservations = w.target.Opener(self)
+
+	if !errors.Is(w.pass(t), errOwnKey) || w.observed(t, peer).Preempted {
+		t.Fatal("with its own key relabelled away the coordinator must not act")
+	}
+
+	if slices.Contains(w.target.Keys(), reservation.Key(self, 1)) {
+		t.Fatal("the fake did not relabel")
 	}
 }
 
@@ -653,6 +698,8 @@ func TestTheReservationIsTakenAgainAtOnce(t *testing.T) {
 		v.Spec.Attach = crdv1alpha1.SharedVolumeAttach{Epoch: 1, Nodes: []string{peer}}
 	})
 	w := enabled(t, vol)
+	recorder := events.NewFakeRecorder(4)
+	w.coord.cfg.Events = recorder
 	w.target.Restart()
 
 	// node-a's registrar registers it again; node-b has not yet.
@@ -667,6 +714,15 @@ func TestTheReservationIsTakenAgainAtOnce(t *testing.T) {
 
 	if !w.target.Reserved() || w.target.CanWrite(peer) {
 		t.Fatal("the reservation must be taken again at once; node-b writes only once registered again")
+	}
+
+	select {
+	case got := <-recorder.Events:
+		if !strings.Contains(got, EventReservationLost) {
+			t.Fatalf("event %q", got)
+		}
+	default:
+		t.Fatal("no Event on the lost reservation")
 	}
 }
 

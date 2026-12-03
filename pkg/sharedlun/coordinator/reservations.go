@@ -42,9 +42,14 @@ import (
 // node is shut down (9.2).
 const OutOfServiceTaint = "node.kubernetes.io/out-of-service"
 
-// EventNodeFenced is the reason of the Event on the SharedSpace after a
-// node's keys were preempted (D45).
-const EventNodeFenced = "NodeFenced"
+// Reasons of the Events on the SharedSpace.
+const (
+	// EventNodeFenced: a node's keys were preempted (D45).
+	EventNodeFenced = "NodeFenced"
+	// EventReservationLost: the reservation was found gone from the LUN
+	// and taken again (M4 of review r1).
+	EventReservationLost = "ReservationLost"
+)
 
 // Reasons of the Reservations condition.
 const (
@@ -451,9 +456,10 @@ func (c *Coordinator) keepReservation(ctx context.Context, dev reservation.Devic
 		return nil
 	}
 
-	c.setCondition(ctx, crdv1alpha1.SharedSpaceConditionReservations, metav1.ConditionFalse, reasonStateLost,
-		fmt.Sprintf("the reservation was gone from the LUN (held %v, type %d; a restart of the target?); "+
-			"it is taken again", rsv.Held, rsv.Type))
+	lost := fmt.Sprintf("the reservation was gone from the LUN (held %v, type %d; a restart of the target?); "+
+		"it is taken again, and until then every node could write", rsv.Held, rsv.Type)
+	c.setCondition(ctx, crdv1alpha1.SharedSpaceConditionReservations, metav1.ConditionFalse, reasonStateLost, lost)
+	c.event(ctx, EventReservationLost, "Reserve", lost)
 
 	err = dev.Reserve(own)
 	if err != nil {
@@ -534,7 +540,7 @@ func (c *Coordinator) fence(ctx context.Context, dev reservation.Device, own uin
 		return err
 	}
 
-	c.event(ctx, corev1.EventTypeWarning, fmt.Sprintf("node %s fenced: its reservation keys were preempted (%s); "+
+	c.event(ctx, EventNodeFenced, "Preempt", fmt.Sprintf("node %s fenced: its reservation keys were preempted (%s); "+
 		"its volumes of this space may now be attached on other nodes", m.Node, m.Evidence))
 
 	return nil
@@ -719,7 +725,7 @@ func (c *Coordinator) reader() client.Reader {
 }
 
 // event emits an Event on the space.
-func (c *Coordinator) event(ctx context.Context, kind, note string) {
+func (c *Coordinator) event(ctx context.Context, reason, action, note string) {
 	if c.cfg.Events == nil {
 		return
 	}
@@ -731,7 +737,7 @@ func (c *Coordinator) event(ctx context.Context, kind, note string) {
 		return
 	}
 
-	c.cfg.Events.Eventf(&space, nil, kind, EventNodeFenced, "Preempt", "%s", note)
+	c.cfg.Events.Eventf(&space, nil, corev1.EventTypeWarning, reason, action, "%s", note)
 }
 
 // fencePrevious is 9.5: on a space with reservations, the holder of the
