@@ -168,6 +168,8 @@ func (n *node) Disk(string) (string, error) {
 
 func (*node) Inflight(string) (int64, error) { return 0, nil }
 
+func (*node) Flushes(string) (int64, error) { return 0, nil }
+
 func (n *node) DiskBytes(string) (int64, error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()

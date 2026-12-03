@@ -100,6 +100,9 @@ type Host interface {
 	// has none.
 	Disk(name string) (string, error)
 	Inflight(disk string) (int64, error)
+	// Flushes is the number of flushes the disk holds, which Inflight
+	// leaves out (9.2, R3).
+	Flushes(disk string) (int64, error)
 	DiskBytes(disk string) (int64, error)
 	MaxSectorsKiB(disk string) (int64, error)
 	SetMaxSectorsKiB(disk string, kib int64) error
@@ -205,6 +208,13 @@ func (h SysHost) Disk(name string) (string, error) {
 	disk, err := h.Bus.BlockDevice(name)
 
 	return disk, errors.WithStack(err)
+}
+
+// Flushes implements Host.
+func (h SysHost) Flushes(disk string) (int64, error) {
+	n, err := h.Bus.Flushes(disk)
+
+	return n, errors.WithStack(err)
 }
 
 // Inflight implements Host.

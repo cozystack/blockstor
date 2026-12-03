@@ -28,6 +28,8 @@ type world struct {
 	disks     map[string]string // VDUSE name -> disk
 	diskBytes map[string]int64
 	inflight  map[string]int64
+	flushes   map[string]int64
+	noDebugfs bool
 	maxKiB    map[string]int64
 	lvBytes   map[string]int64 // image path -> size
 	dms       map[string]*fakeDM
@@ -61,8 +63,9 @@ type fakeDM struct {
 func newWorld() *world {
 	return &world{
 		vduse: map[string]bool{}, disks: map[string]string{}, diskBytes: map[string]int64{},
-		inflight: map[string]int64{}, maxKiB: map[string]int64{}, lvBytes: map[string]int64{},
-		dms: map[string]*fakeDM{}, loops: map[string]int{},
+		inflight: map[string]int64{}, flushes: map[string]int64{}, maxKiB: map[string]int64{},
+		lvBytes: map[string]int64{},
+		dms:     map[string]*fakeDM{}, loops: map[string]int{},
 	}
 }
 
@@ -266,6 +269,17 @@ func (w *world) Inflight(disk string) (int64, error) {
 	defer w.mu.Unlock()
 
 	return w.inflight[disk], nil
+}
+
+func (w *world) Flushes(disk string) (int64, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if w.noDebugfs {
+		return 0, vdpa.ErrNoDebugfs
+	}
+
+	return w.flushes[disk], nil
 }
 
 func (w *world) DiskBytes(disk string) (int64, error) {

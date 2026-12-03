@@ -129,6 +129,7 @@ func TestStandbyTakesTheImage(t *testing.T) {
 	}
 
 	r.w.set(r.w.inflight, "/dev/vdz", 2)
+	r.w.setOpen(dmName, 1)
 
 	if st := r.status(); !st.Waiting {
 		t.Fatalf("status = %+v", st)
@@ -186,6 +187,9 @@ func TestGiveUpRecordsTheKindFirst(t *testing.T) {
 	if !r.w.dm(dmName).suspended {
 		t.Fatal("not held")
 	}
+
+	// The VM holds the device while its node gives the image up.
+	r.w.setOpen(dmName, 1)
 
 	gate := make(chan struct{})
 	r.w.mu.Lock()
@@ -252,6 +256,7 @@ func TestArmedStandbySurvivesARestart(t *testing.T) {
 	r.boot()
 	r.standby()
 	r.w.set(r.w.inflight, "/dev/vdz", 3)
+	r.w.setOpen(dmName, 1)
 
 	before := len(r.w.attachedKinds())
 
@@ -307,4 +312,117 @@ func TestStopOfAnArmedStandby(t *testing.T) {
 	if r.status().Name != "<gone>" {
 		t.Fatal("still listed")
 	}
+}
+
+// 9.2, R2: requests on an armed device ask for the image only while
+// something other than the kubelet's loop devices holds it: read-ahead
+// that completes after its reader closed, or a read through a loop
+// device, must not take the image from the VM.
+func TestWaitingNeedsAnOpener(t *testing.T) {
+	r := newRig(t)
+	r.armAtStart = true
+	r.stop()
+	r.sup.Shutdown(context.Background())
+	r.boot()
+	r.standby()
+	r.w.set(r.w.inflight, "/dev/vdz", 2)
+
+	if r.status().Waiting {
+		t.Fatal("waiting with nobody holding the device")
+	}
+
+	r.setLoops(1)
+	r.w.setOpen(dmName, 1)
+
+	if r.status().Waiting {
+		t.Fatal("waiting for the kubelet's loop device")
+	}
+
+	r.w.setOpen(dmName, 2)
+
+	if !r.status().Waiting {
+		t.Fatalf("status = %+v", r.status())
+	}
+}
+
+// 9.2, R3: a flush waits on an armed device like any other request, but
+// /sys/block/<disk>/inflight does not count it; debugfs does.
+func TestWaitingCountsFlushes(t *testing.T) {
+	r := newRig(t)
+	r.armAtStart = true
+	r.stop()
+	r.sup.Shutdown(context.Background())
+	r.boot()
+	r.standby()
+	r.w.setOpen(dmName, 1)
+	r.w.set(r.w.flushes, "/dev/vdz", 1)
+
+	if !r.status().Waiting {
+		t.Fatalf("a waiting flush is not seen: %+v", r.status())
+	}
+
+	r.w.mu.Lock()
+	r.w.noDebugfs = true
+	r.w.mu.Unlock()
+
+	if r.status().Waiting {
+		t.Fatal("a flush counted without debugfs")
+	}
+}
+
+// 9.2, R2 and R4: an armed device that nothing but loop devices holds
+// refuses again, through a drain daemon, so that what waits on it fails
+// instead of taking the image later; a device something holds stays
+// armed however long, and so does one whose loop devices cannot be
+// counted.
+func TestArmedStandbyRefusesOnlyWhenNobodyHoldsIt(t *testing.T) {
+	r := newRig(t)
+	r.standby()
+	r.w.setOpen(dmName, 1)
+	eventually(t, "the arming", func() bool { return r.status().Standby == supervisor.StandbyArmed })
+	eventually(t, "the drain daemon gone", func() bool { return !r.status().Running })
+
+	never(t, "refusing a held device", func() bool { return r.status().Standby != supervisor.StandbyArmed })
+
+	r.w.mu.Lock()
+	r.w.loopsErr = errFake
+	r.w.mu.Unlock()
+	r.setLoops(1)
+	never(t, "refusing a device whose loops cannot be counted", func() bool {
+		return r.status().Standby != supervisor.StandbyArmed
+	})
+
+	r.w.mu.Lock()
+	r.w.loopsErr = nil
+	r.w.mu.Unlock()
+	r.w.set(r.w.inflight, "/dev/vdz", 1)
+	eventually(t, "refusing again", func() bool {
+		st := r.status()
+
+		return st.Standby == supervisor.StandbyRefusing && st.Running
+	})
+
+	if r.record().Standby != supervisor.StandbyRefusing {
+		t.Fatal("the refusing kind is not recorded")
+	}
+
+	if got := r.w.attachedKinds(); !slices.Equal(got, []daemon.Kind{daemon.KindDrain, daemon.KindDrain}) {
+		t.Fatalf("attached = %v", got)
+	}
+
+	// The next VM arms it again.
+	r.w.setOpen(dmName, 2)
+	eventually(t, "armed again", func() bool { return r.status().Standby == supervisor.StandbyArmed })
+}
+
+// The fallback of 9.2 stays armed with nobody on the device.
+func TestArmedAtStartStaysArmed(t *testing.T) {
+	r := newRig(t)
+	r.armAtStart = true
+	r.stop()
+	r.sup.Shutdown(context.Background())
+	r.boot()
+	r.standby()
+
+	never(t, "refusing", func() bool { return r.status().Standby != supervisor.StandbyArmed })
 }

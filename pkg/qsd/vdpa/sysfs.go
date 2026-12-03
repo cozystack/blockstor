@@ -69,6 +69,39 @@ func (b *Bus) MsgTimeout(name string) (int64, error) {
 	return b.readInt("class", "vduse", name, "msg_timeout")
 }
 
+// Flushes returns the number of flush requests the driver of disk holds
+// and has not completed, from debugfs (docs/shared-lun-qcow2.md 9.2,
+// R3). Inflight leaves flushes out, and on a VDUSE disk without a
+// daemon a flush waits like any other request: a kubelet's losetup
+// waited on one for 8 minutes on the stand. ErrNoDebugfs when debugfs
+// is not mounted.
+func (b *Bus) Flushes(disk string) (int64, error) {
+	dir := b.root("kernel", "debug", "block", filepath.Base(disk))
+
+	_, err := os.Stat(dir)
+	if err != nil {
+		return 0, errors.Wrapf(ErrNoDebugfs, "%s: %v", dir, err)
+	}
+
+	busy, err := filepath.Glob(filepath.Join(dir, "hctx*", "busy"))
+	if err != nil {
+		return 0, errors.Wrap(err, "vdpa: glob")
+	}
+
+	var total int64
+
+	for _, path := range busy {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return 0, errors.Wrapf(err, "vdpa: read %s", path)
+		}
+
+		total += int64(strings.Count(string(raw), ".op=FLUSH,"))
+	}
+
+	return total, nil
+}
+
 // Inflight returns the number of requests the block layer has issued to
 // disk (a /dev path) and that are not complete: requests waiting in the
 // virtqueue of a VDUSE disk without a daemon included.

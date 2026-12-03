@@ -79,3 +79,25 @@ func TestInflightAndLimits(t *testing.T) {
 		t.Fatalf("garbage: %v", err)
 	}
 }
+
+// 9.2, R3: flushes held by the driver, from debugfs, which inflight
+// leaves out; the format is blk_mq_debugfs_rq_show's.
+func TestFlushes(t *testing.T) {
+	h := newHost(t)
+
+	if _, err := h.bus.Flushes("/dev/vdb"); !errors.Is(err, vdpa.ErrNoDebugfs) {
+		t.Fatalf("without debugfs: %v", err)
+	}
+
+	mkdir(t, h.sys, "kernel", "debug", "block", "vdb", "hctx0")
+	mkdir(t, h.sys, "kernel", "debug", "block", "vdb", "hctx1")
+	write(t, "00000000a1b2c3d4 {.op=FLUSH, .cmd_flags=PREFLUSH, .rq_flags=FLUSH_SEQ, .state=in_flight, .tag=3, .internal_tag=-1}\n"+
+		"00000000a1b2c3d5 {.op=READ, .cmd_flags=SYNC, .rq_flags=STARTED, .state=in_flight, .tag=4, .internal_tag=-1}\n",
+		h.sys, "kernel", "debug", "block", "vdb", "hctx0", "busy")
+	write(t, "00000000a1b2c3d6 {.op=FLUSH, .cmd_flags=PREFLUSH, .rq_flags=FLUSH_SEQ, .state=in_flight, .tag=1, .internal_tag=-1}\n",
+		h.sys, "kernel", "debug", "block", "vdb", "hctx1", "busy")
+
+	if n, err := h.bus.Flushes("/dev/vdb"); err != nil || n != 2 {
+		t.Fatalf("Flushes = %d, %v", n, err)
+	}
+}

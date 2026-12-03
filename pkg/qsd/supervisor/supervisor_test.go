@@ -64,7 +64,8 @@ func (r *rig) boot() {
 		Daemons: r.w, Host: r.w, DM: r.w,
 		Layout: daemon.Layout{Root: "/run/blockstor/qsd"},
 		Retry:  5 * time.Millisecond, Poll: time.Hour, FastPoll: time.Hour,
-		ArmPoll: 2 * time.Millisecond, ArmAfter: 30 * time.Millisecond, ArmAtStart: r.armAtStart,
+		ArmPoll: 2 * time.Millisecond, ArmAfter: 30 * time.Millisecond, DisarmAfter: 30 * time.Millisecond,
+		ArmAtStart: r.armAtStart,
 	}
 	r.sup = sup
 

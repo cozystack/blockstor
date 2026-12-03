@@ -59,6 +59,9 @@ var (
 	ErrNotFound = errors.New("vdpa: device not found")
 	// ErrNoDisk is returned while the device has no block device yet.
 	ErrNoDisk = errors.New("vdpa: no block device")
+	// ErrNoDebugfs: debugfs is not mounted, so flushes cannot be
+	// counted.
+	ErrNoDebugfs = errors.New("vdpa: debugfs is not mounted")
 	// ErrBadName is returned for a name the kernel or sysfs would not take.
 	ErrBadName = errors.New("vdpa: invalid device name")
 )

@@ -58,6 +58,10 @@ const (
 	DefaultArmAfter = 100 * time.Millisecond
 )
 
+// DefaultDisarmAfter is how long an armed standby device stays armed
+// with no opener but loop devices before it refuses again (9.2, R2).
+const DefaultDisarmAfter = 200 * time.Millisecond
+
 // DefaultRetry is how often a volume that could not be brought to what
 // was asked for is tried again, and the shortest time between two
 // starts of a daemon that keeps dying.
@@ -147,8 +151,9 @@ type Supervisor struct {
 	// ArmAtStart creates every standby device armed, with no refusing
 	// state and no arming rule: the fallback of 9.2 (QN8).
 	ArmAtStart bool
-	// ArmPoll and ArmAfter override DefaultArmPoll and DefaultArmAfter.
-	ArmPoll, ArmAfter time.Duration
+	// ArmPoll and ArmAfter override DefaultArmPoll and DefaultArmAfter,
+	// DisarmAfter DefaultDisarmAfter.
+	ArmPoll, ArmAfter, DisarmAfter time.Duration
 
 	// handing makes the handovers this supervisor asks for one at a
 	// time, so that each volume pauses alone.
@@ -539,6 +544,14 @@ func (s *Supervisor) armAfter() time.Duration {
 	return DefaultArmAfter
 }
 
+func (s *Supervisor) disarmAfter() time.Duration {
+	if s.DisarmAfter > 0 {
+		return s.DisarmAfter
+	}
+
+	return DefaultDisarmAfter
+}
+
 func (s *Supervisor) retry() time.Duration {
 	if s.Retry > 0 {
 		return s.Retry
@@ -596,6 +609,7 @@ const (
 	opHandOut
 	opStandby
 	opArm
+	opDisarm
 )
 
 type request struct {
@@ -754,6 +768,8 @@ func (v *volume) handleRequest(ctx context.Context, req *request) result {
 		return v.standby(ctx, req.spec)
 	case opArm:
 		return result{err: v.arm(ctx)}
+	case opDisarm:
+		return result{err: v.disarm(ctx)}
 	}
 
 	return result{}
@@ -1516,6 +1532,27 @@ func (v *volume) note(err error) error {
 
 // status reads the volume's state; the device's open count and what
 // waits below it are read live.
+// waiting reports whether requests wait on an armed device for the
+// image (9.2, step 1). A flush counts (R3). Only a request with an
+// opener behind it, other than the kubelet's loop devices, asks for the
+// image (R2): read-ahead that completes after its reader closed, or a
+// read through a loop device, would take the image from the VM for a
+// reader that is gone.
+func (s *Supervisor) waiting(ctx context.Context, spec *VolumeSpec, disk string, inflight int64) bool {
+	if disk == "" {
+		return false
+	}
+
+	requests := inflight
+
+	flushes, err := s.Host.Flushes(disk)
+	if err == nil {
+		requests += flushes
+	}
+
+	return requests > 0 && s.opened(ctx, spec.DMName, spec.DevicePath())
+}
+
 func (v *volume) status(ctx context.Context) Status {
 	v.mu.Lock()
 	snap := v.snap
@@ -1571,7 +1608,7 @@ func (v *volume) status(ctx context.Context) Status {
 		st.Inflight, _ = v.sup.Host.Inflight(disk)
 	}
 
-	st.Waiting = rec.Standby == StandbyArmed && st.Inflight > 0
+	st.Waiting = rec.Standby == StandbyArmed && v.sup.waiting(ctx, &spec, disk, st.Inflight)
 
 	return st
 }

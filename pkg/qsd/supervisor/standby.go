@@ -144,16 +144,14 @@ func (v *volume) convergeStandby(ctx context.Context) error {
 				return err
 			}
 		}
-
-		v.startArming(ctx)
 	case StandbyArmed:
-		v.stopArming()
-
 		if v.handle != nil {
 			// Arming: the drain daemon quits, the kernel device stays.
 			v.quit(ctx)
 		}
 	}
+
+	v.startArming(ctx)
 
 	return nil
 }
@@ -220,14 +218,39 @@ func (v *volume) flushBuffers(ctx context.Context) error {
 }
 
 // arm turns a refusing device into an armed one: the kind is recorded,
-// then the drain daemon quits.
+// then the drain daemon quits. The opener is looked at again, because
+// the request that asks for it may have waited.
 func (v *volume) arm(ctx context.Context) error {
-	if !v.known || v.rec.Teardown || v.rec.Standby != StandbyRefusing {
+	if !v.known || v.rec.Teardown || v.rec.Standby != StandbyRefusing ||
+		!v.sup.opened(ctx, v.rec.Spec.DMName, v.rec.Spec.DevicePath()) {
 		return nil
 	}
 
+	return v.turn(ctx, StandbyArmed)
+}
+
+// disarm turns an armed device without an opener back into a refusing
+// one (9.2, R2): the kind is recorded, then a drain daemon fails what
+// waits on the device. Nothing that holds the device is refused (R4):
+// the opener is looked at again here, and a count of loop devices that
+// cannot be read counts as one. What waits on a device nobody holds is
+// a probe's read-ahead or a read through the kubelet's loop device;
+// left waiting, it would take the image at the next handover.
+func (v *volume) disarm(ctx context.Context) error {
+	if !v.known || v.rec.Teardown || v.rec.Standby != StandbyArmed || v.sup.ArmAtStart ||
+		v.sup.opened(ctx, v.rec.Spec.DMName, v.rec.Spec.DevicePath()) {
+		return nil
+	}
+
+	return v.turn(ctx, StandbyRefusing)
+}
+
+// turn records the standby kind to, then brings the device there.
+func (v *volume) turn(ctx context.Context, to Standby) error {
+	v.stopArming()
+
 	next := v.rec
-	next.Standby = StandbyArmed
+	next.Standby = to
 
 	err := v.sup.Store.Put(&next)
 	if err != nil {
@@ -239,21 +262,29 @@ func (v *volume) arm(ctx context.Context) error {
 	return v.note(v.convergeStandby(ctx))
 }
 
-// startArming runs the arming rule for a refusing device, once.
+// startArming runs, once, the rule of the device's standby kind: a
+// refusing device is armed once an opener holds it, an armed one goes
+// back to refusing once nothing holds it. A device armed from the
+// start (ArmAtStart) stays armed.
 func (v *volume) startArming(ctx context.Context) {
-	if v.stopA != nil {
+	if v.stopA != nil || v.rec.Standby == StandbyArmed && v.sup.ArmAtStart {
 		return
 	}
 
 	mctx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	dmName, path := v.rec.Spec.DMName, v.rec.Spec.DevicePath()
+	held, next := true, opArm
+
+	if v.rec.Standby == StandbyArmed {
+		held, next = false, opDisarm
+	}
 
 	go func() {
 		defer close(done)
 
-		if v.sup.waitForOpener(mctx, dmName, path) {
-			v.post(request{op: opArm})
+		if v.sup.waitForOpener(mctx, dmName, path, held) {
+			v.post(request{op: next})
 		}
 	}()
 
@@ -271,12 +302,19 @@ func (v *volume) stopArming() {
 	v.stopA = nil
 }
 
-// waitForOpener is the arming rule of 9.2: it returns true once an
-// opener other than the kubelet's loop devices has held the device for
-// ArmAfter without a break, and false when ctx ends. A count of loop
-// devices that cannot be read counts as an opener: arming too early
-// costs a stall of the source, arming too late a paused VM.
-func (s *Supervisor) waitForOpener(ctx context.Context, dmName, path string) bool {
+// waitForOpener is the arming rule of 9.2: with held set it returns
+// true once an opener other than the kubelet's loop devices has held
+// the device for ArmAfter without a break; without, once no such opener
+// has held it for DisarmAfter. It returns false when ctx ends. A count
+// of loop devices that cannot be read counts as an opener: arming too
+// early costs a stall of the source, arming too late a paused VM, and
+// refusing a held device fails a VM's request.
+func (s *Supervisor) waitForOpener(ctx context.Context, dmName, path string, held bool) bool {
+	after := s.armAfter()
+	if !held {
+		after = s.disarmAfter()
+	}
+
 	ticker := time.NewTicker(s.armPoll())
 	defer ticker.Stop()
 
@@ -287,7 +325,7 @@ func (s *Supervisor) waitForOpener(ctx context.Context, dmName, path string) boo
 		case <-ctx.Done():
 			return false
 		case now := <-ticker.C:
-			if !s.opened(ctx, dmName, path) {
+			if s.opened(ctx, dmName, path) != held {
 				since = time.Time{}
 
 				continue
@@ -297,7 +335,7 @@ func (s *Supervisor) waitForOpener(ctx context.Context, dmName, path string) boo
 				since = now
 			}
 
-			if now.Sub(since) >= s.armAfter() {
+			if now.Sub(since) >= after {
 				return true
 			}
 		}
