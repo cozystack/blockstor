@@ -474,3 +474,24 @@ func TestSharedReplicaCreateDefaultsToStorage(t *testing.T) {
 		t.Fatalf("stack %v (%v); want [STORAGE]", rd.LayerStack, err)
 	}
 }
+
+// A placement no shared space can hold is a 409, not a 500.
+func TestSharedAutoplaceNoSpaceFitsIsConflict(t *testing.T) {
+	st := seedSharedDefinition(t)
+
+	err := st.ResourceDefinitions().Create(t.Context(), &apiv1.ResourceDefinition{
+		Name: "pvc-new", LayerStack: []string{apiv1.LayerKindStorage},
+	})
+	if err != nil {
+		t.Fatalf("seed rd: %v", err)
+	}
+
+	srv := &Server{Store: st}
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", nil)
+
+	_, ok := srv.runPlaceAndReport(rec, req, "pvc-new", &apiv1.AutoSelectFilter{PlaceCount: 3, StoragePool: "san"}, "")
+	if ok || rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "no shared space has enough nodes") {
+		t.Fatalf("got ok=%v %d %s; want 409", ok, rec.Code, rec.Body.String())
+	}
+}

@@ -19,6 +19,10 @@ limitations under the License.
 package placer
 
 import (
+	"errors"
+	"fmt"
+	"slices"
+
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/naming"
 )
@@ -74,4 +78,93 @@ func DedupSpaces(pools []apiv1.StoragePool, replicas int) []apiv1.StoragePool {
 	}
 
 	return out
+}
+
+// ErrNoSharedSpaceFits is the placement error when the candidate pools
+// are of a shared kind and no space has enough nodes for the replicas.
+var ErrNoSharedSpaceFits = errors.New("no shared space has enough nodes for the replicas")
+
+// chooseSpace pins the space of a definition that has none yet when the
+// candidates are pools of a shared kind (docs/shared-lun.md 10.2). The
+// first pool by free capacity is not good enough: its space may have
+// fewer nodes than replicas are needed, while another space holds them
+// all. Among the spaces with at least need nodes that pass the per-node
+// constraints it takes the one with the most free capacity (the smallest
+// a node of it reports), and the name to break ties. When shared pools
+// are candidates but no space qualifies, the placement is refused before
+// anything is written.
+func (s *state) chooseSpace(need int, sets ...[]apiv1.StoragePool) error {
+	if s.space != "" || need <= 0 {
+		return nil
+	}
+
+	spaces := s.spaceFits(sets...)
+	if len(spaces) == 0 {
+		return nil
+	}
+
+	names := make([]string, 0, len(spaces))
+	for name := range spaces {
+		names = append(names, name)
+	}
+
+	slices.Sort(names)
+
+	best := ""
+
+	for _, name := range names {
+		fit := spaces[name]
+		if len(fit.nodes) < need {
+			continue
+		}
+
+		if best == "" || fit.free > spaces[best].free {
+			best = name
+		}
+	}
+
+	if best == "" {
+		return fmt.Errorf("%w: %d needed, candidate spaces %v", ErrNoSharedSpaceFits, need, names)
+	}
+
+	s.space = best
+
+	return nil
+}
+
+// spaceFit is what a shared space offers a placement: the nodes that
+// may take a replica in it and the smallest free capacity among them.
+type spaceFit struct {
+	nodes map[string]struct{}
+	free  int64
+}
+
+// spaceFits groups the candidate pools of a shared kind by space, keeping
+// the pools whose node passes the per-candidate constraints.
+func (s *state) spaceFits(sets ...[]apiv1.StoragePool) map[string]*spaceFit {
+	spaces := map[string]*spaceFit{}
+
+	for _, set := range sets {
+		for i := range set {
+			pool := &set[i]
+			if !apiv1.IsSharedPoolKind(pool.ProviderKind) {
+				continue
+			}
+
+			if _, ok := s.candidateNodeProps(pool); !ok {
+				continue
+			}
+
+			fit := spaces[pool.SharedSpaceID]
+			if fit == nil {
+				fit = &spaceFit{nodes: map[string]struct{}{}, free: pool.FreeCapacity}
+				spaces[pool.SharedSpaceID] = fit
+			}
+
+			fit.nodes[naming.Key(pool.NodeName)] = struct{}{}
+			fit.free = min(fit.free, pool.FreeCapacity)
+		}
+	}
+
+	return spaces
 }

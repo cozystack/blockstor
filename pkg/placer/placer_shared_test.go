@@ -19,6 +19,7 @@ limitations under the License.
 package placer_test
 
 import (
+	"errors"
 	"testing"
 
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
@@ -90,13 +91,69 @@ func TestPlaceSharedKindSkipsNodeOutsideSpace(t *testing.T) {
 		t.Fatalf("update: %v", err)
 	}
 
+	// Without n2, no space has two member nodes: refused, nothing written.
+	placed, _, err := placer.New(st).Place(t.Context(), "pvc-1", &apiv1.AutoSelectFilter{PlaceCount: 2, StoragePool: "san"})
+	if !errors.Is(err, placer.ErrNoSharedSpaceFits) {
+		t.Fatalf("Place: %v; want ErrNoSharedSpaceFits", err)
+	}
+
+	if on := replicaNodes(t, st, "pvc-1"); len(on) != 0 || placed != 0 {
+		t.Fatalf("placed %d on %v; n2 lacks the property of san-a", placed, on)
+	}
+}
+
+// seedSpaces creates one SHARED_LVM pool "san" per node, in the space
+// and with the free capacity given, each node a member of its space.
+func seedSpaces(t *testing.T, st store.Store, pools map[string]struct {
+	space string
+	free  int64
+},
+) {
+	t.Helper()
+
+	for node, pool := range pools {
+		err := st.Nodes().Create(t.Context(), &apiv1.Node{
+			Name: node, Type: apiv1.NodeTypeSatellite,
+			Props: map[string]string{apiv1.SharedSpaceNodeProp(pool.space): "true"},
+		})
+		if err != nil {
+			t.Fatalf("seed node: %v", err)
+		}
+
+		err = st.StoragePools().Create(t.Context(), &apiv1.StoragePool{
+			NodeName: node, StoragePoolName: "san", ProviderKind: apiv1.StoragePoolKindSharedLVM,
+			SharedSpaceID: pool.space, FreeCapacity: pool.free,
+		})
+		if err != nil {
+			t.Fatalf("seed pool: %v", err)
+		}
+	}
+}
+
+// docs/shared-lun.md 10.2: the space is chosen as one that holds all the
+// replicas, not as the space of the pool with the most free capacity.
+func TestPlaceSharedKindChoosesSpaceThatHoldsAll(t *testing.T) {
+	t.Parallel()
+
+	st := store.NewInMemory()
+	seedSpaces(t, st, map[string]struct {
+		space string
+		free  int64
+	}{
+		"n1": {"san-big", 9000},
+		"n2": {"san-a", 1000}, "n3": {"san-a", 1000},
+		"n4": {"san-c", 5000}, "n5": {"san-c", 5000},
+	})
+
 	placed, _, err := placer.New(st).Place(t.Context(), "pvc-1", &apiv1.AutoSelectFilter{PlaceCount: 2, StoragePool: "san"})
 	if err != nil {
 		t.Fatalf("Place: %v", err)
 	}
 
-	if on := replicaNodes(t, st, "pvc-1"); on["n2"] || placed != 1 {
-		t.Fatalf("placed %d on %v; n2 lacks the property of san-a", placed, on)
+	// san-big has one node; of the spaces with two, san-c is the freer.
+	on := replicaNodes(t, st, "pvc-1")
+	if placed != 2 || !on["n4"] || !on["n5"] {
+		t.Fatalf("placed %d on %v; want n4 and n5 of san-c", placed, on)
 	}
 }
 

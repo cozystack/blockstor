@@ -269,6 +269,11 @@ func (p *Placer) place(ctx context.Context, rdName string, filter *apiv1.AutoSel
 		}
 	}
 
+	err = plan.state.chooseSpace(want-placed, plan.preferred, plan.lastResort)
+	if err != nil {
+		return Placement{Want: want}, err
+	}
+
 	defer p.holdWitness(ctx, rdName, want-placed)()
 
 	placed, err = p.placeDiskful(ctx, rdName, plan.state, plan.preferred, placed, want)

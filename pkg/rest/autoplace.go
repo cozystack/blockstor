@@ -687,6 +687,14 @@ func (s *Server) runPlaceAndReport(w http.ResponseWriter, r *http.Request, rdNam
 			return nil, false
 		}
 
+		// Shared pools whose spaces cannot hold all the replicas
+		// (docs/shared-lun.md 10.2) are a shortfall, not a fault.
+		if errors.Is(err, placer.ErrNoSharedSpaceFits) {
+			writeError(w, http.StatusConflict, err.Error())
+
+			return nil, false
+		}
+
 		// A replica the definition has no peer slot for is refused the
 		// way the resource create refuses it.
 		if errors.Is(err, store.ErrInsufficientPeerSlots) {
