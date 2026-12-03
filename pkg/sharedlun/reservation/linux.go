@@ -78,11 +78,25 @@ type sgIOHdr struct {
 }
 
 // BlockOpener opens block device nodes.
-type BlockOpener struct{}
+type BlockOpener struct {
+	// SysBlock is /sys/block when empty.
+	SysBlock string
+}
 
 // Open implements Opener. The device is opened read-only: the
 // reservation ioctls need no write access, and nothing here writes data.
-func (BlockOpener) Open(path string) (Device, error) {
+// A device Route refuses is not opened.
+func (o BlockOpener) Open(path string) (Device, error) {
+	sysBlock := o.SysBlock
+	if sysBlock == "" {
+		sysBlock = "/sys/block"
+	}
+
+	err := Route(sysBlock, path)
+	if err != nil {
+		return nil, err
+	}
+
 	f, err := os.OpenFile(path, os.O_RDONLY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, fmt.Errorf("open %s: %w", path, err)

@@ -48,6 +48,9 @@ type FakeTarget struct {
 	// RefuseRegister makes a register answer ErrRefused, as a target
 	// without PTPL_C answers the APTPL bit the kernel sets.
 	RefuseRegister bool
+	// DeviceMapper names the nodes whose device is a device-mapper
+	// device: their opener answers ErrDeviceMapper, as Route does.
+	DeviceMapper map[string]bool
 	// Caps is what REPORT CAPABILITIES answers; CapsErr replaces it.
 	Caps    Capabilities
 	CapsErr error
@@ -159,7 +162,15 @@ type fakeOpener struct {
 	node string
 }
 
-func (o fakeOpener) Open(string) (Device, error) {
+func (o fakeOpener) Open(path string) (Device, error) {
+	o.t.mu.Lock()
+	dm := o.t.DeviceMapper[o.node]
+	o.t.mu.Unlock()
+
+	if dm {
+		return nil, fmt.Errorf("%s: %w", path, ErrDeviceMapper)
+	}
+
 	return &fakeDevice{t: o.t, node: o.node}, nil
 }
 

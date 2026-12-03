@@ -408,19 +408,34 @@ func TestEnablingCleansTheKeysFirst(t *testing.T) {
 func ptr[T any](v T) *T { return &v }
 
 // The device is opaque: a dm-multipath map is probed like any device.
-func TestProbeTakesAMultipathMapAsItIs(t *testing.T) {
+func TestADeviceMapperDeviceMakesTheSpaceUnsupported(t *testing.T) {
 	t.Parallel()
 
+	// A1 of review r2: the coordinator's own device is a dm device.
 	w := newPRWorld(t, nil)
-	space := getSpace(t, w.cli)
+	w.target.DeviceMapper = map[string]bool{self: true}
+	mustPass(t, w)
 
-	err := w.coord.reservations(t.Context(), &space, []string{"/dev/mapper/mpatha"})
-	if err != nil {
-		t.Fatal(err)
+	if got := getSpace(t, w.cli).Status.Reservations; got.State != crdv1alpha1.SharedSpaceReservationsUnsupported ||
+		got.Reason != reservation.ReasonDeviceMapper {
+		t.Fatalf("want Unsupported with the device-mapper reason, got %+v", got)
 	}
 
-	if w.state(t) != crdv1alpha1.SharedSpaceReservationsEnabling {
-		t.Fatalf("want Enabling on a multipath map, got %q", w.state(t))
+	if len(w.target.Log) != 0 {
+		t.Fatalf("no reservation command may reach a dm device, got %v", w.target.Log)
+	}
+
+	// Another member reports a dm device while the space is enabling.
+	o := newPRWorld(t, nil)
+	mustPass(t, o)
+	o.registerNode(t, self)
+	o.setObserved(t, crdv1alpha1.SharedSpaceNodeReservation{
+		Node: peer, State: crdv1alpha1.SharedSpaceNodeUnregistered, KeyEpoch: 1, Reason: reservation.ReasonDeviceMapper,
+	})
+	mustPass(t, o)
+
+	if o.state(t) != crdv1alpha1.SharedSpaceReservationsUnsupported || o.target.Reserved() {
+		t.Fatalf("a member on a dm device must leave the space without reservations, got %q", o.state(t))
 	}
 }
 

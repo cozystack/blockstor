@@ -517,11 +517,11 @@ func TestARefusedRegisterSaysNoPersistence(t *testing.T) {
 // The device is opaque: a node given a dm-multipath map registers
 // through it like through any device; the map forwards the command to its
 // paths.
-func TestADeviceMapperPathRegisters(t *testing.T) {
+func TestADeviceMapperDeviceDoesNotRegister(t *testing.T) {
 	t.Parallel()
 
 	w := newRegWorld(t, 1, nil)
-	w.runner.Devices = devices{"pv-uuid": {"/dev/mapper/mpatha"}}
+	w.target.DeviceMapper = map[string]bool{node: true}
 	w.runner.Swept.Mark("san-a")
 
 	err := w.register(t)
@@ -529,8 +529,9 @@ func TestADeviceMapperPathRegisters(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if !isRegistered(w.target) || w.entry(t).State != crdv1alpha1.SharedSpaceNodeRegistered {
-		t.Fatalf("want a registration through the multipath map, entry %+v", w.entry(t))
+	if e := w.entry(t); isRegistered(w.target) || e.State != crdv1alpha1.SharedSpaceNodeUnregistered ||
+		e.Reason != reservation.ReasonDeviceMapper {
+		t.Fatalf("a node on a dm device must not register and must say why, entry %+v", e)
 	}
 }
 

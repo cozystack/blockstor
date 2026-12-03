@@ -136,9 +136,19 @@ func (c *Coordinator) reservations(ctx context.Context, space *crdv1alpha1.Share
 	}
 
 	dev, err := c.cfg.Reservations.Open(devs[0])
+	if errors.Is(err, reservation.ErrDeviceMapper) && state != crdv1alpha1.SharedSpaceReservationsEnabled {
+		c.setReservations(ctx, crdv1alpha1.SharedSpaceReservationsUnsupported, false, reservation.ReasonDeviceMapper)
+
+		return nil
+	}
+
 	if err != nil {
+		// On an Enabled space this node cannot keep the reservation;
+		// its satellite reports the same, and it does not stand for
+		// the Lease (9.5).
 		return fmt.Errorf("open %s: %w", devs[0], err)
 	}
+
 	defer func() { _ = dev.Close() }()
 
 	switch state {
@@ -234,10 +244,22 @@ func (c *Coordinator) ownKey(ctx context.Context, dev reservation.Device, space 
 	return key, nil
 }
 
-// enableReservations is the switch on: once this node's key and the key
-// of every node that may map an LV are registered, the reservation is
-// taken, and the persistence read from the target (D47).
-func (c *Coordinator) enableReservations(ctx context.Context, dev reservation.Device, space *crdv1alpha1.SharedSpace) error {
+// onDeviceMapper names a member whose satellite reported its device a
+// device-mapper device (A1 of review r2).
+func onDeviceMapper(space *crdv1alpha1.SharedSpace) string {
+	for _, seen := range space.Status.Reservations.Nodes {
+		if _, ok := attach.Member(space, seen.Node); ok && strings.HasPrefix(seen.Reason, reservation.ReasonDeviceMapper) {
+			return seen.Node
+		}
+	}
+
+	return ""
+}
+
+// cannotEnable handles the reports that stop the switch on: a register
+// refused for persistence on this node, and a member on a device-mapper
+// device.
+func (c *Coordinator) cannotEnable(ctx context.Context, dev reservation.Device, space *crdv1alpha1.SharedSpace) bool {
 	// A refused register alone is not enough to give up (M4 of review
 	// r2): the target's capabilities have to say it cannot persist.
 	if seen, ok := attach.Observed(space, c.cfg.Node); ok && strings.HasPrefix(seen.Reason, ReasonNoPersistence) {
@@ -245,12 +267,32 @@ func (c *Coordinator) enableReservations(ctx context.Context, dev reservation.De
 		if err == nil && !caps.PTPLCapable {
 			c.setReservations(ctx, crdv1alpha1.SharedSpaceReservationsUnsupported, false, seen.Reason)
 
-			return nil
+			return true
 		}
 
 		c.setCondition(ctx, crdv1alpha1.SharedSpaceConditionReservations, metav1.ConditionFalse, reasonEnabling,
 			"this node's register was refused although the target reports it can persist; retrying: "+seen.Reason)
 
+		return true
+	}
+
+	// A member on a device-mapper device can never register: the space
+	// stays without reservations rather than leave the node out.
+	if node := onDeviceMapper(space); node != "" {
+		c.setReservations(ctx, crdv1alpha1.SharedSpaceReservationsUnsupported, false,
+			"node "+node+": "+reservation.ReasonDeviceMapper)
+
+		return true
+	}
+
+	return false
+}
+
+// enableReservations is the switch on: once this node's key and the key
+// of every node that may map an LV are registered, the reservation is
+// taken, and the persistence read from the target (D47).
+func (c *Coordinator) enableReservations(ctx context.Context, dev reservation.Device, space *crdv1alpha1.SharedSpace) error {
+	if c.cannotEnable(ctx, dev, space) {
 		return nil
 	}
 

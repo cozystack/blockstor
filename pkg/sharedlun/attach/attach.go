@@ -568,8 +568,8 @@ func Offered(space *v1alpha1.SharedSpace, node string) bool {
 	// The prefixes of what a registrar reports when its node cannot
 	// register until something changes (another node name, another
 	// target): member.ReasonKeyCollision, member.ReasonNotSupported and
-	// coordinator.ReasonNoPersistence.
-	lasting := []string{"KeyCollision:", "NotSupported:", "NoPersistence:"}
+	// coordinator.ReasonNoPersistence, and reservation.ReasonDeviceMapper.
+	lasting := []string{"KeyCollision:", "NotSupported:", "NoPersistence:", "device-mapper device:"}
 
 	return !slices.ContainsFunc(lasting, func(p string) bool { return strings.HasPrefix(seen.Reason, p) })
 }

@@ -23,7 +23,9 @@ package reservation
 import "fmt"
 
 // BlockOpener opens block device nodes; reservations exist on Linux only.
-type BlockOpener struct{}
+type BlockOpener struct {
+	SysBlock string
+}
 
 // Open implements Opener.
 func (BlockOpener) Open(path string) (Device, error) {

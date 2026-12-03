@@ -115,9 +115,14 @@ func (r *Runner) register(ctx context.Context, spaceID string) error {
 	r.noteDevices(spaceID, devs)
 
 	dev, err := r.Reservations.Open(devs[0])
+	if errors.Is(err, reservation.ErrDeviceMapper) {
+		return r.writeEntry(ctx, spaceID, member, crdv1alpha1.SharedSpaceNodeUnregistered, reservation.ReasonDeviceMapper)
+	}
+
 	if err != nil {
 		return fmt.Errorf("open %s: %w", devs[0], err)
 	}
+
 	defer func() { _ = dev.Close() }()
 
 	key := reservation.Key(r.Node, member.KeyEpoch)
