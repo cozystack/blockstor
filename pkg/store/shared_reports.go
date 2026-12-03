@@ -25,6 +25,7 @@ import (
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/sharedlun/attach"
+	"github.com/cozystack/blockstor/pkg/sharedlun/reservation"
 )
 
 // The obj_refs keys of a pool report, as upstream spells them.
@@ -129,6 +130,19 @@ func nodeReservationWarning(space *crdv1alpha1.SharedSpace, node string) (string
 const trustedOnly = "the volumes of an unreachable node move to another node only on the out-of-service " +
 	"taint or node lost, which are trusted as given without the storage stopping the node"
 
+// unprobedCause says why a space has no reservation state yet: its
+// coordinator cannot send reservation commands through its device and no
+// other member took over (M2 of review r4), or the probe has not run.
+func unprobedCause(space *crdv1alpha1.SharedSpace) string {
+	coord := space.Status.Coordinator.Node
+	if seen, ok := attach.Observed(space, coord); ok && coord != "" && reservation.DeviceUnsupported(seen.Reason) {
+		return fmt.Sprintf("the coordinator, node %s, cannot probe: %s; no other member whose device takes "+
+			"reservation commands is ONLINE to take over", coord, seen.Reason)
+	}
+
+	return "the coordinator has not read the LUN's reservation state yet"
+}
+
 // SpaceReservationWarning is the warning about the space as a whole, or
 // none when its reservation is held and persists through a power loss.
 func SpaceReservationWarning(space *crdv1alpha1.SharedSpace) (string, string) {
@@ -143,8 +157,10 @@ func SpaceReservationWarning(space *crdv1alpha1.SharedSpace) (string, string) {
 		return fmt.Sprintf("shared space %s: the LUN does not support persistent reservations; %s", space.Name,
 			trustedOnly), r.Reason
 	case r.State == "":
-		return fmt.Sprintf("shared space %s: persistent reservations are not probed yet; until they are, %s",
-			space.Name, trustedOnly), "the coordinator has not read the LUN's reservation state yet"
+		cause := unprobedCause(space)
+
+		return fmt.Sprintf("shared space %s: persistent reservations are not enabled yet: %s; until they are, %s",
+			space.Name, cause, trustedOnly), cause
 	case r.State == crdv1alpha1.SharedSpaceReservationsEnabling:
 		return fmt.Sprintf("shared space %s: persistent reservations are being enabled; until they are, %s",
 			space.Name, trustedOnly), "waiting for the nodes with volumes mapped to register their keys"

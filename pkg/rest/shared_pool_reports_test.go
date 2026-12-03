@@ -26,6 +26,7 @@ import (
 
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
+	"github.com/cozystack/blockstor/pkg/sharedlun/reservation"
 )
 
 // docs/shared-lun.md 9.6, D48, docs/cli-parity-known-deltas.md row 124:
@@ -66,7 +67,22 @@ func TestSharedPoolReservationWarnings(t *testing.T) {
 		},
 		"not probed yet": {
 			mutate: func(s *crdv1alpha1.SharedSpace) { s.Status.Reservations.State, s.Spec.ReservationsEnforced = "", false },
-			want:   map[string]string{"n1": "not probed yet", "n2": "trusted as given"},
+			want:   map[string]string{"n1": "reservations are not enabled yet", "n2": "trusted as given"},
+		},
+		// M2 of review r4: a coordinator on a device-mapper device with no
+		// other member to take over leaves the space unprobed, and says so.
+		"unprobed, coordinator on a multipath map": {
+			mutate: func(s *crdv1alpha1.SharedSpace) {
+				s.Status.Reservations.State, s.Spec.ReservationsEnforced = "", false
+				s.Status.Coordinator.Node = "n1"
+				s.Status.Reservations.Nodes[0] = crdv1alpha1.SharedSpaceNodeReservation{
+					Node: "n1", State: crdv1alpha1.SharedSpaceNodeUnregistered, KeyEpoch: 1, Reason: reservation.ReasonDeviceMapper,
+				}
+			},
+			want: map[string]string{
+				"n1": "reservations are not enabled yet: the coordinator, node n1, cannot probe: device-mapper device",
+				"n2": "no other member whose device takes reservation commands is ONLINE",
+			},
 		},
 		"enabling": {
 			mutate: func(s *crdv1alpha1.SharedSpace) {
