@@ -553,6 +553,7 @@ func (c *Coordinator) clear(ctx context.Context, space *crdv1alpha1.SharedSpace,
 	if err != nil {
 		return fmt.Errorf("open %s: %w", path, err)
 	}
+
 	defer func() { _ = dev.Close() }()
 
 	own, err := c.ownKey(ctx, dev, space)
@@ -962,6 +963,7 @@ func (c *Coordinator) fencePrevious(ctx context.Context, previous string, devs [
 	if err != nil {
 		return fmt.Errorf("open %s: %w", devs[0], err)
 	}
+
 	defer func() { _ = dev.Close() }()
 
 	own, err := c.ownKey(ctx, dev, &space)

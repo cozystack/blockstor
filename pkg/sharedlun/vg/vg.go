@@ -382,7 +382,7 @@ func (c *Commands) LVs(ctx context.Context, vgName string, devs []string) ([]LVI
 func KilledTable(table string) bool {
 	for line := range strings.Lines(table) {
 		fields := strings.Fields(line)
-		if len(fields) >= 3 && fields[2] != "error" { //nolint:mnd // start, length, target
+		if len(fields) >= 3 && fields[2] != "error" {
 			return false
 		}
 	}

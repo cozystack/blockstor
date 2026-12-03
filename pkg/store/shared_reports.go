@@ -120,19 +120,29 @@ func nodeReservationWarning(space *crdv1alpha1.SharedSpace, node string) (string
 	case member.Fenced && r.State == crdv1alpha1.SharedSpaceReservationsEnabled:
 		return fmt.Sprintf("node %s is being fenced on shared space %s; its volumes stay where they are until its "+
 			"reservation keys are preempted", node, space.Name), member.Evidence
-	case !member.Fenced && seen.KeyEpoch == member.KeyEpoch && seen.State == crdv1alpha1.SharedSpaceNodeRegistered &&
-		seen.CheckFailing != "":
+	case !member.Fenced && seen.KeyEpoch == member.KeyEpoch:
+		return reportWarning(space.Name, node, &seen)
+	default:
+		return "", ""
+	}
+}
+
+// reportWarning is the warning about what node's satellite reported at
+// the member's epoch: its registration checks reaching no decision for
+// several passes (m2 of review r5), or its key not registered.
+func reportWarning(spaceName, node string, seen *crdv1alpha1.SharedSpaceNodeReservation) (string, string) {
+	switch {
+	case seen.State == crdv1alpha1.SharedSpaceNodeRegistered && seen.CheckFailing != "":
 		msg := fmt.Sprintf("node %s cannot check its reservation key on shared space %s; the registration is kept "+
-			"and the check repeated", node, space.Name)
+			"and the check repeated", node, spaceName)
 		if seen.CheckStuck {
 			msg += ", but no new volume of the space is placed on it"
 		}
 
 		return msg, seen.CheckFailing
-	case !member.Fenced && seen.KeyEpoch == member.KeyEpoch && seen.State == crdv1alpha1.SharedSpaceNodeUnregistered &&
-		seen.Reason != "":
+	case seen.State == crdv1alpha1.SharedSpaceNodeUnregistered && seen.Reason != "":
 		return fmt.Sprintf("node %s cannot register its reservation key on shared space %s; no volume of the space "+
-			"is attached on it", node, space.Name), seen.Reason
+			"is attached on it", node, spaceName), seen.Reason
 	default:
 		return "", ""
 	}

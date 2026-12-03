@@ -59,7 +59,7 @@ func (t *Timings) stepDownAfter() time.Duration {
 		return t.StepDownAfter
 	}
 
-	return 2 * t.LeaseDuration //nolint:mnd // documented above
+	return 2 * t.LeaseDuration
 }
 
 func (t *Timings) holdOff() time.Duration {

@@ -321,12 +321,12 @@ func (d *fakeDevice) Capabilities() (Capabilities, error) {
 
 // begin locks the target, logs the command and answers ErrNotSupported
 // on an unsupported target.
-func (d *fakeDevice) begin(op string, args ...uint64) (string, error) {
+func (d *fakeDevice) begin(command string, args ...uint64) (string, error) {
 	d.t.mu.Lock()
 
 	var entry strings.Builder
 
-	entry.WriteString(d.node + " " + op)
+	entry.WriteString(d.node + " " + command)
 
 	for _, a := range args {
 		entry.WriteString(" " + FormatKey(a))
@@ -342,7 +342,7 @@ func (d *fakeDevice) begin(op string, args ...uint64) (string, error) {
 		return "", fmt.Errorf("%w: fake target", ErrTransient)
 	}
 
-	if d.t.FailRead != nil && strings.HasPrefix(op, "read-") {
+	if d.t.FailRead != nil && strings.HasPrefix(command, "read-") {
 		return "", d.t.FailRead
 	}
 
