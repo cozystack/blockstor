@@ -290,6 +290,22 @@ func (a *Attacher) syncVolume(ctx context.Context, res *crdv1alpha1.Resource, sp
 		return !member, nil
 	}
 
+	// B1 of review r3: a killed mapping (the error target) is no
+	// attachment, whatever the node's permission. While its device is
+	// open the node reports Deactivating without a device; once closed
+	// the LV is deactivated, and a permitted node maps it again through
+	// the activation of 6.1, with its checks.
+	stop, err := a.settleKilled(ctx, res, sp, &logical, vn, epoch)
+	if err != nil {
+		return false, err
+	}
+
+	if stop {
+		return !member, nil
+	}
+
+	have = attach.Local{Mapped: logical.Active, Open: logical.Open}
+
 	switch attach.Decide(vol, a.Node, have) {
 	case attach.Activate:
 		return false, a.activate(ctx, res, sp, logical, vn)
@@ -435,6 +451,41 @@ func (a *Attacher) reportActive(ctx context.Context, res *crdv1alpha1.Resource, 
 		VolumeNumber: vn, StoragePool: res.Spec.StoragePool, DevicePath: "/dev/" + sp.vgName + "/" + logical.Name,
 		AppliedSizeKib: logical.SizeKib,
 	})
+}
+
+// settleKilled handles a killed mapping: open, it is reported
+// Deactivating and the sync stops (true); closed, it is deactivated and
+// logical says so.
+func (a *Attacher) settleKilled(ctx context.Context, res *crdv1alpha1.Resource, sp space, logical *vg.LVInfo,
+	vn int32, epoch int64,
+) (bool, error) {
+	if !logical.Active || !logical.Killed {
+		return false, nil
+	}
+
+	if logical.Open {
+		return true, a.reportKilled(ctx, res, vn, epoch)
+	}
+
+	err := a.LVM.LVDeactivate(ctx, sp.vgName, sp.devs, logical.Name)
+	if err != nil {
+		return false, fmt.Errorf("deactivate the killed %s/%s: %w", sp.vgName, logical.Name, err)
+	}
+
+	logical.Active, logical.Killed = false, false
+
+	return false, nil
+}
+
+// reportKilled reports a killed mapping whose device is still open:
+// Deactivating, without a device path.
+func (a *Attacher) reportKilled(ctx context.Context, res *crdv1alpha1.Resource, vn int32, epoch int64) error {
+	prev := sharedOf(res, vn)
+
+	return a.report(ctx, res, vn, &crdv1alpha1.ResourceSharedStatus{
+		VolumeNumber: vn, ObservedEpoch: epoch, State: crdv1alpha1.ResourceSharedStateDeactivating,
+		ReleasedEpoch: prev.ReleasedEpoch,
+	}, nil)
 }
 
 // release closes gracefully: the node is in releasing and the device is

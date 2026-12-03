@@ -93,6 +93,9 @@ type LVInfo struct {
 	Active bool
 	// Open is true when this node's mapping has a non-zero open count.
 	Open bool
+	// Killed is true when this node's mapping is the error target (D23's
+	// kill): the LV is active, and nothing reaches the LUN through it.
+	Killed bool
 }
 
 // HasTag reports whether the LV carries tag.
@@ -355,7 +358,31 @@ func (c *Commands) LVs(ctx context.Context, vgName string, devs []string) ([]LVI
 		})
 	}
 
+	for i := range lvs {
+		if !lvs[i].Active {
+			continue
+		}
+
+		lvs[i].Killed, err = c.killed(ctx, vgName, lvs[i].Name)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	return lvs, nil
+}
+
+// KilledTable reports whether a `dmsetup table` output maps nothing but
+// the error target.
+func KilledTable(table string) bool {
+	for line := range strings.Lines(table) {
+		fields := strings.Fields(line)
+		if len(fields) >= 3 && fields[2] != "error" { //nolint:mnd // start, length, target
+			return false
+		}
+	}
+
+	return true
 }
 
 // LVCreate implements LVM. --activate n: the LV is mapped only once its
@@ -389,12 +416,27 @@ func (c *Commands) LVDeactivate(ctx context.Context, vgName string, devs []strin
 	return err
 }
 
-// LVRefresh implements LVM.
+// LVRefresh implements LVM. A killed mapping is not refreshed: the
+// refresh would load the linear table again and undo the kill without the
+// permission check of 6.1 (B1 of review r3).
 func (c *Commands) LVRefresh(ctx context.Context, vgName string, devs []string, name string) error {
-	_, err := c.run(ctx, devs, "lvchange", "--refresh", vgName+"/"+name)
+	killed, err := c.killed(ctx, vgName, name)
+	if err != nil {
+		return err
+	}
+
+	if killed {
+		return fmt.Errorf("refresh %s/%s: %w", vgName, name, ErrKilled)
+	}
+
+	_, err = c.run(ctx, devs, "lvchange", "--refresh", vgName+"/"+name)
 
 	return err
 }
+
+// ErrKilled: the LV's mapping is the error target; only a deactivation
+// and the activation of 6.1 map it again.
+var ErrKilled = errors.New("the mapping is killed")
 
 // LVKill implements LVM. dmsetup takes the device-mapper name, in which
 // LVM doubles every dash of the VG and LV names.
@@ -468,6 +510,17 @@ func (c *Commands) Wipe(ctx context.Context, device string) error {
 	}
 
 	return nil
+}
+
+// killed reads this node's table of an active LV: the error target, or
+// no table at all, is a killed mapping.
+func (c *Commands) killed(ctx context.Context, vgName, name string) (bool, error) {
+	out, err := c.Exec.Run(ctx, "dmsetup", "table", DMName(vgName, name))
+	if err != nil {
+		return false, fmt.Errorf("dmsetup table %s/%s: %w", vgName, name, err)
+	}
+
+	return KilledTable(string(out)), nil
 }
 
 func (c *Commands) run(ctx context.Context, devs []string, name string, args ...string) ([]byte, error) {

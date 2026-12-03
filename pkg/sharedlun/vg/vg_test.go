@@ -105,6 +105,38 @@ func TestCommandsRefuseAnEmptyAcceptList(t *testing.T) {
 	}
 }
 
+// B1 of review r3: a table of only the error target, or none, is a
+// killed mapping, and a refresh never loads the linear table over it.
+func TestAKilledMappingIsNotRefreshed(t *testing.T) {
+	t.Parallel()
+
+	for table, want := range map[string]bool{
+		"0 8192 error\n":                        true,
+		"":                                      true,
+		"0 8192 linear 8:16 2048\n":             false,
+		"0 4096 error\n4096 4096 linear 8:16 0": false,
+	} {
+		if vg.KilledTable(table) != want {
+			t.Errorf("%q: want killed %v", table, want)
+		}
+	}
+
+	fx := storage.NewFakeExec()
+	fx.Responses["dmsetup table san_a-pvc--1_00000"] = storage.FakeResponse{Stdout: []byte("0 8192 error\n")}
+	lvm := &vg.Commands{Exec: fx}
+
+	err := lvm.LVRefresh(t.Context(), "san_a", []string{"/dev/sdb"}, "pvc-1_00000")
+	if !errors.Is(err, vg.ErrKilled) {
+		t.Fatalf("want ErrKilled, got %v", err)
+	}
+
+	for _, call := range fx.CallsSnapshot() {
+		if call.Name == "lvchange" {
+			t.Fatalf("a killed mapping was refreshed: %v", call.Args)
+		}
+	}
+}
+
 // 4.3: pvcreate and vgcreate never get --force; the VG is created with
 // autoactivation off.
 func TestInitialisationHasNoForce(t *testing.T) {

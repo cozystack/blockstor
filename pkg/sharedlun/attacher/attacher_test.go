@@ -170,6 +170,47 @@ func called(lvm *vg.Fake, prefix string) bool {
 	return slices.ContainsFunc(lvm.Commands(), func(c string) bool { return c == prefix+" "+lvName })
 }
 
+// B1 of review r3: a killed mapping of a node that is still permitted is
+// no attachment. While open it is reported Deactivating without a device;
+// once closed it is deactivated and mapped again through 6.1.
+func TestAKilledMappingIsNotKept(t *testing.T) {
+	t.Parallel()
+
+	e := newEnv(t, crdv1alpha1.SharedVolumeAttach{Epoch: 3, Nodes: []string{self}}, nil)
+	e.setLV(func(lv *vg.LVInfo) { lv.Active, lv.Open, lv.Killed = true, true, true })
+
+	_, err := e.sync(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res := e.replica(t, self)
+	if got := sharedOf(res); got.State != crdv1alpha1.ResourceSharedStateDeactivating || len(res.Status.Volumes) != 0 &&
+		res.Status.Volumes[0].DevicePath != "" {
+		t.Fatalf("an open killed mapping must be Deactivating without a device, got %+v %+v", got, res.Status.Volumes)
+	}
+
+	if called(e.lvm, "lvchange --refresh") || called(e.lvm, "lvchange -ay") {
+		t.Fatal("an open killed mapping must not be mapped again")
+	}
+
+	e.setLV(func(lv *vg.LVInfo) { lv.Open = false })
+
+	_, err = e.sync(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	lv, _ := e.lvm.LV(lvName)
+	if !called(e.lvm, "lvchange -an") || !called(e.lvm, "lvchange -ay") || lv.Killed || !lv.Active {
+		t.Fatalf("a closed killed mapping must be deactivated and activated again, lv %+v calls %v", lv, e.lvm.Commands())
+	}
+
+	if got := sharedOf(e.replica(t, self)); got.State != crdv1alpha1.ResourceSharedStateActive {
+		t.Fatalf("want Active after the activation, got %+v", got)
+	}
+}
+
 // 6.1, 6.2: a member maps after writing its intent, and reports Active
 // with the device under the epoch it acted on.
 func TestSyncActivatesAfterTheIntent(t *testing.T) {

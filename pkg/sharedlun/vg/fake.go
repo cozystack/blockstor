@@ -256,7 +256,7 @@ func (f *Fake) LVActivate(_ context.Context, _ string, _ []string, name string) 
 	defer f.mu.Unlock()
 
 	if lv, ok := f.lvs[name]; ok && err == nil {
-		lv.Active = true
+		lv.Active, lv.Killed = true, false
 	}
 
 	return err
@@ -270,14 +270,22 @@ func (f *Fake) LVDeactivate(_ context.Context, _ string, _ []string, name string
 	defer f.mu.Unlock()
 
 	if lv, ok := f.lvs[name]; ok && err == nil {
-		lv.Active = false
+		lv.Active, lv.Killed = false, false
 	}
 
 	return err
 }
 
-// LVRefresh implements LVM.
+// LVRefresh implements LVM; like the real one it refuses a killed mapping.
 func (f *Fake) LVRefresh(_ context.Context, _ string, _ []string, name string) error {
+	f.mu.Lock()
+	killed := f.lvs[name] != nil && f.lvs[name].Killed
+	f.mu.Unlock()
+
+	if killed {
+		return fmt.Errorf("refresh %s: %w", name, ErrKilled)
+	}
+
 	return f.record("lvchange --refresh " + name)
 }
 
@@ -289,12 +297,14 @@ func (f *Fake) LVKill(_ context.Context, _ string, _ []string, name string) erro
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	if lv, ok := f.lvs[name]; ok && err == nil {
-		if lv.Open {
+	if logical, ok := f.lvs[name]; ok && err == nil {
+		logical.Killed = true
+
+		if logical.Open {
 			return fmt.Errorf("%w: lvchange -an %s: the LV is open: %w", ErrKilledButActive, name, ErrFake)
 		}
 
-		lv.Active = false
+		logical.Active, logical.Killed = false, false
 	}
 
 	return err
