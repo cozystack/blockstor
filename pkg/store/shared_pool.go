@@ -26,6 +26,7 @@ import (
 	"math/big"
 	"strings"
 
+	"github.com/go-logr/logr"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/validation"
 
@@ -189,12 +190,7 @@ func RegisterSharedPool(ctx context.Context, st Store, node *apiv1.Node, pool *a
 		return err //nolint:wrapcheck // the caller maps the store's errors
 	}
 
-	err = st.Nodes().PatchProps(ctx, node.Name, func(props map[string]string) error {
-		props[apiv1.SharedSpaceNodeProp(pool.SharedSpaceID)] = sharedNodePropValue
-		delete(props, apiv1.LegacySharedSpaceNodeProp(pool.SharedSpaceID))
-
-		return nil
-	})
+	err = markSharedNode(ctx, st, node.Name, pool.SharedSpaceID)
 	if err != nil {
 		rollback := st.StoragePools().Delete(ctx, pool.NodeName, pool.StoragePoolName)
 
@@ -267,8 +263,7 @@ func UnregisterSharedPool(ctx context.Context, st Store, node, spaceID string) e
 	}
 
 	err = st.Nodes().PatchProps(ctx, node, func(props map[string]string) error {
-		delete(props, apiv1.SharedSpaceNodeProp(spaceID))
-		delete(props, apiv1.LegacySharedSpaceNodeProp(spaceID))
+		dropSharedNodeProps(props, spaceID, "")
 
 		return nil
 	})
@@ -277,6 +272,114 @@ func UnregisterSharedPool(ctx context.Context, st Store, node, spaceID string) e
 	}
 
 	return nil
+}
+
+// markSharedNode gives node the property of D26 for spaceID under the
+// namespace in use, and removes the property of the space under any other
+// namespace: linstor-csi sees only the one under its own namespace, and a
+// key under another one, Aux before D51 or a namespace since changed,
+// would read as a different and invalid topology key.
+func markSharedNode(ctx context.Context, st Store, node, spaceID string) error {
+	key := apiv1.SharedSpaceNodeProp(spaceID)
+
+	return st.Nodes().PatchProps(ctx, node, func(props map[string]string) error { //nolint:wrapcheck // callers wrap
+		dropSharedNodeProps(props, spaceID, key)
+		props[key] = sharedNodePropValue
+
+		return nil
+	})
+}
+
+// dropSharedNodeProps deletes the properties of spaceID under every
+// namespace but keep's.
+func dropSharedNodeProps(props map[string]string, spaceID, keep string) {
+	for key := range props {
+		if key != keep && apiv1.IsSharedSpaceNodeProp(key, spaceID) {
+			delete(props, key)
+		}
+	}
+}
+
+// SyncSharedSpaceNodeProps writes the property of D26 under the namespace
+// in use on every node with a pool of a shared space whose property is not
+// there yet, removing it under any other namespace. It runs once when the
+// REST server starts, so nodes registered before D51 or before the
+// namespace was changed get the key linstor-csi reads without their pools
+// being created again. A node's csi-node pod reads the key when it
+// registers, so it still needs a restart to report it.
+func SyncSharedSpaceNodeProps(ctx context.Context, st Store) error {
+	pools, err := st.StoragePools().List(ctx)
+	if err != nil {
+		return fmt.Errorf("list storage pools: %w", err)
+	}
+
+	var errs []error
+
+	done := map[[2]string]bool{}
+
+	for i := range pools {
+		pool := &pools[i]
+		if !apiv1.IsSharedPoolKind(pool.ProviderKind) || pool.SharedSpaceID == "" || pool.Deleting {
+			continue
+		}
+
+		id := [2]string{naming.Key(pool.NodeName), pool.SharedSpaceID}
+		if done[id] {
+			continue
+		}
+
+		done[id] = true
+
+		node, err := st.Nodes().Get(ctx, pool.NodeName)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("node %s: %w", pool.NodeName, err))
+
+			continue
+		}
+
+		if sharedNodeCurrent(node.Props, pool.SharedSpaceID) {
+			continue
+		}
+
+		err = markSharedNode(ctx, st, pool.NodeName, pool.SharedSpaceID)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("mark %s a node of shared space %s: %w", pool.NodeName, pool.SharedSpaceID, err))
+		}
+	}
+
+	return errors.Join(errs...)
+}
+
+// SharedSpaceNodePropSync runs SyncSharedSpaceNodeProps once when the
+// manager has started; a failure is logged, not fatal: the nodes it could
+// not fix keep the property they had.
+type SharedSpaceNodePropSync struct {
+	Store Store
+	Log   logr.Logger
+}
+
+// Start implements manager.Runnable.
+func (s *SharedSpaceNodePropSync) Start(ctx context.Context) error {
+	err := SyncSharedSpaceNodeProps(ctx, s.Store)
+	if err != nil {
+		s.Log.Error(err, "move the shared-space node properties under the CSI topology namespace",
+			"namespace", apiv1.SharedSpaceTopologyNamespace())
+	}
+
+	return nil
+}
+
+// sharedNodeCurrent reports whether props carry the property of spaceID
+// under the namespace in use and under no other.
+func sharedNodeCurrent(props map[string]string, spaceID string) bool {
+	key := apiv1.SharedSpaceNodeProp(spaceID)
+	for k := range props {
+		if k != key && apiv1.IsSharedSpaceNodeProp(k, spaceID) {
+			return false
+		}
+	}
+
+	return props[key] == sharedNodePropValue
 }
 
 func checkSharedNames(spaceID, vgName string) error {
