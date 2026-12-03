@@ -19,12 +19,15 @@ limitations under the License.
 package placer
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
 
+	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/naming"
+	"github.com/cozystack/blockstor/pkg/store"
 )
 
 // DedupSpaces turns the candidate pools of a size query into the pools a
@@ -39,7 +42,17 @@ import (
 //     drops out when it does not. The pools of a space report the same
 //     VG, so the replicas-th largest is the free space of the best space
 //     that can hold them all.
-func DedupSpaces(pools []apiv1.StoragePool, replicas int) []apiv1.StoragePool {
+//
+// A pool of a shared kind counts only on a member node, one whose props
+// in nodeProps (by naming.Key) carry the space's property of D26: the
+// placer places on no other, so the size it reports is what autoplace
+// can use.
+func DedupSpaces(pools []apiv1.StoragePool, replicas int, nodeProps map[string]map[string]string) []apiv1.StoragePool {
+	pools = slices.DeleteFunc(slices.Clone(pools), func(pool apiv1.StoragePool) bool {
+		return apiv1.IsSharedPoolKind(pool.ProviderKind) &&
+			!apiv1.NodeInSharedSpace(nodeProps[naming.Key(pool.NodeName)], pool.SharedSpaceID)
+	})
+
 	nodes := map[string]map[string]struct{}{}
 
 	for i := range pools {
@@ -78,6 +91,22 @@ func DedupSpaces(pools []apiv1.StoragePool, replicas int) []apiv1.StoragePool {
 	}
 
 	return out
+}
+
+// NodeProps returns every node's props by naming.Key of its name, the
+// argument DedupSpaces takes.
+func NodeProps(ctx context.Context, st store.Store) (map[string]map[string]string, error) {
+	list, err := st.Nodes().List(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list nodes: %w", err)
+	}
+
+	out := make(map[string]map[string]string, len(list))
+	for i := range list {
+		out[naming.Key(list[i].Name)] = list[i].Props
+	}
+
+	return out, nil
 }
 
 // ErrNoSharedSpaceFits is the placement error when the candidate pools
@@ -167,4 +196,58 @@ func (s *state) spaceFits(sets ...[]apiv1.StoragePool) map[string]*spaceFit {
 	}
 
 	return spaces
+}
+
+// SharedSpaceCapacity puts, on the rows of the shared kinds, the capacity
+// of their space as its coordinator last wrote it (docs/shared-lun.md
+// 4.4), which is fresher than a node's probe. Volumes the space has been
+// asked for and has not created yet are reserved from it, so placements
+// that run before the coordinator's next pass do not count the same free
+// extents twice. The volumes of definition, the one being placed, are not
+// reserved: they are the ones this placement asks for. A space that has
+// reported no capacity yet leaves the rows as they are.
+func SharedSpaceCapacity(ctx context.Context, st store.Store, pools []apiv1.StoragePool, definition string) ([]apiv1.StoragePool, error) {
+	shared, ok := st.(store.SharedStore)
+	if !ok || !slices.ContainsFunc(pools, func(p apiv1.StoragePool) bool { return apiv1.IsSharedPoolKind(p.ProviderKind) }) {
+		return pools, nil
+	}
+
+	spaces, err := shared.SharedSpaces().List(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list shared spaces: %w", err)
+	}
+
+	vols, err := shared.SharedVolumes().List(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list shared volumes: %w", err)
+	}
+
+	pending := map[string]int64{}
+
+	for i := range vols {
+		vol := &vols[i]
+		if vol.DeletionTimestamp.IsZero() && !naming.Same(vol.Spec.ResourceDefinition, definition) &&
+			(vol.Status.Phase == "" || vol.Status.Phase == crdv1alpha1.SharedVolumePhaseCreating) {
+			pending[vol.Spec.SharedSpaceID] += vol.Spec.PhysicalSizeKib
+		}
+	}
+
+	byID := make(map[string]*crdv1alpha1.SharedSpace, len(spaces))
+	for i := range spaces {
+		byID[spaces[i].Name] = &spaces[i]
+	}
+
+	out := slices.Clone(pools)
+
+	for i := range out {
+		space, found := byID[out[i].SharedSpaceID]
+		if !apiv1.IsSharedPoolKind(out[i].ProviderKind) || !found || space.Status.TotalCapacity == 0 {
+			continue
+		}
+
+		out[i].TotalCapacity = space.Status.TotalCapacity
+		out[i].FreeCapacity = max(space.Status.FreeCapacity-pending[space.Name], 0)
+	}
+
+	return out, nil
 }

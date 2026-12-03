@@ -130,10 +130,22 @@ func (s *Server) computeSizeInfo(ctx context.Context, filter *apiv1.AutoSelectFi
 		return querySizeInfoResponse{}, err
 	}
 
+	// docs/shared-lun.md 4.4: what the placer places by, the space's own
+	// capacity on the shared rows and member nodes only.
+	pools, err = placer.SharedSpaceCapacity(ctx, s.Store, pools, "")
+	if err != nil {
+		return querySizeInfoResponse{}, err //nolint:wrapcheck // bubbled to handler
+	}
+
+	nodeProps, err := placer.NodeProps(ctx, s.Store)
+	if err != nil {
+		return querySizeInfoResponse{}, err //nolint:wrapcheck // bubbled to handler
+	}
+
 	candidates, totalCapacity, availableSum := collectCandidates(pools, disabled, filter)
 
 	replicas := replicaCount(filter)
-	deduped := placer.DedupSpaces(candidates, replicas)
+	deduped := placer.DedupSpaces(candidates, replicas, nodeProps)
 	ctrlProps := s.readCtrlPropsOrEmpty(ctx)
 	maxVolKib := worstMaxVolOfTopN(deduped, replicas, ctrlProps)
 	spawn := nextSpawnResult(deduped, replicas, ctrlProps)

@@ -19,6 +19,7 @@ limitations under the License.
 package rest
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"regexp"
@@ -276,5 +277,60 @@ func TestSharedDevicePoolRefusesABadSpaceID(t *testing.T) {
 
 	if _, err := st.StoragePools().Get(t.Context(), "node-a", "san"); err == nil {
 		t.Fatal("a pool was registered")
+	}
+}
+
+// 4.4: query-size-info counts a shared pool only on a member node and
+// reads the space's capacity, the two things autoplace places by. Two
+// replicas named into san: with only n1 a member there is no room at all;
+// with both, the space's free capacity, not the rows'.
+func TestSharedQuerySizeInfoCountsMembers(t *testing.T) {
+	for name, tc := range map[string]struct {
+		members []string
+		want    int64
+	}{
+		"one member": {[]string{"n1"}, 0},
+		"two":        {[]string{"n1", "n2"}, 300},
+	} {
+		t.Run(name, func(t *testing.T) {
+			st := store.NewInMemory()
+			ctx := t.Context()
+
+			for _, node := range []string{"n1", "n2"} {
+				props := map[string]string{}
+				for _, member := range tc.members {
+					if member == node {
+						props[apiv1.SharedSpaceNodeProp("san-a")] = "true"
+					}
+				}
+
+				_ = st.Nodes().Create(ctx, &apiv1.Node{Name: node, Type: apiv1.NodeTypeSatellite, Props: props})
+				_ = st.StoragePools().Create(ctx, &apiv1.StoragePool{
+					StoragePoolName: "san", NodeName: node, ProviderKind: apiv1.StoragePoolKindSharedLVM,
+					SharedSpaceID: "san-a", FreeCapacity: 1000, TotalCapacity: 2000,
+				})
+			}
+
+			_ = st.SharedSpaces().Create(ctx, &crdv1alpha1.SharedSpace{
+				ObjectMeta: metav1.ObjectMeta{Name: "san-a"}, Spec: crdv1alpha1.SharedSpaceSpec{VGName: "san_a"},
+				Status: crdv1alpha1.SharedSpaceStatus{TotalCapacity: 2000, FreeCapacity: 300},
+			})
+			_ = st.ResourceGroups().Create(ctx, &apiv1.ResourceGroup{
+				Name: "rg-san", SelectFilter: apiv1.AutoSelectFilter{PlaceCount: 2, StoragePool: "san"},
+			})
+
+			base, stop := startServerWithStore(t, st)
+			defer stop()
+
+			resp := httpPost(t, base+"/v1/resource-groups/rg-san/query-size-info", []byte(`{}`))
+			defer func() { _ = resp.Body.Close() }()
+
+			var got querySizeInfoResponse
+
+			err := json.NewDecoder(resp.Body).Decode(&got)
+			if err != nil || got.SpaceInfo.MaxVlmSizeInKib != tc.want {
+				t.Fatalf("max volume %d (%v), want %d", got.SpaceInfo.MaxVlmSizeInKib, err, tc.want)
+			}
+		})
 	}
 }

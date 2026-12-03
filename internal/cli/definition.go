@@ -312,7 +312,17 @@ func resourceGroupQuerySizeInfo(ctx context.Context, run *runContext) error {
 
 	// Pools sharing a space id hold one replica on the local kinds and
 	// all of them on the shared kinds; see placer.DedupSpaces.
-	pools = placer.DedupSpaces(pools, max(int(group.SelectFilter.PlaceCount), 1))
+	pools, err = placer.SharedSpaceCapacity(ctx, run.Store, pools, "")
+	if err != nil {
+		return fmt.Errorf("read shared space capacity: %w", err)
+	}
+
+	nodeProps, err := placer.NodeProps(ctx, run.Store)
+	if err != nil {
+		return fmt.Errorf("read node props: %w", err)
+	}
+
+	pools = placer.DedupSpaces(pools, max(int(group.SelectFilter.PlaceCount), 1), nodeProps)
 
 	maxKib := maxVolumeSizeKib(pools, int(group.SelectFilter.PlaceCount))
 

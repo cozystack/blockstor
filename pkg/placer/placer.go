@@ -403,7 +403,7 @@ func (p *Placer) buildPlan(ctx context.Context, rdName string, filter *apiv1.Aut
 		return nil, err
 	}
 
-	candidates, gates, err := p.candidatePools(ctx, filter, requiredKib)
+	candidates, gates, err := p.candidatePools(ctx, rdName, filter, requiredKib)
 	if err != nil {
 		return nil, err
 	}
@@ -1220,10 +1220,15 @@ type candidateGates struct {
 //
 // minFreeKib==0 disables both gates (definitions-only or test paths
 // with no VDs).
-func (p *Placer) candidatePools(ctx context.Context, filter *apiv1.AutoSelectFilter, minFreeKib int64) ([]apiv1.StoragePool, candidateGates, error) {
+func (p *Placer) candidatePools(ctx context.Context, rdName string, filter *apiv1.AutoSelectFilter, minFreeKib int64) ([]apiv1.StoragePool, candidateGates, error) {
 	all, err := p.store.StoragePools().List(ctx)
 	if err != nil {
 		return nil, candidateGates{}, errors.Wrap(err, "list storage pools")
+	}
+
+	all, err = SharedSpaceCapacity(ctx, p.store, all, rdName)
+	if err != nil {
+		return nil, candidateGates{}, err
 	}
 
 	disabled, err := p.disabledNodes(ctx)
@@ -1718,17 +1723,7 @@ func (p *Placer) autoplaceExcludedNodes(ctx context.Context, disabled map[string
 }
 
 func (p *Placer) nodesByName(ctx context.Context) (map[string]map[string]string, error) {
-	list, err := p.store.Nodes().List(ctx)
-	if err != nil {
-		return nil, errors.Wrap(err, "list nodes")
-	}
-
-	out := make(map[string]map[string]string, len(list))
-	for i := range list {
-		out[naming.Key(list[i].Name)] = list[i].Props
-	}
-
-	return out, nil
+	return NodeProps(ctx, p.store)
 }
 
 // --- topology helpers ---------------------------------------------------

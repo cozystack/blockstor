@@ -27,12 +27,30 @@ import (
 	"github.com/cozystack/blockstor/pkg/store"
 )
 
+// querySizeKib runs query-size-info over pools, each node a member of the
+// spaces it has a shared pool of.
 func querySizeKib(t *testing.T, pools []apiv1.StoragePool, filter apiv1.AutoSelectFilter) int64 {
+	t.Helper()
+
+	members := map[string][]string{}
+	for i := range pools {
+		members[pools[i].NodeName] = append(members[pools[i].NodeName], pools[i].SharedSpaceID)
+	}
+
+	return querySizeKibMembers(t, pools, filter, members)
+}
+
+func querySizeKibMembers(t *testing.T, pools []apiv1.StoragePool, filter apiv1.AutoSelectFilter, members map[string][]string) int64 {
 	t.Helper()
 
 	app, out, errBuf := newApp(t, func(ctx context.Context, backend store.Store) {
 		for i := range pools {
-			_ = backend.Nodes().Create(ctx, &apiv1.Node{Name: pools[i].NodeName, Type: apiv1.NodeTypeSatellite})
+			props := map[string]string{}
+			for _, space := range members[pools[i].NodeName] {
+				props[apiv1.SharedSpaceNodeProp(space)] = "true"
+			}
+
+			_ = backend.Nodes().Create(ctx, &apiv1.Node{Name: pools[i].NodeName, Type: apiv1.NodeTypeSatellite, Props: props})
 			_ = backend.StoragePools().Create(ctx, &pools[i])
 		}
 
@@ -90,6 +108,13 @@ func TestQuerySizeInfoSharedKind(t *testing.T) {
 
 	if got := querySizeKib(t, pools[:2], apiv1.AutoSelectFilter{PlaceCount: 2, StoragePool: "san"}); got != 500 {
 		t.Errorf("two replicas in one two-node space: %d KiB, want 500", got)
+	}
+
+	// 4.4: a pool on a node without the space's property counts for
+	// nothing, so san-a is a node short.
+	if got := querySizeKibMembers(t, pools[:2], apiv1.AutoSelectFilter{PlaceCount: 2, StoragePool: "san"},
+		map[string][]string{"n1": {"san-a"}}); got != 0 {
+		t.Errorf("two replicas with one member node: %d KiB, want 0", got)
 	}
 
 	if got := querySizeKib(t, pools, apiv1.AutoSelectFilter{PlaceCount: 3, StoragePool: "san"}); got != 0 {

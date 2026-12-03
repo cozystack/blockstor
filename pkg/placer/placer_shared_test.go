@@ -22,6 +22,9 @@ import (
 	"errors"
 	"testing"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/placer"
 	"github.com/cozystack/blockstor/pkg/store"
@@ -233,6 +236,12 @@ func TestDedupSpaces(t *testing.T) {
 		{NodeName: "n3", StoragePoolName: "thin", ProviderKind: apiv1.StoragePoolKindLVMThin, FreeCapacity: 100},
 	}
 
+	members := map[string]map[string]string{
+		"n1": {apiv1.SharedSpaceNodeProp("san-a"): "true"},
+		"n2": {apiv1.SharedSpaceNodeProp("san-a"): "true"},
+		"n3": {apiv1.SharedSpaceNodeProp("san-b"): "true"},
+	}
+
 	names := func(got []apiv1.StoragePool) []string {
 		out := make([]string, 0, len(got))
 		for i := range got {
@@ -245,14 +254,111 @@ func TestDedupSpaces(t *testing.T) {
 	// Two replicas: san-b has one node and drops out, san-a keeps both
 	// of its nodes, and the local pools of LUN lun-1 collapse to one.
 	want := []string{"n1/san", "n2/san", "n1/thin", "n3/thin"}
-	if got := names(placer.DedupSpaces(pools, 2)); !equalStrings(got, want) {
+	if got := names(placer.DedupSpaces(pools, 2, members)); !equalStrings(got, want) {
 		t.Errorf("DedupSpaces(2) = %v, want %v", got, want)
 	}
 
 	// One replica: every space can hold it.
 	want = []string{"n1/san", "n2/san", "n3/san", "n1/thin", "n3/thin"}
-	if got := names(placer.DedupSpaces(pools, 1)); !equalStrings(got, want) {
+	if got := names(placer.DedupSpaces(pools, 1, members)); !equalStrings(got, want) {
 		t.Errorf("DedupSpaces(1) = %v, want %v", got, want)
+	}
+
+	// 4.4: a pool on a node without the space's property counts for
+	// nothing; san-a is then one member short of two replicas.
+	delete(members, "n2")
+
+	want = []string{"n1/thin", "n3/thin"}
+	if got := names(placer.DedupSpaces(pools, 2, members)); !equalStrings(got, want) {
+		t.Errorf("DedupSpaces(2) without n2's property = %v, want %v", got, want)
+	}
+}
+
+// 4.4: the rows of a shared pool carry the space's capacity as its
+// coordinator wrote it, less the volumes asked for and not created yet,
+// except those of the definition being placed.
+func TestSharedSpaceCapacity(t *testing.T) {
+	t.Parallel()
+
+	st := store.NewInMemory()
+	ctx := t.Context()
+
+	err := st.SharedSpaces().Create(ctx, &crdv1alpha1.SharedSpace{
+		ObjectMeta: metav1.ObjectMeta{Name: "san-a"}, Spec: crdv1alpha1.SharedSpaceSpec{VGName: "san_a"},
+		Status: crdv1alpha1.SharedSpaceStatus{TotalCapacity: 1000, FreeCapacity: 300},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, vol := range []struct {
+		rd    string
+		size  int64
+		phase crdv1alpha1.SharedVolumePhase
+	}{
+		{"pvc-other", 100, crdv1alpha1.SharedVolumePhaseCreating},
+		{"pvc-new", 50, ""},
+		{"pvc-done", 999, crdv1alpha1.SharedVolumePhaseReady},
+	} {
+		err = st.SharedVolumes().Create(ctx, &crdv1alpha1.SharedVolume{
+			ObjectMeta: metav1.ObjectMeta{Name: store.SharedVolumeName(vol.rd, 0)},
+			Spec: crdv1alpha1.SharedVolumeSpec{
+				SharedSpaceID: "san-a", ResourceDefinition: vol.rd, Format: crdv1alpha1.SharedVolumeFormatRaw,
+				VirtualSizeKib: vol.size, PhysicalSizeKib: vol.size,
+			},
+			Status: crdv1alpha1.SharedVolumeStatus{Phase: vol.phase},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	pools := []apiv1.StoragePool{
+		{NodeName: "n1", StoragePoolName: "san", ProviderKind: apiv1.StoragePoolKindSharedLVM, SharedSpaceID: "san-a", FreeCapacity: 500},
+		{NodeName: "n1", StoragePoolName: "lvm", ProviderKind: apiv1.StoragePoolKindLVM, SharedSpaceID: "san-a", FreeCapacity: 500},
+	}
+
+	got, err := placer.SharedSpaceCapacity(ctx, st, pools, "pvc-new")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if got[0].FreeCapacity != 200 || got[0].TotalCapacity != 1000 || got[1].FreeCapacity != 500 || pools[0].FreeCapacity != 500 {
+		t.Fatalf("got %+v from %+v", got, pools)
+	}
+}
+
+// The placer's capacity gate reads the space, not a node's older row.
+func TestPlaceReadsTheSharedSpaceCapacity(t *testing.T) {
+	t.Parallel()
+
+	st := store.NewInMemory()
+	seedSharedPools(t, st)
+	ctx := t.Context()
+
+	err := st.SharedSpaces().Create(ctx, &crdv1alpha1.SharedSpace{
+		ObjectMeta: metav1.ObjectMeta{Name: "san-a"}, Spec: crdv1alpha1.SharedSpaceSpec{VGName: "san_a"},
+		Status: crdv1alpha1.SharedSpaceStatus{TotalCapacity: 3000, FreeCapacity: 100},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = st.ResourceDefinitions().Create(ctx, &apiv1.ResourceDefinition{Name: "pvc-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = st.VolumeDefinitions().Create(ctx, "pvc-1", &apiv1.VolumeDefinition{VolumeNumber: 0, SizeKib: 2000})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, _, err = placer.New(st).Place(ctx, "pvc-1", &apiv1.AutoSelectFilter{PlaceCount: 2, StoragePool: "san"})
+
+	var capErr *placer.CapacityShortfallError
+	if !errors.As(err, &capErr) {
+		t.Fatalf("got %v; the space has 100 KiB free, its rows say 3000", err)
 	}
 }
 
