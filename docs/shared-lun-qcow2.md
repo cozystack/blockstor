@@ -323,8 +323,9 @@ The supervisor has no access to the Kubernetes API and no knowledge of the lock.
 | `GET /v1/daemons` | name, running, restarts | adds device path, open count, LV size seen, highest offset, requested size, suspend reasons, the state of a standby device and whether I/O is waiting on it |
 | `DELETE /v1/daemons/{name}[?kill=true]` | orderly stop, or SIGKILL | the kill also swaps the consumer's device to the error target and tears down through a drain daemon (8.4) |
 | `POST /v1/images` | format a qcow2 on a path | unchanged; used by the coordinator's satellite |
+| `GET /v1/changes?since=N` | absent | a long poll on the supervisor's change counter: it answers when the counter differs from `N`, or after 25 s with the same one. The counter moves when a volume's kind or standby state changes, a daemon starts or ends, or requests start or stop waiting on an armed device (9.3) |
 
-The satellite polls `GET /v1/daemons` every second for the volumes it has attached; that poll is how a growth request and the allocated size reach the API.
+The satellite polls `GET /v1/daemons` every second for the volumes it has attached; that poll is how a growth request and the allocated size reach the API. It also follows `GET /v1/changes` and looks at its shared replicas at once when the counter moves; a takeover does not wait for the poll.
 
 **Decision (Q18): the supervisor opens an image only while a permit for it exists.** The supervisor restarts daemons by itself, after a crash and after its own restart, and it knows nothing of the lock. So that it cannot bring an image daemon back on a node that has given the volume up, the permission to run one is a file that only the satellite writes: `/run/blockstor/qsd/permit/<name>`. The satellite creates it, with an fsync of the file and of the directory, after it holds the lock and has activated the LV, and removes it, with the same fsync, before it asks for a standby, a stop or a kill and before it deactivates or releases. The supervisor checks for it before every start of a daemon on an image: the first, the restart after an exit (5.4) and the start from its recorded set (5.5). Without the permit it starts nothing, leaves the kernel device without a daemon and says so in `GET /v1/daemons`. A change of a volume's kind is written to the supervisor's state before the daemon is told to quit, so that a restart of the supervisor in between finds a standby and not an image. The permit is a file and not a call because it has to hold while the supervisor is restarting. The check and the start are not two separate moments that a removal could fall between: the supervisor handles one volume's permit checks, starts, and requests to stand by or stop one after the other, and it answers a request to stand by or stop only when no daemon has the image open. As a backstop, `lvchange -an` refuses an LV that something still has open, and a refused deactivation ends the procedure before the release (8.3).
 
@@ -677,7 +678,7 @@ It can be wrong in both directions, and neither loses data:
 
 A takeover, B armed, A serving:
 
-1. A request waits on B while something holds B's device (R2). B's supervisor lists the device as waiting (reads and writes from `inflight`, flushes from debugfs, R3); B's satellite marks waiting I/O in its report on its next poll of the supervisor (once a second, 5.3).
+1. A request waits on B while something holds B's device (R2). B's supervisor lists the device as waiting (reads and writes from `inflight`, flushes from debugfs, R3); B's satellite, woken by the supervisor's change feed (9.3), marks waiting I/O in its report at once.
 2. A's satellite, still the writer, sees B's mark at the current epoch, and gives the volume up in this order:
    1. remove the permit (5.3);
    2. tell the supervisor to stand by. The supervisor writes the kind `standby`, armed, to its state, then sends `quit`: the daemon completes the requests it has, flushes, closes the image and leaves the kernel device. After the stop timeout, SIGKILL. A growth suspend on the device, if one is held, is lifted: the requests behind it now wait in the virtqueue instead;
@@ -698,7 +699,20 @@ Detaching a standby device: in the refusing state the drain daemon is already th
 
 ### 9.3 A KubeVirt migration, step by step
 
-T is the time of one takeover: up to 0.1 s to notice; two writes through the API and their watches, 0.2 to 0.5 s; the old daemon's `quit`, 0.1 to 0.5 s; deactivation on one node and activation on the other, about 0.1 s each (plain `lvchange` on the stand); the lock's release and acquire, unknown until X13; the new daemon's start, open and attach, 0.3 to 1 s. Without the lock that is 1 to 2.5 s by estimate. X9 measured the hand-driven prototype, which had no lock and passed the handover over HTTP between the two nodes: p50 0.33 s, of which the old daemon's `quit` 0.065 s, `lvchange -an` 0.088 s, `lvchange -ay` 0.066 s, the cache drop 0.002 s, the new daemon's start and attach 0.062 s, and the rest the round trip. The implementation adds the satellite's poll for the waiting mark (up to 1 s), two writes through the API and the lock (X13).
+T is the time of one takeover: up to 0.1 s to notice; two writes through the API and their watches, 0.2 to 0.5 s; the old daemon's `quit`, 0.1 to 0.5 s; deactivation on one node and activation on the other, about 0.1 s each (plain `lvchange` on the stand); the lock's release and acquire, unknown until X13; the new daemon's start, open and attach, 0.3 to 1 s. Without the lock that is 1 to 2.5 s by estimate. X9 measured the hand-driven prototype, which had no lock and passed the handover over HTTP between the two nodes: p50 0.33 s, of which the old daemon's `quit` 0.065 s, `lvchange -an` 0.088 s, `lvchange -ay` 0.066 s, the cache drop 0.002 s, the new daemon's start and attach 0.062 s, and the rest the round trip. The implementation adds API round trips and the lock (X13); no step waits for a period.
+
+Every link of the implementation reacts to the one before it: the qsd pod's change feed (`GET /v1/changes`, a long poll on a counter) wakes the satellite when requests start waiting on an armed device; a change of another node's report (its epoch, state, `imageOpenEpoch` or waiting mark) wakes the local replica; the controller watches every Resource; the satellites watch the SharedVolume. The expected T, without the lock:
+
+| Link | Local work | API round trips | Watch deliveries |
+|---|---|---|---|
+| the request waits on B; B's pod marks it | up to 20 ms (the armed device's poll) | – | – |
+| B's satellite writes `waiting` | – | 5 | the feed, about 1 ms |
+| A gives the image up: permit, `quit`, `lvchange -an`, report | 0.065 s + 0.088 s (X9) | 6 | 1 |
+| the controller moves the writer | – | 3 | 1 |
+| B takes the image: intent, direct read, `lvchange -ay`, cache drop, permit, daemon | 0.066 s + 0.002 s + 0.062 s (X9) | 11 | 1 |
+| total | about 0.3 s | 25 | 3 |
+
+With 5 to 20 ms per round trip and 10 to 50 ms per watch delivery, T is about 0.45 to 0.9 s, against X9's 0.33 s by hand. `TestHandoverChainWithAPILatency` (pkg/sharedlun/attacher) drives the chain with 20 ms per call, logs each link and fails above 25 round trips; at 20 ms it takes 0.55 s of API time alone. The largest share is B's takeover, 11 round trips; cutting them is the follow-up if the stand shows T dominated by the API. The lock (X13) comes on top.
 
 | Step | What the storage does | Who waits |
 |---|---|---|
@@ -905,7 +919,6 @@ Section 6.2. Decided on X11's numbers.
 | Per-volume upgrade handover between two QSD pods | 5.6, if X1 calls for it |
 | Discard of an LV's extents on delete | for LUNs that are thin themselves; `lvremove` with discards can outlast the coordinator's command timeout |
 | A watchdog on the supervisor | closes the stuck-supervisor case of 7.4 |
-| A quicker waiting mark | the satellite reads the supervisor once a second, so step 1 of 9.2 adds up to 1 s to T; X9's prototype noticed within 20 ms. A poll of standby volumes only, or an event on the socket |
 
 ## 14. What changes in the code already written
 
