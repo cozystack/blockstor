@@ -167,7 +167,7 @@ func TestStandbyTakesTheImage(t *testing.T) {
 	}
 }
 
-// 9.2, step 3: the kind is on disk before the daemon is asked to quit,
+// 9.2, step 2: the kind is on disk before the daemon is asked to quit,
 // the device stays, and the growth suspend is lifted so that what it
 // held waits in the virtqueue.
 func TestGiveUpRecordsTheKindFirst(t *testing.T) {

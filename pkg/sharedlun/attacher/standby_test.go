@@ -54,7 +54,7 @@ func TestStandbyMemberHasNoImage(t *testing.T) {
 	}
 }
 
-// 9.2, step 3: the writer gives the image up when the other member has
+// 9.2, step 2: the writer gives the image up when the other member has
 // requests waiting: the pod stands by (the permit goes inside it) while
 // the LV is still active, then the LV is deactivated, and only then does
 // the report drop imageOpenEpoch.

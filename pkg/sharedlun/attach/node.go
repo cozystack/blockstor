@@ -146,7 +146,7 @@ func decideMember(vol *v1alpha1.SharedVolume, node string, local Local) Action {
 
 // OtherWaiting reports whether the other member of a two-node qcow2
 // volume reports, at the current epoch, requests waiting on its standby
-// device: the writer then gives the image up (9.2, step 3).
+// device: the writer then gives the image up (9.2, step 2).
 func OtherWaiting(vol *v1alpha1.SharedVolume, node string, reports Reports) bool {
 	cur := &vol.Spec.Attach
 
@@ -168,7 +168,7 @@ func OtherWaiting(vol *v1alpha1.SharedVolume, node string, reports Reports) bool
 	return false
 }
 
-// MoveWriter is the controller's write of 9.2, step 2: the writer of a
+// MoveWriter is the controller's write of 9.2, step 3: the writer of a
 // two-node qcow2 volume moves to the other member once that member
 // reports requests waiting and the writer reports that it gave the image
 // up, both at the current epoch. The move never comes first: a writer

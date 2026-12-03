@@ -608,7 +608,7 @@ func (a *Attacher) keepWriter(ctx context.Context, res *crdv1alpha1.Resource, sp
 }
 
 // standby gives this node the consumer's device without the image, and
-// gives the image up if it had it (9.2, step 3): the permit is removed
+// gives the image up if it had it (9.2, step 2): the permit is removed
 // and the daemon quits, then the LV is deactivated, and only then does
 // the report say that the image is not open. A deactivation that is
 // refused ends the step before that report, so the image is never

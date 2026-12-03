@@ -124,7 +124,7 @@ func TestAttachGrantsThePermitFirst(t *testing.T) {
 	}
 }
 
-// 9.2, step 3: the permit is gone before the pod is asked to stand by,
+// 9.2, step 2: the permit is gone before the pod is asked to stand by,
 // and the spec is the image's, so that the pod can give the image up or
 // create the device; the status shows a standby and waiting requests.
 func TestStandbyRevokesFirst(t *testing.T) {

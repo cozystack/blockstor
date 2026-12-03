@@ -32,7 +32,7 @@ import (
 // volume this node serves is given up: the kind is on disk before the
 // daemon is asked to quit, the growth suspend is lifted so that what it
 // held waits in the virtqueue instead, and the answer comes once no
-// daemon has the image open (9.2, step 3).
+// daemon has the image open (9.2, step 2).
 func (v *volume) standby(ctx context.Context, spec *VolumeSpec) result {
 	err := v.own(ctx)
 	if err != nil {

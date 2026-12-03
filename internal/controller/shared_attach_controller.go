@@ -80,7 +80,7 @@ func (r *SharedAttachReconciler) Reconcile(ctx context.Context, req reconcile.Re
 			change := attach.Settle(&fresh.Spec.Attach, reports)
 			if !change.Changed {
 				// One write at a time: the move is judged on an attach
-				// that nothing else is changing (9.2, step 2).
+				// that nothing else is changing (9.2, step 3).
 				change = attach.MoveWriter(fresh, reports)
 			}
 

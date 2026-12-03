@@ -212,7 +212,7 @@ func (s *Supervisor) Put(ctx context.Context, spec *VolumeSpec) (string, error) 
 // Standby asks for a standby device of spec (9.2): the consumer's device
 // without the image, for a node that is attached to a volume another
 // node has. A new device refuses requests until it is armed. On a
-// volume this node serves it is the giving up of 9.2, step 3: the kind
+// volume this node serves it is the giving up of 9.2, step 2: the kind
 // is recorded first, the image daemon quits and the device stays, armed,
 // with its requests waiting. It answers with the device path once no
 // daemon has the image open. No permit is needed.

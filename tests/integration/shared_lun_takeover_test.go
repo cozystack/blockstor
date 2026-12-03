@@ -80,7 +80,7 @@ func (e *attachEnv) takeoverAttach(t *testing.T) blockstoriov1alpha1.SharedVolum
 	return vol.Spec.Attach
 }
 
-// docs/shared-lun-qcow2.md 9.2, step 2, against the API server: the
+// docs/shared-lun-qcow2.md 9.2, step 3, against the API server: the
 // controller moves the writer of a two-node qcow2 volume only once the
 // other member reports waiting I/O and the writer reports, at the current
 // epoch, that it gave the image up. A writer that still has the image

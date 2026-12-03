@@ -682,7 +682,7 @@ func disable(space *v1alpha1.SharedSpace) *v1alpha1.SharedSpace {
 	return space
 }
 
-// 9.2, step 2: the writer moves to the other member only when that one
+// 9.2, step 3: the writer moves to the other member only when that one
 // reports waiting I/O and the writer reports that it gave the image up,
 // both at the current epoch; never while the writer has the image open.
 func TestMoveWriter(t *testing.T) {
