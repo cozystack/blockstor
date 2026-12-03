@@ -315,6 +315,10 @@ spec:
             # Piraeus's satellite ships this as ro; we do the same.
             - {name: run-udev, mountPath: /run/udev, readOnly: true}
             - {name: state, mountPath: /var/lib/blockstor-satellite}
+            # docs/shared-lun.md D30: the coordinator of a shared space
+            # keeps its `vgcfgbackup` copies of the VG metadata here, on
+            # the node, so they survive a satellite restart.
+            - {name: shared-backup, mountPath: /var/lib/blockstor/shared}
             - {name: pool, mountPath: /var/lib/blockstor-pool}
             # Bug 310: host-shared /etc/drbd.d/ inside the container,
             # backed by a hostPath on the node so rendered .res /
@@ -399,6 +403,7 @@ spec:
         - {name: lvm-run, hostPath: {path: /run/lvm, type: DirectoryOrCreate}}
         - {name: run-udev, hostPath: {path: /run/udev, type: Directory}}
         - {name: state, hostPath: {path: /var/lib/blockstor-satellite, type: DirectoryOrCreate}}
+        - {name: shared-backup, hostPath: {path: /var/lib/blockstor/shared, type: DirectoryOrCreate}}
         - {name: pool, hostPath: {path: /var/lib/blockstor-pool, type: DirectoryOrCreate}}
         # Bug 305: shared with piraeus-satellite (LinstorSatellite-
         # Configuration `pool` in stand/install-piraeus.sh). Both
