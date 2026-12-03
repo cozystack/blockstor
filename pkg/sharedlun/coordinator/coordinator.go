@@ -420,9 +420,9 @@ func (c *Coordinator) pass(ctx context.Context) error {
 	c.setCondition(ctx, crdv1alpha1.SharedSpaceConditionCoordinatorReady, metav1.ConditionTrue,
 		"Coordinating", c.cfg.Node+" coordinates this space")
 
-	err = c.reconcileVolumes(ctx, &space, devs)
+	open, err := c.reconcileVolumes(ctx, &space, devs)
 
-	return errors.Join(err, c.capacity(ctx, &space, devs))
+	return errors.Join(err, c.capacity(ctx, &space, devs, open))
 }
 
 // spaceDevices resolves the space's devices, or none.
@@ -443,18 +443,38 @@ func (c *Coordinator) spaceDevices(ctx context.Context) []string {
 }
 
 // capacity writes the volume group's size and free space into the space:
-// the number the placer reads for every pool of it (4.4).
-func (c *Coordinator) capacity(ctx context.Context, space *crdv1alpha1.SharedSpace, devs []string) error {
+// the number the placer reads for every pool of it (4.4). openKib is
+// what the growth requests of the space's qcow2 volumes still lack after
+// this pass; more of it than the VG has free is GrowthStarved (10).
+func (c *Coordinator) capacity(ctx context.Context, space *crdv1alpha1.SharedSpace, devs []string, openKib int64) error {
 	info, err := c.cfg.LVM.ReadVG(ctx, space.Spec.VGName, devs)
 	if err != nil {
 		return fmt.Errorf("read volume group %s: %w", space.Spec.VGName, err)
 	}
 
-	if space.Status.TotalCapacity == info.SizeKib && space.Status.FreeCapacity == info.FreeKib {
+	starved := metav1.Condition{
+		Type: crdv1alpha1.SharedSpaceConditionGrowthStarved, Status: metav1.ConditionFalse, Reason: "Enough",
+		Message: "the volume group has room for every open growth request",
+	}
+	if openKib > info.FreeKib {
+		starved.Status, starved.Reason = metav1.ConditionTrue, "FreeBelowRequests"
+		starved.Message = fmt.Sprintf("qcow2 volumes ask for %d KiB more, the volume group has %d KiB free",
+			openKib, info.FreeKib)
+	}
+
+	if cur := meta.FindStatusCondition(space.Status.Conditions, starved.Type); cur != nil &&
+		cur.Status == starved.Status && cur.Reason == starved.Reason && cur.Message == starved.Message &&
+		space.Status.TotalCapacity == info.SizeKib && space.Status.FreeCapacity == info.FreeKib {
 		return nil
 	}
 
 	return c.updateSpace(ctx, func(fresh *crdv1alpha1.SharedSpace) bool {
+		changed := meta.SetStatusCondition(&fresh.Status.Conditions, starved)
+		if fresh.Status.TotalCapacity == info.SizeKib && fresh.Status.FreeCapacity == info.FreeKib &&
+			fresh.Status.ExtentSizeKib == info.ExtentSizeKib {
+			return changed
+		}
+
 		fresh.Status.TotalCapacity = info.SizeKib
 		fresh.Status.FreeCapacity = info.FreeKib
 		fresh.Status.ExtentSizeKib = info.ExtentSizeKib

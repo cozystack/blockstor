@@ -32,6 +32,7 @@ import (
 
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	"github.com/cozystack/blockstor/pkg/naming"
+	"github.com/cozystack/blockstor/pkg/sharedlun/thin"
 	"github.com/cozystack/blockstor/pkg/sharedlun/vg"
 )
 
@@ -44,21 +45,25 @@ const SharedVolumeConditionRemoved = "Removed"
 type lvSet map[string]vg.LVInfo
 
 // reconcileVolumes creates, extends and removes the LVs of the space's
-// SharedVolumes (5.3).
-func (c *Coordinator) reconcileVolumes(ctx context.Context, space *crdv1alpha1.SharedSpace, devs []string) error {
+// SharedVolumes (5.3). It returns how many KiB the growth requests of
+// the space still lack after the pass.
+func (c *Coordinator) reconcileVolumes(ctx context.Context, space *crdv1alpha1.SharedSpace, devs []string) (int64, error) {
 	var list crdv1alpha1.SharedVolumeList
 
 	err := c.cfg.Client.List(ctx, &list)
 	if err != nil {
-		return fmt.Errorf("list shared volumes: %w", err)
+		return 0, fmt.Errorf("list shared volumes: %w", err)
 	}
 
 	lvs, err := c.lvs(ctx, space, devs)
 	if err != nil {
-		return err
+		return 0, err
 	}
 
-	var errs []error
+	var (
+		errs    []error
+		openKib int64
+	)
 
 	for i := range list.Items {
 		vol := &list.Items[i]
@@ -70,7 +75,10 @@ func (c *Coordinator) reconcileVolumes(ctx context.Context, space *crdv1alpha1.S
 		case !vol.DeletionTimestamp.IsZero():
 			err = c.removeVolume(ctx, space, devs, vol, lvs)
 		case vol.Status.Phase == crdv1alpha1.SharedVolumePhaseReady:
-			err = c.extendVolume(ctx, space, devs, vol, lvs)
+			var lacking int64
+
+			lacking, err = c.extendVolume(ctx, space, devs, vol, lvs)
+			openKib += lacking
 		default:
 			err = c.createVolume(ctx, space, devs, vol, lvs)
 		}
@@ -84,7 +92,7 @@ func (c *Coordinator) reconcileVolumes(ctx context.Context, space *crdv1alpha1.S
 		}
 	}
 
-	return errors.Join(errs...)
+	return openKib, errors.Join(errs...)
 }
 
 func (c *Coordinator) lvs(ctx context.Context, space *crdv1alpha1.SharedSpace, devs []string) (lvSet, error) {
@@ -308,16 +316,17 @@ const kibShift = 10
 
 // extendVolume grows the LV to the larger of spec.physicalSizeKib and
 // the largest size a thin volume's writer asks for, capped at
-// maxPhysicalSizeKib when that is set (5.3, 6.3).
+// maxPhysicalSizeKib when that is set (5.3, 6.3). It returns how many
+// KiB the volume still lacks when the extension failed.
 func (c *Coordinator) extendVolume(ctx context.Context, space *crdv1alpha1.SharedSpace, devs []string,
 	vol *crdv1alpha1.SharedVolume, lvs lvSet,
-) error {
+) (int64, error) {
 	final := vg.LVName(vol.Spec.ResourceDefinition, vol.Spec.VolumeNumber)
 
 	current, ok := lvs[final]
 	if !ok {
 		// Never re-created: the volume had data.
-		return c.setVolume(ctx, vol, func(status *crdv1alpha1.SharedVolumeStatus) {
+		return 0, c.setVolume(ctx, vol, func(status *crdv1alpha1.SharedVolumeStatus) {
 			meta.SetStatusCondition(&status.Conditions, metav1.Condition{
 				Type: crdv1alpha1.SharedVolumeConditionCreated, Status: metav1.ConditionFalse, Reason: "LVMissing",
 				Message: "LV " + space.Spec.VGName + "/" + final + " of a Ready volume is not in the volume group",
@@ -327,55 +336,109 @@ func (c *Coordinator) extendVolume(ctx context.Context, space *crdv1alpha1.Share
 
 	target := vol.Spec.PhysicalSizeKib
 
+	var image growth
+
 	if vol.Spec.Format == crdv1alpha1.SharedVolumeFormatQcow2 {
-		requested, err := c.requested(ctx, vol)
+		var err error
+
+		image, err = c.growth(ctx, vol)
 		if err != nil {
-			return err
+			return 0, err
 		}
 
-		target = max(target, requested)
+		target = max(target, image.requestedKib)
 	}
 
 	if vol.Spec.MaxPhysicalSizeKib > 0 {
 		target = min(target, vol.Spec.MaxPhysicalSizeKib)
 	}
 
-	if current.SizeKib >= target {
-		if vol.Status.PhysicalSizeKib == current.SizeKib {
-			return nil
+	size := current.SizeKib
+
+	if size < target {
+		err := c.write(ctx, space, devs, func(ctx context.Context) error {
+			return c.cfg.LVM.LVExtend(ctx, space.Spec.VGName, devs, final, target)
+		})
+		if err != nil {
+			return target - size, fmt.Errorf("lvextend %s: %w", final, err)
 		}
 
-		return c.setVolume(ctx, vol, func(status *crdv1alpha1.SharedVolumeStatus) { status.PhysicalSizeKib = current.SizeKib })
+		lvs, err = c.lvs(ctx, space, devs)
+		if err != nil {
+			return 0, err
+		}
+
+		size = lvs[final].SizeKib
 	}
 
-	err := c.write(ctx, space, devs, func(ctx context.Context) error {
-		return c.cfg.LVM.LVExtend(ctx, space.Spec.VGName, devs, final, target)
-	})
-	if err != nil {
-		return fmt.Errorf("lvextend %s: %w", final, err)
-	}
+	return 0, c.settle(ctx, vol, size, image.allocatedKib)
+}
 
-	lvs, err = c.lvs(ctx, space, devs)
-	if err != nil {
-		return err
+// settle records the LV's size and, for a qcow2 volume, whether its
+// image is full, writing only what changed.
+func (c *Coordinator) settle(ctx context.Context, vol *crdv1alpha1.SharedVolume, sizeKib, allocatedKib int64) error {
+	full := imageFull(vol, sizeKib, allocatedKib)
+
+	if vol.Status.PhysicalSizeKib == sizeKib && (full == nil || conditionHolds(vol.Status.Conditions, full)) {
+		return nil
 	}
 
 	return c.setVolume(ctx, vol, func(status *crdv1alpha1.SharedVolumeStatus) {
-		status.PhysicalSizeKib = lvs[final].SizeKib
+		status.PhysicalSizeKib = sizeKib
+		if full != nil {
+			meta.SetStatusCondition(&status.Conditions, *full)
+		}
 	})
 }
 
-// requested is the largest requestedPhysicalSizeKib any attachment of
-// the volume reports.
-func (c *Coordinator) requested(ctx context.Context, vol *crdv1alpha1.SharedVolume) (int64, error) {
+// imageFull is the ImageFull condition of a qcow2 volume (4.3): True
+// when the LV is at its cap and the image has written past the size of
+// a fully allocated image, so leaked clusters take the headroom. Nil for
+// a raw volume.
+func imageFull(vol *crdv1alpha1.SharedVolume, sizeKib, allocatedKib int64) *metav1.Condition {
+	if vol.Spec.Format != crdv1alpha1.SharedVolumeFormatQcow2 {
+		return nil
+	}
+
+	cond := &metav1.Condition{
+		Type: crdv1alpha1.SharedVolumeConditionImageFull, Status: metav1.ConditionFalse, Reason: "Room",
+		Message: "the image fits in its cap",
+	}
+
+	fullKib := (thin.Measure(vol.Spec.VirtualSizeKib<<kibShift) + 1<<kibShift - 1) >> kibShift
+	if vol.Spec.MaxPhysicalSizeKib > 0 && sizeKib >= vol.Spec.MaxPhysicalSizeKib && allocatedKib > fullKib {
+		cond.Status, cond.Reason = metav1.ConditionTrue, "LeakedClusters"
+		cond.Message = fmt.Sprintf("the LV is at its cap and the image has written %d KiB, %d KiB past a fully "+
+			"allocated image; detach it and run qemu-img check -r leaks", allocatedKib, allocatedKib-fullKib)
+	}
+
+	return cond
+}
+
+// conditionHolds reports whether conds has want with its status and
+// reason.
+func conditionHolds(conds []metav1.Condition, want *metav1.Condition) bool {
+	cur := meta.FindStatusCondition(conds, want.Type)
+
+	return cur != nil && cur.Status == want.Status && cur.Reason == want.Reason
+}
+
+// growth is what the attachments of a qcow2 volume report.
+type growth struct {
+	requestedKib, allocatedKib int64
+}
+
+// growth is the largest requestedPhysicalSizeKib and allocatedKib any
+// attachment of the volume reports.
+func (c *Coordinator) growth(ctx context.Context, vol *crdv1alpha1.SharedVolume) (growth, error) {
 	var list crdv1alpha1.ResourceList
 
 	err := c.cfg.Client.List(ctx, &list)
 	if err != nil {
-		return 0, fmt.Errorf("list resources: %w", err)
+		return growth{}, fmt.Errorf("list resources: %w", err)
 	}
 
-	var out int64
+	var out growth
 
 	for i := range list.Items {
 		res := &list.Items[i]
@@ -384,8 +447,9 @@ func (c *Coordinator) requested(ctx context.Context, vol *crdv1alpha1.SharedVolu
 		}
 
 		for j := range res.Status.Shared {
-			if res.Status.Shared[j].VolumeNumber == vol.Spec.VolumeNumber {
-				out = max(out, res.Status.Shared[j].RequestedPhysicalSizeKib)
+			if shared := &res.Status.Shared[j]; shared.VolumeNumber == vol.Spec.VolumeNumber {
+				out.requestedKib = max(out.requestedKib, shared.RequestedPhysicalSizeKib)
+				out.allocatedKib = max(out.allocatedKib, shared.AllocatedKib)
 			}
 		}
 	}

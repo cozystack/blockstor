@@ -38,6 +38,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	"github.com/cozystack/blockstor/pkg/sharedlun/thin"
 	"github.com/cozystack/blockstor/pkg/sharedlun/vg"
 )
 
@@ -305,6 +306,102 @@ func TestExtendFollowsRequests(t *testing.T) {
 
 	if lv, _ := lvm.LV("pvc-1_00000"); lv.SizeKib != 10240 || getVolume(t, cli, "pvc-1").Status.PhysicalSizeKib != 10240 {
 		t.Fatalf("lv %+v, want the cap", lv)
+	}
+}
+
+// 10: a request the VG cannot meet leaves the space GrowthStarved until
+// the space is there.
+func TestGrowthStarved(t *testing.T) {
+	t.Parallel()
+
+	lvm := vg.NewFake()
+	space := initialised(lvm)
+	lvm.SetLV(&vg.LVInfo{Name: "pvc-1_00000", UUID: "u", SizeKib: 4096})
+	lvm.Fail = map[string]bool{"lvextend": true}
+
+	vol := volume("pvc-1", func(v *crdv1alpha1.SharedVolume) {
+		v.Spec.Format = crdv1alpha1.SharedVolumeFormatQcow2
+		v.Spec.MaxPhysicalSizeKib = 4 << 20
+	})
+	vol.Status.Phase = crdv1alpha1.SharedVolumePhaseReady
+
+	writer := &crdv1alpha1.Resource{
+		ObjectMeta: metav1.ObjectMeta{Name: "pvc-1.n1"},
+		Spec:       crdv1alpha1.ResourceSpec{ResourceDefinitionName: "pvc-1", NodeName: "n1"},
+		Status: crdv1alpha1.ResourceStatus{Shared: []crdv1alpha1.ResourceSharedStatus{
+			{VolumeNumber: 0, RequestedPhysicalSizeKib: 2 << 20},
+		}},
+	}
+
+	cli := newClient(t, space, vol, writer)
+
+	_ = leading(t, cli, lvm).pass(t.Context())
+
+	if !meta.IsStatusConditionTrue(getSpace(t, cli).Status.Conditions, crdv1alpha1.SharedSpaceConditionGrowthStarved) {
+		t.Fatalf("conditions %+v", getSpace(t, cli).Status.Conditions)
+	}
+
+	// The operator adds a PV: the extension goes through.
+	lvm.SizeKib, lvm.Fail = 8<<20, nil
+
+	_ = leading(t, cli, lvm).pass(t.Context())
+
+	if !meta.IsStatusConditionFalse(getSpace(t, cli).Status.Conditions, crdv1alpha1.SharedSpaceConditionGrowthStarved) {
+		t.Fatalf("still starved after the extension: %+v", getSpace(t, cli).Status.Conditions)
+	}
+}
+
+// 4.3: a volume at its cap whose image has written past a fully
+// allocated image is ImageFull; below the cap it is not.
+func TestImageFull(t *testing.T) {
+	t.Parallel()
+
+	const virtualKib = 1 << 20 // 1 GiB
+
+	capKib := thin.Cap(virtualKib<<10, 4<<20) >> 10
+	fullKib := thin.Measure(virtualKib<<10) >> 10
+
+	for name, tc := range map[string]struct {
+		lvKib, allocatedKib int64
+		full                bool
+	}{
+		"below the cap":          {capKib - 4096, fullKib + 1024, false},
+		"at the cap, no leaks":   {capKib, fullKib, false},
+		"at the cap, with leaks": {capKib, fullKib + 1024, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			lvm := vg.NewFake()
+			space := initialised(lvm)
+			lvm.SetLV(&vg.LVInfo{Name: "pvc-1_00000", UUID: "u", SizeKib: tc.lvKib})
+
+			vol := volume("pvc-1", func(v *crdv1alpha1.SharedVolume) {
+				v.Spec.Format = crdv1alpha1.SharedVolumeFormatQcow2
+				v.Spec.VirtualSizeKib = virtualKib
+				v.Spec.PhysicalSizeKib = 4096
+				v.Spec.MaxPhysicalSizeKib = capKib
+			})
+			vol.Status.Phase = crdv1alpha1.SharedVolumePhaseReady
+
+			writer := &crdv1alpha1.Resource{
+				ObjectMeta: metav1.ObjectMeta{Name: "pvc-1.n1"},
+				Spec:       crdv1alpha1.ResourceSpec{ResourceDefinitionName: "pvc-1", NodeName: "n1"},
+				Status: crdv1alpha1.ResourceStatus{Shared: []crdv1alpha1.ResourceSharedStatus{
+					{VolumeNumber: 0, AllocatedKib: tc.allocatedKib},
+				}},
+			}
+
+			cli := newClient(t, space, vol, writer)
+
+			_ = leading(t, cli, lvm).pass(t.Context())
+
+			got := meta.FindStatusCondition(getVolume(t, cli, "pvc-1").Status.Conditions,
+				crdv1alpha1.SharedVolumeConditionImageFull)
+			if got == nil || (got.Status == metav1.ConditionTrue) != tc.full {
+				t.Fatalf("ImageFull %+v, want %v", got, tc.full)
+			}
+		})
 	}
 }
 
