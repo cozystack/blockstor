@@ -109,10 +109,6 @@ type Initializer interface {
 	Signature(ctx context.Context, dev string) (string, error)
 	// PVs lists the physical volumes on devs.
 	PVs(ctx context.Context, devs []string) ([]PVInfo, error)
-	// PVCreate writes a PV label with the given UUID, without --force.
-	PVCreate(ctx context.Context, dev, pvUUID string) error
-	// VGCreate creates the volume group on dev with autoactivation off.
-	VGCreate(ctx context.Context, vgName, dev string) error
 }
 
 // Reader holds the commands that read the volume group and write nothing.
@@ -252,25 +248,6 @@ func (c *Commands) PVs(ctx context.Context, devs []string) ([]PVInfo, error) {
 	}
 
 	return pvs, nil
-}
-
-// PVCreate implements LVM. No --force: pvcreate refuses a device that
-// already carries a PV label, and the caller has checked for any other
-// signature (4.3).
-func (c *Commands) PVCreate(ctx context.Context, dev, pvUUID string) error {
-	_, err := c.run(ctx, []string{dev}, "pvcreate",
-		"--uuid", pvUUID, "--norestorefile",
-		"--metadatasize", "64m", "--pvmetadatacopies", "2", dev)
-
-	return err
-}
-
-// VGCreate implements LVM (D7).
-func (c *Commands) VGCreate(ctx context.Context, vgName, dev string) error {
-	_, err := c.run(ctx, []string{dev}, "vgcreate",
-		"--setautoactivation", "n", "--physicalextentsize", "4m", vgName, dev)
-
-	return err
 }
 
 // ReadVG implements LVM.

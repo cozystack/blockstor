@@ -36,13 +36,6 @@ const (
 
 // Annotations and conditions of a SharedSpace (docs/shared-lun.md 4.3, 5.2).
 const (
-	// SharedSpaceInitNodeAnnotation names the one node allowed to put the
-	// volume group on the LUN. `ps cdp` writes it when its create of the
-	// SharedSpace is the claim; no other node ever initialises the LUN.
-	SharedSpaceInitNodeAnnotation = "blockstor.org/initialize-node"
-	// SharedSpaceInitDeviceAnnotation is the device path, on that node,
-	// to initialise.
-	SharedSpaceInitDeviceAnnotation = "blockstor.org/initialize-device"
 	// SharedSpaceAdoptNodeAnnotation names the node whose view of a VG
 	// created by hand the SharedSpace is filled from (`sp create` with no
 	// SharedSpace yet).

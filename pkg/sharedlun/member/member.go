@@ -364,19 +364,9 @@ func (r *Runner) spaces(ctx context.Context) (map[string]bool, error) {
 }
 
 // candidate is 5.1's rule: a node that sees the volume group with the
-// recorded UUID, or, before there is one, the node the claim names.
+// recorded UUID. Before a node adopted the volume group there is none
+// (D53).
 func (r *Runner) candidate(ctx context.Context, spaceID string) bool {
-	var space crdv1alpha1.SharedSpace
-
-	err := r.Client.Get(ctx, client.ObjectKey{Name: spaceID}, &space)
-	if err != nil {
-		return false
-	}
-
-	if space.Status.VGUUID == "" {
-		return strings.EqualFold(space.Annotations[crdv1alpha1.SharedSpaceInitNodeAnnotation], r.Node)
-	}
-
 	return r.CheckPool(ctx, spaceID).Reason == ""
 }
 

@@ -123,7 +123,7 @@ func ReleaseStale(ctx context.Context, cfg *Config, procs Processes) error {
 		devs, _ = cfg.Devices.Resolve(ctx, space.Status.PVUUIDs)
 	}
 
-	words := append([]string{space.Spec.VGName, space.Annotations[crdv1alpha1.SharedSpaceInitDeviceAnnotation]}, devs...)
+	words := append([]string{space.Spec.VGName}, devs...)
 
 	busy, which, err := procs.LVMBusy(words)
 	if err != nil {
