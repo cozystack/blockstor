@@ -33,7 +33,7 @@ a: "Node A: writer of the volume" {
   }
 
   sat: "satellite\nlvchange -ay / --refresh / -an\nintent and reports under the attach epoch\nrelays growth requests" {class: proc}
-  lv: "/dev/<vg>/<rd>_00000\nLV, active on the writer only" {class: dev}
+  lv: "/dev/<vg>/<rd>_00000\nLV; active on one node, on both in shared mode" {class: dev}
 
   consumer -> dm: {style.stroke: "#222222"}
   dm -> vd: {style.stroke: "#222222"}
@@ -42,22 +42,28 @@ a: "Node A: writer of the volume" {
   sat -> qsd.sup: "unix socket" {style.stroke: "#3b6fb6"}
 }
 
-b: "Node B: second consumer during a live migration" {
+b: "Node B: second node of a live migration (shared mode)" {
   class: node
 
-  consumer: "target QEMU\nsilent until switchover" {class: proc}
+  consumer: "target QEMU\nsilent until the switchover" {class: proc}
   dm: "/dev/mapper/bs-<rd>_00000" {class: dev}
-  vd: "/dev/vdX" {class: dev}
+  vd: "/dev/vdX\nparked: requests wait in the virtqueue" {class: dev}
   qsd: "blockstor-qsd pod" {
     class: pod
-    d: "qemu-storage-daemon\nvduse-blk -> NBD client\nno LV mapped, no image open" {class: proc}
+    sup: "supervisor\nnotices waiting I/O" {class: proc}
+    d: "no daemon while A has the image open\nstarted on the image after A has closed it" {
+      class: proc
+      style.stroke-dash: 4
+    }
   }
-  sat: "satellite\nafter A has let go: maps the LV,\nrestarts the daemon on the local image" {class: proc}
+  sat: "satellite\nreports waiting I/O under the epoch\nopens only after A removed imageOpenEpoch" {class: proc}
+  lv: "/dev/<vg>/<rd>_00000\nactive on both nodes, at its cap" {class: dev}
 
   consumer -> dm: {style.stroke: "#222222"}
   dm -> vd: {style.stroke: "#222222"}
-  vd -> qsd.d: {style.stroke: "#222222"}
-  sat -> qsd: "unix socket" {style.stroke: "#3b6fb6"}
+  vd -> qsd.d: {style: {stroke: "#222222"; stroke-dash: 4}}
+  qsd.d -> lv: {style: {stroke: "#222222"; stroke-dash: 4}}
+  sat -> qsd.sup: "unix socket" {style.stroke: "#3b6fb6"}
 }
 
 kube: "Kubernetes API" {
@@ -85,12 +91,12 @@ lun: "Shared LUN: one VG, autoactivation off" {
 legend: |md
   black: the data path; blue: control through the API and the node's socket;\
   green: writes to the LUN (volume data from the writer, VG metadata from the coordinator only);\
-  dashed: NBD over TLS-PSK, only while a second node is attached
+  dashed: only after the image has changed hands; one daemon has it open at a time
 | {near: bottom-center}
 
 kube -> a: {style.stroke: "#3b6fb6"}
 kube -> b: {style.stroke: "#3b6fb6"}
 kube -> c.sat: {style.stroke: "#3b6fb6"}
-b.qsd.d -> a.qsd.d: "reads and writes" {style: {stroke: "#b9770e"; stroke-dash: 4}}
+b.lv -> lun: {style: {stroke: "#5b8a2d"; stroke-dash: 4}}
 a.lv -> lun: {style.stroke: "#5b8a2d"}
 c.sat -> lun: "VG metadata" {style.stroke: "#5b8a2d"}
