@@ -339,12 +339,7 @@ func (b *Bus) Leftovers(prefix string) ([]string, error) {
 }
 
 func (b *Bus) sys(parts ...string) string {
-	root := b.SysRoot
-	if root == "" {
-		root = "/sys"
-	}
-
-	return filepath.Join(append([]string{root, "bus", "vdpa"}, parts...)...)
+	return b.root(append([]string{"bus", "vdpa"}, parts...)...)
 }
 
 func (b *Bus) dev(parts ...string) string {
