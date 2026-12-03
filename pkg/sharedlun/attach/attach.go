@@ -374,7 +374,13 @@ func drainReleasing(next *v1alpha1.SharedVolumeAttach, epoch int64, reports Repo
 
 	for _, entry := range next.Releasing {
 		rep, _ := reports.Lookup(entry.Node)
-		if entry.SinceEpoch <= epoch && rep.Shared != nil && rep.Shared.ReleasedEpoch >= entry.SinceEpoch {
+		confirmed := rep.Shared != nil && rep.Shared.ReleasedEpoch >= entry.SinceEpoch
+		// A replica is gone only once its satellite unmapped and let
+		// go of its finalizer, or after a fencing statement (node lost,
+		// a finalizer removed by hand), so its absence is a release.
+		gone := !rep.Present
+
+		if entry.SinceEpoch <= epoch && (confirmed || gone) {
 			continue
 		}
 

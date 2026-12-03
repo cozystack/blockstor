@@ -416,6 +416,23 @@ func TestSettle(t *testing.T) {
 		}
 	})
 
+	t.Run("a replica that is gone counts as released", func(t *testing.T) {
+		t.Parallel()
+
+		vol := volume(raw, v1alpha1.SharedVolumeAttach{
+			Epoch: 3, Nodes: []string{"b"}, Releasing: []v1alpha1.SharedVolumeRelease{{Node: "a", SinceEpoch: 3}},
+		})
+
+		// a's satellite unmapped and dropped its finalizer before its
+		// last report was read: there is no report of a at all.
+		got := attach.Settle(&vol.Spec.Attach, reports(online("b", "", 3, false)))
+		if !got.Changed || len(got.Attach.Releasing) != 0 {
+			t.Fatalf("got %+v", got.Attach)
+		}
+
+		mustValid(t, vol, got)
+	})
+
 	t.Run("a deleted attachment is released", func(t *testing.T) {
 		t.Parallel()
 
