@@ -73,6 +73,10 @@ linters:
           - SuspendIOAcked
           - GroupID
           - SharedSpaceID
+          - VGUUID
+          - PVUUIDs
+          - VGMetadataSHA256
+          - LVUUID
           - KeyID
           - DeleteID
     dupl:

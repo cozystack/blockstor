@@ -1,0 +1,209 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/*
+Copyright 2026 Cozystack contributors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package v1alpha1
+
+import (
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+)
+
+// SharedSpaceFencing names how a node of a shared space is fenced.
+// +kubebuilder:validation:Enum=Manual
+type SharedSpaceFencing string
+
+const (
+	// SharedSpaceFencingManual acts only on the evidence an operator or
+	// an existing automation gives: the out-of-service taint, `node lost`,
+	// `node delete --force`, or the node coming back and reporting.
+	// SCSI-3 persistent reservations are a later value of this enum.
+	SharedSpaceFencingManual SharedSpaceFencing = "Manual"
+)
+
+// SharedSpaceThick is the policy for thick volumes of a shared space.
+type SharedSpaceThick struct {
+	// zeroOnCreate zeroes a new thick LV before it is handed out, so a
+	// consumer cannot read what an earlier volume left on its extents.
+	// +optional
+	ZeroOnCreate bool `json:"zeroOnCreate,omitempty"`
+}
+
+// SharedSpaceThin is the growth policy for thin (qcow2) volumes of a
+// shared space. All sizes are in MiB.
+// +kubebuilder:validation:XValidation:rule="self.suspendBelowMiB < self.extendBelowMiB",message="suspendBelowMiB must be below extendBelowMiB, or a volume is suspended before it asks for space"
+type SharedSpaceThin struct {
+	// extendStepMiB is how much an extension adds above the request
+	// margin, and the initial size of a new thin LV.
+	// +kubebuilder:default=4096
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	ExtendStepMiB int64 `json:"extendStepMiB"`
+
+	// extendBelowMiB is the free space above the highest written offset
+	// below which the writer asks for an extension.
+	// +kubebuilder:default=2048
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	ExtendBelowMiB int64 `json:"extendBelowMiB"`
+
+	// suspendBelowMiB is the free space below which the device is
+	// suspended until the extension arrives.
+	// +kubebuilder:default=1024
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	SuspendBelowMiB int64 `json:"suspendBelowMiB"`
+}
+
+// SharedSpaceSpec is the desired state of a shared space: one LVM
+// volume group on a block device several nodes see at once.
+type SharedSpaceSpec struct {
+	// vgName is the volume group on the shared device. It names the VG
+	// on every node of the space and cannot change.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=127
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="vgName is immutable"
+	// +required
+	VGName string `json:"vgName"`
+
+	// fencing says what counts as evidence that a node is dead.
+	// +kubebuilder:default=Manual
+	// +optional
+	Fencing SharedSpaceFencing `json:"fencing,omitempty"`
+
+	// thick is the policy for thick volumes.
+	// +optional
+	Thick SharedSpaceThick `json:"thick,omitzero"`
+
+	// thin is the growth policy for thin volumes.
+	// +kubebuilder:default={extendStepMiB: 4096, extendBelowMiB: 2048, suspendBelowMiB: 1024}
+	// +optional
+	Thin SharedSpaceThin `json:"thin,omitzero"`
+}
+
+// SharedSpaceCoordinator names the satellite that may have a VG metadata
+// command in progress.
+type SharedSpaceCoordinator struct {
+	// node is the coordinator's node. Set before its first metadata
+	// command, cleared on a clean step-down or on fence evidence.
+	// +kubebuilder:validation:MaxLength=253
+	// +optional
+	Node string `json:"node,omitempty"`
+
+	// since is when that node took the role.
+	// +optional
+	Since *metav1.Time `json:"since,omitempty"`
+}
+
+// SharedSpaceStatus is the observed state of a shared space, written by
+// its coordinator.
+type SharedSpaceStatus struct {
+	// vgUUID is the UUID of the volume group. Set once; every node of
+	// the space must see a VG with this UUID.
+	// +kubebuilder:validation:MaxLength=64
+	// +optional
+	VGUUID string `json:"vgUUID,omitempty"`
+
+	// pvUUIDs are the UUIDs of the physical volumes of the VG. An entry,
+	// once recorded, stays.
+	// +kubebuilder:validation:MaxItems=64
+	// +kubebuilder:validation:items:MaxLength=64
+	// +listType=set
+	// +optional
+	PVUUIDs []string `json:"pvUUIDs,omitempty"`
+
+	// extentSizeKib is the VG's physical extent size.
+	// +optional
+	ExtentSizeKib int64 `json:"extentSizeKib,omitempty"`
+
+	// vgSeqno is the VG metadata sequence number after the
+	// coordinator's last write.
+	// +optional
+	VGSeqno int64 `json:"vgSeqno,omitempty"`
+
+	// vgMetadataSHA256 is the hash of the VG metadata text after that
+	// write.
+	// +kubebuilder:validation:MaxLength=64
+	// +optional
+	VGMetadataSHA256 string `json:"vgMetadataSHA256,omitempty"`
+
+	// totalCapacity is the VG size in KiB.
+	// +optional
+	TotalCapacity int64 `json:"totalCapacity,omitempty"`
+
+	// freeCapacity is the VG free space in KiB.
+	// +optional
+	FreeCapacity int64 `json:"freeCapacity,omitempty"`
+
+	// coordinator names the node that may have a metadata command in
+	// progress.
+	// +optional
+	Coordinator SharedSpaceCoordinator `json:"coordinator,omitzero"`
+
+	// conditions: Initialized, CoordinatorReady, MetadataConsistent.
+	// +listType=map
+	// +listMapKey=type
+	// +optional
+	Conditions []metav1.Condition `json:"conditions,omitempty"`
+}
+
+// +kubebuilder:object:root=true
+// +kubebuilder:subresource:status
+// +kubebuilder:resource:scope=Cluster
+// The name is the shared space id. It also becomes the name part of the
+// node property `Aux/shared-space.blockstor.org/<id>` that linstor-csi
+// turns into a topology key, so it has to fit a label key's name part.
+// +kubebuilder:validation:XValidation:rule="self.metadata.name.size() <= 63",message="metadata.name (the shared space id) must be at most 63 characters"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || !has(oldSelf.status.vgUUID) || oldSelf.status.vgUUID.size() == 0 || (has(self.status) && has(self.status.vgUUID) && self.status.vgUUID == oldSelf.status.vgUUID)",message="status.vgUUID is immutable once set"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || !has(oldSelf.status.pvUUIDs) || (has(self.status) && has(self.status.pvUUIDs) && oldSelf.status.pvUUIDs.all(u, u in self.status.pvUUIDs))",message="a recorded status.pvUUIDs entry cannot be removed"
+// +kubebuilder:printcolumn:name="VG",type=string,JSONPath=`.spec.vgName`
+// +kubebuilder:printcolumn:name="Coordinator",type=string,JSONPath=`.status.coordinator.node`
+// +kubebuilder:printcolumn:name="Free-KiB",type=integer,JSONPath=`.status.freeCapacity`
+// +kubebuilder:printcolumn:name="Total-KiB",type=integer,JSONPath=`.status.totalCapacity`
+// +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
+
+// SharedSpace is one LUN shared by several nodes: the identity of its
+// volume group, its capacity, the thin policy, and who coordinates its
+// metadata. The pools of kinds SHARED_LVM and SHARED_LVM_THIN name it in
+// spec.sharedSpaceID. See docs/shared-lun.md, section 4.
+type SharedSpace struct {
+	metav1.TypeMeta `json:",inline"`
+
+	// metadata is a standard object metadata
+	// +optional
+	metav1.ObjectMeta `json:"metadata,omitzero"`
+
+	// spec defines the desired state of SharedSpace
+	// +required
+	Spec SharedSpaceSpec `json:"spec"`
+
+	// status defines the observed state of SharedSpace
+	// +optional
+	Status SharedSpaceStatus `json:"status,omitzero"`
+}
+
+// +kubebuilder:object:root=true
+
+// SharedSpaceList contains a list of SharedSpace.
+type SharedSpaceList struct {
+	metav1.TypeMeta `json:",inline"`
+	metav1.ListMeta `json:"metadata,omitzero"`
+	Items           []SharedSpace `json:"items"`
+}
+
+func init() {
+	SchemeBuilder.Register(&SharedSpace{}, &SharedSpaceList{})
+}

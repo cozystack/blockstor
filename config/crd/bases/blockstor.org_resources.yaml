@@ -800,8 +800,10 @@ spec:
                   (auto-diskful, resize) can't clobber it.
                 type: string
               inUse:
-                description: inUse is whether DRBD reports the resource as primary
-                  anywhere.
+                description: |-
+                  inUse is whether DRBD reports the resource as primary anywhere.
+                  On a pool of a shared kind it is whether the node's device has a
+                  non-zero open count.
                 type: boolean
               mayPromote:
                 description: |-
@@ -850,6 +852,68 @@ spec:
                   the satellite process that wrote the runtime state above. Written
                   by the satellite observer with that state; do not hand-set.
                 type: string
+              shared:
+                description: |-
+                  shared is the node's report about its attachment of a volume in a
+                  pool of a shared kind (SHARED_LVM, SHARED_LVM_THIN). Each epoch in it
+                  names the SharedVolume.spec.attach epoch the report answers; a
+                  report for an older epoch confirms nothing (docs/shared-lun.md, 6.1).
+                properties:
+                  forwardEndpoint:
+                    description: |-
+                      forwardEndpoint is, for the qcow2 writer, the address a migration
+                      target reads and writes through.
+                    maxLength: 512
+                    type: string
+                  forwardStoppedEpoch:
+                    description: |-
+                      forwardStoppedEpoch is, for a qcow2 second consumer, the epoch at
+                      which its forwarding daemon has exited.
+                    format: int64
+                    minimum: 0
+                    type: integer
+                  imageOpenEpoch:
+                    description: |-
+                      imageOpenEpoch is, for qcow2, the epoch under which this node's
+                      storage daemon has the image open; absent when it has not.
+                    format: int64
+                    minimum: 0
+                    type: integer
+                  observedEpoch:
+                    description: observedEpoch is the attach epoch this report was
+                      made under.
+                    format: int64
+                    minimum: 0
+                    type: integer
+                  refreshedSizeKib:
+                    description: refreshedSizeKib is the LV size this node's mapping
+                      reflects.
+                    format: int64
+                    minimum: 0
+                    type: integer
+                  releasedEpoch:
+                    description: |-
+                      releasedEpoch is the highest epoch at which this node finished
+                      letting go.
+                    format: int64
+                    minimum: 0
+                    type: integer
+                  requestedPhysicalSizeKib:
+                    description: |-
+                      requestedPhysicalSizeKib is, for the qcow2 writer, its growth
+                      request.
+                    format: int64
+                    minimum: 0
+                    type: integer
+                  state:
+                    description: state is the attachment state on this node.
+                    enum:
+                    - Inactive
+                    - Activating
+                    - Active
+                    - Deactivating
+                    type: string
+                type: object
               suspended:
                 description: |-
                   suspended is the kernel-reported reason for I/O suspension on
