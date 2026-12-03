@@ -21,10 +21,10 @@ package store
 import (
 	"context"
 	"fmt"
-	"strings"
 
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
+	"github.com/cozystack/blockstor/pkg/sharedlun/attach"
 )
 
 // The obj_refs keys of a pool report, as upstream spells them.
@@ -85,23 +85,49 @@ func reservationWarnings(space *crdv1alpha1.SharedSpace, pool *apiv1.StoragePool
 		out = append(out, warn(msg, cause))
 	}
 
-	for _, entry := range space.Status.Reservations.Nodes {
-		if !strings.EqualFold(entry.Node, pool.NodeName) {
-			continue
-		}
-
-		switch {
-		case entry.State == crdv1alpha1.SharedSpaceNodeFenced:
-			out = append(out, warn(fmt.Sprintf("node %s is fenced on shared space %s (reservation key preempted); "+
-				"its volumes are stopped", entry.Node, space.Name), entry.Reason))
-		case entry.State == crdv1alpha1.SharedSpaceNodeUnregistered && entry.Reason != "":
-			out = append(out, warn(fmt.Sprintf("node %s cannot register its reservation key on shared space %s; "+
-				"no volume of the space is attached on it", entry.Node, space.Name), entry.Reason))
-		}
+	if msg, cause := nodeReservationWarning(space, pool.NodeName); msg != "" {
+		out = append(out, warn(msg, cause))
 	}
 
 	return out
 }
+
+// nodeReservationWarning is the warning about node on a space whose
+// reservation is held or being enabled: fenced (D51, the controller's
+// decision), its keys preempted or not yet, or its key not registered
+// with the reason its satellite gave.
+func nodeReservationWarning(space *crdv1alpha1.SharedSpace, node string) (string, string) {
+	r := space.Status.Reservations
+	if space.Spec.Reservations == crdv1alpha1.SharedSpaceReservationsDisabled ||
+		(r.State != crdv1alpha1.SharedSpaceReservationsEnabled && r.State != crdv1alpha1.SharedSpaceReservationsEnabling) {
+		return "", ""
+	}
+
+	member, ok := attach.Member(space, node)
+	seen, _ := attach.Observed(space, node)
+
+	switch {
+	case !ok:
+		return "", ""
+	case attach.Preempted(space, node):
+		return fmt.Sprintf("node %s is fenced on shared space %s (reservation key preempted); its volumes are "+
+			"stopped", node, space.Name), member.Evidence
+	case member.Fenced && r.State == crdv1alpha1.SharedSpaceReservationsEnabled:
+		return fmt.Sprintf("node %s is being fenced on shared space %s; its volumes stay where they are until its "+
+			"reservation keys are preempted", node, space.Name), member.Evidence
+	case !member.Fenced && seen.KeyEpoch == member.KeyEpoch && seen.State == crdv1alpha1.SharedSpaceNodeUnregistered &&
+		seen.Reason != "":
+		return fmt.Sprintf("node %s cannot register its reservation key on shared space %s; no volume of the space "+
+			"is attached on it", node, space.Name), seen.Reason
+	default:
+		return "", ""
+	}
+}
+
+// trustedOnly is what a space without a working reservation means for an
+// unreachable node (docs/shared-lun.md 9.2).
+const trustedOnly = "the volumes of an unreachable node move to another node only on the out-of-service " +
+	"taint or node lost, which are trusted as given without the storage stopping the node"
 
 // SpaceReservationWarning is the warning about the space as a whole, or
 // none when its reservation is held and persists through a power loss.
@@ -111,11 +137,14 @@ func SpaceReservationWarning(space *crdv1alpha1.SharedSpace) (string, string) {
 	switch {
 	case space.Spec.Reservations == crdv1alpha1.SharedSpaceReservationsDisabled,
 		r.State == crdv1alpha1.SharedSpaceReservationsStateDisabled:
-		return fmt.Sprintf("shared space %s: persistent reservations are disabled; volumes of an unreachable node "+
-			"are not taken over automatically", space.Name), "spec.reservations is Disabled"
+		return fmt.Sprintf("shared space %s: persistent reservations are disabled; %s", space.Name, trustedOnly),
+			"spec.reservations is Disabled"
 	case r.State == crdv1alpha1.SharedSpaceReservationsUnsupported:
-		return fmt.Sprintf("shared space %s: the LUN does not support persistent reservations; volumes of an "+
-			"unreachable node are not taken over automatically", space.Name), r.Reason
+		return fmt.Sprintf("shared space %s: the LUN does not support persistent reservations; %s", space.Name,
+			trustedOnly), r.Reason
+	case r.State == crdv1alpha1.SharedSpaceReservationsEnabling:
+		return fmt.Sprintf("shared space %s: persistent reservations are being enabled; until they are, %s",
+			space.Name, trustedOnly), "waiting for the nodes with volumes mapped to register their keys"
 	case r.State == crdv1alpha1.SharedSpaceReservationsEnabled && !r.PersistThroughPowerLoss:
 		return fmt.Sprintf("shared space %s: the target does not persist reservations through a power loss; "+
 			"fences are lost if the target restarts", space.Name), r.Reason

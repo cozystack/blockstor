@@ -49,7 +49,8 @@ func TestSharedPoolReservationWarnings(t *testing.T) {
 				}
 			},
 			want: map[string]string{
-				"n1": "the LUN does not support persistent reservations; volumes of an unreachable node are not taken over automatically",
+				"n1": "the LUN does not support persistent reservations; the volumes of an unreachable node move to " +
+					"another node only on the out-of-service taint or node lost, which are trusted as given",
 				"n2": "the LUN does not support persistent reservations",
 			},
 		},
@@ -63,8 +64,15 @@ func TestSharedPoolReservationWarnings(t *testing.T) {
 			mutate: func(s *crdv1alpha1.SharedSpace) { s.Status.Reservations.PersistThroughPowerLoss = false },
 			want:   map[string]string{"n1": "fences are lost if the target restarts", "n2": "fences are lost"},
 		},
+		"enabling": {
+			mutate: func(s *crdv1alpha1.SharedSpace) {
+				s.Status.Reservations.State = crdv1alpha1.SharedSpaceReservationsEnabling
+			},
+			want: map[string]string{"n1": "reservations are being enabled", "n2": "trusted as given"},
+		},
 		"a fenced node": {
 			mutate: func(s *crdv1alpha1.SharedSpace) {
+				s.Spec.Members[1].Fenced, s.Spec.Members[1].Evidence = true, "tainted"
 				s.Status.Reservations.Nodes[1].State = crdv1alpha1.SharedSpaceNodeFenced
 				s.Status.Reservations.Nodes[1].Preempted = true
 			},
@@ -72,10 +80,26 @@ func TestSharedPoolReservationWarnings(t *testing.T) {
 				"n1": "", "n2": "node n2 is fenced on shared space san-a (reservation key preempted); its volumes are stopped",
 			},
 		},
+		"a node being fenced": {
+			mutate: func(s *crdv1alpha1.SharedSpace) {
+				s.Spec.Members[1].Fenced, s.Spec.Members[1].Evidence = true, "tainted"
+			},
+			want: map[string]string{
+				"n1": "", "n2": "node n2 is being fenced on shared space san-a; its volumes stay where they are",
+			},
+		},
+		"a node that cannot register": {
+			mutate: func(s *crdv1alpha1.SharedSpace) {
+				s.Status.Reservations.Nodes[1].State = crdv1alpha1.SharedSpaceNodeUnregistered
+				s.Status.Reservations.Nodes[1].Reason = "DeviceMapper: multipath"
+			},
+			want: map[string]string{"n1": "", "n2": "node n2 cannot register its reservation key"},
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			st := seedThickDefinition(t)
 			space := &crdv1alpha1.SharedSpace{ObjectMeta: metav1.ObjectMeta{Name: "san-a"}}
+			space.Spec.Members = []crdv1alpha1.SharedSpaceMember{{Node: "n1", KeyEpoch: 1}, {Node: "n2", KeyEpoch: 1}}
 			space.Status.Reservations = crdv1alpha1.SharedSpaceReservations{
 				State: crdv1alpha1.SharedSpaceReservationsEnabled, PersistThroughPowerLoss: true,
 				Nodes: []crdv1alpha1.SharedSpaceNodeReservation{
