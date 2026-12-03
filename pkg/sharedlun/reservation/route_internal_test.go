@@ -129,6 +129,9 @@ func TestMultipathdKeysAreFound(t *testing.T) {
 			want:  ReasonMultipathdKeys,
 		},
 		"an empty prkeys file": {files: map[string]string{"multipath/prkeys": "# Multipath persistent reservation keys\n"}},
+		"a file multipathd does not read": {files: map[string]string{
+			"multipath/conf.d/pr.conf.rpmsave": "defaults {\n reservation_key 0x1\n}\n",
+		}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -145,8 +148,48 @@ func TestMultipathdKeysAreFound(t *testing.T) {
 		})
 	}
 
+	// Nothing mounted: the host has no multipath configuration.
 	err := MultipathdKeys(filepath.Join(t.TempDir(), "absent"))
-	if DeviceReason(err) != ReasonMultipathConfigUnreadable {
-		t.Fatalf("an unmounted /etc must refuse, got %v", err)
+	if err != nil {
+		t.Fatalf("an absent configuration has no keys, got %v", err)
+	}
+
+	// The runtime's mount point of a file the host does not have.
+	etc := t.TempDir()
+	mkdir(t, filepath.Join(etc, "multipath.conf"))
+
+	err = MultipathdKeys(etc)
+	if err != nil {
+		t.Fatalf("an empty directory in place of multipath.conf has no keys, got %v", err)
+	}
+
+	// There but not readable: unknown.
+	for name, setup := range map[string]func(etc string){
+		"a directory with files in place of multipath.conf": func(etc string) {
+			writeFile(t, filepath.Join(etc, "multipath.conf", "x"), "")
+		},
+		"conf.d not a directory": func(etc string) {
+			writeFile(t, filepath.Join(etc, "multipath", "conf.d"), "")
+		},
+		"prkeys a directory with files": func(etc string) {
+			writeFile(t, filepath.Join(etc, "multipath", "prkeys", "x"), "")
+		},
+	} {
+		etc := t.TempDir()
+		setup(etc)
+
+		err := MultipathdKeys(etc)
+		if DeviceReason(err) != ReasonMultipathConfigUnreadable {
+			t.Fatalf("%s: want unreadable, got %v", name, err)
+		}
+	}
+}
+
+func mkdir(t *testing.T, path string) {
+	t.Helper()
+
+	err := os.MkdirAll(path, 0o755)
+	if err != nil {
+		t.Fatal(err)
 	}
 }

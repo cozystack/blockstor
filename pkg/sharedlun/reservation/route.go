@@ -46,13 +46,16 @@ const (
 		"(reservation_key in its configuration, or a prkeys file); it would register and remove keys behind " +
 		"blockstor's back, so the node takes no part in the reservation"
 	// ReasonMultipathConfigUnreadable: whether multipathd manages keys
-	// cannot be told, because the host's configuration is not visible.
-	ReasonMultipathConfigUnreadable = deviceMapperPrefix + "the host's multipath configuration cannot be read " +
-		"(the satellite needs the host's /etc mounted read-only at " + HostEtc + "), so whether multipathd " +
+	// cannot be told: the host's configuration is there but cannot be
+	// read.
+	ReasonMultipathConfigUnreadable = deviceMapperPrefix + "the host's multipath configuration " +
+		"(/etc/multipath.conf, /etc/multipath) is there but cannot be read, so whether multipathd " +
 		"manages reservation keys is unknown; the node takes no part in the reservation"
 )
 
-// HostEtc is where the satellite sees the host's /etc.
+// HostEtc is where the satellite sees the host's multipath configuration:
+// /etc/multipath.conf and /etc/multipath are mounted read-only below it
+// with the same names.
 const HostEtc = "/host/etc"
 
 // ErrDeviceMapper: reservation commands are not issued through this
@@ -162,20 +165,18 @@ func PathLive(sysBlock, name string) bool {
 	return err == nil && strings.TrimSpace(string(state)) == "running"
 }
 
-// MultipathdKeys checks the host's multipath configuration under etc (the
-// host's /etc) for reservation keys multipathd manages itself: a
-// reservation_key setting in multipath.conf or a file of
-// multipath/conf.d, or a key in multipath/prkeys. An etc that cannot be
-// read refuses as well: the answer is unknown.
+// MultipathdKeys checks the host's multipath configuration under etc for
+// reservation keys multipathd manages itself: a reservation_key setting
+// in multipath.conf or a file of multipath/conf.d, or a key in
+// multipath/prkeys. A file or directory that is not there has no keys,
+// and neither has an empty directory where a file is expected (what a
+// container runtime leaves at the mount point of a file the host does
+// not have); one that is there but cannot be read refuses: the answer is
+// unknown.
 func MultipathdKeys(etc string) error {
-	info, err := os.Stat(etc)
-	if err != nil || !info.IsDir() {
-		return &deviceError{reason: ReasonMultipathConfigUnreadable, detail: fmt.Sprintf("host /etc at %s: %v", etc, err)}
-	}
-
-	confs, err := filepath.Glob(filepath.Join(etc, "multipath", "conf.d", "*.conf"))
+	confs, err := confFiles(filepath.Join(etc, "multipath", "conf.d"))
 	if err != nil {
-		return fmt.Errorf("list multipath/conf.d: %w", err)
+		return err
 	}
 
 	for _, conf := range append([]string{filepath.Join(etc, "multipath.conf")}, confs...) {
@@ -207,14 +208,48 @@ func MultipathdKeys(etc string) error {
 	return nil
 }
 
+// confFiles lists the *.conf files of dir; a dir that is not there has
+// none.
+func confFiles(dir string) ([]string, error) {
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+
+	if err != nil {
+		return nil, &deviceError{reason: ReasonMultipathConfigUnreadable, detail: err.Error()}
+	}
+
+	var confs []string
+
+	for _, entry := range entries {
+		if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".conf") {
+			confs = append(confs, filepath.Join(dir, entry.Name()))
+		}
+	}
+
+	return confs, nil
+}
+
 // hasLine reports whether a line of the file, trimmed and outside
-// comments, matches; a file that does not exist has none.
+// comments, matches; a file that does not exist has none, and neither
+// has an empty directory in its place.
 func hasLine(path string, match func(string) bool) (bool, error) {
-	file, err := os.Open(path)
+	info, err := os.Stat(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
 	}
 
+	if err == nil && info.IsDir() {
+		entries, err := os.ReadDir(path)
+		if err == nil && len(entries) == 0 {
+			return false, nil
+		}
+
+		return false, &deviceError{reason: ReasonMultipathConfigUnreadable, detail: path + " is a directory"}
+	}
+
+	file, err := os.Open(path)
 	if err != nil {
 		return false, &deviceError{reason: ReasonMultipathConfigUnreadable, detail: err.Error()}
 	}
