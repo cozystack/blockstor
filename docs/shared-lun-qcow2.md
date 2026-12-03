@@ -6,12 +6,17 @@ A qcow2 volume is a thin-provisioned volume of a shared-LUN pool: a qcow2 image 
 
 Every choice where another option was reasonable is marked **Decision (Qn)** with the option taken and why. Choices that add API surface, change what LINSTOR clients see, or trade safety against availability are marked **Needs owner (QNn)**. Both lists are in section 18. The document keeps three kinds of statement apart: measured on the stand, read in a source, and assumed. Section 15 lists what is assumed and the experiment that settles each.
 
-Given, not open:
+Decided by the owner:
 
-- the pool kind is `SHARED_LVM_QCOW2`, shown to LINSTOR clients as `LVM_THIN` with `shared_space`;
+- shared-LUN pools come in two phases: thick volumes first (phase 1), qcow2 volumes second (this document);
+- the pool kind is `SHARED_LVM_QCOW2`, shown to LINSTOR clients as `LVM_THIN` with `shared_space`.
+
+Two defaults this design is built on are proposals and not decisions yet. Section 2.5 gives the alternative to each and what it costs, and they are QN7 and QN8 in section 18:
+
 - no lvmlockd, no sanlock: the coordinator of phase 1 is the only writer of VG metadata;
-- no separate fencing API. The only fencing is the attach gate of phase 1: a node that may still hold a volume blocks it until the node returns and confirms the release, or carries the `node.kubernetes.io/out-of-service` taint, or is declared with `linstor node lost`;
-- LVM snapshots are never used. Snapshots as qcow2 chains are a follow-up, and this design must not close the door on them (section 13.1).
+- no separate fencing API. The only fencing is the attach gate of phase 1: a node that may still hold a volume blocks it until the node returns and confirms the release, or carries the `node.kubernetes.io/out-of-service` taint, or is declared with `linstor node lost`.
+
+One premise is carried over from phase 1: LVM snapshots are never used. Snapshots as qcow2 chains are a follow-up, and this design must not close the door on them (section 13.1).
 
 ## 1. What the operator gets
 
@@ -90,9 +95,18 @@ Three nodes, Talos v1.14.2, kernel 6.18.54, Debian trixie `qemu-storage-daemon` 
 ### 2.4 Prior art used
 
 - **oVirt vdsm.** A thin volume is a qcow2 on an LV of a VG that one host at a time manages. Growth: a 2560 MiB chunk when less than 2048 MiB is free, capped at 1.1 times the virtual size, triggered by `BLOCK_WRITE_THRESHOLD` with a 2 s poll behind it. A late extension pauses the VM (`werror=enospc`). Snapshots are qcow2 chains, one LV per layer (`doc/thin-provisioning.md`, `lib/vdsm/virt/thinp.py`, read for behaviour only).
-- **The 2023 LVM+qcow2 design** (https://habr.com/ru/companies/flant/articles/757864/): qcow2 on LVs of a shared VG under lvmlockd, exported by `qemu-storage-daemon` over VDUSE, `vhost-vdpa` for VMs and `virtio-vdpa` for containers, snapshots as chains. It left open who extends an LV, the process model and fencing, and said itself that switching the cache mode for a second attachment is not multi-writer support.
+- **The LVM+qcow2 CSI driver article** (https://blog.deckhouse.io/lvm-qcow-csi-driver-shared-san-kubernetes-81455201590e, the one `README.md:51` links): qcow2 on LVs of a shared VG under lvmlockd, exported by `qemu-storage-daemon` over VDUSE, `vhost-vdpa` for VMs and `virtio-vdpa` for containers, snapshots as chains. It left open who extends an LV, the process model and fencing, and said itself that switching the cache mode for a second attachment is not multi-writer support.
 - **QEMU.** `vduse-blk` since 7.1; `blockdev-set-active` and export `allow-inactive` since 10.0, which only the NBD export supports (`qapi/block-export.json`, `block/export/export.c`). A failed write in an export is answered with `VIRTIO_BLK_S_IOERR`: there is no pause on ENOSPC as a VM has.
 - **KubeVirt** attaches a PVC as `driver type="raw"` and will not open a qcow2 on a PVC (`pkg/virt-launcher/virtwrap/converter/storage/volume.go`), so the qcow2 has to be hidden below the block device.
+
+### 2.5 Two defaults that await the owner
+
+Everything below is designed on the left column. Neither is decided.
+
+| Default | Alternative | What the alternative gives | What it costs |
+|---|---|---|---|
+| **The attach gate is the only fencing** (QN7). A volume that a silent node may still hold is attachable nowhere until there is evidence: the node reports, or carries the `out-of-service` taint, or is declared lost | **No gate at all**: an attach is granted as soon as it is asked for, whatever the previous node last reported | failover without waiting for a person or a taint; `releasing`, `fenced`, the epochs and the confirmations of phase 1 go away, which is most of `pkg/sharedlun/attach` | a node that is cut off from the API and alive keeps writing while another node opens the volume. On a qcow2 volume that is two openers of one image and a corrupted image, with nothing to notice it; on a raw volume it is a filesystem mounted twice. Rules 3 and 4 no longer hold, and the image handover of section 9, which rests on confirmations, has nothing to stand on |
+| **No lvmlockd** (QN8). One coordinator, chosen through a Lease, writes VG metadata; nothing on the LUN stops a node from activating an LV | **lvmlockd with sanlock**: a lockspace on the LUN, every node may change VG metadata under the VG lock, every LV activation takes an exclusive or a shared lock | no coordinator: metadata is not frozen while the coordinator's node is dead and undeclared, and a node extends its own LV without the Kubernetes API, so growth works through an API outage and the margins of section 7 can be smaller. An exclusive activation lock is a guard on the storage itself against a second opener, and it holds when the API is down. The exclusive and shared activation modes are the two modes of section 9 | lvmlockd, sanlock and its watchdog daemon on every node, which the Talos base image does not carry (from knowledge, not checked), so a system extension. Lease I/O on the LUN and a lockspace LV. A node that cannot renew its lease in time is reset by the watchdog, so a pause of the LUN becomes node reboots. A dead node's locks are free only after its lease expires, tens of seconds at the least. The VG has to be created shared or converted. The coordinator of phase 1, which is built, is redundant. And a shared lock does not make a qcow2 image safe for two openers: section 9 is needed either way |
 
 ## 3. The model
 
@@ -604,7 +618,7 @@ What LINSTOR itself answers for these on a shared `LVM_THIN` pool has not been c
 
 Not in this phase. The model, so that nothing built now is in its way:
 
-- A volume becomes a chain of layers, one LV per layer, each a qcow2 whose backing is the layer below. A snapshot freezes the current top layer and puts a new, empty LV on top as the writable one; online, the writer's daemon does the switch atomically with `blockdev-snapshot`. A restore or a clone is another top layer over the same frozen one. This is vdsm's model and the one the 2023 design proposed. It costs nothing at snapshot time, where an LVM snapshot would cost a copy-on-write table in one node's kernel that no other node can share.
+- A volume becomes a chain of layers, one LV per layer, each a qcow2 whose backing is the layer below. A snapshot freezes the current top layer and puts a new, empty LV on top as the writable one; online, the writer's daemon does the switch atomically with `blockdev-snapshot`. A restore or a clone is another top layer over the same frozen one. This is vdsm's model and the one that article proposes. It costs nothing at snapshot time, where an LVM snapshot would cost a copy-on-write table in one node's kernel that no other node can share.
 - A frozen layer is immutable, so several nodes may open it read-only at once for different volumes. Rule 3 then reads: one opener of a writable image. Rule 2 still holds per LV, so a layer needs its own record of who maps it, and its removal waits for all of them. That is why `SharedVolume` stays "one LV": a layer will be an object of that shape with a backing reference, not a list inside a volume.
 - LINSTOR deletes snapshots and volumes independently. Deleting a layer that one other layer is built on means merging first (`block-stream` into the child, online in the writer's daemon or offline in a temporary one); a layer with several children stays, hidden, until one is left.
 - A frozen layer can be cut down to what it holds, `allocatedKib`, once it is frozen and mapped nowhere.
@@ -746,4 +760,6 @@ Stages 1 to 4 are the fixed scope. Stage 2 is before 3 because it can be validat
 | QN3 | Upgrading the QSD image pauses every qcow2 volume of a node for the pod replacement, target under 10 s; the per-volume handover is built only if X1 says the pause is too long (5.6) | accept the pause for the first release |
 | QN4 | Live migration of qcow2 volumes is the last stage and is dropped if X9 fails; until then VMs that must migrate live use the raw pool (section 9) | yes |
 | QN5 | The growth reserve refuses new volumes, raw ones included, when less than 10 % of the VG is free (section 10) | yes, per space, 0 turns it off |
+| QN7 | Fencing is only the attach gate. Alternative: no gate at all, which fails over without waiting and corrupts a qcow2 image when the old node is alive and cut off (2.5) | keep the gate |
+| QN8 | No lvmlockd; the coordinator is the only writer of VG metadata. Alternative: lvmlockd with sanlock, which removes the coordinator and guards activation on the LUN itself, at the price of three daemons per node through a Talos extension and of watchdog resets when the LUN stalls (2.5) | no lvmlockd |
 | QN6 | A stuck supervisor is the one case where a full LV is an I/O error and not a pause (7.4). Closing it needs a watchdog on the supervisor inside the pod | not in this phase |
