@@ -53,6 +53,12 @@ var (
 	// r4). Retried; never a reason for Unsupported, and never a lost
 	// registration.
 	ErrTransient = errors.New("the device cannot take reservation commands now")
+	// ErrSense: the target answered CHECK CONDITION with a sense key a
+	// retry is not known to clear (anything but NOT READY, UNIT
+	// ATTENTION, ABORTED COMMAND and ILLEGAL REQUEST). It comes wrapped
+	// in ErrTransient; the probe retries it a bounded number of times and
+	// then counts the device as refusing (m4 of review r5).
+	ErrSense = errors.New("the target answered CHECK CONDITION")
 )
 
 // ReasonRegistrationLost is the reason of a node's entry after its

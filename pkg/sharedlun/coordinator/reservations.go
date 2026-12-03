@@ -227,6 +227,21 @@ func (c *Coordinator) reprobe(r *crdv1alpha1.SharedSpaceReservations) bool {
 	return !naming.Same(r.ProbedBy, c.cfg.Node) || r.ProbedAt == nil || time.Since(r.ProbedAt.Time) >= ReprobeAfter
 }
 
+// SenseProbes is how many probes in a row may meet a CHECK CONDITION a
+// retry does not clear (reservation.ErrSense) before the space is
+// Unsupported with the sense key as the reason (m4 of review r5); it is
+// probed again after ReprobeAfter.
+const SenseProbes = 5
+
+// nextSenseProbes counts a probe that answered err.
+func nextSenseProbes(n int, err error) int {
+	if errors.Is(err, reservation.ErrSense) {
+		return n + 1
+	}
+
+	return 0
+}
+
 // probe is D47, read-only: the keys, the reservation and the target's
 // capabilities can be read, and type 7 is offered. Nothing is registered;
 // the nodes register their own keys once the space is Enabling.
@@ -234,6 +249,16 @@ func (c *Coordinator) probe(ctx context.Context, dev reservation.Device) {
 	_, err := dev.ReadKeys()
 	if err == nil {
 		_, err = dev.ReadReservation()
+	}
+
+	c.senseProbes = nextSenseProbes(c.senseProbes, err)
+	if c.senseProbes >= SenseProbes {
+		c.senseProbes = 0
+		c.setReservations(ctx, crdv1alpha1.SharedSpaceReservationsUnsupported, false,
+			fmt.Sprintf("the target answered %d probes in a row with a CHECK CONDITION a retry does not clear: %v",
+				SenseProbes, err))
+
+		return
 	}
 
 	if errors.Is(err, reservation.ErrTransient) {

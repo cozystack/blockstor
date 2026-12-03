@@ -108,6 +108,20 @@ func TestSCSIReaderNoReservationAndErrors(t *testing.T) {
 		t.Fatalf("ILLEGAL REQUEST must be ErrNotSupported, got %v", err)
 	}
 
+	// m4 of review r5: the sense keys a retry clears are only transient;
+	// any other is transient and ErrSense, which the probe bounds.
+	for key, refusing := range map[byte]bool{
+		senseKeyNotReady: false, senseKeyUnitAttention: false, senseKeyAbortedCommand: false,
+		0x07: true, 0x03: true, 0x04: true, // DATA PROTECT, MEDIUM ERROR, HARDWARE ERROR
+	} {
+		r := scsiReader{run: raw(nil, scsiStatusCheckCondition, []byte{0x70, 0, key})}
+
+		_, err = r.ReadKeys()
+		if !errors.Is(err, ErrTransient) || errors.Is(err, ErrSense) != refusing {
+			t.Fatalf("sense key 0x%x: want transient, ErrSense %v, got %v", key, refusing, err)
+		}
+	}
+
 	conflict := scsiReader{run: raw(nil, scsiStatusReservationConflict, nil)}
 
 	_, err = conflict.ReadKeys()

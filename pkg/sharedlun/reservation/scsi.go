@@ -62,7 +62,10 @@ const (
 	scsiStatusCheckCondition      = 0x02
 	scsiStatusReservationConflict = 0x18
 
+	senseKeyNotReady       = 0x02
 	senseKeyIllegalRequest = 0x05
+	senseKeyUnitAttention  = 0x06
+	senseKeyAbortedCommand = 0x0B
 	senseKeyMask           = 0x0F
 	senseResponseMask      = 0x7F
 	senseFixedCurrent      = 0x70
@@ -149,11 +152,17 @@ func scsiError(status byte, sense []byte) error {
 	case scsiStatusReservationConflict:
 		return ErrConflict
 	case scsiStatusCheckCondition:
-		if senseKey(sense) == senseKeyIllegalRequest {
+		switch key := senseKey(sense); key {
+		case senseKeyIllegalRequest:
 			return fmt.Errorf("%w: ILLEGAL REQUEST", ErrNotSupported)
+		case senseKeyNotReady, senseKeyUnitAttention, senseKeyAbortedCommand:
+			// A retry clears these: a LUN becoming ready, the unit
+			// attention after a reset or a reservation change, an
+			// aborted command.
+			return fmt.Errorf("%w: CHECK CONDITION, sense key 0x%x", ErrTransient, key)
+		default:
+			return fmt.Errorf("%w: %w, sense key 0x%x", ErrTransient, ErrSense, key)
 		}
-
-		return fmt.Errorf("%w: CHECK CONDITION, sense key 0x%x", ErrTransient, senseKey(sense))
 	default:
 		return fmt.Errorf("%w: SCSI status 0x%x", ErrTransient, status)
 	}

@@ -21,6 +21,7 @@ package coordinator
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -650,6 +651,42 @@ func TestATransientDeviceIsProbedAgain(t *testing.T) {
 
 	if w.state(t) != crdv1alpha1.SharedSpaceReservationsEnabling {
 		t.Fatalf("want Enabling once the device can be read, got %q", w.state(t))
+	}
+}
+
+// m4 of review r5: a CHECK CONDITION a retry does not clear is retried a
+// bounded number of times, then the space is Unsupported with the sense
+// key in the reason; one that a retry clears in between restarts the count.
+func TestARefusingSenseKeyEndsTheProbe(t *testing.T) {
+	t.Parallel()
+
+	sense := fmt.Errorf("%w: %w, sense key 0x7", reservation.ErrTransient, reservation.ErrSense)
+	cleared := fmt.Errorf("%w: CHECK CONDITION, sense key 0x6", reservation.ErrTransient)
+
+	w := newPRWorld(t, nil)
+	w.target.FailRead = sense
+
+	for range SenseProbes - 1 {
+		mustPass(t, w)
+	}
+
+	w.target.FailRead = cleared
+	mustPass(t, w)
+	w.target.FailRead = sense
+
+	for range SenseProbes - 1 {
+		mustPass(t, w)
+	}
+
+	if w.state(t) != "" {
+		t.Fatalf("want the probe retried below the bound, got %q", w.state(t))
+	}
+
+	mustPass(t, w)
+
+	r := getSpace(t, w.cli).Status.Reservations
+	if r.State != crdv1alpha1.SharedSpaceReservationsUnsupported || !strings.Contains(r.Reason, "sense key 0x7") {
+		t.Fatalf("want Unsupported with the sense key, got %+v", r)
 	}
 }
 

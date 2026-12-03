@@ -117,6 +117,8 @@ type Coordinator struct {
 	// unsupportedDevice is set by a pass that found this node's device
 	// one reservation commands are not sent through.
 	unsupportedDevice bool
+	// senseProbes counts the probes in a row that met reservation.ErrSense.
+	senseProbes int
 }
 
 // SteppedDown reports whether the term ended because this node was unfit

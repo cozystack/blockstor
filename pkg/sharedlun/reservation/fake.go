@@ -43,6 +43,8 @@ type FakeTarget struct {
 	// Transient makes every command answer ErrTransient, as a dm map
 	// with all paths gone or suspended does.
 	Transient bool
+	// FailRead, when set, is what every read answers.
+	FailRead error
 	// TransientRegister makes only a register answer ErrTransient.
 	TransientRegister bool
 	// RefuseRegister makes a register answer ErrRefused, as a target
@@ -338,6 +340,10 @@ func (d *fakeDevice) begin(op string, args ...uint64) (string, error) {
 
 	if d.t.Transient {
 		return "", fmt.Errorf("%w: fake target", ErrTransient)
+	}
+
+	if d.t.FailRead != nil && strings.HasPrefix(op, "read-") {
+		return "", d.t.FailRead
 	}
 
 	return d.t.port(d.node), nil
