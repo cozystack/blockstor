@@ -326,6 +326,54 @@ func TestTheProbeRunsOnTheExistingVolumeGroup(t *testing.T) {
 	}
 }
 
+// M3 of review r2: a verified fence is kept. A key of the fenced node
+// that shows up again (a register from before the fence landing after
+// it) is preempted again on the next pass.
+func TestAVerifiedFenceIsKept(t *testing.T) {
+	t.Parallel()
+
+	w := enabled(t)
+	w.fenceMember(t, peer)
+	mustPass(t, w)
+
+	if !attach.Preempted(ptr(getSpace(t, w.cli)), peer) {
+		t.Fatal("the fence was not verified")
+	}
+
+	w.target.RegisterAs(peer, reservation.Key(peer, 1))
+	mustPass(t, w)
+
+	if w.target.CanWrite(peer) || len(prefixKeys(w.target.Keys(), peer)) != 0 {
+		t.Fatalf("a fenced node's key that came back must be preempted again, keys %x", w.target.Keys())
+	}
+}
+
+// M3 of review r2: before the reservation is taken, stale keys and the
+// keys of members fenced while the space was enabling are preempted, so
+// none of them becomes a writer with the reservation.
+func TestEnablingCleansTheKeysFirst(t *testing.T) {
+	t.Parallel()
+
+	w := newPRWorld(t, nil)
+	mustPass(t, w)
+	w.registerNode(t, self)
+	w.registerNode(t, peer)
+	w.fenceMember(t, peer)
+	w.target.RegisterAs("gone", reservation.Key("gone", 4))
+	mustPass(t, w)
+
+	if w.state(t) != crdv1alpha1.SharedSpaceReservationsEnabled {
+		t.Fatalf("want Enabled, got %q", w.state(t))
+	}
+
+	keys := w.target.Keys()
+	if len(keys) != 1 || keys[0] != reservation.Key(self, 1) || w.target.CanWrite(peer) {
+		t.Fatalf("want only this node's key when the reservation is taken, got %x", keys)
+	}
+}
+
+func ptr[T any](v T) *T { return &v }
+
 // The device is opaque: a dm-multipath map is probed like any device.
 func TestProbeTakesAMultipathMapAsItIs(t *testing.T) {
 	t.Parallel()
@@ -663,7 +711,7 @@ func TestTheCoordinatorNeverPreemptsItsOwnPrefix(t *testing.T) {
 	m, _ := attach.Member(&space, self)
 	dev, _ := w.target.Opener(self).Open("")
 
-	_ = w.coord.fence(t.Context(), dev, reservation.Key(self, 1), &space, m)
+	_ = w.coord.fence(t.Context(), dev, reservation.Key(self, 1), &space, m, w.target.Keys())
 
 	if !slices.Contains(w.target.Keys(), reservation.Key(self, 1)) {
 		t.Fatal("the coordinator preempted its own key")

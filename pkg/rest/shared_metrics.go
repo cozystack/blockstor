@@ -78,7 +78,10 @@ func (c *sharedSpaceCollector) Collect(ch chan<- prometheus.Metric) {
 		return
 	}
 
+	// Enabling is listed so an alert can catch a space that stays in it:
+	// there, taints are trusted as given (9.2).
 	states := []crdv1alpha1.SharedSpaceReservationsState{
+		crdv1alpha1.SharedSpaceReservationsEnabling,
 		crdv1alpha1.SharedSpaceReservationsEnabled,
 		crdv1alpha1.SharedSpaceReservationsUnsupported,
 		crdv1alpha1.SharedSpaceReservationsStateDisabled,

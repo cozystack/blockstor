@@ -284,6 +284,15 @@ func (c *Coordinator) enableReservations(ctx context.Context, dev reservation.De
 		return nil
 	}
 
+	// Before the reservation makes registrants writers, every key that
+	// must not write goes: stale keys, and the keys of members fenced
+	// while the space was enabling (M3 of review r2). A preempt needs no
+	// reservation to remove registrations.
+	err = c.preemptStale(dev, own, keys, space, true)
+	if err != nil {
+		return err
+	}
+
 	err = dev.Reserve(own)
 	if err != nil {
 		return fmt.Errorf("take the reservation: %w", err)
@@ -453,7 +462,7 @@ func (c *Coordinator) maintainReservations(ctx context.Context, dev reservation.
 		}
 
 		if m.Fenced {
-			errs = append(errs, c.fence(ctx, dev, own, space, m))
+			errs = append(errs, c.fence(ctx, dev, own, space, m, keys))
 
 			continue
 		}
@@ -461,7 +470,7 @@ func (c *Coordinator) maintainReservations(ctx context.Context, dev reservation.
 		errs = append(errs, c.lostKey(ctx, dev, space, m, keys))
 	}
 
-	errs = append(errs, c.preemptStale(dev, own, keys, space))
+	errs = append(errs, c.preemptStale(dev, own, keys, space, false))
 
 	return errors.Join(errs...)
 }
@@ -536,14 +545,23 @@ func (c *Coordinator) stillAbsent(dev reservation.Device, key uint64) bool {
 // fence recorded as preempted at the member's epoch and an Event emitted.
 // It is idempotent, so a successor repeats a fence left half done.
 func (c *Coordinator) fence(ctx context.Context, dev reservation.Device, own uint64, space *crdv1alpha1.SharedSpace,
-	m crdv1alpha1.SharedSpaceMember,
+	m crdv1alpha1.SharedSpaceMember, keys []uint64,
 ) error {
-	if attach.Preempted(space, m.Node) {
-		return nil
-	}
-
 	if naming.Same(m.Node, c.cfg.Node) || reservation.NodeHash(m.Node) == reservation.NodeHash(c.cfg.Node) {
 		return nil // never its own prefix (M5)
+	}
+
+	// A verified fence is kept: a key of the node that shows up again (a
+	// register from before the fence that landed after it) is preempted
+	// again, without a second Event (M3 of review r2).
+	if attach.Preempted(space, m.Node) {
+		if len(prefixKeys(keys, m.Node)) == 0 || collision(space, m.Node) != "" {
+			return nil
+		}
+
+		c.cfg.Log.Info("a fenced node's key is back; preempting it again", "space", c.cfg.SpaceID, "node", m.Node)
+
+		return c.preemptPrefix(dev, own, m.Node)
 	}
 
 	if other := collision(space, m.Node); other != "" {
@@ -647,17 +665,24 @@ func collision(space *crdv1alpha1.SharedSpace, node string) string {
 
 // preemptStale removes keys of blockstor's layout that are not the
 // current key of a member that is not fenced: older epochs, nodes that
-// are no member. Fenced members' keys go with their fence; keys of this
-// node's prefix and keys of another layout (key 0 included) are left
-// alone, and so are the keys of members whose names collide.
-func (c *Coordinator) preemptStale(dev reservation.Device, own uint64, keys []uint64, space *crdv1alpha1.SharedSpace) error {
+// are no member. Fenced members' keys go with their fence, unless
+// withFenced, which is the clean-up before the reservation is taken;
+// keys of this node's prefix and keys of another layout (key 0 included)
+// are left alone, and so are the keys of members whose names collide.
+func (c *Coordinator) preemptStale(dev reservation.Device, own uint64, keys []uint64, space *crdv1alpha1.SharedSpace,
+	withFenced bool,
+) error {
 	current := map[uint64]bool{own: true}
 	skip := map[uint32]bool{reservation.NodeHash(c.cfg.Node): true}
 
 	for _, m := range space.Spec.Members {
-		if m.Fenced || collision(space, m.Node) != "" {
+		if collision(space, m.Node) != "" || (m.Fenced && !withFenced) {
 			skip[reservation.NodeHash(m.Node)] = true
 
+			continue
+		}
+
+		if m.Fenced {
 			continue
 		}
 
@@ -798,5 +823,10 @@ func (c *Coordinator) fencePrevious(ctx context.Context, previous string, devs [
 		return err
 	}
 
-	return c.fence(ctx, dev, own, &space, m)
+	keys, err := dev.ReadKeys()
+	if err != nil {
+		return fmt.Errorf("read the keys: %w", err)
+	}
+
+	return c.fence(ctx, dev, own, &space, m, keys)
 }
