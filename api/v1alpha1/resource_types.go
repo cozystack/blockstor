@@ -479,6 +479,13 @@ type ResourceSharedStatus struct {
 	// +optional
 	AllocatedKib int64 `json:"allocatedKib,omitempty"`
 
+	// waiting is, for qcow2, true when requests wait on this node's
+	// standby device and ask for the image (docs/shared-lun-qcow2.md
+	// 9.2). The controller moves writerNode to a node that reports it
+	// once the writer reports that it gave the image up.
+	// +optional
+	Waiting bool `json:"waiting,omitempty"`
+
 	// forwardEndpoint is, for the qcow2 writer, the address a migration
 	// target reads and writes through.
 	// +kubebuilder:validation:MaxLength=512

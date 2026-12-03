@@ -144,7 +144,17 @@ func attachCases() []attachCase {
 		{
 			name: "writer swapped between two members", format: qcow2,
 			before: v1alpha1.SharedVolumeAttach{Epoch: 2, Nodes: []string{"a", "b"}, WriterNode: "a"},
-			after:  v1alpha1.SharedVolumeAttach{Epoch: 3, Nodes: []string{"a", "b"}, WriterNode: "b"},
+			after:  v1alpha1.SharedVolumeAttach{Epoch: 3, Nodes: []string{"a", "b"}, WriterNode: "b"}, legal: true,
+		},
+		{
+			name: "writer moved to a node that joins", format: qcow2,
+			before: v1alpha1.SharedVolumeAttach{Epoch: 1, Nodes: []string{"a"}, WriterNode: "a"},
+			after:  v1alpha1.SharedVolumeAttach{Epoch: 2, Nodes: []string{"a", "b"}, WriterNode: "b"},
+		},
+		{
+			name: "writer swapped while the other member changes", format: qcow2,
+			before: v1alpha1.SharedVolumeAttach{Epoch: 2, Nodes: []string{"a", "b"}, WriterNode: "a"},
+			after:  v1alpha1.SharedVolumeAttach{Epoch: 3, Nodes: []string{"a", "c"}, WriterNode: "c", Releasing: rel("b", 3)},
 		},
 	}
 }

@@ -76,12 +76,29 @@ func SharedVolumeAttach(format v1alpha1.SharedVolumeFormat, attach *v1alpha1.Sha
 	return nil
 }
 
+// writerSwap reports whether after moves the writer to the other member
+// of two nodes that stay as they were: the takeover of 9.2.
+func writerSwap(before, after *v1alpha1.SharedVolumeAttach) bool {
+	if len(after.Nodes) != 2 || len(before.Nodes) != 2 || after.WriterNode == "" {
+		return false
+	}
+
+	for _, node := range before.Nodes {
+		if !slices.Contains(after.Nodes, node) {
+			return false
+		}
+	}
+
+	return slices.Contains(after.Nodes, after.WriterNode)
+}
+
 // SharedVolumeAttachChange checks a write that replaces before with after
 // (docs/shared-lun.md, 6.1):
 //
 //   - any change sets epoch to the old epoch plus one;
 //   - writerNode changes only when the old writer was empty or leaves
-//     nodes in the same write;
+//     nodes in the same write, or moves to the other member of two nodes
+//     that stay as they were (docs/shared-lun-qcow2.md 9.2);
 //   - a node that leaves nodes enters releasing with sinceEpoch equal to
 //     the new epoch, or fenced with the new epoch.
 //
@@ -103,9 +120,9 @@ func SharedVolumeAttachChange(format v1alpha1.SharedVolumeFormat, before, after 
 	}
 
 	if before.WriterNode != "" && after.WriterNode != before.WriterNode &&
-		slices.Contains(after.Nodes, before.WriterNode) {
-		return fmt.Errorf("%w: attach.writerNode moves from %q, which stays in nodes; the writer changes only when the old one leaves", ErrSharedAttach,
-			before.WriterNode)
+		slices.Contains(after.Nodes, before.WriterNode) && !writerSwap(before, after) {
+		return fmt.Errorf("%w: attach.writerNode moves from %q, which stays in nodes; the writer changes only when the old one leaves, "+
+			"or to the other member of two unchanged nodes", ErrSharedAttach, before.WriterNode)
 	}
 
 	for _, node := range before.Nodes {

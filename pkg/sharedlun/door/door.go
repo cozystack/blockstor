@@ -264,7 +264,7 @@ func SharedStatus(res *apiv1.Resource, vn int32) *crdv1alpha1.ResourceSharedStat
 			State: crdv1alpha1.ResourceSharedState(report.State), ReleasedEpoch: report.ReleasedEpoch,
 			ImageOpenEpoch: report.ImageOpenEpoch, ForwardStoppedEpoch: report.ForwardStoppedEpoch,
 			RefreshedSizeKib: report.RefreshedSizeKib, RequestedPhysicalSizeKib: report.RequestedPhysicalSizeKib,
-			ForwardEndpoint: report.ForwardEndpoint,
+			ForwardEndpoint: report.ForwardEndpoint, Waiting: report.Waiting,
 		}
 	}
 

@@ -150,9 +150,19 @@ func celAttachCases() []celAttachCase {
 			after:  at{Epoch: 2, Releasing: celRel("a", 1)},
 		},
 		{
-			name: "writer-swap", format: qcow2, msg: "old writer leaves nodes",
+			name: "writer-swap", format: qcow2, legal: true,
 			before: at{Epoch: 2, Nodes: []string{"a", "b"}, WriterNode: "a"},
-			after:  at{Epoch: 3, Nodes: []string{"a", "b"}, WriterNode: "b"},
+			after:  at{Epoch: 3, Nodes: []string{"b", "a"}, WriterNode: "b"},
+		},
+		{
+			name: "writer-to-joining-node", format: qcow2, msg: "old writer leaves nodes",
+			before: at{Epoch: 1, Nodes: []string{"a"}, WriterNode: "a"},
+			after:  at{Epoch: 2, Nodes: []string{"a", "b"}, WriterNode: "b"},
+		},
+		{
+			name: "writer-swap-member-changes", format: qcow2, msg: "old writer leaves nodes",
+			before: at{Epoch: 2, Nodes: []string{"a", "b"}, WriterNode: "a"},
+			after:  at{Epoch: 3, Nodes: []string{"a", "c"}, WriterNode: "c", Releasing: celRel("b", 3)},
 		},
 	}
 }
