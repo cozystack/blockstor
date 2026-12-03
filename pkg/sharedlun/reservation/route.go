@@ -39,6 +39,12 @@ const (
 	// own to send reservation commands through.
 	ReasonDeviceMapper = deviceMapperPrefix + "only the paths of a multipath map take reservation commands, and " +
 		"this device is another kind of map; the node takes no part in the reservation"
+	// ReasonMultipathNotSCSI: a multipath map whose paths are not SCSI
+	// disks (NVMe namespaces under dm-multipath): an NVMe registration
+	// belongs to the host, not to a path, which D52 does not cover.
+	ReasonMultipathNotSCSI = deviceMapperPrefix + "the paths of this multipath map are not SCSI disks " +
+		"(NVMe namespaces register per host, not per path); multipath over NVMe is not supported, and the " +
+		"node takes no part in the reservation"
 	// ReasonMultipathdKeys: multipathd on the node manages reservation
 	// keys itself (reservation_key, or a prkeys file). It registers and
 	// removes keys on the paths behind blockstor's back.
@@ -159,6 +165,12 @@ func Route(sysBlock, dev string) ([]string, error) {
 
 	paths := make([]string, 0, len(slaves))
 	for _, s := range slaves {
+		// A SCSI disk has the scsi_disk class under its device.
+		_, err := os.Stat(filepath.Join(sysBlock, s.Name(), "device", "scsi_disk"))
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, &deviceError{reason: ReasonMultipathNotSCSI, detail: fmt.Sprintf("%s: path %s", dev, s.Name())}
+		}
+
 		paths = append(paths, s.Name())
 	}
 

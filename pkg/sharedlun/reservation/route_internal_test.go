@@ -60,10 +60,14 @@ func TestRouteSendsAMultipathMapThroughItsPaths(t *testing.T) {
 
 	writeFile(t, filepath.Join(sysBlock, "dm-3", "dm", "uuid"), "mpath-36001405abcdef\n")
 	writeFile(t, filepath.Join(sysBlock, "dm-4", "dm", "uuid"), "CRYPT-LUKS2-abc\n")
+	writeFile(t, filepath.Join(sysBlock, "dm-5", "dm", "uuid"), "mpath-eui.0025385b71b2a1c4\n")
 	mkdirs(t, filepath.Join(sysBlock, "dm-3", "slaves", "sdd"), filepath.Join(sysBlock, "dm-3", "slaves", "sdc"),
+		filepath.Join(sysBlock, "sdc", "device", "scsi_disk", "2:0:0:1"),
+		filepath.Join(sysBlock, "sdd", "device", "scsi_disk", "3:0:0:1"),
+		filepath.Join(sysBlock, "dm-5", "slaves", "nvme0n1"), filepath.Join(sysBlock, "nvme0n1", "device"),
 		filepath.Join(sysBlock, "sdb"), filepath.Join(dev, "mapper"))
 
-	for _, name := range []string{"dm-3", "dm-4", "sdb"} {
+	for _, name := range []string{"dm-3", "dm-4", "dm-5", "sdb"} {
 		writeFile(t, filepath.Join(dev, name), "")
 	}
 
@@ -82,6 +86,13 @@ func TestRouteSendsAMultipathMapThroughItsPaths(t *testing.T) {
 	_, err = Route(sysBlock, filepath.Join(dev, "dm-4"))
 	if !errors.Is(err, ErrDeviceMapper) || DeviceReason(err) != ReasonDeviceMapper || !DeviceUnsupported(DeviceReason(err)) {
 		t.Errorf("a crypt map must be refused with ReasonDeviceMapper, got %v", err)
+	}
+
+	// m5 of review r6: dm-multipath over NVMe is refused for good, not
+	// retried as a map without live paths.
+	_, err = Route(sysBlock, filepath.Join(dev, "dm-5"))
+	if DeviceReason(err) != ReasonMultipathNotSCSI || !DeviceUnsupported(DeviceReason(err)) {
+		t.Errorf("a map over NVMe must be refused with ReasonMultipathNotSCSI, got %v", err)
 	}
 
 	paths, err := Route(sysBlock, filepath.Join(dev, "sdb"))
