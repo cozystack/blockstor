@@ -23,7 +23,6 @@ import (
 	"fmt"
 	"slices"
 
-	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -48,11 +47,6 @@ import (
 // +kubebuilder:rbac:groups=blockstor.org,resources=sharedspaces/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=blockstor.org,resources=storagepools,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch
-
-// OutOfServiceTaint is the taint an operator puts on a node that is known
-// to be down (docs/shared-lun.md 9.2); blockstor takes it as fence
-// evidence.
-const OutOfServiceTaint = "node.kubernetes.io/out-of-service"
 
 // SharedVolumeReconciler keeps a SharedVolume for every volume of a
 // definition with a replica in a shared pool (docs/shared-lun.md 5.3).
@@ -226,31 +220,37 @@ func (r *SharedVolumeReconciler) ReconcileSharedVolume(ctx context.Context, req 
 	return reconcile.Result{}, nil
 }
 
-// FenceReconciler takes the out-of-service taint as fence evidence for the
-// shared spaces (docs/shared-lun.md 9.2): it clears the node from
-// coordinator.node and creatingNode, so another node may write.
+// FenceReconciler is the controller's part of a fence on a space with
+// persistent reservations (docs/shared-lun.md D45): once the coordinator
+// marked a node's entry preempted, after reading back that the key is gone
+// from the LUN, it overrules the node in the API, so its volumes may be
+// attached elsewhere. Satellites cannot write SharedVolume specs, so the
+// coordinator does not do it itself. The out-of-service taint is read by
+// the coordinator, not here: without reservations it is no evidence.
 type FenceReconciler struct {
 	ctrl.Client
 
 	Store store.Store
 }
 
-// Reconcile implements reconcile.Reconciler for core Nodes.
+// Reconcile implements reconcile.Reconciler for SharedSpaces.
 func (r *FenceReconciler) Reconcile(ctx context.Context, req reconcile.Request) (reconcile.Result, error) {
-	var node corev1.Node
+	var space blockstoriov1alpha1.SharedSpace
 
-	err := r.Get(ctx, req.NamespacedName, &node)
+	err := r.Get(ctx, req.NamespacedName, &space)
 	if err != nil {
 		return reconcile.Result{}, ctrl.IgnoreNotFound(err)
 	}
 
-	if !slices.ContainsFunc(node.Spec.Taints, func(t corev1.Taint) bool { return t.Key == OutOfServiceTaint }) {
-		return reconcile.Result{}, nil
-	}
+	for _, e := range space.Status.Reservations.Nodes {
+		if e.State != blockstoriov1alpha1.SharedSpaceNodeFenced || !e.Preempted {
+			continue
+		}
 
-	err = store.ForgetSharedNode(ctx, r.Store, node.Name)
-	if err != nil {
-		return reconcile.Result{}, fmt.Errorf("forget %s in the shared spaces: %w", node.Name, err)
+		err = store.ForgetSharedNodeIn(ctx, r.Store, e.Node, space.Name)
+		if err != nil {
+			return reconcile.Result{}, fmt.Errorf("overrule %s in shared space %s: %w", e.Node, space.Name, err)
+		}
 	}
 
 	return reconcile.Result{}, nil
@@ -258,7 +258,7 @@ func (r *FenceReconciler) Reconcile(ctx context.Context, req reconcile.Request) 
 
 // SetupWithManager registers the three loops: replicas (and their
 // definitions, for a resize) to SharedVolumes, SharedVolume finalizers,
-// and the out-of-service taint.
+// and the fences verified on the LUN.
 func (r *SharedVolumeReconciler) SetupWithManager(mgr ctrlmgr.Manager, st store.Store) error {
 	err := ctrlbuilder.ControllerManagedBy(mgr).
 		For(&blockstoriov1alpha1.Resource{}).
@@ -278,7 +278,7 @@ func (r *SharedVolumeReconciler) SetupWithManager(mgr ctrlmgr.Manager, st store.
 	}
 
 	err = ctrlbuilder.ControllerManagedBy(mgr).
-		For(&corev1.Node{}).
+		For(&blockstoriov1alpha1.SharedSpace{}).
 		Named("shared-lun-fence").
 		Complete(&FenceReconciler{Client: r.Client, Store: st})
 	if err != nil {

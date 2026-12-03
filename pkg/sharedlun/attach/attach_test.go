@@ -27,6 +27,7 @@ import (
 
 	"github.com/cozystack/blockstor/api/v1alpha1"
 	"github.com/cozystack/blockstor/pkg/sharedlun/attach"
+	"github.com/cozystack/blockstor/pkg/sharedlun/reservation"
 	"github.com/cozystack/blockstor/pkg/validate"
 )
 
@@ -497,4 +498,64 @@ func attachEqual(left, right *v1alpha1.SharedVolumeAttach) bool {
 	return left.Epoch == right.Epoch && left.WriterNode == right.WriterNode &&
 		slices.Equal(left.Nodes, right.Nodes) && slices.Equal(left.Releasing, right.Releasing) &&
 		slices.Equal(left.Fenced, right.Fenced)
+}
+
+// D45: on a space with reservations, a node whose key was not verified
+// preempted keeps its volumes when its Resource disappears, as after
+// `node lost`, until the controller fences it.
+func TestSettleWaitsForThePreempt(t *testing.T) {
+	t.Parallel()
+
+	raw := v1alpha1.SharedVolumeFormatRaw
+	gone := attach.Report{Node: "a", Unconfirmed: true}
+
+	vol := volume(raw, v1alpha1.SharedVolumeAttach{Epoch: 3, Nodes: []string{"a"}})
+	if got := attach.Settle(&vol.Spec.Attach, reports(gone)); got.Changed {
+		t.Fatalf("an unconfirmed node was released: %+v", got.Attach)
+	}
+
+	vol = volume(raw, v1alpha1.SharedVolumeAttach{
+		Epoch: 3, Releasing: []v1alpha1.SharedVolumeRelease{{Node: "a", SinceEpoch: 3}},
+	})
+	if got := attach.Settle(&vol.Spec.Attach, reports(gone)); got.Changed {
+		t.Fatalf("an unconfirmed node's absence drained releasing: %+v", got.Attach)
+	}
+}
+
+func TestMayStillWrite(t *testing.T) {
+	t.Parallel()
+
+	entry := func(state v1alpha1.SharedSpaceNodeReservationState, preempted bool, reason string) *v1alpha1.SharedSpace {
+		return &v1alpha1.SharedSpace{Status: v1alpha1.SharedSpaceStatus{
+			Reservations: v1alpha1.SharedSpaceReservations{
+				State: v1alpha1.SharedSpaceReservationsEnabled,
+				Nodes: []v1alpha1.SharedSpaceNodeReservation{
+					{Node: "a", State: state, KeyEpoch: 1, Preempted: preempted, Reason: reason},
+				},
+			},
+		}}
+	}
+
+	for name, tc := range map[string]struct {
+		space *v1alpha1.SharedSpace
+		want  bool
+	}{
+		"registered":            {entry(v1alpha1.SharedSpaceNodeRegistered, false, ""), true},
+		"fence decided":         {entry(v1alpha1.SharedSpaceNodeFenced, false, "taint"), true},
+		"fence verified":        {entry(v1alpha1.SharedSpaceNodeFenced, true, "taint"), false},
+		"never registered":      {entry(v1alpha1.SharedSpaceNodeUnregistered, false, ""), false},
+		"key reported lost":     {entry(v1alpha1.SharedSpaceNodeUnregistered, false, reservation.ReasonRegistrationLost), true},
+		"no reservations":       {&v1alpha1.SharedSpace{}, false},
+		"disabled with entries": {disable(entry(v1alpha1.SharedSpaceNodeRegistered, false, "")), false},
+	} {
+		if got := attach.MayStillWrite(tc.space, "A"); got != tc.want {
+			t.Errorf("%s: got %v, want %v", name, got, tc.want)
+		}
+	}
+}
+
+func disable(space *v1alpha1.SharedSpace) *v1alpha1.SharedSpace {
+	space.Spec.Reservations = v1alpha1.SharedSpaceReservationsDisabled
+
+	return space
 }

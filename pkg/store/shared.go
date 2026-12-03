@@ -154,12 +154,11 @@ func DeleteSharedVolumesWithLastReplica(ctx context.Context, st Store, definitio
 	return DeleteSharedVolumes(ctx, st, definition, -1)
 }
 
-// ForgetSharedNode clears node from coordinator.node of every space and
-// from creatingNode of every volume, and moves it from attach.nodes and
-// attach.releasing of every volume to attach.fenced: the write that
-// acting on fence evidence is (9.2). From it on, the node's earlier role
-// is overruled whatever happens to the evidence: when it comes back it
-// finds itself fenced and kills what it still maps (D23).
+// ForgetSharedNode is `node lost` in the shared spaces (9.2): in every
+// space without persistent reservations it overrules node at once, at the
+// operator's risk. A space with reservations is left to its coordinator,
+// which takes the Node's removal as evidence and preempts the node's key;
+// ForgetSharedNodeIn follows once the preempt is verified (D45).
 func ForgetSharedNode(ctx context.Context, st Store, node string) error {
 	shared, ok := st.(SharedStore)
 	if !ok {
@@ -171,8 +170,42 @@ func ForgetSharedNode(ctx context.Context, st Store, node string) error {
 		return fmt.Errorf("list shared spaces: %w", err)
 	}
 
+	enforced := map[string]bool{}
+
 	for i := range spaces {
-		if !strings.EqualFold(spaces[i].Status.Coordinator.Node, node) {
+		if attach.Enforced(&spaces[i]) {
+			enforced[spaces[i].Name] = true
+		}
+	}
+
+	return forgetSharedNode(ctx, shared, node, func(spaceID string) bool { return !enforced[spaceID] })
+}
+
+// ForgetSharedNodeIn overrules node in one space: the write that acting
+// on fence evidence is, once the coordinator verified the preempt of the
+// node's key there (D45).
+func ForgetSharedNodeIn(ctx context.Context, st Store, node, spaceID string) error {
+	shared, ok := st.(SharedStore)
+	if !ok {
+		return nil
+	}
+
+	return forgetSharedNode(ctx, shared, node, func(id string) bool { return id == spaceID })
+}
+
+// forgetSharedNode clears node from coordinator.node of the spaces in and
+// from creatingNode of their volumes, and moves it from attach.nodes and
+// attach.releasing of their volumes to attach.fenced. From it on, the
+// node's earlier role is overruled whatever happens to the evidence: when
+// it comes back it finds itself fenced and kills what it still maps (D23).
+func forgetSharedNode(ctx context.Context, shared SharedStore, node string, in func(spaceID string) bool) error {
+	spaces, err := shared.SharedSpaces().List(ctx)
+	if err != nil {
+		return fmt.Errorf("list shared spaces: %w", err)
+	}
+
+	for i := range spaces {
+		if !in(spaces[i].Name) || !strings.EqualFold(spaces[i].Status.Coordinator.Node, node) {
 			continue
 		}
 
@@ -192,6 +225,10 @@ func ForgetSharedNode(ctx context.Context, st Store, node string) error {
 	}
 
 	for i := range vols {
+		if !in(vols[i].Spec.SharedSpaceID) {
+			continue
+		}
+
 		err = fenceAttachment(ctx, shared.SharedVolumes(), &vols[i], node)
 		if err != nil {
 			return err

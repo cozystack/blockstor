@@ -188,3 +188,58 @@ func TestUpdateAttachChecksTheRules(t *testing.T) {
 		t.Fatalf("a refused write landed: %+v", got.Spec.Attach)
 	}
 }
+
+// D45: `node lost` on a space with reservations does not overrule the node
+// in the API: the coordinator preempts its key first, and the controller
+// follows. A space without reservations is overruled at once.
+func TestForgetSharedNodeLeavesSpacesWithReservations(t *testing.T) {
+	t.Parallel()
+
+	st := store.NewInMemory()
+
+	for _, name := range []string{"san-a", "san-b"} {
+		space := &crdv1alpha1.SharedSpace{ObjectMeta: metav1.ObjectMeta{Name: name}}
+		if name == "san-a" {
+			space.Status.Reservations.State = crdv1alpha1.SharedSpaceReservationsEnabled
+		}
+
+		if err := st.SharedSpaces().Create(t.Context(), space); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	enforced := sharedVolume("pvc-1", 0)
+	enforced.Spec.Attach = crdv1alpha1.SharedVolumeAttach{Epoch: 4, Nodes: []string{"node-a"}}
+	plain := sharedVolume("pvc-2", 0)
+	plain.Spec.SharedSpaceID = "san-b"
+	plain.Spec.Attach = crdv1alpha1.SharedVolumeAttach{Epoch: 4, Nodes: []string{"node-a"}}
+
+	for _, vol := range []*crdv1alpha1.SharedVolume{enforced, plain} {
+		if err := st.SharedVolumes().Create(t.Context(), vol); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := store.ForgetSharedNode(t.Context(), st, "node-a"); err != nil {
+		t.Fatal(err)
+	}
+
+	got, _ := st.SharedVolumes().Get(t.Context(), enforced.Name)
+	if len(got.Spec.Attach.Nodes) != 1 || len(got.Spec.Attach.Fenced) != 0 {
+		t.Fatalf("a space with reservations was overruled before the preempt: %+v", got.Spec.Attach)
+	}
+
+	got, _ = st.SharedVolumes().Get(t.Context(), plain.Name)
+	if len(got.Spec.Attach.Nodes) != 0 || len(got.Spec.Attach.Fenced) != 1 {
+		t.Fatalf("a space without reservations was not overruled: %+v", got.Spec.Attach)
+	}
+
+	if err := store.ForgetSharedNodeIn(t.Context(), st, "node-a", "san-a"); err != nil {
+		t.Fatal(err)
+	}
+
+	got, _ = st.SharedVolumes().Get(t.Context(), enforced.Name)
+	if len(got.Spec.Attach.Fenced) != 1 {
+		t.Fatalf("the verified fence was not written: %+v", got.Spec.Attach)
+	}
+}

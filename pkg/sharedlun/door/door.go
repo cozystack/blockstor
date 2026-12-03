@@ -160,6 +160,7 @@ func (d *Definition) Replica(node string) (apiv1.Resource, bool) {
 func Reports(ctx context.Context, st store.Store, replicas []apiv1.Resource, vol *crdv1alpha1.SharedVolume) attach.Reports {
 	out := attach.Reports{}
 	nodes := map[string]*apiv1.Node{}
+	unconfirmed := mayStillWrite(ctx, st, vol)
 
 	lookup := func(name string) (*apiv1.Node, bool) {
 		key := naming.Key(name)
@@ -185,10 +186,11 @@ func Reports(ctx context.Context, st store.Store, replicas []apiv1.Resource, vol
 		n, exists := lookup(res.NodeName)
 		out[res.NodeName] = attach.Report{
 			Node: res.NodeName, Present: true, NodeExists: exists,
-			Online:   n != nil && strings.EqualFold(n.ConnectionStatus, apiv1.NodeTypeOnline),
-			Deleting: slices.Contains(res.Flags, apiv1.ResourceFlagDelete),
-			InUse:    res.State.InUse != nil && *res.State.InUse,
-			Shared:   SharedStatus(res, vol.Spec.VolumeNumber),
+			Online:      n != nil && strings.EqualFold(n.ConnectionStatus, apiv1.NodeTypeOnline),
+			Deleting:    slices.Contains(res.Flags, apiv1.ResourceFlagDelete),
+			InUse:       res.State.InUse != nil && *res.State.InUse,
+			Shared:      SharedStatus(res, vol.Spec.VolumeNumber),
+			Unconfirmed: unconfirmed(res.NodeName),
 		}
 	}
 
@@ -205,11 +207,33 @@ func Reports(ctx context.Context, st store.Store, replicas []apiv1.Resource, vol
 		n, exists := lookup(name)
 		out[name] = attach.Report{
 			Node: name, NodeExists: exists,
-			Online: n != nil && strings.EqualFold(n.ConnectionStatus, apiv1.NodeTypeOnline),
+			Online:      n != nil && strings.EqualFold(n.ConnectionStatus, apiv1.NodeTypeOnline),
+			Unconfirmed: unconfirmed(name),
 		}
 	}
 
 	return out
+}
+
+// mayStillWrite answers, for the volume's space, whether a node may still
+// write to the LUN (attach.MayStillWrite). A space that cannot be read
+// counts every node as one that may.
+func mayStillWrite(ctx context.Context, st store.Store, vol *crdv1alpha1.SharedVolume) func(string) bool {
+	shared, ok := st.(store.SharedStore)
+	if !ok {
+		return func(string) bool { return false }
+	}
+
+	space, err := shared.SharedSpaces().Get(ctx, vol.Spec.SharedSpaceID)
+	if errors.Is(err, store.ErrNotFound) {
+		return func(string) bool { return false }
+	}
+
+	if err != nil {
+		return func(string) bool { return true }
+	}
+
+	return func(node string) bool { return attach.MayStillWrite(&space, node) }
 }
 
 // SharedStatus converts a replica's report about volume vn back to the

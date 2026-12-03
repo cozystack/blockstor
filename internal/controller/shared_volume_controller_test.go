@@ -23,7 +23,6 @@ import (
 	"testing"
 	"time"
 
-	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -203,39 +202,40 @@ func TestSharedVolumeFinalizerWaitsForTheCoordinator(t *testing.T) {
 	}
 }
 
-// 9.2: the out-of-service taint is fence evidence: the node is cleared from
-// coordinator.node, so another node may coordinate.
-func TestOutOfServiceTaintForgetsTheNode(t *testing.T) {
+// D45: on a space with reservations, a node is overruled in the API only
+// once the coordinator verified the preempt of its key.
+func TestAVerifiedPreemptForgetsTheNode(t *testing.T) {
 	t.Parallel()
 
-	for name, tainted := range map[string]bool{"tainted": true, "not tainted": false} {
+	for name, preempted := range map[string]bool{"preempted": true, "decided only": false} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-
-			node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "n1"}}
-			if tainted {
-				node.Spec.Taints = []corev1.Taint{{Key: controllerpkg.OutOfServiceTaint, Effect: corev1.TaintEffectNoExecute}}
-			}
 
 			space := &blockstoriov1alpha1.SharedSpace{
 				ObjectMeta: metav1.ObjectMeta{Name: "san-a"},
 				Spec:       blockstoriov1alpha1.SharedSpaceSpec{VGName: "san_a"},
 				Status: blockstoriov1alpha1.SharedSpaceStatus{
 					Coordinator: blockstoriov1alpha1.SharedSpaceCoordinator{Node: "n1"},
+					Reservations: blockstoriov1alpha1.SharedSpaceReservations{
+						State: blockstoriov1alpha1.SharedSpaceReservationsEnabled,
+						Nodes: []blockstoriov1alpha1.SharedSpaceNodeReservation{{
+							Node: "n1", State: blockstoriov1alpha1.SharedSpaceNodeFenced, KeyEpoch: 1, Preempted: preempted,
+						}},
+					},
 				},
 			}
 
-			cli := sharedFixture(t, node, space)
+			cli := sharedFixture(t, space)
 			r := &controllerpkg.FenceReconciler{Client: cli, Store: storek8s.New(cli)}
 
-			_, err := r.Reconcile(t.Context(), reconcile.Request{NamespacedName: client.ObjectKey{Name: "n1"}})
+			_, err := r.Reconcile(t.Context(), reconcile.Request{NamespacedName: client.ObjectKey{Name: "san-a"}})
 			if err != nil {
 				t.Fatal(err)
 			}
 
 			_ = cli.Get(t.Context(), client.ObjectKey{Name: "san-a"}, space)
-			if cleared := space.Status.Coordinator.Node == ""; cleared != tainted {
-				t.Fatalf("coordinator.node %q with taint %v", space.Status.Coordinator.Node, tainted)
+			if cleared := space.Status.Coordinator.Node == ""; cleared != preempted {
+				t.Fatalf("coordinator.node %q with preempted %v", space.Status.Coordinator.Node, preempted)
 			}
 		})
 	}

@@ -664,7 +664,7 @@ func (c *Coordinator) stillAbsent(dev reservation.Device, key uint64) bool {
 
 // ReasonRegistrationLost is what a satellite writes into its entry when
 // its check finds its key not registered and no fence recorded (D44).
-const ReasonRegistrationLost = "RegistrationLost: the node's key is not registered through its current path"
+const ReasonRegistrationLost = reservation.ReasonRegistrationLost
 
 // evidence reads, directly from the API server, the statements that a
 // node is dead (9.2): the out-of-service taint on its Kubernetes Node, or

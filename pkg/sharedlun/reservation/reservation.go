@@ -43,6 +43,12 @@ var (
 	ErrNotSupported = errors.New("persistent reservations are not supported")
 )
 
+// ReasonRegistrationLost is the reason of a node's entry after its
+// satellite found its key no longer registered through its path (D44).
+// Until the coordinator preempted it, the key may still be listed under
+// an older path of the node.
+const ReasonRegistrationLost = "RegistrationLost: the node's key is not registered through its current path"
+
 // TypeWriteExclusiveAllRegistrants is the SCSI reservation type 7 that
 // the shared spaces use (D42). The kernel's ioctls number it 5.
 const TypeWriteExclusiveAllRegistrants = 7

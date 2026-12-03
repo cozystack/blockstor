@@ -32,6 +32,7 @@ import (
 	"strings"
 
 	"github.com/cozystack/blockstor/api/v1alpha1"
+	"github.com/cozystack/blockstor/pkg/sharedlun/reservation"
 )
 
 // Report is what one node's attachment of a definition says about one
@@ -55,6 +56,11 @@ type Report struct {
 	// Shared is the node's report about this volume; nil when it has
 	// written none.
 	Shared *v1alpha1.ResourceSharedStatus
+	// Unconfirmed is true when the volume's space fences with a
+	// persistent reservation and the node's key was not verified
+	// preempted (D45): the node may still write, so the absence of its
+	// Resource is no release.
+	Unconfirmed bool
 }
 
 // Reports are the reports of a definition's attachments of one volume,
@@ -230,8 +236,9 @@ func blockedByUnfenced(cur *v1alpha1.SharedVolumeAttach, target string, reports 
 
 		rep, _ := reports.Lookup(node)
 		if !rep.Online {
-			return fmt.Errorf("%w: node %s (fence it: taint it node.kubernetes.io/out-of-service, "+
-				"or run node lost)", ErrNotFenced, node)
+			return fmt.Errorf("%w: node %s (on a shared space with persistent reservations, taint it "+
+				"node.kubernetes.io/out-of-service or run node lost; on one without, only node lost "+
+				"overrules it, at the operator's risk)", ErrNotFenced, node)
 		}
 	}
 
@@ -351,6 +358,12 @@ func releaseGone(next *v1alpha1.SharedVolumeAttach, epoch int64, reports Reports
 			continue
 		}
 
+		// A node that may still hold its key keeps the volume until it
+		// lets go itself or is fenced (D45), whatever its Resource.
+		if rep.Unconfirmed && (!rep.Present || !rep.Deleting) {
+			continue
+		}
+
 		next.Nodes = without(next.Nodes, node)
 		next.Releasing = append(withoutRelease(next.Releasing, node),
 			v1alpha1.SharedVolumeRelease{Node: node, SinceEpoch: epoch})
@@ -378,7 +391,7 @@ func drainReleasing(next *v1alpha1.SharedVolumeAttach, epoch int64, reports Repo
 		// A replica is gone only once its satellite unmapped and let
 		// go of its finalizer, or after a fencing statement (node lost,
 		// a finalizer removed by hand), so its absence is a release.
-		gone := !rep.Present
+		gone := !rep.Present && !rep.Unconfirmed
 
 		if entry.SinceEpoch <= epoch && (confirmed || gone) {
 			continue
@@ -414,6 +427,42 @@ func dropFenced(next *v1alpha1.SharedVolumeAttach, reports Reports) bool {
 	next.Fenced = kept
 
 	return changed
+}
+
+// MayStillWrite reports whether node may still write to the LUN of space
+// on a space that fences with a persistent reservation: its entry is not
+// Unregistered, and not Fenced with the preempt verified. On a space
+// without reservations it answers false: nothing but the API stops a
+// node there.
+func MayStillWrite(space *v1alpha1.SharedSpace, node string) bool {
+	if !Enforced(space) {
+		return false
+	}
+
+	for _, entry := range space.Status.Reservations.Nodes {
+		if !strings.EqualFold(entry.Node, node) {
+			continue
+		}
+
+		switch entry.State {
+		case v1alpha1.SharedSpaceNodeRegistered:
+			return true
+		case v1alpha1.SharedSpaceNodeFenced:
+			return !entry.Preempted
+		case v1alpha1.SharedSpaceNodeUnregistered:
+			// A key reported lost may still be listed under another
+			// path until the coordinator preempted it.
+			return entry.Reason == reservation.ReasonRegistrationLost
+		}
+	}
+
+	return false
+}
+
+// Enforced reports whether space fences with a persistent reservation.
+func Enforced(space *v1alpha1.SharedSpace) bool {
+	return space.Spec.Reservations != v1alpha1.SharedSpaceReservationsDisabled &&
+		space.Status.Reservations.State == v1alpha1.SharedSpaceReservationsEnabled
 }
 
 // Inactive reports whether a node's row carries the INACTIVE flag on the
