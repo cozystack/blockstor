@@ -33,6 +33,7 @@ import (
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/naming"
 	"github.com/cozystack/blockstor/pkg/store"
+	"github.com/cozystack/blockstor/pkg/validate"
 )
 
 // Canonical upstream-LINSTOR `DeviceProviderKind` enum values. Mirrors
@@ -135,6 +136,13 @@ type physicalStorageCreateRequest struct {
 type physicalStorageCreatePoolDetails struct {
 	Name  string            `json:"name,omitempty"`
 	Props map[string]string `json:"props,omitempty"`
+
+	// SharedSpace and ExternalLocking are LINSTOR's shared-pool knobs.
+	// Both are refused: a shared LUN is initialised once, by the
+	// coordinator of its space, and blockstor has no external lock
+	// manager mode (docs/shared-lun.md 4.3, D6).
+	SharedSpace     string `json:"shared_space,omitempty"`
+	ExternalLocking bool   `json:"external_locking,omitempty"`
 }
 
 // handlePhysicalStorageCreate is the Phase 10.7 attach trigger.
@@ -287,6 +295,13 @@ func decodePhysicalStorageCreateRequest(w http.ResponseWriter, r *http.Request) 
 
 	if req.ProviderKind == "" {
 		writeError(w, http.StatusBadRequest, "provider_kind is required")
+
+		return req, false
+	}
+
+	err := refuseSharedDevicePool(&req)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 
 		return req, false
 	}
@@ -885,4 +900,26 @@ func normalizeProviderKind(raw string) (string, bool) {
 	default:
 		return "", false
 	}
+}
+
+// refuseSharedDevicePool refuses a `ps cdp` that would make a shared
+// pool: a shared kind, a shared space or external locking.
+func refuseSharedDevicePool(req *physicalStorageCreateRequest) error {
+	if apiv1.IsSharedPoolKind(strings.ToUpper(strings.TrimSpace(req.ProviderKind))) {
+		return validate.ErrSharedDevicePool
+	}
+
+	if req.WithStoragePool == nil {
+		return nil
+	}
+
+	if req.WithStoragePool.ExternalLocking {
+		return validate.ErrExternalLocking
+	}
+
+	if req.WithStoragePool.SharedSpace != "" {
+		return validate.ErrSharedDevicePool
+	}
+
+	return nil
 }

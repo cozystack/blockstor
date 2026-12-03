@@ -163,6 +163,10 @@ func (s *Server) migrateDiskCommon(w http.ResponseWriter, r *http.Request, pool 
 		return
 	}
 
+	if !s.refuseSharedToggleDisk(w, r, rdName, dst, pool) {
+		return
+	}
+
 	if !s.validateMigrateSrc(w, r, rdName, src) {
 		return
 	}
@@ -247,6 +251,10 @@ func (s *Server) handleResourceToggleDisk(w http.ResponseWriter, r *http.Request
 	if r.ContentLength != 0 {
 		s.toggleDiskByOperation(w, r)
 
+		return
+	}
+
+	if !s.refuseSharedToggleDisk(w, r, rdName, node, pool) {
 		return
 	}
 
@@ -366,6 +374,10 @@ func (s *Server) handleResourceToggleDiskToDiskless(w http.ResponseWriter, r *ht
 	rdName := r.PathValue("rd")
 	node := r.PathValue("node")
 
+	if !s.refuseSharedToggleDisk(w, r, rdName, node, r.PathValue("pool")) {
+		return
+	}
+
 	// Bug 281: same Get → Update race as handleResourceToggleDisk.
 	err := s.Store.Resources().PatchResourceSpec(r.Context(), rdName, node,
 		func(res *apiv1.Resource) error {
@@ -405,6 +417,10 @@ func (s *Server) handleResourceToggleDiskToDiskful(w http.ResponseWriter, r *htt
 	rdName := r.PathValue("rd")
 	node := r.PathValue("node")
 	pool := r.PathValue("pool")
+
+	if !s.refuseSharedToggleDisk(w, r, rdName, node, pool) {
+		return
+	}
 
 	if !s.refuseDiskfulWithoutPeerSlot(w, r, rdName, node) {
 		return

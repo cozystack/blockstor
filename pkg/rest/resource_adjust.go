@@ -119,6 +119,10 @@ func (s *Server) registerResourceLifecycle(mux *http.ServeMux) {
 // against a collision. Operators opt in only when they actively want
 // the port to be reshuffled.
 func (s *Server) handleResourceActivate(w http.ResponseWriter, r *http.Request) {
+	if !s.refuseSharedAttach(w, r, r.PathValue("rd"), r.PathValue("node"), "resource activate") {
+		return
+	}
+
 	if queryFlag(r, "reallocate-port") {
 		rdName := r.PathValue("rd")
 		node := r.PathValue("node")
@@ -138,6 +142,10 @@ func (s *Server) handleResourceActivate(w http.ResponseWriter, r *http.Request) 
 // drbdadm down runs on the satellite. The Resource CRD is intact so
 // activate flips it back without losing port/node-id allocations.
 func (s *Server) handleResourceDeactivate(w http.ResponseWriter, r *http.Request) {
+	if !s.refuseSharedAttach(w, r, r.PathValue("rd"), r.PathValue("node"), "resource deactivate") {
+		return
+	}
+
 	mutateResourceFlag(w, r, s, "INACTIVE", true, "resource deactivated")
 }
 

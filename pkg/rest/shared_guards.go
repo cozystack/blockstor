@@ -1,0 +1,167 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/*
+Copyright 2026 Cozystack contributors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package rest
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+
+	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
+	"github.com/cozystack/blockstor/pkg/store"
+	"github.com/cozystack/blockstor/pkg/validate"
+)
+
+// The REST side of the shared-pool refusals (docs/shared-lun.md 10.3 and
+// 6.5). Each gate loads the definition's replicas and the pools and asks
+// pkg/validate, which the native CLI asks too. True means the caller may
+// go on; false means the error has been written.
+
+// sharedFacts returns the replicas of rdName and every storage pool. A
+// definition that does not exist has no replicas: the handler's own
+// lookup answers for it.
+func (s *Server) sharedFacts(ctx context.Context, rdName string) ([]apiv1.Resource, []apiv1.StoragePool, error) {
+	replicas, err := s.Store.Resources().ListByDefinition(ctx, rdName)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return nil, nil, fmt.Errorf("list resources of %s: %w", rdName, err)
+	}
+
+	pools, err := s.Store.StoragePools().List(ctx)
+	if err != nil {
+		return nil, nil, fmt.Errorf("list storage pools: %w", err)
+	}
+
+	return replicas, pools, nil
+}
+
+// writeSharedRefusal answers a guard's error, or the store error that
+// kept the guard from deciding.
+func writeSharedRefusal(w http.ResponseWriter, err, storeErr error) bool {
+	if storeErr != nil {
+		writeStoreError(w, storeErr)
+
+		return false
+	}
+
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+
+		return false
+	}
+
+	return true
+}
+
+// refuseSharedToggleDisk refuses toggle-disk and migrate-disk on a
+// definition in a shared pool, or into a shared pool on node.
+func (s *Server) refuseSharedToggleDisk(w http.ResponseWriter, r *http.Request, rdName, node, pool string) bool {
+	replicas, pools, err := s.sharedFacts(r.Context(), rdName)
+	if err != nil {
+		return writeSharedRefusal(w, nil, err)
+	}
+
+	var target *apiv1.StoragePool
+	if named, ok := validate.PoolNamed(pools, node, pool); ok {
+		target = &named
+	}
+
+	return writeSharedRefusal(w, validate.SharedToggleDisk(replicas, pools, target), nil)
+}
+
+// refuseSharedAttach refuses make-available, activate and deactivate on
+// a definition in a shared pool, or one whose pool on node is shared,
+// until the attach stage exists. Nothing is written to the store.
+func (s *Server) refuseSharedAttach(w http.ResponseWriter, r *http.Request, rdName, node, operation string) bool {
+	replicas, pools, err := s.sharedFacts(r.Context(), rdName)
+	if err != nil {
+		return writeSharedRefusal(w, nil, err)
+	}
+
+	var target *apiv1.StoragePool
+
+	rd, rdErr := s.Store.ResourceDefinitions().Get(r.Context(), rdName)
+	if rdErr == nil {
+		if named, ok := validate.PoolNamed(pools, node, rd.Props[apiv1.KeyStorPoolName]); ok {
+			target = &named
+		}
+	}
+
+	return writeSharedRefusal(w, validate.SharedAttach(operation, replicas, pools, target), nil)
+}
+
+// sharedSnapshotRefusal returns the refusal of a snapshot or clone of
+// rdName, nil when the definition is not in a shared pool. A refusal
+// wraps validate.ErrSharedSnapshot; any other error is the store's.
+func (s *Server) sharedSnapshotRefusal(ctx context.Context, rdName string) error {
+	replicas, pools, err := s.sharedFacts(ctx, rdName)
+	if err != nil {
+		return err
+	}
+
+	err = validate.SharedSnapshot(replicas, pools)
+	if err != nil {
+		return fmt.Errorf("resource definition %s: %w", rdName, err)
+	}
+
+	return nil
+}
+
+// refuseSharedReplicaCreate checks a replica about to be created against
+// 6.5: its pool, the definition's layer stack and its siblings.
+func (s *Server) refuseSharedReplicaCreate(w http.ResponseWriter, r *http.Request, rdName string, res *apiv1.Resource) bool {
+	replicas, pools, err := s.sharedFacts(r.Context(), rdName)
+	if err != nil {
+		return writeSharedRefusal(w, nil, err)
+	}
+
+	var pool *apiv1.StoragePool
+	if named, ok := validate.ReplicaPool(res, pools); ok {
+		pool = &named
+	}
+
+	var stack []string
+
+	rd, rdErr := s.Store.ResourceDefinitions().Get(r.Context(), rdName)
+	if rdErr == nil {
+		stack = s.resolveAutoplaceLayerStack(r.Context(), &rd)
+	}
+
+	return writeSharedRefusal(w, validate.SharedReplicaCreate(res, pool, stack, replicas, pools), nil)
+}
+
+// refuseSharedAutoplace checks an autoplace into shared pools: its
+// layer stack is STORAGE only, and it does not name local pools beside
+// the shared ones. The first result reports whether the autoplace goes
+// into shared pools; the second is false when the error has been written.
+func (s *Server) refuseSharedAutoplace(ctx context.Context, w http.ResponseWriter, rd *apiv1.ResourceDefinition,
+	filter *apiv1.AutoSelectFilter,
+) (bool, bool) {
+	pools, err := s.Store.StoragePools().List(ctx)
+	if err != nil {
+		return false, writeSharedRefusal(w, nil, err)
+	}
+
+	shared, err := validate.AutoplaceShared(filter, pools)
+	if err == nil && shared {
+		err = validate.SharedLayerStack(s.resolveAutoplaceLayerStack(ctx, rd))
+	}
+
+	return shared, writeSharedRefusal(w, err, nil)
+}

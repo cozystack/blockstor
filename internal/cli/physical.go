@@ -27,6 +27,7 @@ import (
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/naming"
 	"github.com/cozystack/blockstor/pkg/store"
+	"github.com/cozystack/blockstor/pkg/validate"
 
 	"github.com/cozystack/blockstor/internal/cli/command"
 )
@@ -69,6 +70,12 @@ func physicalStorageCreateDevicePool(ctx context.Context, run *runContext) error
 	provider, known := storageProviders[token]
 	if !known {
 		return fmt.Errorf("%w: unknown storage provider %q", command.ErrUsage, run.Flags.Positionals[0])
+	}
+
+	// docs/shared-lun.md 4.3: a shared LUN is initialised once, by the
+	// coordinator of its space, not by a device pool on one node.
+	if apiv1.IsSharedPoolKind(provider.kind) || run.Flags.Values["shared-space"] != "" {
+		return fmt.Errorf("%w: %w", command.ErrUsage, validate.ErrSharedDevicePool)
 	}
 
 	node := run.Flags.Positionals[1]

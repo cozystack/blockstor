@@ -77,6 +77,13 @@ func resourceToggleDisk(ctx context.Context, run *runContext) error {
 		return err
 	}
 
+	if !run.Flags.Cancel {
+		err = refuseSharedToggleDisk(ctx, run, rdName, node, run.Flags.Values["storage-pool"])
+		if err != nil {
+			return err
+		}
+	}
+
 	switch {
 	case run.Flags.Cancel:
 		return toggleDiskCancel(ctx, run, node, rdName)
@@ -347,6 +354,11 @@ func setInactive(ctx context.Context, run *runContext, inactive bool) error {
 	}
 
 	node, rdName, err := resourcePair(run, verb)
+	if err != nil {
+		return err
+	}
+
+	err = refuseSharedAttach(ctx, run, rdName, "resource "+verb)
 	if err != nil {
 		return err
 	}

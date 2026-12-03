@@ -1,0 +1,201 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/*
+Copyright 2026 Cozystack contributors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package cli_test
+
+import (
+	"context"
+	"slices"
+	"strings"
+	"testing"
+
+	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
+	"github.com/cozystack/blockstor/pkg/store"
+)
+
+// seedSharedCluster mirrors the REST door's fixture: a SHARED_LVM_THIN
+// pool "san" of space san-a on n1 and n2, an LVM_THIN pool "thin" on
+// n1..n3, the STORAGE-only definition pvc-s with replicas on n1 and n2 in
+// "san", and pvc-l with a replica on n1 in "thin".
+func seedSharedCluster(ctx context.Context, backend store.Store) {
+	for _, n := range []string{"n1", "n2", "n3"} {
+		_ = backend.Nodes().Create(ctx, &apiv1.Node{Name: n, Type: apiv1.NodeTypeSatellite})
+		_ = backend.StoragePools().Create(ctx, &apiv1.StoragePool{
+			StoragePoolName: "thin", NodeName: n, ProviderKind: apiv1.StoragePoolKindLVMThin,
+			FreeCapacity: 1 << 30, TotalCapacity: 1 << 30, SupportsSnapshot: true,
+		})
+	}
+
+	for _, n := range []string{"n1", "n2"} {
+		_ = backend.StoragePools().Create(ctx, &apiv1.StoragePool{
+			StoragePoolName: "san", NodeName: n, ProviderKind: apiv1.StoragePoolKindSharedLVMThin,
+			SharedSpaceID: "san-a", FreeCapacity: 1 << 30, TotalCapacity: 1 << 30,
+		})
+	}
+
+	for rd, replicas := range map[string]map[string]string{
+		"pvc-s": {"n1": "san", "n2": "san"},
+		"pvc-l": {"n1": "thin"},
+	} {
+		_ = backend.ResourceDefinitions().Create(ctx, &apiv1.ResourceDefinition{
+			Name: rd, LayerStack: []string{apiv1.LayerKindStorage},
+		})
+
+		for node, pool := range replicas {
+			_ = backend.Resources().Create(ctx, &apiv1.Resource{
+				Name: rd, NodeName: node, Props: map[string]string{apiv1.KeyStorPoolName: pool},
+			})
+		}
+	}
+}
+
+func cliReplicaFlags(t *testing.T, backend store.Store, rd string) map[string][]string {
+	t.Helper()
+
+	list, err := backend.Resources().ListByDefinition(t.Context(), rd)
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+
+	out := map[string][]string{}
+	for i := range list {
+		out[list[i].NodeName] = slices.Clone(list[i].Flags)
+	}
+
+	return out
+}
+
+func sameReplicaFlags(left, right map[string][]string) bool {
+	if len(left) != len(right) {
+		return false
+	}
+
+	for node, flags := range left {
+		other, ok := right[node]
+		if !ok || !slices.Equal(flags, other) {
+			return false
+		}
+	}
+
+	return true
+}
+
+// The native door refuses what the REST door refuses on shared pools
+// (docs/shared-lun.md 10.3, 6.5), and leaves the replicas as they were.
+func TestSharedPoolRefusalsNativeDoor(t *testing.T) {
+	t.Parallel()
+
+	cases := map[string]struct {
+		argv []string
+		want string
+	}{
+		"toggle-disk to diskless": {
+			[]string{"resource", "toggle-disk", "n1", "pvc-s", "--diskless"}, "toggle-disk is refused on shared pools",
+		},
+		"toggle-disk to diskful": {
+			[]string{"resource", "toggle-disk", "n1", "pvc-s", "--storage-pool", "san"}, "toggle-disk is refused on shared pools",
+		},
+		"migrate-disk": {
+			[]string{"resource", "toggle-disk", "n3", "pvc-s", "--migrate-from", "n1", "--storage-pool", "thin"},
+			"toggle-disk is refused on shared pools",
+		},
+		"toggle-disk of a local definition into a shared pool": {
+			[]string{"resource", "toggle-disk", "n2", "pvc-l", "--storage-pool", "san"}, "toggle-disk is refused on shared pools",
+		},
+		"activate":   {[]string{"resource", "activate", "n1", "pvc-s"}, "not served yet"},
+		"deactivate": {[]string{"resource", "deactivate", "n1", "pvc-s"}, "not served yet"},
+		"snapshot":   {[]string{"snapshot", "create", "pvc-s", "s1"}, "shared pools have no snapshots"},
+		"clone":      {[]string{"resource-definition", "clone", "pvc-s", "pvc-c"}, "shared pools have no snapshots"},
+		"diskless replica": {
+			[]string{"resource", "create", "n3", "pvc-s", "--diskless"}, "no diskless replicas",
+		},
+		"local replica of a shared definition": {
+			[]string{"resource", "create", "n3", "pvc-s", "--storage-pool", "thin"}, "one shared space and kind",
+		},
+		"autoplace with DRBD into a shared pool": {
+			[]string{"resource", "create", "pvc-new", "--auto-place", "2", "--storage-pool", "san", "--layer-list", "drbd,storage"},
+			"STORAGE only",
+		},
+		"device pool with a shared space": {
+			[]string{"physical-storage", "create-device-pool", "lvmthin", "n3", "/dev/sdb", "--pool-name", "san", "--shared-space", "san-a"},
+			"not served yet",
+		},
+		"device pool of a shared kind": {
+			[]string{"physical-storage", "create-device-pool", "shared-lvm", "n3", "/dev/sdb", "--pool-name", "san"},
+			"not served yet",
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			app, _, errBuf := newApp(t, func(ctx context.Context, backend store.Store) {
+				seedSharedCluster(ctx, backend)
+				_ = backend.ResourceDefinitions().Create(ctx, &apiv1.ResourceDefinition{Name: "pvc-new"})
+			})
+			backend := appStore(t, app)
+			before := map[string]map[string][]string{
+				"pvc-s": cliReplicaFlags(t, backend, "pvc-s"), "pvc-l": cliReplicaFlags(t, backend, "pvc-l"),
+				"pvc-new": cliReplicaFlags(t, backend, "pvc-new"),
+			}
+
+			if got := app.Run(t.Context(), tc.argv); got == 0 {
+				t.Fatalf("%v succeeded", tc.argv)
+			}
+
+			if !strings.Contains(errBuf.String(), tc.want) {
+				t.Fatalf("stderr %q does not name %q", errBuf.String(), tc.want)
+			}
+
+			for rd, flags := range before {
+				if after := cliReplicaFlags(t, backend, rd); !sameReplicaFlags(after, flags) {
+					t.Fatalf("%s changed: %v -> %v", rd, flags, after)
+				}
+			}
+
+			snaps, err := backend.Snapshots().List(t.Context())
+			if err != nil || len(snaps) != 0 {
+				t.Fatalf("snapshots after a refusal: %v %v", snaps, err)
+			}
+		})
+	}
+}
+
+// An autoplace into a shared pool places several replicas without DRBD,
+// all in the one space.
+func TestSharedAutoplaceNativeDoor(t *testing.T) {
+	t.Parallel()
+
+	app, _, errBuf := newApp(t, func(ctx context.Context, backend store.Store) {
+		seedSharedCluster(ctx, backend)
+		_ = backend.ResourceDefinitions().Create(ctx, &apiv1.ResourceDefinition{
+			Name: "pvc-new", LayerStack: []string{apiv1.LayerKindStorage},
+		})
+	})
+
+	argv := []string{"resource", "create", "pvc-new", "--auto-place", "2", "--storage-pool", "san"}
+	if got := app.Run(t.Context(), argv); got != 0 {
+		t.Fatalf("autoplace exit %d: %s", got, errBuf.String())
+	}
+
+	flags := cliReplicaFlags(t, appStore(t, app), "pvc-new")
+	if _, n1 := flags["n1"]; !n1 || len(flags) != 2 {
+		t.Fatalf("replicas %v; want n1 and n2 in san", flags)
+	}
+}
