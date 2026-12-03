@@ -134,7 +134,7 @@ func (r *Runner) register(ctx context.Context, spaceID string) error {
 	if seen.KeyEpoch == member.KeyEpoch {
 		switch {
 		case seen.State == crdv1alpha1.SharedSpaceNodeRegistered:
-			return r.check(ctx, spaceID, dev, member, key)
+			return r.check(ctx, spaceID, dev, member, key, nil)
 		case seen.Reason == reservation.ReasonRegistrationLost:
 			return nil // the controller gives the next epoch (D44)
 		}
@@ -207,9 +207,14 @@ func (r *Runner) registerFresh(ctx context.Context, space *crdv1alpha1.SharedSpa
 		return errors.Join(fmt.Errorf("%w: %s unregistered", errEpochMoved, reservation.FormatKey(key)), err, undo, kill)
 	}
 
-	r.Log.Info("registered the reservation key", "space", space.Name, "key", reservation.FormatKey(key))
+	// The key is checked as every pass checks it before Registered is
+	// written: a key the device listed already may be another nexus's
+	// (m5 of review r3).
+	return r.check(ctx, space.Name, dev, member, key, func() error {
+		r.Log.Info("registered the reservation key", "space", space.Name, "key", reservation.FormatKey(key))
 
-	return r.writeEntry(ctx, space.Name, member, crdv1alpha1.SharedSpaceNodeRegistered, "")
+		return r.writeEntry(ctx, space.Name, member, crdv1alpha1.SharedSpaceNodeRegistered, "")
+	})
 }
 
 // waitForCoordinator: on a space whose reservation is held, another
@@ -369,28 +374,47 @@ func (r *Runner) ownMember(ctx context.Context, spaceID string) (*crdv1alpha1.Sh
 // the controller gives a new epoch, and the node is admitted again by the
 // ordinary path (kill, fresh registration).
 func (r *Runner) check(ctx context.Context, spaceID string, dev reservation.Device,
-	member crdv1alpha1.SharedSpaceMember, key uint64,
+	member crdv1alpha1.SharedSpaceMember, key uint64, onHeld func() error,
 ) error {
-	listed, err := reservation.Listed(dev, key)
+	ok, err := held(dev, key)
 	if err != nil {
-		return fmt.Errorf("check the registration of %s: %w", reservation.FormatKey(key), err)
+		return err
 	}
 
-	if listed {
-		err = dev.Register(key, key)
-		if err == nil {
+	if ok {
+		if onHeld == nil {
 			return nil
 		}
 
-		if errors.Is(err, reservation.ErrTransient) {
-			return fmt.Errorf("check the registration of %s: %w", reservation.FormatKey(key), err)
-		}
+		return onHeld()
 	}
 
 	r.Log.Info("the reservation key is not registered through this node's device", "space", spaceID,
-		"key", reservation.FormatKey(key), "listed", listed, "err", err)
+		"key", reservation.FormatKey(key))
 
 	return r.writeEntry(ctx, spaceID, member, crdv1alpha1.SharedSpaceNodeUnregistered, reservation.ReasonRegistrationLost)
+}
+
+// held reports whether this node's device holds key: the device lists it,
+// and REGISTER with key as both the old and the new key succeeds through
+// it, which it cannot when the key belongs to another nexus. A transient
+// error or an unreadable list is an error, not an answer.
+func held(dev reservation.Device, key uint64) (bool, error) {
+	listed, err := reservation.Listed(dev, key)
+	if err != nil {
+		return false, fmt.Errorf("check the registration of %s: %w", reservation.FormatKey(key), err)
+	}
+
+	if !listed {
+		return false, nil
+	}
+
+	err = dev.Register(key, key)
+	if errors.Is(err, reservation.ErrTransient) {
+		return false, fmt.Errorf("check the registration of %s: %w", reservation.FormatKey(key), err)
+	}
+
+	return err == nil, nil
 }
 
 // registerKey registers the key of epoch on the device. A key already

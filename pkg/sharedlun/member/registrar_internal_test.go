@@ -558,6 +558,26 @@ func TestTheEntryTellsTheConflictsAreUnwatched(t *testing.T) {
 	}
 }
 
+// m5 of review r3: a fresh registration is checked before Registered is
+// written; a key the device lists but that belongs to an older nexus of
+// the node is not this nexus's registration.
+func TestAFreshRegistrationIsCheckedFirst(t *testing.T) {
+	t.Parallel()
+
+	w := newRegWorld(t, 2, nil)
+	w.runner.Swept.Mark("san-a")
+	w.target.RegisterAs("old-port", reservation.Key(node, 2))
+
+	err := w.register(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if e := w.entry(t); e.State != crdv1alpha1.SharedSpaceNodeUnregistered || e.Reason != reservation.ReasonRegistrationLost {
+		t.Fatalf("a key held by another nexus must not be reported Registered, got %+v", e)
+	}
+}
+
 // movingReader answers the space as stored, and after the first read
 // with node-b's member moved by change.
 type movingReader struct {
