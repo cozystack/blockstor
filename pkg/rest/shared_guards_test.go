@@ -424,11 +424,15 @@ func TestSharedAutoplaceGate(t *testing.T) {
 	}
 }
 
-// docs/shared-lun.md 4.3: `ps cdp` does not make shared pools until the
-// coordinator initialises a LUN once.
+// docs/shared-lun.md 4.3: `ps cdp` makes a shared pool only as the door
+// that initialises one LUN: lvm or lvmthin, one device, a volume group.
 func TestSharedDevicePoolRefused(t *testing.T) {
 	cases := map[string]string{
-		"shared space": `{"provider_kind":"LVM_THIN","device_paths":["/dev/sdb"],"with_storage_pool":{"name":"san","shared_space":"san-a"}}`,
+		"shared space, no VG": `{"provider_kind":"LVM_THIN","device_paths":["/dev/sdb"],"with_storage_pool":{"name":"san","shared_space":"san-a"}}`,
+		"shared space, two devices": `{"provider_kind":"LVM","pool_name":"san_a","device_paths":["/dev/sdb","/dev/sdc"],` +
+			`"with_storage_pool":{"name":"san","shared_space":"san-a"}}`,
+		"shared space, ZFS": `{"provider_kind":"ZFS","pool_name":"san_a","device_paths":["/dev/sdb"],` +
+			`"with_storage_pool":{"name":"san","shared_space":"san-a"}}`,
 		"external locking": `{"provider_kind":"LVM","device_paths":["/dev/sdb"],` +
 			`"with_storage_pool":{"name":"san","external_locking":true}}`,
 		"shared kind": `{"provider_kind":"SHARED_LVM","device_paths":["/dev/sdb"],"with_storage_pool":{"name":"san"}}`,
@@ -442,7 +446,7 @@ func TestSharedDevicePoolRefused(t *testing.T) {
 			defer stop()
 
 			code, got := sharedCall(t, http.MethodPost, base+"/v1/physical-storage/n3", body)
-			refused := strings.Contains(got, "not served yet") || strings.Contains(got, "external_locking is not supported")
+			refused := strings.Contains(got, "a shared pool is created by") || strings.Contains(got, "external_locking is not supported")
 			if code != http.StatusBadRequest || !refused {
 				t.Fatalf("got %d %s; want 400", code, got)
 			}

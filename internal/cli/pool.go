@@ -116,6 +116,10 @@ func storagePoolCreate(ctx context.Context, run *runContext) error {
 		return fmt.Errorf("%w: %w", command.ErrUsage, err)
 	}
 
+	if apiv1.IsSharedPoolKind(pool.ProviderKind) {
+		return createSharedPool(ctx, run, pool, provider, backing)
+	}
+
 	err = checkPoolTarget(ctx, run, pool.NodeName, provider, backing)
 	if err != nil {
 		return err
@@ -211,9 +215,20 @@ func storagePoolDelete(ctx context.Context, run *runContext) error {
 		}
 	}
 
+	existing, getErr := run.Store.StoragePools().Get(ctx, node, pool)
+
 	err := run.Store.StoragePools().Delete(ctx, node, pool)
 	if err != nil && !isNotFound(err) {
 		return fmt.Errorf("delete storage pool %s on %s: %w", pool, node, err)
+	}
+
+	// docs/shared-lun.md D26: the node property goes with the node's
+	// last pool of the space.
+	if getErr == nil && apiv1.IsSharedPoolKind(existing.ProviderKind) {
+		err = store.UnregisterSharedPool(ctx, run.Store, node, existing.SharedSpaceID)
+		if err != nil {
+			return fmt.Errorf("storage pool %s deleted: %w", pool, err)
+		}
 	}
 
 	return nil

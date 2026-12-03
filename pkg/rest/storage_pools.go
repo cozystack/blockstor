@@ -189,6 +189,8 @@ func (s *Server) handleNodeStoragePoolDelete(w http.ResponseWriter, r *http.Requ
 	force := isForce(r)
 	ctx := r.Context()
 
+	var deleted apiv1.StoragePool
+
 	(&deleteWithRollback[apiv1.StoragePool]{
 		refuseIfReferenced: func() bool {
 			// Bug 152 escape hatch (mirrors Bug 92 node delete,
@@ -207,7 +209,10 @@ func (s *Server) handleNodeStoragePoolDelete(w http.ResponseWriter, r *http.Requ
 			return s.refuseSPDeleteIfReferenced(w, r, node, pool)
 		},
 		capture: func() (apiv1.StoragePool, bool) {
-			return s.captureStoragePool(ctx, node, pool)
+			captured, ok := s.captureStoragePool(ctx, node, pool)
+			deleted = captured
+
+			return captured, ok
 		},
 		remove: func() error {
 			return s.Store.StoragePools().Delete(ctx, node, pool)
@@ -236,6 +241,15 @@ func (s *Server) handleNodeStoragePoolDelete(w http.ResponseWriter, r *http.Requ
 			}})
 		},
 		writeSuccess: func() {
+			// docs/shared-lun.md D26: the node property goes with the
+			// node's last pool of the space.
+			err := s.dropSharedNodeProp(ctx, &deleted)
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "storage pool deleted, "+err.Error())
+
+				return
+			}
+
 			writeJSON(w, http.StatusOK, []apiv1.APICallRc{{
 				RetCode: maskInfo,
 				Message: "storage pool deleted: " + pool + " on " + node,
@@ -619,6 +633,12 @@ func (s *Server) handleNodeStoragePoolCreate(w http.ResponseWriter, r *http.Requ
 	// exact symptom). Permissive when the satellite hasn't published
 	// a discovery list yet — mid-bootstrap or older-build satellites
 	// MUST NOT deadlock fresh clusters.
+	if apiv1.IsSharedPoolKind(body.ProviderKind) {
+		s.createSharedStoragePool(r.Context(), w, &nodeObj, &body)
+
+		return
+	}
+
 	if refusalMsg, refused := refuseUnknownBackingStorage(&nodeObj, &body); refused {
 		writeJSON(w, http.StatusBadRequest, []apiv1.APICallRc{{
 			RetCode: apiCallRcError | apiCallRcFailInvldStorPoolName,
@@ -636,23 +656,22 @@ func (s *Server) handleNodeStoragePoolCreate(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	createErr := s.Store.StoragePools().Create(r.Context(), &body)
-	if createErr == nil {
+	s.writeStoragePoolCreate(w, &body, node, s.Store.StoragePools().Create(r.Context(), &body))
+}
+
+// writeStoragePoolCreate answers a storage-pool create by its outcome.
+func (s *Server) writeStoragePoolCreate(w http.ResponseWriter, body *apiv1.StoragePool, node string, createErr error) {
+	switch {
+	case createErr == nil:
 		writeJSON(w, http.StatusCreated, []apiv1.APICallRc{{
 			RetCode: maskInfo,
 			Message: "storage pool created: " + body.StoragePoolName + " on " + node,
 		}})
-
-		return
+	case errors.Is(createErr, store.ErrAlreadyExists):
+		s.refuseDuplicateStoragePool(w, body, node)
+	default:
+		writeStoreError(w, createErr)
 	}
-
-	if errors.Is(createErr, store.ErrAlreadyExists) {
-		s.refuseDuplicateStoragePool(w, &body, node)
-
-		return
-	}
-
-	writeStoreError(w, createErr)
 }
 
 // decodeStoragePoolCreate parses the POST body, normalises NodeName

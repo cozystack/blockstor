@@ -138,9 +138,10 @@ type physicalStorageCreatePoolDetails struct {
 	Props map[string]string `json:"props,omitempty"`
 
 	// SharedSpace and ExternalLocking are LINSTOR's shared-pool knobs.
-	// Both are refused: a shared LUN is initialised once, by the
-	// coordinator of its space, and blockstor has no external lock
-	// manager mode (docs/shared-lun.md 4.3, D6).
+	// A shared space on an LVM or LVM_THIN device pool claims the space
+	// and has the coordinator initialise the one device; external
+	// locking is refused, blockstor has no lock manager mode
+	// (docs/shared-lun.md 4.3, D6).
 	SharedSpace     string `json:"shared_space,omitempty"`
 	ExternalLocking bool   `json:"external_locking,omitempty"`
 }
@@ -174,6 +175,12 @@ func (s *Server) handlePhysicalStorageCreate(w http.ResponseWriter, r *http.Requ
 	// have observed the just-discovered device yet. Retry the match
 	// under the standard cache-lag budget instead of 404-ing a valid
 	// `ps cdp` — see pkg/rest/cache_retry.go.
+	if req.WithStoragePool != nil && req.WithStoragePool.SharedSpace != "" {
+		s.createSharedDevicePool(w, r, node, &req)
+
+		return
+	}
+
 	targets, busy, err := pickCDPDevicesWithCacheRetry(r.Context(), s.Store, node, req.DevicePaths)
 	if err != nil {
 		writeStoreError(w, err)
@@ -299,22 +306,24 @@ func decodePhysicalStorageCreateRequest(w http.ResponseWriter, r *http.Request) 
 		return req, false
 	}
 
-	err := refuseSharedDevicePool(&req)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-
-		return req, false
-	}
-
 	normalized, ok := normalizeProviderKind(req.ProviderKind)
-	if !ok {
+	if !ok && !apiv1.IsSharedPoolKind(strings.ToUpper(strings.TrimSpace(req.ProviderKind))) {
 		writeError(w, http.StatusBadRequest,
 			"provider_kind: unknown value "+req.ProviderKind)
 
 		return req, false
 	}
 
-	req.ProviderKind = normalized
+	if ok {
+		req.ProviderKind = normalized
+	}
+
+	err := refuseSharedDevicePool(&req)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+
+		return req, false
+	}
 
 	if len(req.DevicePaths) == 0 {
 		writeError(w, http.StatusBadRequest, "device_paths is required")
@@ -917,7 +926,13 @@ func refuseSharedDevicePool(req *physicalStorageCreateRequest) error {
 		return validate.ErrExternalLocking
 	}
 
-	if req.WithStoragePool.SharedSpace != "" {
+	if req.WithStoragePool.SharedSpace == "" {
+		return nil
+	}
+
+	// docs/shared-lun.md 4.3: a shared space on `ps cdp lvm|lvmthin` is
+	// the door that initialises one LUN, named by one device.
+	if _, ok := sharedDevicePoolKinds[req.ProviderKind]; !ok || len(req.DevicePaths) != 1 || req.PoolName == "" {
 		return validate.ErrSharedDevicePool
 	}
 

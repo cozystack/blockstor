@@ -1,0 +1,264 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/*
+Copyright 2026 Cozystack contributors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package store
+
+import (
+	"context"
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"math/big"
+	"strings"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/validation"
+
+	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
+	"github.com/cozystack/blockstor/pkg/naming"
+)
+
+// Refusals of the doors that create a shared pool (docs/shared-lun.md 4.3).
+var (
+	// ErrSharedSpaceID: the id names a Kubernetes object, the space's.
+	ErrSharedSpaceID = errors.New("a shared space id must be a lowercase DNS-1123 subdomain")
+	// ErrSharedKindNotServed: the node's satellite has not reported the
+	// kind, so it is older than the shared kinds (11).
+	ErrSharedKindNotServed = errors.New("the node's satellite does not serve this pool kind; upgrade it first")
+	// ErrSharedVGName: the space's volume group is another one.
+	ErrSharedVGName = errors.New("the shared space has another volume group")
+	// ErrSharedVGInvalid: the pool names no plain volume group.
+	ErrSharedVGInvalid = errors.New("a shared pool names a volume group, without a thin pool")
+	// ErrNoSharedStore: the store does not keep shared objects.
+	ErrNoSharedStore = errors.New("this store does not keep shared spaces")
+)
+
+// propLvmVG is where a pool's volume group is named.
+const propLvmVG = "StorDriver/LvmVg"
+
+// sharedNodePropValue is the value of the property of D26.
+const sharedNodePropValue = "true"
+
+// SharedClaim is what `ps cdp` with a shared space records: the node
+// allowed to initialise the LUN and the device it names there.
+type SharedClaim struct {
+	SpaceID string
+	VGName  string
+	Node    string
+	Device  string
+}
+
+// ClaimSharedSpace is the first door of 4.3: it creates the space with the
+// one node allowed to initialise it and the PV UUID it will write.
+// Creating the object is the claim; it reports false when the space
+// already existed, and then changes nothing.
+func ClaimSharedSpace(ctx context.Context, st Store, claim SharedClaim) (bool, error) {
+	shared, ok := st.(SharedStore)
+	if !ok {
+		return false, ErrNoSharedStore
+	}
+
+	err := checkSharedNames(claim.SpaceID, claim.VGName)
+	if err != nil {
+		return false, err
+	}
+
+	space := &crdv1alpha1.SharedSpace{
+		ObjectMeta: metav1.ObjectMeta{Name: claim.SpaceID, Annotations: map[string]string{
+			crdv1alpha1.SharedSpaceInitNodeAnnotation:   claim.Node,
+			crdv1alpha1.SharedSpaceInitDeviceAnnotation: claim.Device,
+		}},
+		Spec:   crdv1alpha1.SharedSpaceSpec{VGName: claim.VGName},
+		Status: crdv1alpha1.SharedSpaceStatus{PVUUIDs: []string{NewPVUUID()}},
+	}
+
+	err = shared.SharedSpaces().Create(ctx, space)
+	if errors.Is(err, ErrAlreadyExists) {
+		return false, nil
+	}
+
+	if err != nil {
+		return false, fmt.Errorf("claim shared space %s: %w", claim.SpaceID, err)
+	}
+
+	return true, nil
+}
+
+// RegisterSharedPool is the second and third door of 4.3: it registers a
+// node's pool of a shared space, and gives the node the property of D26 in
+// the same call. A pool of a shared kind on a node without the property
+// is never placed on (10.4), so the pool is created first; when the
+// property cannot be written the pool is removed again.
+//
+// When the space does not exist yet, the space is created for the node's
+// satellite to adopt the volume group it sees under the pool's name; the
+// caller's beforeAdopt runs first and may refuse.
+func RegisterSharedPool(ctx context.Context, st Store, node *apiv1.Node, pool *apiv1.StoragePool, beforeAdopt func() error) error {
+	shared, ok := st.(SharedStore)
+	if !ok {
+		return ErrNoSharedStore
+	}
+
+	vgName := pool.Props[propLvmVG]
+
+	err := checkSharedNames(pool.SharedSpaceID, vgName)
+	if err != nil {
+		return err
+	}
+
+	if !node.SatelliteServes(pool.ProviderKind) {
+		return fmt.Errorf("%w: %s on %s", ErrSharedKindNotServed, pool.ProviderKind, node.Name)
+	}
+
+	err = ensureSharedSpace(ctx, shared, node.Name, pool.SharedSpaceID, vgName, beforeAdopt)
+	if err != nil {
+		return err
+	}
+
+	err = st.StoragePools().Create(ctx, pool)
+	if err != nil {
+		return err //nolint:wrapcheck // the caller maps the store's errors
+	}
+
+	err = st.Nodes().PatchProps(ctx, node.Name, func(props map[string]string) error {
+		props[apiv1.SharedSpaceNodeProp(pool.SharedSpaceID)] = sharedNodePropValue
+
+		return nil
+	})
+	if err != nil {
+		rollback := st.StoragePools().Delete(ctx, pool.NodeName, pool.StoragePoolName)
+
+		return errors.Join(fmt.Errorf("mark %s a node of shared space %s: %w", node.Name, pool.SharedSpaceID, err), rollback)
+	}
+
+	return nil
+}
+
+// ensureSharedSpace checks that the space exists with the pool's volume
+// group, or creates it for adoption from node.
+func ensureSharedSpace(ctx context.Context, shared SharedStore, node, spaceID, vgName string, beforeAdopt func() error) error {
+	space, err := shared.SharedSpaces().Get(ctx, spaceID)
+	if err == nil {
+		if space.Spec.VGName != vgName {
+			return fmt.Errorf("%w: %s holds %s, the pool names %s", ErrSharedVGName, spaceID, space.Spec.VGName, vgName)
+		}
+
+		return nil
+	}
+
+	if !errors.Is(err, ErrNotFound) {
+		return fmt.Errorf("get shared space %s: %w", spaceID, err)
+	}
+
+	if beforeAdopt != nil {
+		err = beforeAdopt()
+		if err != nil {
+			return err
+		}
+	}
+
+	err = shared.SharedSpaces().Create(ctx, &crdv1alpha1.SharedSpace{
+		ObjectMeta: metav1.ObjectMeta{Name: spaceID, Annotations: map[string]string{
+			crdv1alpha1.SharedSpaceAdoptNodeAnnotation: node,
+		}},
+		Spec: crdv1alpha1.SharedSpaceSpec{VGName: vgName},
+	})
+	if errors.Is(err, ErrAlreadyExists) {
+		// Another door won the race; its space decides.
+		return ensureSharedSpace(ctx, shared, node, spaceID, vgName, nil)
+	}
+
+	if err != nil {
+		return fmt.Errorf("create shared space %s for adoption: %w", spaceID, err)
+	}
+
+	return nil
+}
+
+// UnregisterSharedPool removes the property of D26 from a node whose last
+// pool of the space was deleted.
+func UnregisterSharedPool(ctx context.Context, st Store, node, spaceID string) error {
+	if spaceID == "" {
+		return nil
+	}
+
+	pools, err := st.StoragePools().List(ctx)
+	if err != nil {
+		return fmt.Errorf("list storage pools: %w", err)
+	}
+
+	for i := range pools {
+		if naming.Same(pools[i].NodeName, node) && apiv1.IsSharedPoolKind(pools[i].ProviderKind) &&
+			pools[i].SharedSpaceID == spaceID {
+			return nil
+		}
+	}
+
+	err = st.Nodes().PatchProps(ctx, node, func(props map[string]string) error {
+		delete(props, apiv1.SharedSpaceNodeProp(spaceID))
+
+		return nil
+	})
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		return fmt.Errorf("unmark %s as a node of shared space %s: %w", node, spaceID, err)
+	}
+
+	return nil
+}
+
+func checkSharedNames(spaceID, vgName string) error {
+	if len(validation.IsDNS1123Subdomain(spaceID)) > 0 {
+		return fmt.Errorf("%w: %q", ErrSharedSpaceID, spaceID)
+	}
+
+	if vgName == "" || strings.ContainsAny(vgName, "/ ") {
+		return fmt.Errorf("%w: %q", ErrSharedVGInvalid, vgName)
+	}
+
+	return nil
+}
+
+// NewPVUUID returns a random UUID in LVM's form: 32 characters of
+// [0-9A-Za-z] in groups of 6-4-4-4-4-4-6.
+func NewPVUUID() string {
+	const alphabet = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+	groups := []int{6, 4, 4, 4, 4, 4, 6}
+
+	var out strings.Builder
+
+	limit := big.NewInt(int64(len(alphabet)))
+
+	for i, size := range groups {
+		if i > 0 {
+			out.WriteByte('-')
+		}
+
+		for range size {
+			n, err := rand.Int(rand.Reader, limit)
+			if err != nil {
+				panic(fmt.Sprintf("read random: %v", err))
+			}
+
+			out.WriteByte(alphabet[n.Int64()])
+		}
+	}
+
+	return out.String()
+}

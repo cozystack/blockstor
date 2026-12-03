@@ -41,7 +41,7 @@ func TestStoragePoolCreateSharedKinds(t *testing.T) {
 			t.Parallel()
 
 			app, _, errBuf := newApp(t, func(ctx context.Context, backend store.Store) {
-				_ = backend.Nodes().Create(ctx, &apiv1.Node{Name: "node-1"})
+				_ = backend.Nodes().Create(ctx, &apiv1.Node{Name: "node-1", ServedProviders: []string{kind}})
 			})
 
 			argv := []string{"sp", "c", token, "node-1", "san", "san_a", "--shared-space", "san-a"}
@@ -79,5 +79,71 @@ func TestStoragePoolCreateSharedNeedsSpace(t *testing.T) {
 	_, err := appStore(t, app).StoragePools().Get(t.Context(), "node-1", "san")
 	if err == nil {
 		t.Fatal("the refused pool is in the store")
+	}
+}
+
+// docs/shared-lun.md 4.3 through the native door: create-device-pool with
+// a shared space claims the space for this node and device and does not
+// stamp the device; sp create registers the node with the property of D26;
+// sp delete of the node's last pool of the space drops the property.
+func TestSharedDoorsNativeCLI(t *testing.T) {
+	t.Parallel()
+
+	served := []string{apiv1.StoragePoolKindSharedLVM, apiv1.StoragePoolKindSharedLVMThin}
+
+	app, _, errBuf := newApp(t, func(ctx context.Context, backend store.Store) {
+		for _, node := range []string{"node-1", "node-2"} {
+			_ = backend.Nodes().Create(ctx, &apiv1.Node{Name: node, ServedProviders: served})
+		}
+
+		_ = backend.PhysicalDevices().Create(ctx, &apiv1.PhysicalDevice{
+			Name: "node-1.sdb", NodeName: "node-1", StableID: "sdb", DevicePath: "/dev/sdb", Phase: "Available",
+		})
+	})
+	backend := appStore(t, app)
+	shared, _ := backend.(store.SharedStore)
+
+	run := func(argv ...string) {
+		t.Helper()
+
+		if got := app.Run(t.Context(), argv); got != 0 {
+			t.Fatalf("%v: exit %d (%s)", argv, got, errBuf.String())
+		}
+	}
+
+	member := func(node string) bool {
+		t.Helper()
+
+		n, err := backend.Nodes().Get(t.Context(), node)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return apiv1.NodeInSharedSpace(n.Props, "san-a")
+	}
+
+	run("physical-storage", "create-device-pool", "lvm", "node-1", "/dev/sdb", "--pool-name", "san_a", "--shared-space", "san-a")
+
+	space, err := shared.SharedSpaces().Get(t.Context(), "san-a")
+	if err != nil || space.Annotations["blockstor.org/initialize-node"] != "node-1" ||
+		space.Annotations["blockstor.org/initialize-device"] != "/dev/sdb" || len(space.Status.PVUUIDs) != 1 {
+		t.Fatalf("space %+v %v", space, err)
+	}
+
+	dev, _ := backend.PhysicalDevices().Get(t.Context(), "node-1.sdb")
+	if dev.AttachTo != nil || !member("node-1") {
+		t.Fatalf("device stamped %+v, or node-1 not a member", dev.AttachTo)
+	}
+
+	run("sp", "c", "shared-lvm", "node-2", "san_a", "san_a", "--shared-space", "san-a")
+
+	if !member("node-2") {
+		t.Fatal("node-2 is not a member after sp create")
+	}
+
+	run("sp", "d", "node-2", "san_a")
+
+	if member("node-2") {
+		t.Fatal("node-2 kept the property after its last pool of the space was deleted")
 	}
 }

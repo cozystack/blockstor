@@ -65,11 +65,13 @@ var (
 	// that does not carry the space's node property yet (D26).
 	ErrSharedNodeNotInSpace = errors.New("the node does not belong to the shared space yet")
 
-	// ErrSharedDevicePool refuses `ps cdp` with a shared space until
-	// the coordinator can initialise a LUN once (docs/shared-lun.md 4.3).
+	// ErrSharedDevicePool refuses a `ps cdp` that would make a shared
+	// pool other than through the one door of docs/shared-lun.md 4.3:
+	// provider lvm or lvmthin, one device, a volume group name and a
+	// shared space.
 	ErrSharedDevicePool = errors.New(
-		"physical-storage create-device-pool with a shared space is not served yet: a shared LUN is initialised " +
-			"once, by the coordinator of its space")
+		"a shared pool is created by physical-storage create-device-pool lvm|lvmthin with one device, " +
+			"--pool-name and a shared space")
 )
 
 // PoolNamed returns the pool called name on node from pools.

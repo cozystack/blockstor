@@ -46,8 +46,7 @@ func readSharedBody(t *testing.T, resp *http.Response) string {
 // as LVM with shared_space and free_space_mgr_name set to the id, while
 // the store keeps the real kind (docs/shared-lun.md 4.2).
 func TestSPCreateSharedKindWireMapping(t *testing.T) {
-	st := store.NewInMemory()
-	seedNodeForF2(t, st, "node-a")
+	st := doorStore(t)
 
 	base, stop := startServerWithStore(t, st)
 	defer stop()
