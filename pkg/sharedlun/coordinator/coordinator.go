@@ -1,0 +1,316 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/*
+Copyright 2026 Cozystack contributors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+// Package coordinator is the metadata coordinator of a shared space
+// (docs/shared-lun.md, section 5): the one satellite that writes the
+// volume group's metadata, elected by a Lease, allowed to write only on
+// evidence about its predecessor, bounded by its own deadline, and
+// checking before every write that nobody else wrote.
+package coordinator
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/go-logr/logr"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/util/retry"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	"github.com/cozystack/blockstor/pkg/sharedlun/vg"
+)
+
+// Errors of a refused metadata command.
+var (
+	// ErrDeadline: less than a command timeout is left on the holder's
+	// own timer, so the command could outlive the role.
+	ErrDeadline = errors.New("the coordinator's deadline does not leave room for a metadata command")
+	// ErrMetadataInconsistent: the on-disk metadata is not what the last
+	// coordinator wrote. Nothing is written until it is restored.
+	ErrMetadataInconsistent = errors.New("the volume group's metadata differs from what the coordinator recorded")
+	// ErrTermEnded: the term ended while a command ran; the rest of the
+	// operation is the next coordinator's.
+	ErrTermEnded = errors.New("the coordinator's term ended")
+)
+
+// DeviceResolver finds the devices of a space's PVs on this node (D8).
+type DeviceResolver interface {
+	Resolve(ctx context.Context, pvUUIDs []string) ([]string, error)
+}
+
+// DefaultBackupDir is where the coordinator keeps the metadata copies
+// of 5.2, one directory per space.
+const DefaultBackupDir = "/var/lib/blockstor/shared"
+
+// DefaultKeep is how many metadata copies a node keeps per space.
+const DefaultKeep = 20
+
+// Config is what a coordinator of one space needs.
+type Config struct {
+	// Node is this satellite's node name.
+	Node string
+	// SpaceID is the shared space.
+	SpaceID string
+	// Client reads and writes the SharedSpace and SharedVolume objects.
+	Client client.Client
+	// LVM runs the commands on the volume group.
+	LVM vg.LVM
+	// Devices resolves the LUN's devices on this node.
+	Devices DeviceResolver
+	// BackupDir is the root of the metadata copies; empty means
+	// DefaultBackupDir.
+	BackupDir string
+	// Keep is how many copies are kept; zero means DefaultKeep.
+	Keep int
+	// Timings are D10's.
+	Timings Timings
+	// Log is the coordinator's logger.
+	Log logr.Logger
+}
+
+// Coordinator is one term of one node as coordinator of one space: it
+// starts when the node acquires the Lease and ends when it loses it.
+type Coordinator struct {
+	cfg      Config
+	deadline *Deadline
+	// backedUp is set once the metadata was copied after taking over.
+	backedUp bool
+	// lastBackup is the path of the newest copy this term wrote.
+	lastBackup string
+}
+
+// New returns a coordinator whose commands are bounded by deadline.
+func New(cfg *Config, deadline *Deadline) *Coordinator {
+	if cfg.BackupDir == "" {
+		cfg.BackupDir = DefaultBackupDir
+	}
+
+	if cfg.Keep == 0 {
+		cfg.Keep = DefaultKeep
+	}
+
+	return &Coordinator{cfg: *cfg, deadline: deadline}
+}
+
+// Lead runs the term: it waits until it may write (D30), then reconciles
+// the space every resync until ctx ends, and steps down. It returns only
+// after its last command returned, so a step-down never clears the field
+// while a command of this node may still be running.
+func (c *Coordinator) Lead(ctx context.Context) {
+	if !c.takeOver(ctx) {
+		return
+	}
+
+	defer c.stepDown() //nolint:contextcheck // the step-down outlives the term's cancelled ctx
+
+	ticker := time.NewTicker(c.cfg.Timings.Resync)
+	defer ticker.Stop()
+
+	for {
+		err := c.pass(ctx)
+		if err != nil && ctx.Err() == nil {
+			c.cfg.Log.Info("shared space pass failed", "space", c.cfg.SpaceID, "err", err)
+		}
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+// takeOver is D30: a new holder writes only when coordinator.node is empty
+// or names itself. Otherwise the previous coordinator went away without
+// stepping down, and may have a command in flight; the field is cleared by
+// fence evidence or by that node itself once it is back and idle. Until
+// then the space's metadata is frozen. It reports false when ctx ended
+// first.
+func (c *Coordinator) takeOver(ctx context.Context) bool {
+	for {
+		claimed, previous, err := c.claim(ctx)
+		if err != nil && ctx.Err() == nil {
+			c.cfg.Log.Info("claim the shared space", "space", c.cfg.SpaceID, "err", err)
+		}
+
+		if claimed {
+			return true
+		}
+
+		if previous != "" {
+			c.setCondition(ctx, crdv1alpha1.SharedSpaceConditionCoordinatorReady, metav1.ConditionFalse,
+				"WaitingForPrevious", fmt.Sprintf("node %s coordinated this space and did not step down; "+
+					"metadata is frozen until it is back and idle or fenced (docs/shared-lun.md 5.2)", previous))
+		}
+
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(c.cfg.Timings.RetryPeriod):
+		}
+	}
+}
+
+// claim writes this node into coordinator.node when the field is empty or
+// already names it. It returns the node that holds the field otherwise.
+func (c *Coordinator) claim(ctx context.Context) (bool, string, error) {
+	claimed := false
+	previous := ""
+
+	err := c.updateSpace(ctx, func(space *crdv1alpha1.SharedSpace) bool {
+		holder := space.Status.Coordinator.Node
+		if holder != "" && !strings.EqualFold(holder, c.cfg.Node) {
+			previous = holder
+
+			return false
+		}
+
+		claimed = true
+		now := metav1.Now()
+		space.Status.Coordinator = crdv1alpha1.SharedSpaceCoordinator{Node: c.cfg.Node, Since: &now}
+
+		return true
+	})
+
+	return claimed && err == nil, previous, err
+}
+
+// stepDown clears coordinator.node, the last act of a clean term. It runs
+// after the term's last command returned; the Lease is released after it.
+func (c *Coordinator) stepDown() {
+	ctx, cancel := context.WithTimeout(context.Background(), c.cfg.Timings.RenewDeadline)
+	defer cancel()
+
+	err := c.updateSpace(ctx, func(space *crdv1alpha1.SharedSpace) bool {
+		if !strings.EqualFold(space.Status.Coordinator.Node, c.cfg.Node) {
+			return false
+		}
+
+		space.Status.Coordinator = crdv1alpha1.SharedSpaceCoordinator{}
+		meta.SetStatusCondition(&space.Status.Conditions, metav1.Condition{
+			Type: crdv1alpha1.SharedSpaceConditionCoordinatorReady, Status: metav1.ConditionFalse,
+			Reason: "SteppedDown", Message: c.cfg.Node + " stepped down",
+		})
+
+		return true
+	})
+	if err != nil {
+		c.cfg.Log.Info("step down", "space", c.cfg.SpaceID, "err", err)
+	}
+}
+
+// pass reconciles the space once.
+func (c *Coordinator) pass(ctx context.Context) error {
+	var space crdv1alpha1.SharedSpace
+
+	err := c.cfg.Client.Get(ctx, client.ObjectKey{Name: c.cfg.SpaceID}, &space)
+	if err != nil {
+		return client.IgnoreNotFound(err) //nolint:wrapcheck // the client's error
+	}
+
+	if space.Status.VGUUID == "" {
+		if strings.EqualFold(space.Annotations[crdv1alpha1.SharedSpaceInitNodeAnnotation], c.cfg.Node) {
+			return c.initialize(ctx, &space)
+		}
+
+		return nil
+	}
+
+	devs, err := c.cfg.Devices.Resolve(ctx, space.Status.PVUUIDs)
+	if err != nil {
+		c.setCondition(ctx, crdv1alpha1.SharedSpaceConditionCoordinatorReady, metav1.ConditionFalse,
+			"DevicesNotFound", err.Error())
+
+		return fmt.Errorf("resolve the devices of %s: %w", space.Name, err)
+	}
+
+	ok, err := c.consistent(ctx, &space, devs)
+	if !ok || err != nil {
+		return err
+	}
+
+	c.setCondition(ctx, crdv1alpha1.SharedSpaceConditionCoordinatorReady, metav1.ConditionTrue,
+		"Coordinating", c.cfg.Node+" coordinates this space")
+
+	err = c.reconcileVolumes(ctx, &space, devs)
+
+	return errors.Join(err, c.capacity(ctx, &space, devs))
+}
+
+// capacity writes the volume group's size and free space into the space:
+// the number the placer reads for every pool of it (4.4).
+func (c *Coordinator) capacity(ctx context.Context, space *crdv1alpha1.SharedSpace, devs []string) error {
+	info, err := c.cfg.LVM.ReadVG(ctx, space.Spec.VGName, devs)
+	if err != nil {
+		return fmt.Errorf("read volume group %s: %w", space.Spec.VGName, err)
+	}
+
+	if space.Status.TotalCapacity == info.SizeKib && space.Status.FreeCapacity == info.FreeKib {
+		return nil
+	}
+
+	return c.updateSpace(ctx, func(fresh *crdv1alpha1.SharedSpace) bool {
+		fresh.Status.TotalCapacity = info.SizeKib
+		fresh.Status.FreeCapacity = info.FreeKib
+		fresh.Status.ExtentSizeKib = info.ExtentSizeKib
+
+		return true
+	})
+}
+
+// updateSpace applies mutate to a fresh copy of the space's status and
+// writes it when mutate reports a change, retrying on conflict.
+func (c *Coordinator) updateSpace(ctx context.Context, mutate func(*crdv1alpha1.SharedSpace) bool) error {
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var space crdv1alpha1.SharedSpace
+
+		err := c.cfg.Client.Get(ctx, client.ObjectKey{Name: c.cfg.SpaceID}, &space)
+		if err != nil {
+			return err //nolint:wrapcheck // wrapped below
+		}
+
+		if !mutate(&space) {
+			return nil
+		}
+
+		return c.cfg.Client.Status().Update(ctx, &space)
+	})
+	if err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("update the status of shared space %s: %w", c.cfg.SpaceID, err)
+	}
+
+	return nil
+}
+
+// setCondition writes one condition of the space.
+func (c *Coordinator) setCondition(ctx context.Context, kind string, status metav1.ConditionStatus, reason, message string) {
+	err := c.updateSpace(ctx, func(space *crdv1alpha1.SharedSpace) bool {
+		return meta.SetStatusCondition(&space.Status.Conditions, metav1.Condition{
+			Type: kind, Status: status, Reason: reason, Message: message,
+		})
+	})
+	if err != nil {
+		c.cfg.Log.Info("set condition", "space", c.cfg.SpaceID, "condition", kind, "err", err)
+	}
+}

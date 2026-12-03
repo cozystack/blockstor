@@ -1,0 +1,621 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/*
+Copyright 2026 Cozystack contributors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package coordinator
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/go-logr/logr"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+
+	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	"github.com/cozystack/blockstor/pkg/sharedlun/vg"
+)
+
+const (
+	spaceID = "san-a"
+	vgName  = "san_a"
+	self    = "node-a"
+)
+
+type staticDevices []string
+
+func (d staticDevices) Resolve(context.Context, []string) ([]string, error) { return d, nil }
+
+func newClient(t *testing.T, objs ...client.Object) client.Client {
+	t.Helper()
+
+	scheme := runtime.NewScheme()
+
+	err := crdv1alpha1.AddToScheme(scheme)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return fake.NewClientBuilder().WithScheme(scheme).
+		WithStatusSubresource(&crdv1alpha1.SharedSpace{}, &crdv1alpha1.SharedVolume{}).
+		WithObjects(objs...).Build()
+}
+
+// initialised is a space whose VG exists on the fake.
+func initialised(lvm *vg.Fake) *crdv1alpha1.SharedSpace {
+	lvm.VGName = vgName
+	lvm.UUID = "vg-uuid"
+	lvm.SizeKib = 1 << 20
+
+	return &crdv1alpha1.SharedSpace{
+		ObjectMeta: metav1.ObjectMeta{Name: spaceID},
+		Spec:       crdv1alpha1.SharedSpaceSpec{VGName: vgName},
+		Status: crdv1alpha1.SharedSpaceStatus{
+			VGUUID: "vg-uuid", PVUUIDs: []string{"pv-uuid"},
+			Coordinator: crdv1alpha1.SharedSpaceCoordinator{Node: self},
+		},
+	}
+}
+
+func volume(name string, mutate ...func(*crdv1alpha1.SharedVolume)) *crdv1alpha1.SharedVolume {
+	vol := &crdv1alpha1.SharedVolume{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Finalizers: []string{crdv1alpha1.SharedVolumeFinalizer}},
+		Spec: crdv1alpha1.SharedVolumeSpec{
+			SharedSpaceID: spaceID, ResourceDefinition: name, Format: crdv1alpha1.SharedVolumeFormatRaw,
+			VirtualSizeKib: 4096, PhysicalSizeKib: 4096,
+		},
+	}
+
+	for _, m := range mutate {
+		m(vol)
+	}
+
+	return vol
+}
+
+// leading is a coordinator whose holder deadline is fresh.
+func leading(t *testing.T, cli client.Client, lvm vg.LVM) *Coordinator {
+	t.Helper()
+
+	timings := DefaultTimings()
+	deadline := NewDeadline(timings.HolderDeadline)
+	deadline.renewed(time.Now())
+
+	return New(&Config{
+		Node: self, SpaceID: spaceID, Client: cli, LVM: lvm, Devices: staticDevices{"/dev/sdb"},
+		BackupDir: t.TempDir(), Keep: 3, Timings: timings, Log: logr.Discard(),
+	}, deadline)
+}
+
+func getVolume(t *testing.T, cli client.Client, name string) crdv1alpha1.SharedVolume {
+	t.Helper()
+
+	var vol crdv1alpha1.SharedVolume
+
+	err := cli.Get(t.Context(), client.ObjectKey{Name: name}, &vol)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return vol
+}
+
+func getSpace(t *testing.T, cli client.Client) crdv1alpha1.SharedSpace {
+	t.Helper()
+
+	var space crdv1alpha1.SharedSpace
+
+	err := cli.Get(t.Context(), client.ObjectKey{Name: spaceID}, &space)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return space
+}
+
+// activationCheck is the fake LVM with an assertion at activation: the
+// LV is mapped only once the volume names this node in creatingNode (5.3).
+type activationCheck struct {
+	*vg.Fake
+
+	t   *testing.T
+	cli client.Client
+}
+
+//nolint:contextcheck // the assertion reads with the test's context
+func (a *activationCheck) LVActivate(ctx context.Context, vgn string, devs []string, name string) error {
+	vol := getVolume(a.t, a.cli, strings.TrimSuffix(strings.TrimSuffix(name, "_new"), "_00000"))
+	if vol.Status.CreatingNode != self {
+		a.t.Errorf("%s activated with creatingNode %q", name, vol.Status.CreatingNode)
+	}
+
+	return a.Fake.LVActivate(ctx, vgn, devs, name) //nolint:wrapcheck // the fake's own error
+}
+
+func TestCreateVolume(t *testing.T) {
+	t.Parallel()
+
+	lvm := vg.NewFake()
+	cli := newClient(t, initialised(lvm), volume("pvc-1"))
+	c := leading(t, cli, &activationCheck{Fake: lvm, t: t, cli: cli})
+
+	err := c.pass(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	vol := getVolume(t, cli, "pvc-1")
+	if vol.Status.Phase != crdv1alpha1.SharedVolumePhaseReady || vol.Status.CreatingNode != "" ||
+		vol.Status.LVUUID == "" || vol.Status.PhysicalSizeKib != 4096 {
+		t.Fatalf("status %+v", vol.Status)
+	}
+
+	lv, ok := lvm.LV("pvc-1_00000")
+	if !ok || lv.HasTag(vg.TagCreating) || !lv.HasTag("blockstor_rd:pvc-1") || lv.Active {
+		t.Fatalf("lv %+v %v", lv, ok)
+	}
+
+	want := []string{"lvcreate pvc-1_00000_new 4096 " + vg.TagCreating, "lvrename pvc-1_00000_new pvc-1_00000"}
+	if got := lvm.Writes(); len(got) != 3 || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("writes %v", got)
+	}
+
+	space := getSpace(t, cli)
+	if space.Status.VGSeqno != lvm.Seqno || space.Status.VGMetadataSHA256 == "" || space.Status.FreeCapacity != (1<<20)-4096 {
+		t.Fatalf("space status %+v", space.Status)
+	}
+}
+
+// Thin volumes are not served before stage 5: nothing is created.
+func TestCreateQcow2IsNotServed(t *testing.T) {
+	t.Parallel()
+
+	lvm := vg.NewFake()
+	cli := newClient(t, initialised(lvm), volume("pvc-1", func(v *crdv1alpha1.SharedVolume) {
+		v.Spec.Format = crdv1alpha1.SharedVolumeFormatQcow2
+	}))
+
+	_ = leading(t, cli, lvm).pass(t.Context())
+
+	vol := getVolume(t, cli, "pvc-1")
+	if len(lvm.Writes()) != 0 || !meta.IsStatusConditionFalse(vol.Status.Conditions, crdv1alpha1.SharedVolumeConditionCreated) {
+		t.Fatalf("writes %v, status %+v", lvm.Writes(), vol.Status)
+	}
+}
+
+// 5.3: a leftover of an interrupted create that another node may still map
+// is kept; with creatingNode empty it is removed and the create redone.
+func TestLeftoverFollowsRule2(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		creating string
+		removed  bool
+	}{
+		"mapped by another node": {"node-b", false},
+		"nobody mapping":         {"", true},
+		"mapped by this node":    {self, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			lvm := vg.NewFake()
+			space := initialised(lvm)
+			lvm.SetLV(&vg.LVInfo{Name: "pvc-1_00000_new", UUID: "old", SizeKib: 4096, Tags: []string{vg.TagCreating}, Active: tc.creating == self})
+
+			vol := volume("pvc-1")
+			vol.Status.CreatingNode = tc.creating
+			cli := newClient(t, space, vol)
+
+			_ = leading(t, cli, lvm).pass(t.Context())
+
+			removed := slices.Contains(lvm.Writes(), "lvremove pvc-1_00000_new")
+			if removed != tc.removed {
+				t.Fatalf("removed %v, writes %v", removed, lvm.Writes())
+			}
+
+			if ready := getVolume(t, cli, "pvc-1").Status.Phase == crdv1alpha1.SharedVolumePhaseReady; ready != tc.removed {
+				t.Fatalf("ready %v", ready)
+			}
+		})
+	}
+}
+
+// 5.3 rule 2: the LV goes only when nobody maps it.
+func TestDeleteWaitsForAttachments(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		attach  crdv1alpha1.SharedVolumeAttach
+		removed bool
+	}{
+		"attached":  {crdv1alpha1.SharedVolumeAttach{Epoch: 1, Nodes: []string{"node-b"}}, false},
+		"releasing": {crdv1alpha1.SharedVolumeAttach{Epoch: 2, Releasing: []crdv1alpha1.SharedVolumeRelease{{Node: "node-b", SinceEpoch: 2}}}, false},
+		"free":      {crdv1alpha1.SharedVolumeAttach{Epoch: 3}, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			lvm := vg.NewFake()
+			space := initialised(lvm)
+			lvm.SetLV(&vg.LVInfo{Name: "pvc-1_00000", UUID: "u", SizeKib: 4096})
+
+			vol := volume("pvc-1", func(v *crdv1alpha1.SharedVolume) { v.Spec.Attach = tc.attach })
+			vol.Status.Phase = crdv1alpha1.SharedVolumePhaseReady
+			cli := newClient(t, space, vol)
+
+			err := cli.Delete(t.Context(), vol)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			_ = leading(t, cli, lvm).pass(t.Context())
+
+			_, present := lvm.LV("pvc-1_00000")
+			got := getVolume(t, cli, "pvc-1")
+
+			if present == tc.removed || meta.IsStatusConditionTrue(got.Status.Conditions, SharedVolumeConditionRemoved) != tc.removed {
+				t.Fatalf("present %v, status %+v", present, got.Status)
+			}
+		})
+	}
+}
+
+func TestExtendVolume(t *testing.T) {
+	t.Parallel()
+
+	lvm := vg.NewFake()
+	space := initialised(lvm)
+	lvm.SetLV(&vg.LVInfo{Name: "pvc-1_00000", UUID: "u", SizeKib: 4096})
+
+	vol := volume("pvc-1", func(v *crdv1alpha1.SharedVolume) { v.Spec.PhysicalSizeKib = 8192 })
+	vol.Status.Phase = crdv1alpha1.SharedVolumePhaseReady
+	cli := newClient(t, space, vol)
+
+	_ = leading(t, cli, lvm).pass(t.Context())
+
+	if lv, _ := lvm.LV("pvc-1_00000"); lv.SizeKib != 8192 || getVolume(t, cli, "pvc-1").Status.PhysicalSizeKib != 8192 {
+		t.Fatalf("lv %+v", lv)
+	}
+}
+
+// 5.2: a write by somebody else between two of the coordinator's writes
+// stops all writes with MetadataConsistent=False; once the on-disk text
+// matches the recorded hash again the condition clears and writes resume.
+func TestMetadataCheckIsFailStop(t *testing.T) {
+	t.Parallel()
+
+	lvm := vg.NewFake()
+	cli := newClient(t, initialised(lvm), volume("pvc-1"))
+	c := leading(t, cli, lvm)
+
+	err := c.pass(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	lvm.Extra = "\tsecond-writer = 1\n"
+
+	err = cli.Create(t.Context(), volume("pvc-2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	before := len(lvm.Writes())
+
+	_ = c.pass(t.Context())
+	_ = c.pass(t.Context())
+
+	space := getSpace(t, cli)
+	if !meta.IsStatusConditionFalse(space.Status.Conditions, crdv1alpha1.SharedSpaceConditionMetadataConsistent) {
+		t.Fatalf("conditions %+v", space.Status.Conditions)
+	}
+
+	if len(lvm.Writes()) != before {
+		t.Fatalf("wrote after the metadata changed: %v", lvm.Writes()[before:])
+	}
+
+	lvm.Extra = ""
+
+	_ = c.pass(t.Context())
+
+	space = getSpace(t, cli)
+	if !meta.IsStatusConditionTrue(space.Status.Conditions, crdv1alpha1.SharedSpaceConditionMetadataConsistent) ||
+		getVolume(t, cli, "pvc-2").Status.Phase != crdv1alpha1.SharedVolumePhaseReady {
+		t.Fatalf("not resumed: %+v", space.Status.Conditions)
+	}
+}
+
+// 5.2: a command starts only when the holder's own deadline leaves room
+// for its timeout.
+func TestNoWriteWithoutDeadline(t *testing.T) {
+	t.Parallel()
+
+	lvm := vg.NewFake()
+	cli := newClient(t, initialised(lvm), volume("pvc-1"))
+	c := leading(t, cli, lvm)
+	c.deadline = NewDeadline(c.cfg.Timings.HolderDeadline)
+	c.deadline.renewed(time.Now().Add(-c.cfg.Timings.HolderDeadline + c.cfg.Timings.CommandTimeout/2))
+
+	err := c.pass(t.Context())
+	if !errors.Is(err, ErrDeadline) || len(lvm.Writes()) != 0 {
+		t.Fatalf("err %v, writes %v", err, lvm.Writes())
+	}
+}
+
+// 5.2: a copy per write under <dir>/<id>/vg-<seqno>.vg, the newest Keep.
+func TestMetadataCopies(t *testing.T) {
+	t.Parallel()
+
+	lvm := vg.NewFake()
+	cli := newClient(t, initialised(lvm), volume("pvc-1"), volume("pvc-2"))
+	c := leading(t, cli, lvm)
+
+	_ = c.pass(t.Context())
+
+	entries, err := os.ReadDir(filepath.Join(c.cfg.BackupDir, spaceID))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	newest := filepath.Join(c.cfg.BackupDir, spaceID, "vg-"+strconv.FormatInt(lvm.Seqno, 10)+".vg")
+	if len(entries) != c.cfg.Keep {
+		t.Fatalf("%d copies, want %d", len(entries), c.cfg.Keep)
+	}
+
+	text, err := os.ReadFile(newest)
+	if err != nil || !strings.HasPrefix(string(text), vgName+" {") {
+		t.Fatalf("newest copy %q: %v", text, err)
+	}
+}
+
+// 4.3: initialisation is once, without --force, and refuses any signature
+// but the one an interrupted initialisation left.
+func TestInitialize(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		signature string
+		label     string
+		want      []string
+		refused   bool
+	}{
+		"blank":            {"", "", []string{"pvcreate /dev/sdb pv-uuid", "vgcreate san_a /dev/sdb"}, false},
+		"filesystem":       {"xfs", "", nil, true},
+		"other PV":         {"LVM2_member", "someone-else", nil, true},
+		"interrupted init": {"LVM2_member", "pv-uuid", []string{"vgcreate san_a /dev/sdb"}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			lvm := vg.NewFake()
+			lvm.Signatures["/dev/sdb"] = tc.signature
+
+			if tc.label != "" {
+				lvm.Labels["/dev/sdb"] = tc.label
+			}
+
+			space := &crdv1alpha1.SharedSpace{
+				ObjectMeta: metav1.ObjectMeta{Name: spaceID, Annotations: map[string]string{
+					crdv1alpha1.SharedSpaceInitNodeAnnotation:   self,
+					crdv1alpha1.SharedSpaceInitDeviceAnnotation: "/dev/sdb",
+				}},
+				Spec: crdv1alpha1.SharedSpaceSpec{VGName: vgName},
+				Status: crdv1alpha1.SharedSpaceStatus{
+					PVUUIDs: []string{"pv-uuid"}, Coordinator: crdv1alpha1.SharedSpaceCoordinator{Node: self},
+				},
+			}
+			cli := newClient(t, space)
+
+			err := leading(t, cli, lvm).pass(t.Context())
+			if errors.Is(err, ErrDeviceNotBlank) != tc.refused {
+				t.Fatalf("err %v", err)
+			}
+
+			if !slices.Equal(lvm.Writes(), tc.want) {
+				t.Fatalf("writes %v, want %v", lvm.Writes(), tc.want)
+			}
+
+			got := getSpace(t, cli)
+			if tc.refused != (got.Status.VGUUID == "") {
+				t.Fatalf("status %+v", got.Status)
+			}
+
+			if !tc.refused && (got.Status.VGMetadataSHA256 == "" ||
+				!meta.IsStatusConditionTrue(got.Status.Conditions, crdv1alpha1.SharedSpaceConditionInitialized)) {
+				t.Fatalf("status %+v", got.Status)
+			}
+		})
+	}
+}
+
+// Only the node the claim names initialises.
+func TestOnlyTheClaimedNodeInitializes(t *testing.T) {
+	t.Parallel()
+
+	lvm := vg.NewFake()
+	space := &crdv1alpha1.SharedSpace{
+		ObjectMeta: metav1.ObjectMeta{Name: spaceID, Annotations: map[string]string{
+			crdv1alpha1.SharedSpaceInitNodeAnnotation:   "node-b",
+			crdv1alpha1.SharedSpaceInitDeviceAnnotation: "/dev/sdb",
+		}},
+		Spec:   crdv1alpha1.SharedSpaceSpec{VGName: vgName},
+		Status: crdv1alpha1.SharedSpaceStatus{PVUUIDs: []string{"pv-uuid"}},
+	}
+
+	_ = leading(t, newClient(t, space), lvm).pass(t.Context())
+
+	if len(lvm.Commands()) != 0 {
+		t.Fatalf("ran %v", lvm.Commands())
+	}
+}
+
+// D30: a new holder claims the role only when coordinator.node is empty or
+// names itself.
+func TestClaimNeedsEvidence(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		holder  string
+		claimed bool
+	}{
+		"empty":   {"", true},
+		"itself":  {self, true},
+		"another": {"node-b", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			space := initialised(vg.NewFake())
+			space.Status.Coordinator.Node = tc.holder
+			cli := newClient(t, space)
+
+			claimed, previous, err := leading(t, cli, vg.NewFake()).claim(t.Context())
+			if err != nil || claimed != tc.claimed || (!claimed && previous != tc.holder) {
+				t.Fatalf("claimed %v, previous %q, %v", claimed, previous, err)
+			}
+
+			if got := getSpace(t, cli).Status.Coordinator.Node; claimed && got != self || !claimed && got != tc.holder {
+				t.Fatalf("coordinator.node %q", got)
+			}
+		})
+	}
+}
+
+type busy struct{ busy bool }
+
+func (b busy) LVMBusy([]string) (bool, string, error) { return b.busy, "123: lvcreate san_a", nil }
+
+// D30: a node that is back clears the field itself only when no LVM command
+// on the space is alive on the host.
+func TestReleaseStale(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		busy    bool
+		cleared bool
+	}{
+		"idle": {false, true},
+		"busy": {true, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			lvm := vg.NewFake()
+			space := initialised(lvm)
+			space.Status.Coordinator.Node = self
+			lvm.SetLV(&vg.LVInfo{Name: "pvc-1_00000_new", Active: true})
+
+			vol := volume("pvc-1")
+			vol.Status.CreatingNode = self
+			cli := newClient(t, space, vol)
+			cfg := leading(t, cli, lvm).cfg
+
+			err := ReleaseStale(t.Context(), &cfg, busy{tc.busy})
+			if (err == nil) != tc.cleared {
+				t.Fatalf("err %v", err)
+			}
+
+			lv, _ := lvm.LV("pvc-1_00000_new")
+			if got := getSpace(t, cli).Status.Coordinator.Node; (got == "") != tc.cleared ||
+				(getVolume(t, cli, "pvc-1").Status.CreatingNode == "") != tc.cleared || lv.Active == tc.cleared {
+				t.Fatalf("coordinator.node %q, lv %+v", got, lv)
+			}
+		})
+	}
+}
+
+func TestHostProcesses(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	for pid, argv := range map[string]string{
+		"1":    "/sbin/init\x00",
+		"200":  "/usr/sbin/lvcreate\x00--config\x00x\x00san_b\x00",
+		"self": "ignored\x00",
+	} {
+		_ = os.MkdirAll(filepath.Join(root, pid), 0o700)
+		_ = os.WriteFile(filepath.Join(root, pid, "cmdline"), []byte(argv), 0o600)
+	}
+
+	procs := HostProcesses{Root: root}
+
+	if b, _, err := procs.LVMBusy([]string{"san_a"}); b || err != nil {
+		t.Fatalf("busy on san_a: %v %v", b, err)
+	}
+
+	if b, which, _ := procs.LVMBusy([]string{"san_b"}); !b || !strings.HasPrefix(which, "200:") {
+		t.Fatalf("not busy on san_b: %q", which)
+	}
+}
+
+// A term that lost the role does not record: the recorded hash stays the
+// one the current coordinator wrote, so the check catches a late write.
+func TestRecordOnlyByTheCoordinator(t *testing.T) {
+	t.Parallel()
+
+	lvm := vg.NewFake()
+	space := initialised(lvm)
+	space.Status.Coordinator.Node = "node-b"
+	space.Status.VGMetadataSHA256 = "recorded-by-node-b"
+	cli := newClient(t, space)
+
+	err := leading(t, cli, lvm).record(t.Context(), space, []string{"/dev/sdb"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if got := getSpace(t, cli).Status.VGMetadataSHA256; got != "recorded-by-node-b" {
+		t.Fatalf("recorded %q over node-b's", got)
+	}
+}
+
+// A term that ends while its command runs stops after the command: it
+// neither records nor goes on with the operation.
+func TestWriteStopsWhenTheTermEnds(t *testing.T) {
+	t.Parallel()
+
+	lvm := vg.NewFake()
+	space := initialised(lvm)
+	cli := newClient(t, space)
+	c := leading(t, cli, lvm)
+
+	ctx, cancel := context.WithCancel(t.Context())
+
+	err := c.write(ctx, space, []string{"/dev/sdb"}, func(cmdCtx context.Context) error {
+		cancel()
+
+		return lvm.LVCreate(context.WithoutCancel(cmdCtx), vgName, nil, "late", 1, nil)
+	})
+	if !errors.Is(err, ErrTermEnded) {
+		t.Fatalf("err %v", err)
+	}
+
+	if got := getSpace(t, cli).Status.VGMetadataSHA256; got != "" {
+		t.Fatalf("recorded %q after the term ended", got)
+	}
+}
