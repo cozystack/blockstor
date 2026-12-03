@@ -17,31 +17,27 @@ classes: {
   san: {style: {fill: "#fbeeee"; stroke: "#a33"}}
 }
 
-a: "Node A: coordinator, writer of the thin volume" {
+a: "Node A: coordinator, volume attached" {
   class: node
   sat: "satellite\nholds the Lease: lvcreate / lvextend / lvremove\nits own attachments: lvchange -ay / -an / --refresh" {class: proc}
-  qsd: "blockstor-qsd pod\none qemu-storage-daemon per thin volume\nqcow2 on the LV, vduse-blk export" {class: proc}
-  dm: "thin: /dev/mapper/bs-<rd>_00000 (dm-linear over the VDUSE disk)\nthick: /dev/<vg>/<rd>_00000 (the LV itself)" {class: dev}
-  sat -> qsd: QMP
-  qsd -> dm
+  dm: "/dev/<vg>/<rd>_00000 (the LV itself)" {class: dev}
+  sat -> dm: map
 }
 
 b: "Node B: attachment only" {
   class: node
   sat: "satellite\nnever writes VG metadata\nlvchange -ay / -an / --refresh only" {class: proc}
-  qsd: "blockstor-qsd pod\nduring a thin migration: NBD client of A's daemon\nafter the handover: qcow2 on the LV" {class: proc}
-  dm: "thin: /dev/mapper/bs-<rd>_00000\nthick: /dev/<vg>/<rd>_00000" {class: dev}
-  sat -> qsd: QMP
-  qsd -> dm
+  dm: "/dev/<vg>/<rd>_00000\nmapped only while B is in attach.nodes" {class: dev}
+  sat -> dm: map
 }
 
 kube: "Kubernetes API" {
   class: api
   objs: |md
-    **SharedSpace**: VG identity, capacity, thin policy\
+    **SharedSpace**: VG identity, capacity, coordinator status\
     **Lease** blockstor-shared-ID: who is the coordinator\
-    **SharedVolume** per LV: format, sizes, and spec.attach:\
-    which nodes may map it, the writer, the epoch\
+    **SharedVolume** per LV: size, and spec.attach:\
+    which nodes may map it, the epoch\
     **Resource** per node: the wire row and the node's report,\
     which names the epoch it answers
   |
@@ -54,11 +50,10 @@ lun: "Shared LUN\none PV, one VG, autoactivation off" {
 
 legend: |md
   blue: watch and status through the API; green: volume data from every attached node,\
-  VG metadata writes from the coordinator only; dashed: NBD over TLS-PSK, only while a thin migration is prepared
+  VG metadata writes from the coordinator only
 | {near: bottom-center}
 
 kube -> a: {style.stroke: "#3b6fb6"}
 kube -> b: {style.stroke: "#3b6fb6"}
-b.qsd -> a.qsd: {style: {stroke: "#b9770e"; stroke-dash: 4}}
 a -> lun: {style.stroke: "#5b8a2d"}
 b -> lun: {style.stroke: "#5b8a2d"}

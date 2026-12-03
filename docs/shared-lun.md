@@ -1,8 +1,8 @@
-# Shared-LUN storage pools: thick LVM, thin qcow2-on-LVM, VDUSE export
+# Shared-LUN storage pools: thick LVM
 
-Status: design, nothing implemented; revised after three review rounds (verdict: ready to implement) and after a first set of measurements on a three-node stand (Talos v1.14.2, kernel 6.18.54, Debian trixie `qemu-storage-daemon` 10.0.13), which section 13 lists. Written against `cozystack/blockstor` `main` at `5c103c92f` (v0.4.1), `piraeusdatastore/linstor-csi` master at `ca89b950`, golinstor v0.65.4, `oVirt/vdsm` master at `c615b104d`, QEMU, Linux and lvm2 sources as of 2026-12-03, and Talos v1.14.2 with kernel 6.18. vdsm and the LINSTOR sources are GPL and were read for behaviour only.
+Status: phase 1, shared thick LVM, implemented (stages 1 to 4 and the documentation of stage 7, D37); validated in L1 and envtest, the stand run is pending. Thin volumes (a qcow2 image on an LV, exported over VDUSE) are phase 2 and are designed in a follow-up document; the sections and decisions that belong to them are kept here as stubs marked "moved to the qcow2 design", so that numbers stay stable. The design was revised after three review rounds. Written against `cozystack/blockstor` `main` at `5c103c92f` (v0.4.1), `piraeusdatastore/linstor-csi` master at `ca89b950`, golinstor v0.65.4, `oVirt/vdsm` master at `c615b104d`, QEMU, Linux and lvm2 sources as of 2026-12-03, and Talos v1.14.2 with kernel 6.18. vdsm and the LINSTOR sources are GPL and were read for behaviour only.
 
-A shared-LUN pool is one LVM volume group on a block device that several nodes see at once (a SAN LUN, a shareable cloud volume). There is one copy of the data and many nodes that can attach it. A thick volume is a raw LV; a thin volume is a qcow2 image written straight onto an LV that grows on demand, exported to the node as a block device by `qemu-storage-daemon` over VDUSE. One satellite at a time, the holder of a Kubernetes Lease, is the only writer of VG metadata; every other node only activates, refreshes and deactivates. This closes two roadmap items of the README: "Shared-LUN provisioning" and "VDUSE backend".
+A shared-LUN pool is one LVM volume group on a block device that several nodes see at once (a SAN LUN, a shareable cloud volume). There is one copy of the data and many nodes that can attach it. A volume is a raw (thick) LV. One satellite at a time, the holder of a Kubernetes Lease, is the only writer of VG metadata; every other node only activates, refreshes and deactivates. This closes the README roadmap item "Shared-LUN provisioning"; "VDUSE backend" stays open for the qcow2 design.
 
 Every choice where another option was reasonable is marked **Decision** and names the option taken and why. Decisions that change what LINSTOR or linstor-csi users see, add API surface, or cost money are marked **Needs owner**. Both lists are collected in section 15.
 
@@ -18,11 +18,10 @@ Three things are given, not open:
 
 - A LUN visible on N nodes becomes one pool with one capacity number. A volume in it is attachable on any of those nodes without copying data and without DRBD.
 - Thick volumes: a raw LV, the device a consumer gets is the LV. Live migration of a KubeVirt VM works through the same `make-available` call linstor-csi already sends for DRBD.
-- Thin volumes: a qcow2 image on an LV that starts small and is extended ahead of the writes. The consumer sees an ordinary block device of the full virtual size.
 - A volume survives the loss of any node, the coordinator included: the data is on the LUN, not on the node.
 - No volume is attached on a second node while a node that had it attached is unreachable and not known to be dead. Availability is traded for that; section 9 says exactly how much.
 
-What it does not give: redundancy. The LUN is a single point of failure and its durability is the SAN's business. Snapshots and clones are a follow-up (section 6.6).
+What it does not give: redundancy. The LUN is a single point of failure and its durability is the SAN's business. Thin provisioning is phase 2 (D37). Snapshots and clones are a follow-up (section 6.6).
 
 ## 2. Where we start
 
@@ -43,7 +42,7 @@ What it does not give: redundancy. The LUN is a single point of failure and its 
 | `Resource.status.inUse` is "DRBD reports Primary" | `api/v1alpha1/resource_types.go:412-414` |
 | A node is `OFFLINE` after 50 s without a heartbeat. There is no fencing anywhere; the only guard against two writers is DRBD quorum | `internal/controller/node_heartbeat_controller.go:41-62` |
 | Satellites may use `coordination.k8s.io` Leases, and no code does | `config/rbac/satellite_role.yaml:121-132` |
-| The satellite image has lvm2 and no QEMU, no `vdpa`, no `sg3-utils` | `Dockerfile:82-120` |
+| The satellite image has lvm2 and no `sg3-utils` | `Dockerfile:82-120` |
 
 So a pool registered with `shared_space` today is inconvenient and not dangerous: linstor-csi's CreateVolume succeeds and every attach fails (`docs/cli-parity-known-deltas.md` row 113). The moment attaching is allowed, a dozen existing code paths become data-loss hazards. Section 10.3 closes each.
 
@@ -67,28 +66,18 @@ What LINSTOR itself does for a shared pool was not read in its source. golinstor
 - It uses neither lvmlockd nor clvmd. One host, the SPM, is the only one that changes VG metadata. Every other host runs only `lvchange -ay`, `-an` and `--refresh`, each with a per-command accept-list device filter and `hints="none"`.
 - Who is SPM is decided by a sanlock lease on an LV of the same VG, and sanlock's watchdog guarantees the previous SPM is dead before the lease moves.
 - With lvm2 2.03 and later nothing at the LVM level enforces the single writer: the old `locking_type=4` is gone and its replacement breaks `lvchange --refresh`. The rule holds by application discipline. vdsm's own stress test models exactly this split.
-- A thin volume is a qcow2 on an LV. It grows by 2560 MiB when less than 2048 MiB of the LV is free, capped at 1.1 times the virtual size. The trigger is QEMU's `BLOCK_WRITE_THRESHOLD` event with a 2 s poll behind it. If the LV fills up first, QEMU pauses the VM (`werror=enospc`) and vdsm resumes it after the extension.
-- A host that is not SPM asks for an extension through an on-disk mailbox, then runs `lvchange --refresh` itself. During a live migration the destination is refreshed before the source.
+- A host that is not SPM asks for an extension through an on-disk mailbox, then runs `lvchange --refresh` itself. vdsm's thin volumes (qcow2 on LVs) are the model of the qcow2 design.
 - The VG is created with `--setautoactivation n`.
 
-**The 2023 LVM+qcow2 design** (https://habr.com/ru/companies/flant/articles/757864/) proposed lvmlockd with sanlock, qcow2 on LVs, and `qemu-storage-daemon` exporting over VDUSE. It left open who extends an LV, fencing, and the process model, and it said itself that switching `cache.direct` for a second attachment is not real multi-writer support.
+**The 2023 LVM+qcow2 design** (https://blog.deckhouse.io/lvm-qcow-csi-driver-shared-san-kubernetes-81455201590e) proposed lvmlockd with sanlock, qcow2 on LVs, and `qemu-storage-daemon` exporting over VDUSE. It left open who extends an LV, fencing, and the process model. Its thin-volume half is the subject of the qcow2 design; this one takes its idea of a shared VG on a LUN without a cluster filesystem.
 
 **Facts about the building blocks**, with the source each was read in:
 
 | Fact | Source |
 |---|---|
-| The `vduse-blk` export exists since QEMU 7.1, with `name`, `serial`, `num-queues`, `queue-size`, `logical-block-size`, resize and reconnect | QEMU `qapi/block-export.json`, `block/export/vduse-blk.c` |
-| After the export is created the device must be put on the vDPA bus with `vdpa dev add name <n> mgmtdev vduse`; removal is the reverse order | QEMU `docs/tools/qemu-storage-daemon.rst` |
-| When the daemon dies the kernel device stays and I/O waits in the virtqueue with no timeout. A daemon started with the same `name` reattaches if `$TMPDIR/vduse-blk-<name>` survived | Linux `drivers/vdpa/vdpa_user/vduse_dev.c`, QEMU `subprojects/libvduse/libvduse.c`; confirmed on the stand (7.4) |
-| A failed write in the export is answered `VIRTIO_BLK_S_IOERR`. There is no pause-on-ENOSPC as in a VM | QEMU `block/export/virtio-blk-handler.c` |
-| `block-set-write-threshold` and the `BLOCK_WRITE_THRESHOLD` event are available in the storage daemon | QEMU `storage-daemon/qapi/qapi-schema.json` |
-| QEMU 10.0 added `blockdev-set-active` and `allow-inactive` for migration handover between storage daemons, but only the NBD export can serve an inactive node; `vduse-blk` cannot | QEMU `qapi/block-export.json` and the export drivers |
-| KubeVirt always attaches a PVC as `driver type="raw"`; it will not open a qcow2 on a PVC | KubeVirt `pkg/virt-launcher/virtwrap/converter/storage/volume.go` |
-| Talos ships `vduse`, `vdpa`, `virtio_vdpa`, `vhost_vdpa` and `nbd` as modules in the base image since v1.12.0 | `siderolabs/pkgs` kernel config and `hack/modules-amd64.txt` |
 | Talos activates every VG it discovers with `vgchange -aay --autoactivation event` | `siderolabs/talos` `internal/pkg/lvm/activate.go` |
 | lvmlockd with sanlock needs sanlock, wdmd and a watchdog on every host; a host that loses the lease storage must deactivate its LVs within about 40 s or is reset; `lvextend` refreshes remote hosts only under dlm, not sanlock | lvmlockd(8) |
 | A shareable OCI volume attaches to up to 32 instances with no write coordination; SCSI-3 persistent reservations exist on iSCSI attachments only | Oracle Block Volume documentation |
-| A fresh 100 GiB qcow2 occupies 256 KiB; fully allocated it needs 16 MiB of metadata on top of the data (0.016 %) | `qemu-img measure`, QEMU 9.2.3, measured |
 
 ## 3. The model
 
@@ -100,7 +89,7 @@ Five rules carry the whole design. Each later section applies them.
 
 1. **One metadata writer.** Commands that change VG metadata (`lvcreate`, `lvextend`, `lvremove`, `lvrename`, `lvchange --addtag`) run only in the satellite that holds the Lease of the shared space. All other satellites run `lvchange -ay`, `-an` and `--refresh` on the LVs they attach, and read-only reports.
 2. **No extent is freed while a node may still map it.** A node that activated an LV keeps a device-mapper table pointing at its extents until it deactivates. LVM without a lock manager cannot see that from another node. If the coordinator removed the LV and gave the extents to a new volume, the stale node would write into someone else's data. So an LV is removed only after every node that was allowed to activate it has confirmed deactivation or has been fenced. That includes the coordinator itself, which maps a new LV briefly to initialise it.
-3. **One qcow2 writer.** A qcow2 image is open in exactly one `qemu-storage-daemon` at any moment. The right to open it is a token in the API that moves only after the previous holder confirmed it closed the image, or was fenced.
+3. **One qcow2 writer.** Moved to the qcow2 design. Raw volumes need no image writer; rule 2 and the permission of 6.1 cover them.
 4. **Unknown means alive.** A node that stopped reporting is assumed to still hold its mappings and still write, until something that can know says otherwise. This holds for a coordinator that stopped renewing its Lease as much as for a node with an attachment.
 5. **A confirmation names what it confirms, and intent is recorded before the act.** Permission to map a volume lives in one object and carries an epoch. A node writes down that it is about to map before it maps, and its report that it let go names the epoch it answers. A stale report can delay a decision and cannot justify one.
 
@@ -108,15 +97,15 @@ A volume's data belongs to the shared space, not to a node. A `Resource` in a sh
 
 | Object | Scope | Written by | Holds |
 |---|---|---|---|
-| `SharedSpace` (new) | one per LUN | REST and controller: spec. Coordinator: status | VG identity, capacity, thin policy, coordinator status |
+| `SharedSpace` (new) | one per LUN | REST and controller: spec. Coordinator: status | VG identity, capacity, coordinator status |
 | Lease `blockstor-shared-<id>` | one per LUN | satellites, through leader election | who the coordinator is |
-| `StoragePool`, kinds `SHARED_LVM` and `SHARED_LVM_THIN` (new kinds) | one per node and pool name | as today | the wire rows LINSTOR clients list |
-| `SharedVolume` (new) | one per LV | REST and controller: spec. Coordinator: status | format, sizes, and who may map the LV (`spec.attach`) |
+| `StoragePool`, kind `SHARED_LVM` (new; `SHARED_LVM_THIN` is reserved and refused, D37) | one per node and pool name | as today | the wire rows LINSTOR clients list |
+| `SharedVolume` (new) | one per LV | REST and controller: spec. Coordinator: status | size, and who may map the LV (`spec.attach`) |
 | `Resource` | one per node and definition | REST and controller: spec. That node's satellite: status | the wire row for the node, and the node's confirmation |
 
 Every field has one component that sets it. Two status fields are also cleared by a second one: `SharedSpace.status.coordinator.node` and `SharedVolume.status.creatingNode` are set by the coordinator that is about to act, and cleared either by that same node or by the controller when it acts on fence evidence about that node (9.2). The controller never sets them and a coordinator never clears another node's, so the two writers cannot disagree about a value; status writes go through server-side apply with separate field managers, as the existing satellite and controller writes do (`docs/architecture.md`). Clearing a field that another manager set is not done by leaving it out of an apply, which removes nothing while the other manager owns it: the controller's fence write is a forced apply of exactly these two fields with their empty value, which takes ownership; the coordinator's next apply sets them again by force as well. The channel between nodes is the Kubernetes API.
 
-**Decision (D1): the inter-node channel is the Kubernetes API, not an on-disk mailbox.** vdsm passes extension requests through two LVs on the LUN because its hosts have no other common store. blockstor's satellites already read their intent from CRs and report through status (`docs/architecture.md`). A mailbox would add a second protocol and would not remove the dependency on the API, since the Lease lives there. Cost: with the API server unreachable nothing is created, extended or attached. Running volumes keep working; a thin volume that runs out of its allocated space waits (section 6.4).
+**Decision (D1): the inter-node channel is the Kubernetes API, not an on-disk mailbox.** vdsm passes extension requests through two LVs on the LUN because its hosts have no other common store. blockstor's satellites already read their intent from CRs and report through status (`docs/architecture.md`). A mailbox would add a second protocol and would not remove the dependency on the API, since the Lease lives there. Cost: with the API server unreachable nothing is created, extended or attached. Running volumes keep working.
 
 ## 4. The pool
 
@@ -133,10 +122,7 @@ spec:
   fencing: Manual                  # Manual | ScsiPR (section 9.3)
   thick:
     zeroOnCreate: false            # N6, section 5.3
-  thin:                            # defaults; section 6.3
-    extendStepMiB: 4096
-    extendBelowMiB: 2048
-    suspendBelowMiB: 1024
+  # thin: the qcow2 design's growth policy; present in the CRD, unused in phase 1
 status:
   vgUUID: Hk3s0V-...               # set once, immutable (CEL)
   pvUUIDs: ["Jx2bQa-..."]          # set once per PV
@@ -155,7 +141,7 @@ metadata:
 spec:
   nodeName: node-a
   poolName: san
-  providerKind: SHARED_LVM         # new: SHARED_LVM | SHARED_LVM_THIN
+  providerKind: SHARED_LVM         # new; SHARED_LVM_THIN is reserved and refused (D37)
   sharedSpaceID: san-a             # required and immutable for the two new kinds (CEL)
   props:
     StorDriver/LvmVg: san_a
@@ -163,7 +149,7 @@ spec:
 
 **Decision (D2): two new provider kinds, not `LVM` plus a non-empty `sharedSpaceID`.** A shared pool differs from a local one in who creates, deletes and activates, and the existing paths listed in section 10.3 must tell them apart. Deriving that from an optional string that existing clusters may already carry as a pure anti-affinity label would change what those pools do on upgrade. An explicit kind changes nothing for them. The cost is two enum values in one more list each (`pkg/rest/storage_pools.go:522-535`, `internal/cli/pool.go:64-72`, `pkg/satellite/factory.go:68-90`, `pkg/placer/oversub.go:146-160`).
 
-**Decision (D3): thick and thin are two pool kinds over one VG, not a per-volume property.** A node that wants both registers two pools, for example `san` (`SHARED_LVM`) and `san-thin` (`SHARED_LVM_THIN`), with the same VG and the same `sharedSpaceID`. Everything in blockstor and in LINSTOR that depends on thinness is keyed by pool kind: oversubscription (`pkg/placer/oversub.go:146-160`), `supportsSnapshots`, the capacity gate. linstor-csi selects by `storagePool`. A per-volume format property would need a second way to express all of that. Both pools report the same free space manager name, so the capacity of the VG is still counted once.
+**Decision (D3): thick and thin are two pool kinds over one VG, not a per-volume property.** Phase 1 serves only the thick kind; the thin kind is in the enum and refused (D37). A node that wants both registers two pools, for example `san` (`SHARED_LVM`) and `san-thin` (`SHARED_LVM_THIN`), with the same VG and the same `sharedSpaceID`. Everything in blockstor and in LINSTOR that depends on thinness is keyed by pool kind: oversubscription (`pkg/placer/oversub.go:146-160`), `supportsSnapshots`, the capacity gate. linstor-csi selects by `storagePool`. A per-volume format property would need a second way to express all of that. Both pools report the same free space manager name, so the capacity of the VG is still counted once.
 
 **Decision (D4): a cluster-scoped `SharedSpace` object.** Three things belong to the LUN and to no node: the identity of the VG (so that a second node can be checked to see the same one, and so that initialisation can be claimed atomically), the capacity, and the thin policy. Alternatives: per-pool props repeated on every node's CR, which can disagree and cannot be claimed atomically; annotations on the Lease, which has no schema and is deleted freely. Rejected for those reasons.
 
@@ -178,6 +164,8 @@ spec:
 | `free_capacity`, `total_capacity` | VG free and size, the same numbers on every row of the space | the same |
 | `supports_snapshots` | `false` | `false` until the snapshot follow-up |
 
+The `SHARED_LVM_THIN` column describes the kind the qcow2 design serves; in phase 1 no such pool can be created (D37).
+
 **Decision (D5): LINSTOR clients see `LVM` and `LVM_THIN`.** golinstor and the python client know a fixed set of kinds, the python `sp create` has one subcommand per kind, and a pool with `shared_space` is how LINSTOR itself presents shared storage. A new kind string on the wire would have to be taught to every client. `kubectl` and the `blockstor` CLI show the real kind.
 
 **Decision (D6): `external_locking: true` is refused with 400.** The flag tells LINSTOR that something outside it (cLVM, lvmlockd) arbitrates. Here blockstor arbitrates and nothing external exists. Today the flag is dropped silently; accepting it would promise a mode that is not there. `tests/scenarios/out-of-scope.md:124-130`, which still describes a 501 for `--shared-space`, is corrected with it.
@@ -186,7 +174,7 @@ spec:
 
 There are three doors, and only the first one ever writes to the LUN.
 
-**`ps cdp` initialises the LUN, once.** `linstor physical-storage create-device-pool lvm <node> <device> --pool-name <vg> --storage-pool <pool>` with `shared_space` in the body (the field golinstor already has, `client/physicalstorage.go:30-32`; the request struct in `pkg/rest/physical_storage.go:96-138` gains it). The handler creates the `SharedSpace` first, with the one node allowed to initialise it recorded in an annotation. Creation of that object is the claim: a second request for the same id gets `AlreadyExists`, initialises nothing, and only registers a pool. The handler also generates the PV's UUID and records it in the object before anything touches the disk. This door takes `lvm` or `lvmthin` with exactly one device and maps them to `SHARED_LVM` and `SHARED_LVM_THIN`, as N1 does not need to decide for it; it never stamps the device for the local attach path, whose wipe would destroy a LUN other nodes use. The space id is the object's name, so the doors refuse an id that is not a lowercase DNS-1123 subdomain. The named node's satellite then takes the Lease and runs, without `--force` anywhere:
+**`ps cdp` initialises the LUN, once.** `linstor physical-storage create-device-pool lvm <node> <device> --pool-name <vg> --storage-pool <pool>` with `shared_space` in the body (the field golinstor already has, `client/physicalstorage.go:30-32`; the request struct in `pkg/rest/physical_storage.go:96-138` gains it). The handler creates the `SharedSpace` first, with the one node allowed to initialise it recorded in an annotation. Creation of that object is the claim: a second request for the same id gets `AlreadyExists`, initialises nothing, and only registers a pool. The handler also generates the PV's UUID and records it in the object before anything touches the disk. This door takes `lvm` or `lvmthin` with exactly one device and maps them to `SHARED_LVM` and `SHARED_LVM_THIN`, as N1 does not need to decide for it; in phase 1 `lvmthin` is refused before the space is claimed (D37, known-deltas row 123); it never stamps the device for the local attach path, whose wipe would destroy a LUN other nodes use. The space id is the object's name, so the doors refuse an id that is not a lowercase DNS-1123 subdomain. The named node's satellite then takes the Lease and runs, without `--force` anywhere:
 
 ```
 pvcreate --uuid <recorded uuid> --norestorefile --metadatasize 64m --pvmetadatacopies 2 <device>
@@ -197,7 +185,7 @@ It refuses when `blkid -p` or `wipefs -n` finds any signature on the device, wit
 
 **`sp create` registers a node, and writes nothing to the LUN.** `linstor storage-pool create lvm <node> <pool> <vg> --shared-space <id>`, or `lvmthin` with the bare VG name as the driver pool. The node's satellite must see a VG whose UUID equals `status.vgUUID`; otherwise the pool reports `Faulty` with a `VGMismatch` condition. When no `SharedSpace` with that id exists yet, this door adopts a VG the operator created by hand: the object is created from what the node reads, and adoption is refused unless `vgs -o vg_autoactivation` shows it disabled. The call creates the object with the node named in an annotation, after the check of the node's reported VGs (Bug 135's check, which the first door and a pool of an existing space skip, since their VG may not exist yet), and that node's satellite fills in the UUIDs; it writes nothing to the LUN. The pool is then not initialised by blockstor and the two commands above are the documented way to create it.
 
-**Natively**, `blockstor storage-pool create shared-lvm|shared-lvm-thin <node> <pool> <vg> --shared-space <id>` or `kubectl apply` of the objects in 4.1; same checks as `sp create`.
+**Natively**, `blockstor storage-pool create shared-lvm <node> <pool> <vg> --shared-space <id>` (`shared-lvm-thin` is refused in phase 1) or `kubectl apply` of the objects in 4.1; same checks as `sp create`.
 
 **Needs owner (N1): `provider_kind: LVM` or `LVM_THIN` with a non-empty `shared_space` on the create call maps to the new kinds.** Without the mapping the unmodified `linstor` client cannot create a shared pool at all. With it, a create call that today yields a local pool carrying an anti-affinity label yields a shared pool. Existing pool CRs are not converted. If the answer is no, shared pools are created only through the native door.
 
@@ -218,7 +206,7 @@ Each node's satellite keeps writing the VG's size and free space into its own po
 
 A member node is one with the property of D26; a pool on a node without it counts for neither placement nor capacity, so what `query-size-info` reports is what autoplace can use.
 
-For a thin pool the free capacity is the VG's free space and the virtual sizes may exceed it; the existing oversubscription ratio applies, with `SHARED_LVM_THIN` classified as thin.
+For the thin kind of the qcow2 design the existing oversubscription ratio applies, with `SHARED_LVM_THIN` already classified as thin.
 
 ## 5. The metadata coordinator
 
@@ -250,7 +238,7 @@ It does not guarantee three things, and the design answers each.
 - the named node is fenced, by the evidence of section 9.2;
 - the named node is `ONLINE` and its satellite clears the field itself, having checked that no LVM command touching that VG is alive anywhere on the node. The check is host-wide, over the host PID namespace the satellite already runs in (`hostPID: true` in `stand/blockstor-satellite-daemonset.yaml:144` and in the Cozystack chart, `packages/system/linstor/templates/blockstor-satellite.yaml:213`), and not a look at the satellite's own children: an `lvm` process blocked in the kernel outlives the container that started it. After a reboot it is trivially true.
 
-Until then metadata is frozen: nothing is created, deleted or extended in that space, and thin volumes pause at their margin (6.4). That is the same price D22 sets for attachments, and for the same reason. The alternative, writing after a fixed delay, is listed as **Needs owner (N7)**: it is an explicit exception to rule 4 whose residual risk is "any path stall longer than the delay", which loses or double-allocates LVs.
+Until then metadata is frozen: nothing is created, deleted or extended in that space. That is the same price D22 sets for attachments, and for the same reason. The alternative, writing after a fixed delay, is listed as **Needs owner (N7)**: it is an explicit exception to rule 4 whose residual risk is "any path stall longer than the delay", which loses or double-allocates LVs.
 
 Two more guards stand behind the evidence, for the case where a fencing statement was false:
 
@@ -279,34 +267,33 @@ spec:
   sharedSpaceID: san-a
   resourceDefinition: pvc-6a1f     # the name as given on the wire
   volumeNumber: 0
-  format: qcow2                    # raw | qcow2; immutable
-  virtualSizeKib: 104857600        # what the consumer sees
-  physicalSizeKib: 4194304         # floor for the LV size; never decreases (CEL)
-  maxPhysicalSizeKib: 104874496    # qcow2: fully allocated size, from qemu-img measure
+  format: raw                      # raw | qcow2 (the qcow2 design; refused in phase 1, D37); immutable
+  virtualSizeKib: 104857600        # what the consumer sees; for raw, the LV size
+  physicalSizeKib: 104857600       # floor for the LV size; never decreases (CEL)
   attach:                          # who may map the LV; section 6.1
     epoch: 7
     nodes: [node-a]
-    writerNode: node-a             # qcow2 only
+    writerNode: ""                 # qcow2 only; empty for raw
     releasing: []
     fenced: []
 status:
   phase: Ready                     # Creating | Ready | Deleting | Failed
   creatingNode: ""                 # set while the coordinator has the LV mapped for create
-  physicalSizeKib: 8388608
+  physicalSizeKib: 104857600
   lvUUID: 0aQ9cF-...
   conditions: []
 ```
 
 The object name is derived with `naming.Key` (`pkg/naming/naming.go:61`), as every CR name is: a definition name is legal on the wire with uppercase letters and `_`.
 
-- **Create.** `lvcreate --activate n` under a temporary name with a creating tag. Write `status.creatingNode` with the coordinator's own node, and only when that write is acknowledged activate the LV locally. Then `wipefs -a` for raw, or `qemu-img create -f qcow2` with the virtual size for qcow2, run by the QSD pod of the coordinator's node (section 7.1) so that QEMU lives in one image. Deactivate, clear `creatingNode`, `lvrename` to `<definition>_<volume number>`, the name every LVM provider uses (`pkg/storage/lvm/lvm_thin.go:69-71`), add tags naming the definition, volume number and format, set `Ready`. The temporary name is the existing thick pattern (`pkg/storage/lvm/lvm_thick.go:78-131`). No node activates an LV before `Ready`.
+- **Create.** `lvcreate --activate n` under a temporary name with a creating tag. Write `status.creatingNode` with the coordinator's own node, and only when that write is acknowledged activate the LV locally. Then `wipefs -a`. Deactivate, clear `creatingNode`, `lvrename` to `<definition>_<volume number>`, the name every LVM provider uses (`pkg/storage/lvm/lvm_thin.go:69-71`), add tags naming the definition, volume number and format, set `Ready`. A qcow2 volume is not created in phase 1: it is left `Creating` with `Created=False`, reason `NotServed` (D37). The temporary name is the existing thick pattern (`pkg/storage/lvm/lvm_thick.go:78-131`). No node activates an LV before `Ready`.
 - **A leftover from an interrupted create** is an LV that is, or may be, mapped on the node in `creatingNode`, with a late `wipefs` or header write possibly still queued there. Rule 2 applies to it. The coordinator removes it only when `creatingNode` is empty, or names itself and it has deactivated the LV, or names another node that is fenced or has come back and cleared the field after deactivating. Until then the leftover stays and the create of that volume waits.
-- **Extend.** The target is the larger of `spec.physicalSizeKib` and the largest `requestedPhysicalSizeKib` any attachment reports (section 6.3), capped at `maxPhysicalSizeKib`. `lvextend`, then the status.
+- **Extend.** The target is `spec.physicalSizeKib`, raised by the controller when the volume definition grows. `lvextend`, then the status. (The qcow2 design adds growth requests from the writer.)
 - **Delete.** Only when the object is being deleted and rule 2 holds: `attach.nodes` and `attach.releasing` are empty, which they become only by confirmation or fence (6.1). Then `lvremove` and the condition `Removed=True`; the controller removes the finalizer on that condition, so satellites only ever write a `SharedVolume`'s status (section 11).
 
 **Decision (D12): the LV has its own object, and its lifetime is explicit.** If the LV lived and died with the replicas, the node-lost cascade (`pkg/store/cascade.go:231-260`) deleting the last attachment would delete data that is intact on the LUN. So: a `SharedVolume` is created by the controller when the first `Resource` of a definition is placed in a shared pool; it is deleted by the definition's deletion, by truncate, by the deletion of its volume definition, and by an explicit delete of the last `Resource` through REST or the CLI, which is what those calls mean in LINSTOR; it is not deleted by the node-lost cascade, by eviction, or by auto-evict. A definition left without attachments keeps its volume, and the next `resource create` or `make-available` attaches to it. Attaching never wipes.
 
-A thick volume does not zero the extents it gets, as the local thick provider does not (`ResizeZeroFills() == false`, `pkg/storage/lvm/lvm_thick.go:61`): a consumer can read what an earlier volume left there. On a local pool that exposes one node's earlier volumes; on a LUN shared by a multi-tenant cluster it exposes any tenant's. A thin volume cannot leak: unallocated qcow2 clusters read as zeros.
+A thick volume does not zero the extents it gets, as the local thick provider does not (`ResizeZeroFills() == false`, `pkg/storage/lvm/lvm_thick.go:61`): a consumer can read what an earlier volume left there. On a local pool that exposes one node's earlier volumes; on a LUN shared by a multi-tenant cluster it exposes any tenant's.
 
 **Needs owner (N6): zeroing thick volumes.** Proposed: `SharedSpace.spec.thick.zeroOnCreate`, default off as on local LVM pools; when on, the coordinator runs `blkdiscard -z` on the new LV during create, while it has it mapped anyway. It makes creating a thick volume as slow as writing it once. Zeroing on delete instead would need a second coordinator-side activation with the same bookkeeping as create.
 
@@ -323,7 +310,7 @@ spec:
   attach:
     epoch: 7              # +1 on every change of this struct
     nodes: [node-a]       # may map the LV; at most two
-    writerNode: node-a    # qcow2 only: the member of nodes that opens the image
+    writerNode: ""        # qcow2 only (the qcow2 design); empty for raw
     releasing: []         # [{node, sinceEpoch}]: removed from nodes, not yet confirmed
     fenced: []            # [{node, epoch}]: overruled on fence evidence (9.2)
 ```
@@ -337,11 +324,9 @@ status:
     observedEpoch: 7               # the attach epoch this report was made under
     state: Active                  # Inactive | Activating | Active | Deactivating
     releasedEpoch: 5               # highest epoch at which this node finished letting go
-    imageOpenEpoch: 7              # qcow2: the epoch under which this node's daemon has the image open; absent when it has not
-    forwardStoppedEpoch: 0         # qcow2 second consumer: set to the epoch at which its forwarding daemon has exited (8.4)
-    refreshedSizeKib: 8388608      # LV size this node's mapping reflects
-    requestedPhysicalSizeKib: 12582912   # qcow2 writer only: growth request
-    forwardEndpoint: ""            # qcow2 writer only, while a migration target reads through it
+    refreshedSizeKib: 104857600    # LV size this node's mapping reflects
+    # imageOpenEpoch, forwardStoppedEpoch, requestedPhysicalSizeKib, forwardEndpoint:
+    # qcow2 only, the qcow2 design; present in the CRD, unused in phase 1
 ```
 
 The rules, each enforced where the table says:
@@ -350,12 +335,12 @@ The rules, each enforced where the table says:
 |---|---|
 | any change of `attach` sets `epoch` to the old value plus one; `nodes` has at most two entries; `writerNode` is empty or a member of `nodes`; `writerNode` changes only when its old value is empty or the old writer leaves `nodes` in the same write; a node that leaves `nodes` enters `releasing` with `sinceEpoch` equal to the new epoch, or `fenced`. The lists carry `maxItems` (`nodes` 2, `releasing` 2, `fenced` 64) so that the rules have a bounded cost | CEL transition rules on `SharedVolume`, so they hold for every writer including `kubectl`; the same checks in `pkg/validate` for clearer errors on the REST and native CLI paths |
 | an entry leaves `releasing` only when that node's status shows `releasedEpoch >= sinceEpoch`, or on fence evidence, in which case it moves to `fenced` | the controller; this is the one transition CEL cannot check, because the evidence is in another object. RBAC lets only the controller and the API server write `SharedVolume` specs. A cluster admin who deletes an entry by hand has made a fencing statement |
-| raw: a node maps the LV only while it is in `nodes` and `releasing` is empty. qcow2: a node maps the LV and opens the image only while, in addition, `writerNode` is itself; a member of `nodes` that is not the writer only forwards (8.4) and maps nothing | the satellite, on a direct read from the API server, not from its cache, immediately before acting |
-| nobody else holds it: in the same direct read the satellite lists the definition's other attachments. It refuses when one that is neither in `nodes` nor in `fenced` reports a state other than `Inactive`, and, for qcow2, when any other attachment not in `fenced`, a member of `nodes` included, reports an `imageOpenEpoch` | the satellite. A node sets `imageOpenEpoch` before it starts a daemon on the image and removes it only after that daemon has exited, so the field never shows less than the truth |
-| intent before action, in this order: write `state: Activating` with the epoch (and `imageOpenEpoch` for a writer), wait for the acknowledgement, do the direct read, act. It writes `Inactive` and `releasedEpoch` only after the mapping is gone. All actions on one volume are serialised in a satellite: one transition at a time | the satellite. The API never shows less than the truth: a node that died between the write and the action looks active and is treated as active |
+| a node maps the LV only while it is in `nodes` and `releasing` is empty (qcow2 adds the writer rule, in the qcow2 design) | the satellite, on a direct read from the API server, not from its cache, immediately before acting |
+| nobody else holds it: in the same direct read the satellite lists the definition's other attachments. It refuses when one that is neither in `nodes` nor in `fenced` reports a state other than `Inactive` | the satellite |
+| intent before action, in this order: write `state: Activating` with the epoch, wait for the acknowledgement, do the direct read, act. It writes `Inactive` and `releasedEpoch` only after the mapping is gone. All actions on one volume are serialised in a satellite: one transition at a time | the satellite. The API never shows less than the truth: a node that died between the write and the action looks active and is treated as active |
 | a status counts only for the epoch it names. A report with an `observedEpoch` older than the question is "not confirmed" | the controller. A stale cache can therefore delay a grant and cannot produce one |
 
-An entry in `fenced` is dropped when its node reports `releasedEpoch` at or after it, or when blockstor's `Node` object of that name (not the Kubernetes Node, whose deletion is not evidence, 9.2) and the node's `Resource` of this definition are both gone, as after the cascade of `node lost`. While the `Resource` exists the entry stays, because the direct read of the next attach would otherwise find a stale `Active` or `imageOpenEpoch` outside `fenced` and refuse. Then: a node that is registered again starts with no place in any volume and no mapping it is allowed to keep (D23).
+An entry in `fenced` is dropped when its node reports `releasedEpoch` at or after it, or when blockstor's `Node` object of that name (not the Kubernetes Node, whose deletion is not evidence, 9.2) and the node's `Resource` of this definition are both gone, as after the cascade of `node lost`. While the `Resource` exists the entry stays, because the direct read of the next attach would otherwise find a stale `Active` outside `fenced` and refuse. Then: a node that is registered again starts with no place in any volume and no mapping it is allowed to keep (D23).
 
 The `INACTIVE` flag on the wire is derived: the controller sets it on every `Resource` whose node is not in `nodes`, and rewrites it when someone changes it. Satellites do not read it for shared pools. `resource activate` and `resource deactivate` on a shared pool run the logic of `make-available` and `unmake-available` (section 8.1), so there is one gate and every door leads to it.
 
@@ -379,43 +364,11 @@ The resize request (`vd set-size`, linstor-csi's ControllerExpandVolume) waits f
 
 ### 6.3 Thin volumes
 
-The LV holds a qcow2 image created with the defaults measured in section 2.3: 64 KiB clusters, `lazy_refcounts=off`, so the image is consistent after a crash apart from leaked clusters. The storage daemon opens the LV with `cache.direct=on`: nothing of the image lives in a host page cache.
-
-**Decision (D33): every thin export is write-through.** qcow2 keeps updated L2 and refcount entries in the daemon's memory and writes them at a flush or on eviction; `cache.direct=on` does not change that. The `vduse-blk` export advertises `VIRTIO_BLK_F_FLUSH` and its block backend runs with the write cache on unless the export says `writethrough` (`block/export/vduse-blk.c:338`, `block/export/export.c:220-223`). So by default a write the consumer was told is complete can have its cluster mapping only in the daemon's memory. Section 7.4 keeps the kernel device alive across a daemon's death and resubmits only what was in flight; the consumer is told nothing and keeps running. Without write-through that is a power loss the consumer never notices: its next flush succeeds over data that is gone, which a journaling filesystem does not survive. With `writethrough=on` on the `vduse-blk` export, and on the NBD export of 8.4, a completion means the data and the qcow2 metadata for it are on the LUN, and a daemon's death loses nothing that was acknowledged.
-
-This was measured on the stand, with a qcow2 on a file instead of an LV. With the daemon's defaults (`cache.direct=off`, no write-through), 32 MiB were written with O_DIRECT and acknowledged, the daemon was killed with SIGKILL and restarted: the last 8 MiB read back different, and `qemu-img check` reported no error, because the image is consistent and the allocations simply never happened. With `cache.direct=on` and `writethrough=on`, three rounds of 64 MiB, kill and restart lost nothing. Three rounds are a result, not a proof; the e2e scenario of section 14 repeats it on an LV. Both options are therefore the default and are not configurable.
-
-The cost is a flush after every write. On a SAN with a non-volatile cache that should be cheap; it has not been measured, and experiment E5 does it with `fio` against the same volume in write-back mode. The alternative keeps the write cache and treats a daemon's death as what it then is: the satellite replaces the `dm-linear` table with the error target, the consumer sees I/O errors and restarts, and the transparent reattach of 7.4 is not used. That is the fallback if write-through proves too slow; it is not offered as a per-volume choice, because the wrong choice is silent corruption.
-
-**Decision (D14): size policy.** Per shared space, in `spec.thin`:
-
-| Parameter | Default | Meaning |
-|---|---|---|
-| initial size | `min(maxPhysicalSizeKib, extendStepMiB)` | a volume smaller than one step is fully allocated from the start and never grows |
-| `extendBelowMiB` | 2048 | the writer asks for an extension when less than this is free above the highest written offset |
-| `extendStepMiB` | 4096 | the request is `highest offset + extendBelowMiB + extendStepMiB`, rounded up to an extent |
-| `maxPhysicalSizeKib` | `fully-allocated` from `qemu-img measure`, plus one extent | at this size the LV can hold every cluster; it never needs to grow again |
-| `suspendBelowMiB` | 1024 | below this the device is suspended until the extension arrives (6.4) |
-
-vdsm caps at 1.1 times the virtual size to leave room for internal snapshots and bitmaps; neither is used here, and the measured overhead is 0.016 %. The step and thresholds are larger than they would need to be with a VM-level pause; they are assumptions until experiment E5 measures the extension round trip under load.
-
-**Growth.** The writer's satellite sets `block-set-write-threshold` on the protocol node (the LV) at `LV size - extendBelowMiB` and re-arms it after every extension. A 2 s poll of the highest written offset stands behind the event, as in vdsm. On the event it writes `requestedPhysicalSizeKib` into its `Resource` status. The coordinator extends and reports. The writer's satellite sees the new `status.physicalSizeKib`, runs `lvchange --refresh`, and re-arms. QEMU needs no call to see a larger LV. The event itself was seen on the stand: with the threshold at 100 MiB on the protocol node, a write at 200 MiB produced `BLOCK_WRITE_THRESHOLD` with `amount-exceeded`. Only the writer has the LV mapped (section 8.4), so there is one node to refresh and no ordering between nodes to get wrong.
-
-**Virtual resize.** On the writer node, QMP `block_resize` on the qcow2 node; the export announces the new capacity (measured: the host disk showed the new size at once) and the device-mapper table above it is reloaded with the new length. A thin volume that is attached nowhere is resized by the next node that opens it, which compares the image's virtual size with `spec.virtualSizeKib`. Shrinking is refused, as everywhere in blockstor.
+Moved to the qcow2 design, a follow-up (D37), with decisions D14 and D33.
 
 ### 6.4 When the LV is full
 
-In vdsm a late extension pauses the VM. A storage daemon has no VM to pause: the write fails and the consumer gets an I/O error (section 2.3). A filesystem on that device goes read-only; a KubeVirt VM is paused by its own error policy and stays paused until someone resumes it.
-
-**Decision (D15): suspend the device instead of failing the write.** A thin volume is presented to the consumer through a `dm-linear` device stacked on the VDUSE disk (section 7.3). When the free space above the highest written offset falls below `suspendBelowMiB` and no extension has arrived, the satellite runs `dmsetup suspend --nolockfs` on it: new I/O queues in the kernel, without error and without timeout, and the requests already in flight complete into the remaining space. After the refresh it resumes. To the consumer this is a pause, which is what vdsm gives a VM.
-
-The device is suspended for two independent reasons, this one and the handover of 8.4, and they can overlap. The satellite keeps a set of reasons per device, suspends when the set becomes non-empty and resumes only when it is empty again. Otherwise a growth refresh during a handover, or the end of a handover while the margin is still short, would resume too early.
-
-The flags matter. Without `--nolockfs` a suspend first freezes a filesystem mounted on the device, and the freeze writes back its dirty pages: an amount bounded by the page cache, not by anything this design controls, sent into exactly the space that is running out. With `--nolockfs` nothing is written back; whatever the consumer submits after the call queues above the suspended device. `--noflush` is not used: it only matters for targets that queue internally, and the suspend should wait for the requests already below it. What can still reach the LV after the call is therefore what was in flight below the device at that moment, at most queues times queue depth times the largest request; `suspendBelowMiB` must exceed it, and the default assumes 4 queues of 256 requests of 1 MiB. Experiment E9 checks both statements under a mounted filesystem.
-
-Alternatives: a throttle filter in the QEMU graph that slows writes as space runs out, which keeps reads flowing but depends on runtime control of a throttle group in the storage daemon, unverified; relying on the margin alone, which turns a slow coordinator failover into I/O errors. If the satellite itself is down when the space runs out, nothing suspends and the consumer does get the error: the margin is the only protection then, and it is one more reason the thresholds are generous.
-
-When the VG itself is full the extension fails, the `SharedVolume` gets an `ExtendFailed` condition and an Event, and the device stays suspended until space appears. That is a paused workload, not a corrupted one.
+Moved to the qcow2 design, a follow-up, with decision D15. A thick volume is fully allocated at create and cannot run out of space.
 
 ### 6.5 Layers above
 
@@ -426,70 +379,16 @@ When the VG itself is full the extension fails, the `SharedVolume` gets an `Exte
 **Decision (D16): none in this pull request; qcow2 chains as a follow-up; LVM snapshots never.**
 
 - An LVM snapshot of a thick LV puts copy-on-write tables into the kernel of the node that has the origin active. They cannot be loaded consistently on several nodes, and lvmlockd itself forbids shared activation of snapshot origins. Both shared kinds report `supports_snapshots: false`, and the existing refusal for such pools answers CreateSnapshot.
-- For thin volumes the target is vdsm's model: a snapshot freezes the current LV as a read-only layer, a new LV with a qcow2 whose backing file is that layer becomes the writable top, and a restore or clone is another top over the same layer. Taken online by the writer's daemon with `blockdev-snapshot`, the switch is atomic. The hard part is LINSTOR's semantics, where a snapshot and a volume are deleted independently: deleting a layer that others are built on means merging it (`block-commit` or `block-stream`), online or offline. That is a follow-up and gets its own section in this document before it is written.
+- Snapshots of qcow2 volumes as chains of layers belong to the qcow2 design.
 - A clone of a thick volume is a full copy and needs a quiesced source; follow-up.
 
 ## 7. VDUSE export
 
-Thin volumes only. A thick volume has no daemon in its path.
-
-### 7.1 Process model
-
-**Decision (D17): one `qemu-storage-daemon` process per attached thin volume.** A crash stalls one volume. Start is attach and exit is detach, with no shared graph to keep consistent. Memory is accounted per volume. A daemon per node would put every thin volume of the node behind one process; nothing in the design needs that. The per-process memory cost is not measured (E6).
-
-**Decision (D18): the daemons run in their own DaemonSet, `blockstor-qsd`, not inside the satellite pod.** A daemon started by the satellite lives in the satellite's cgroup and dies with the pod: every satellite upgrade, crash or OOM kill would stall every thin volume on the node. DRBD volumes do not notice a satellite restart, and thin volumes should not either. The pod has its own image (QEMU's `qemu-storage-daemon` and `qemu-img`, and `vdpa` from iproute2) and update strategy `OnDelete`: it is replaced node by node on purpose, like a kernel module. Inside runs a small supervisor from this repository that starts, stops and lists daemons and runs `qemu-img` on request over a unix socket, restarts one that crashed with the launch spec it was started from, and after its own restart brings back every daemon recorded in its state directory.
-
-| Option | Why not |
-|---|---|
-| child processes of the satellite | data path dies with the control agent |
-| processes moved out of the pod's cgroup onto the host | works against the container runtime; Talos has no host service manager to hand them to |
-| one Pod per volume | attach then depends on the scheduler and kubelet, and adds an object and seconds per volume |
-
-The satellite talks QMP to each daemon directly over `/run/blockstor/qsd/<name>.qmp`. After every change it makes to a daemon's graph it rewrites that daemon's launch spec, so a restart by the supervisor reproduces the current graph.
-
-What the QSD pod needs: privileged; hostPath `/dev` (for `/dev/vduse/*` and the LVs); hostPath `/run/blockstor/qsd` shared with the satellite, for the sockets, the launch specs and `TMPDIR`; host network, for two reasons: the `vdpa` netlink family is reachable only from the host network namespace (measured: from a pod namespace `vdpa mgmtdev show` fails with "Failed to connect to vdpa Netlink"), and the forwarding of section 8.4 listens on the node's address. `vdpa` is run by the supervisor, in this pod. `TMPDIR` is on `/run` because the reconnect file `vduse-blk-<name>` must survive a pod restart and must not survive a reboot, after which the kernel devices are gone.
-
-### 7.2 Kernel and image
-
-Modules `vdpa`, `vduse` and `virtio_vdpa`, present in the Talos base image from v1.12.0, no extension. They have to come from the machine configuration:
-
-```yaml
-machine:
-  kernel:
-    modules: [{name: vdpa}, {name: vduse}, {name: virtio_vdpa}]
-```
-
-A container cannot load them: on Talos `modprobe` from a privileged pod fails with "Operation not permitted" (measured). The patch applies without a reboot (measured with `--mode no-reboot`), and `/dev/vduse/control` appears with the module. The QSD pod checks for the three modules at start and reports a condition naming the machine configuration when one is missing, instead of trying to load it.
-
-A vDPA device binds to whichever bus driver takes it. With `vhost_vdpa` loaded as well, the device bound to `vhost_vdpa` and no disk appeared (measured). So `vhost_vdpa` is not asked for, and the attach does not rely on that: after `vdpa dev add` it writes `virtio_vdpa` into `/sys/bus/vdpa/devices/<name>/driver_override` and, when the device is bound elsewhere, unbinds and binds it. That sequence produced `/dev/vdX` with the image's size on the stand.
-
-Debian trixie's `qemu-system-common` 10.0.13 carries a `qemu-storage-daemon` with the `vduse-blk` export (measured); the QSD image is built from it. The satellite image gains nothing: `dmsetup` comes with lvm2, and `qemu-img` runs in the QSD pod.
-
-### 7.3 Attach and detach
-
-Attach, on the writer node, after the intent write and the direct read of 6.1:
-
-1. `lvchange -ay` on the LV.
-2. Start the daemon: `host_device` on the LV (`cache.direct=on`), `qcow2` on top, a `vduse-blk` export named after the volume, writable, `writethrough=on`.
-3. `vdpa dev add name <name> mgmtdev vduse`; set `driver_override` to `virtio_vdpa` and rebind if needed (7.2); wait for the disk under `/sys/bus/vdpa/devices/<name>/`.
-4. `dmsetup create bs-<definition>_<number>` with one linear target over that disk.
-5. Arm the write threshold. Report `devicePath: /dev/mapper/bs-<definition>_<number>` and `state: Active` under the epoch.
-
-Detach is the reverse, and starts only at open count zero: remove the device-mapper device, `vdpa dev del`, QMP `block-export-del`, `quit` (which flushes and closes the image), `lvchange -an`, report `Inactive` and `releasedEpoch`.
-
-**Decision (D19): the consumer's device is a `dm-linear` over the VDUSE disk.** The VDUSE disk appears as `/dev/vdX` with a name that changes between attachments. The device-mapper device gives a stable path without depending on udev rules (the satellite has no udev daemon and already creates nodes itself, `pkg/storage/lvm/lvm_common.go:100`), an open count for `inUse` that a plain virtio disk does not expose, and `suspend` and `resume`, which sections 6.4 and 8.4 rely on. The cost is one remapping layer per request. Reporting `/dev/vdX` or a `by-id` symlink was the alternative; it gives none of the three.
-
-### 7.4 After a crash
-
-When a daemon dies, the kernel device and the device-mapper device stay, and I/O waits. The supervisor starts the daemon again with the same name and `TMPDIR`; it reattaches and the requests that were in flight are submitted again from the reconnect log. This is the upstream design of the export, and it held on the stand on kernel 6.18: after SIGKILL and a restart with the same name and `TMPDIR`, a read issued while no daemon ran completed with success. Not yet run: the same under sustained write load, with a different graph behind the same name (8.4), and across a restart of the whole pod. When the supervisor's pod restarts, the same happens for every daemon of the node.
-
-This is safe only because the export is write-through (D33): everything the consumer was told is complete is on the LUN, and everything else is either resubmitted or was never acknowledged. qcow2 with `lazy_refcounts=off` is consistent after the kill apart from leaked clusters. The test for it has to write without a flush from the consumer's side before the kill and verify afterwards (E10); a verify that only covers data the consumer flushed proves nothing.
-
-A control message from the kernel that no daemon answers within 30 s marks the device broken. Control messages come with driver events, not with ordinary I/O, so a restart that takes longer than 30 s is not by itself fatal; what happens when one does coincide is part of E1.
+Sections 7.1 to 7.4 moved to the qcow2 design, a follow-up, with decisions D17, D18 and D19. A thick volume has no daemon in its path. Section 7.5 concerns thick volumes as well and stays.
 
 ### 7.5 Host LVM and guest volume groups
 
-An exported disk or an active thick LV may contain a guest's own PV. The host's LVM, and on Talos its automatic activation, would find it and activate the guest's volume group on the host, which keeps the device open and blocks detach. `--setautoactivation n` protects the shared VG, not the guests' VGs. The host therefore needs an LVM `global_filter` that rejects `/dev/mapper/bs-*`, the VDUSE disks and the LVs of the shared VG. The stand already writes the host's `lvm.conf` (`stand/up.sh:156-175`). How to express "VDUSE disks" in a filter when the node's own disks are also `/dev/vd*`, and how Talos 1.14's activation behaves here, is experiment E3. This hazard exists today for storage-only volumes on local LVM pools.
+An active thick LV may contain a guest's own PV. The host's LVM, and on Talos its automatic activation, would find it and activate the guest's volume group on the host, which keeps the device open and blocks detach. `--setautoactivation n` protects the shared VG, not the guests' VGs. The host therefore needs an LVM `global_filter` that rejects the LVs of the shared VG (`/dev/<vg>/*` and their `/dev/mapper` names). The stand already writes the host's `lvm.conf` (`stand/up.sh:156-175`). How Talos 1.14's activation behaves here is experiment E3. This hazard exists today for storage-only volumes on local LVM pools.
 
 ## 8. Attaching on several nodes and live migration
 
@@ -503,37 +402,38 @@ An exported disk or an active thick LV may contain a guest's own PV. The host's 
 | no `Resource` on the node yet | one is created with the node's pool of that space | the same |
 | nothing active elsewhere, `releasing` empty | this node becomes active | the same |
 | active elsewhere, that node online and not in use | a move (8.2) | the same |
-| active elsewhere and in use | refused with `FAIL_IN_USE` | a second consumer: both nodes active (8.3, 8.4) |
+| active elsewhere and in use | refused with `FAIL_IN_USE` | a second consumer: both nodes active (8.3) |
 | two nodes already active | refused with `FAIL_EXISTS_LIVE_MIGRATE` | accepted only as a repeat for one of the two, as for DRBD |
 | a node in `nodes` or `releasing` is offline | refused until that node is fenced (section 9) | the same |
+| the definition holds a qcow2 volume | refused with 400 before anything is written (D37) | the same |
 
 The last row is where a shared pool differs from DRBD on purpose: `docs/live-migration.md` counts a replica on an `OFFLINE` node as in use nowhere, because DRBD quorum stops an isolated Primary. Nothing stops an isolated writer on a LUN.
 
-The flag itself is accepted on shared pools from the first stage that attaches anything: linstor-csi sends it on every publish of an RWX block volume (section 2.2), so refusing the flag would refuse every such attach. What is staged is only the "in use elsewhere" row.
+The flag itself is accepted on shared pools from the first stage that attaches anything: linstor-csi sends it on every publish of an RWX block volume (section 2.2), so refusing the flag would refuse every such attach.
 
-The call answers when the node reports a device path under the new epoch, bounded by the 10 s the DRBD path already uses (`docs/live-migration.md`). When the bound runs out, linstor-csi finds no path, fails the publish and retries. A thin attach is four steps (7.3); whether it fits the bound routinely is part of experiment E1.
+The call answers when the node reports a device path under the new epoch, bounded by the 10 s the DRBD path already uses (`docs/live-migration.md`). When the bound runs out, linstor-csi finds no path, fails the publish and retries.
 
 `unmake-available` and `resource deactivate` on a node: `FAIL_IN_USE` while the device is open, as today. Otherwise the node moves from `nodes` to `releasing`. On an offline node the same write is made and the call succeeds, but the entry stays in `releasing` and keeps blocking; linstor-csi treats both answers as success anyway (section 2.2).
 
-**Decision (D35): what the gate does with a call that cannot be answered at once.** Two situations clear by themselves within seconds: the volume's LV is not created yet (the `SharedVolume` is not `Ready`), and the target is still in `releasing` after its own detach. `make-available` waits both out inside its 10 s bound and only then refuses with `FAIL_IN_USE`, which linstor-csi retries. A report of another node that does not name the current epoch, or that says `Activating` or `Deactivating`, counts as in use: an unknown state is a live one (rule 4), so a stale cache can turn a move into a refusal but never into a grant. A refusal writes nothing. The refusal codes are `FAIL_IN_USE` for "in use", "not fenced yet" and "still letting go", `FAIL_EXISTS_LIVE_MIGRATE` for a third node, `FAIL_INVLD_LAYER_STACK` for a second consumer not served for the format, and `FAIL_INVLD_STOR_POOL_NAME` for a node outside the space (docs/cli-parity-known-deltas.md row 122).
+**Decision (D35): what the gate does with a call that cannot be answered at once.** Two situations clear by themselves within seconds: the volume's LV is not created yet (the `SharedVolume` is not `Ready`), and the target is still in `releasing` after its own detach. `make-available` waits both out inside its 10 s bound and only then refuses with `FAIL_IN_USE`, which linstor-csi retries. A report of another node that does not name the current epoch, or that says `Activating` or `Deactivating`, counts as in use: an unknown state is a live one (rule 4), so a stale cache can turn a move into a refusal but never into a grant. A refusal writes nothing. The refusal codes are `FAIL_IN_USE` for "in use", "not fenced yet" and "still letting go", `FAIL_EXISTS_LIVE_MIGRATE` for a third node, and `FAIL_INVLD_STOR_POOL_NAME` for a node outside the space or a definition holding a qcow2 volume (docs/cli-parity-known-deltas.md row 122).
 
 **Decision (D36): the satellite and the controller around a deleted replica.** A replica being deleted is released by the controller like an `unmake-available` (its node leaves `nodes` for `releasing`), and its satellite keeps the replica's finalizer until the node is in no volume's `nodes` and nothing of it is mapped. A replica that is gone counts as released for draining `releasing`, so the finalizer does not have to wait for its own last report to be read. The satellite looks at each shared replica every 5 s, because the open count and the LV size change without any object changing, and sweeps for orphan mappings every 30 s. `fenced` keeps at most 64 entries; the oldest is dropped first when a new one would exceed it.
 
-**Decision (D20): one active node, two only for a second RWX consumer.** For a thin volume a single image writer is rule 3. For a thick volume two idle mappings would do no harm to the data, and the same invariant is kept anyway: one behaviour to test for both formats, and the set that fencing has to reason about stays small.
+**Decision (D20): one active node, two only for a second RWX consumer.** Two idle mappings of a thick volume would do no harm to the data, and the invariant is kept anyway: the set that fencing has to reason about stays small, and the qcow2 design, where a single image writer is required, uses the same gate.
 
 ### 8.2 The transitions
 
-Every change is one write to `spec.attach` that the CEL rules accept, followed by waits on epoch-qualified confirmations. The same table serves raw and qcow2; `writerNode` is empty for raw.
+Every change is one write to `spec.attach` that the CEL rules accept, followed by waits on epoch-qualified confirmations. `writerNode` is used by the qcow2 design and stays empty for raw.
 
 | Transition | The write (epoch always +1) | Who waits for what |
 |---|---|---|
-| first attach on A | `nodes: [A]`, `writerNode: A` | A maps and reports `Active` |
-| detach from A, no successor | `nodes: []`, `writerNode: ""`, `releasing: [A]` | A closes gracefully, unmaps, reports `releasedEpoch`; the controller then empties `releasing` |
-| move from idle A to B | `nodes: [B]`, `writerNode: B`, `releasing: [A]`, in one write | A lets go as above. B does nothing until `releasing` is empty, then maps. For raw as well: B waits |
-| second consumer on B while A is in use | `nodes: [A, B]`, `writerNode` stays A | raw: B maps at once. qcow2: A starts serving, B starts forwarding (8.4) |
-| the second consumer is cancelled | `nodes: [A]`, `releasing: [B]` | B removes its device and reports; A stops serving |
-| the first of two lets go (a migration completes) | `nodes: [B]`, `writerNode: B`, `releasing: [A]` | raw: A unmaps and reports. qcow2: the handover of 8.4 |
-| attach on B after A was fenced | fence evidence first moves A to `fenced` (9.2); then `nodes: [B]`, `writerNode: B` | B maps; `releasing` is already empty |
+| first attach on A | `nodes: [A]` | A maps and reports `Active` |
+| detach from A, no successor | `nodes: []`, `releasing: [A]` | A closes gracefully, unmaps, reports `releasedEpoch`; the controller then empties `releasing` |
+| move from idle A to B | `nodes: [B]`, `releasing: [A]`, in one write | A lets go as above. B does nothing until `releasing` is empty, then maps |
+| second consumer on B while A is in use | `nodes: [A, B]` | B maps at once |
+| the second consumer is cancelled | `nodes: [A]`, `releasing: [B]` | B unmaps and reports |
+| the first of two lets go (a migration completes) | `nodes: [B]`, `releasing: [A]` | A unmaps and reports |
+| attach on B after A was fenced | fence evidence first moves A to `fenced` (9.2); then `nodes: [B]` | B maps; `releasing` is already empty |
 | delete | requires `nodes` and `releasing` empty | the coordinator removes the LV |
 
 Nothing here is specific to migration except the row with two nodes. A move and a migration's completion are the same write.
@@ -548,39 +448,7 @@ Both nodes map the LV. There is no cache between the consumer and the LUN on eit
 
 ### 8.4 Two consumers of a thin volume
 
-Two storage daemons with the same qcow2 open is the one configuration that must never exist. Each daemon caches the image's L2 and refcount tables. A daemon that only reads serves stale mappings the moment the other allocates a cluster; one that then starts writing does so from stale refcounts and overwrites clusters the other allocated. `cache.direct=on` does not help: it bypasses the page cache, not qcow2's own metadata cache. QEMU's answer between two VMs is to open the image inactive on the destination and activate it at switchover; the storage daemon got `blockdev-set-active` in 10.0, but the `vduse-blk` export refuses an inactive node (`block/export/export.c`, `supports_inactive`), and the storage layer is not told when the switchover happens.
-
-**Decision (D21): the second node reads and writes through the first node's daemon; the image changes hands after the first has let go.**
-
-While `nodes: [A, B]`, `writerNode: A`:
-
-1. A's daemon starts an NBD server on the node's address and exports the qcow2 node, writable and write-through (D33), with TLS-PSK. A reports the endpoint in `forwardEndpoint`.
-2. B's daemon is started with an `nbd` client node (long `reconnect-delay`) under a `vduse-blk` export, and B gets the same `dm-linear` device as any attached node. B does not map the LV.
-3. Every request from B travels to A's daemon. There is one qcow2 instance, so the two devices are coherent, like the two ends of a thick volume, and the contract of D34 applies to them unchanged.
-
-This phase is not short. It begins when the target is published, which KubeVirt does when the target pod starts, before any memory is transferred. It ends when the source is unpublished, which the attacher does after the source pod is gone. For all of that time after the switchover the guest's I/O takes the detour through A, and A's death means waiting I/O on B. Tens of seconds are normal; experiment E4 measures the window, not only the pause at the end.
-
-Handover, when A leaves (`nodes: [B]`, `writerNode: B`, `releasing: [A]`, epoch e):
-
-4. B, seeing itself the writer with `releasing` not empty: suspends its device-mapper device (6.4 says how), which waits for B's in-flight requests to complete through A, stops its forwarding daemon with `quit`, and, only after that process has exited, reports `forwardStoppedEpoch: e`. Its other status writes at epoch e, such as a size or `inUse` update, say nothing about the daemon and are not the signal. The kernel VDUSE device stays, because it is still on the vDPA bus.
-5. A, seeing `forwardStoppedEpoch: e` on B on a direct read: stops the NBD server, `quit` (flush and close), `lvchange -an`, removes `imageOpenEpoch`, reports `releasedEpoch: e`.
-6. The controller empties `releasing` (epoch e+1).
-7. B, after writing `imageOpenEpoch` and on a direct read showing `releasing` empty and no other attachment with the image open: maps the LV, starts a daemon with the local qcow2 graph under the same VDUSE name, removes the handover from the device's suspend reasons (6.4), reports `Active` at e+1.
-
-Between 4 and 7 the consumer on B is paused; the length is three writes through the API and two daemon lifecycles, not measured (E4). At every moment exactly one daemon has the image open: A's until step 5, B's from step 7. Step 6 happens only on A's report for epoch e, which A cannot have written before it saw epoch e. Step 5 happens only on a field B writes for no other purpose: had A acted on any report of B at epoch e, it could close while B's daemon still had requests in flight, and those would fail after `reconnect-delay`, in the guest, at the moment a migration completes.
-
-When the second consumer is cancelled, B removes its device and forwarding daemon and A stops the NBD server. When A dies while B forwards, B's requests wait in the NBD client. Once A is fenced the controller moves A to `fenced` and makes B the only node; B kills its forwarding daemon and starts the local one under the same name, which resubmits the requests that were in flight (7.4). Writes that A's daemon had completed are on the LUN, because the export is write-through.
-
-The pre-shared key is random per volume and use, stored by the controller under the definition's name in one Secret, `blockstor-migration-keys`, which satellites may `get` by name, and removed at the end. Without it anyone on the node network could write the volume while the server is up.
-
-| Alternative | Why not |
-|---|---|
-| Both daemons open the image, `cache.direct=on` | corrupts, as explained above |
-| The target's daemon opens the image inactive and activates at switchover | `vduse-blk` cannot export an inactive node, and nothing signals the switchover |
-| A kernel NBD device on the target instead of a daemon | the device under the running VM would have to be replaced at handover, and kernel NBD has no TLS |
-| No second consumer for thin volumes | the fallback if E4 fails; thick volumes cover live migration meanwhile |
-
-If E4 fails, the stage that implements this section is left out, and the "in use elsewhere" row on a thin volume stays refused with `FAIL_INVLD_LAYER_STACK` and a message that says so. A migration then fails loudly and nothing is at risk.
+Moved to the qcow2 design, a follow-up, with decision D21. In phase 1 a definition holding a qcow2 volume is refused before the gate (D37).
 
 ## 9. Fencing and node loss
 
@@ -590,7 +458,7 @@ If E4 fails, the stage that implements this section is left out, and the "in use
 |---|---|---|---|
 | F1 | two coordinators write VG metadata | the VG loses or double-allocates LVs | the Lease, takeover on evidence only, the command deadline, the metadata check (5.2) |
 | F2 | an LV's extents are reused while a node still maps them | one volume is written into another | rule 2: removal waits for `nodes` and `releasing` to empty, and for `creatingNode` (5.3) |
-| F3 | two daemons have one qcow2 open | the image is corrupted | `writerNode`, `releasing`, epoch-qualified confirmations (6.1, 8.4) |
+| F3 | two daemons have one qcow2 open | the image is corrupted | the qcow2 design; in phase 1 no qcow2 volume is mapped (D37) |
 | F4 | a volume is attached and written on node B while the workload on unreachable node A is still running | a filesystem or a guest disk is corrupted | the gate of 9.2 |
 
 F4 is not hypothetical. Kubernetes detaches a volume from an unreachable node on its own after six minutes, or at once when the pod is force-deleted, and then asks for it on another node. With DRBD the isolated node has lost quorum by then. On a LUN it has lost nothing.
@@ -614,7 +482,7 @@ The cost, stated plainly: when a node fails without being fenced, its volumes st
 
 **Needs owner (N2): this default.** The alternative, moving the volume after a timeout, is what Kubernetes' six-minute forced detach assumes and is unsafe on a LUN. It could be offered as an explicit per-space opt-in; this design does not include it.
 
-**Decision (D23): a node told to stop closes gracefully; a node that finds it was overruled kills.** A satellite closes a qcow2 cleanly, flushing its metadata cache, only when it finds itself in `releasing`. When it finds itself in `fenced`, or in none of the lists while it holds a mapping, another node may already be writing: the daemon gets SIGKILL, the device-mapper tables are replaced with the error target (`dmsetup wipe_table`), and the LV is deactivated. An LV of the shared VG found mapped with no object permitting it is handled the same way, with two conditions that keep a starting satellite from wiping healthy volumes: its informers have synced, and a direct read from the API server confirms that the `SharedVolume` or the node's place in it is really absent. An LV carrying the creating tag whose `creatingNode` is this node is the coordinator's own work and is exempt. This limits the damage when a fencing statement was false; it cannot undo writes the node made before it found out.
+**Decision (D23): a node told to stop closes gracefully; a node that finds it was overruled kills.** A satellite deactivates the LV once its open count is zero, only when it finds itself in `releasing`. When it finds itself in `fenced`, or in none of the lists while it holds a mapping, another node may already be writing: the device-mapper table is replaced with the error target (`dmsetup wipe_table`), and the LV is deactivated. An LV of the shared VG found mapped with no object permitting it is handled the same way, with two conditions that keep a starting satellite from wiping healthy volumes: its informers have synced, and a direct read from the API server confirms that the `SharedVolume` or the node's place in it is really absent. An LV carrying the creating tag whose `creatingNode` is this node is the coordinator's own work and is exempt. This limits the damage when a fencing statement was false; it cannot undo writes the node made before it found out.
 
 **Decision (D24): no self-fencing on loss of the API server.** A satellite that tore down its attachments after losing the API for some time would turn a control-plane outage into an outage of every volume, and would still prove nothing to the other nodes: a hung process fences nothing. Without a watchdog a timeout is not evidence.
 
@@ -626,18 +494,16 @@ The cost, stated plainly: when a node fails without being fenced, its volumes st
 
 | Event | Effect | Recovery |
 |---|---|---|
-| satellite restart on any node | none on I/O; thick devices are kernel state, thin daemons live in another pod | the satellite reads the daemons' state over QMP and continues |
-| a storage daemon dies, or the QSD pod restarts | the thin volumes concerned pause; nothing acknowledged is lost (D33) | the supervisor restarts the daemons; they reattach (7.4) |
+| satellite restart on any node | none on I/O; the mappings are kernel state | the satellite reads the mappings and continues |
 | coordinator's satellite stops cleanly | metadata changes pause for seconds | it clears `coordinator.node`, releases the Lease, another node continues |
-| coordinator node dies | metadata is frozen; thin volumes that reach `suspendBelowMiB` meanwhile are suspended, not failed | the node reboots and its satellite clears the field, or the node is fenced (D30) |
+| coordinator node dies | metadata is frozen: no create, delete or resize in the space; attached volumes run | the node reboots and its satellite clears the field, or the node is fenced (D30) |
 | coordinator loses the LUN but keeps the API | it stops taking work; when no metadata command of its own is stuck on the dead path it clears `coordinator.node` and releases the Lease. With a command stuck it cannot clear the field, and metadata stays frozen | another node takes over at once in the first case; in the second after the node is fenced or the command has returned (D30) |
-| API server unreachable | no create, delete, attach, detach, resize or extension; attached volumes run; thin volumes pause when their margin is used up | everything resumes with the API |
+| API server unreachable | no create, delete, attach, detach or resize; attached volumes run | everything resumes with the API |
 | a node with attachments dies | its volumes are attachable nowhere else until it is fenced (9.2) | it reboots and reports, or the operator fences it |
 | a node with attachments is partitioned from the API only | the same; its workloads keep running on the LUN | when the partition heals the satellite applies what changed meanwhile: a graceful close if it is in `releasing`, a kill if it is in `fenced` (D23) |
-| the writer of a thin volume dies while a second node forwards | the second node's I/O waits | fence, then the second node takes over (8.4) |
 | a node comes back after a fencing statement without having rebooted | the statement was false; data written elsewhere since may be damaged | the satellite finds itself in `fenced`, or its objects gone, and wipes its mappings (D23) |
 | the LUN disappears from one node | that node's pool reports `Faulty` (`poolMissing`), its attachments fail I/O | the placer and `make-available` skip the node |
-| the VG is full | thick creates and resizes fail; thin volumes suspend at their margin | free or add space |
+| the VG is full | creates and resizes fail | free or add space |
 | `MetadataConsistent=False` | no metadata change by anyone | an operator restores with `vgcfgrestore` from the coordinator's file that matches the recorded hash (5.2) |
 
 ## 10. Compatibility with the LINSTOR API and linstor-csi
@@ -648,7 +514,7 @@ A StorageClass for KubeVirt disks on a shared pool:
 
 ```yaml
 parameters:
-  linstor.csi.linbit.com/storagePool: san         # or san-thin
+  linstor.csi.linbit.com/storagePool: san
   linstor.csi.linbit.com/layerList: storage
   linstor.csi.linbit.com/placementCount: "1"
   linstor.csi.linbit.com/allowRemoteVolumeAccess: |
@@ -661,9 +527,9 @@ Without the last parameter the volume is pinned to one node for life (10.4).
 | CSI call | LINSTOR call | Result on a shared pool |
 |---|---|---|
 | CreateVolume, RWX block | pool view, then spawn and autoplace | passes the driver's shared-storage check as it does today; one inactive attachment, one `SharedVolume`; the accessible topology returned is the space's key, so the PV is schedulable on every node of the space |
-| ControllerPublish | `make-available`, `auto_manage_dual_primary` for RWX block | section 8.1; `device_path` is the LV for thick, `/dev/mapper/bs-...` for thin |
+| ControllerPublish | `make-available`, `auto_manage_dual_primary` for RWX block | section 8.1; `device_path` is the LV, `/dev/<vg>/<definition>_<number>` |
 | ControllerUnpublish | `unmake-available` | the node leaves `attach.nodes`; its row shows `INACTIVE` |
-| ControllerExpand | volume definition modify | 6.2, 6.3 |
+| ControllerExpand | volume definition modify | 6.2 |
 | DeleteVolume | truncate with `delete_empty_resource_definition` | refused with `FAIL_IN_USE` while a node is in use; otherwise the nodes let go, then the LV is removed |
 | CreateSnapshot | snapshot create | refused: the pool reports no snapshot support |
 | GetCapacity | pool view | one number per space |
@@ -676,12 +542,12 @@ The wire shows each attachment as an ordinary storage-only replica with its pool
 |---|---|
 | `refuseAutoplaceMultiPlaceWithoutReplication`: `place_count > 1` without DRBD is refused (`pkg/rest/autoplace.go:472-490`) | still refused on local pools. On pools of the two shared kinds it places that many attachments on different nodes of one space, all inactive, over one LV. The `TODO(shared-lun)` goes; no `--shared-lun` flag is added, the pool kind says it |
 | placer: pools with one `sharedSpaceID` are anti-affine (`pkg/placer/placer.go:772-780`) | unchanged for `LVM` and the other old kinds. For the shared kinds it is inverted: all attachments of a definition are in one space, chosen among the spaces with enough member nodes as the one with the most free capacity; when none has enough the autoplace is refused with 409 before anything is written. A shared pool is a candidate only when the filter names it (storage pool, pool list or provider list): a group that names no pool keeps placing on local pools as before |
-| `requireDRBDForDualPrimary`: no DRBD, no dual primary (`pkg/rest/live_migrate.go:206-222`) | on a shared pool the flag is accepted from stage 3, because linstor-csi sends it on every RWX block publish; the "in use elsewhere" row of 8.1 is served for thick from stage 4 and for thin from stage 6. `TestMakeAvailableDualPrimaryNeedsDRBD` keeps pinning the refusal for a local pool |
+| `requireDRBDForDualPrimary`: no DRBD, no dual primary (`pkg/rest/live_migrate.go:206-222`) | on a shared pool the flag is accepted from stage 3, because linstor-csi sends it on every RWX block publish; the "in use elsewhere" row of 8.1 is served from stage 4. `TestMakeAvailableDualPrimaryNeedsDRBD` keeps pinning the refusal for a local pool |
 | `ContainsReplicationLayer` with its `TODO(shared-lun)` (`pkg/api/v1/layer_stack.go:99-108`) | stays "DRBD only": a shared pool does not replicate, and the callers (tiebreakers, quorum) are right to skip it. The TODO goes; a separate predicate answers "is this a shared pool kind" |
 | `make-available` creates a `DISKLESS` replica (`pkg/rest/autoplace.go:2814-2830`) | on a shared pool it creates an attachment with the node's pool, or refuses when the node has none |
 | `resource activate` and `deactivate` toggle a flag (`pkg/rest/resource_adjust.go:97-141`) | on a shared pool they run the `make-available` and `unmake-available` logic (6.1) |
 | `node lost` and `node delete --force` cascade (`pkg/store/cascade.go:231-292`) | on a node with shared attachments they are fencing statements and first record the node as fenced (9.2) |
-| known-deltas row 113, `MISSING_FEATURE`, permanent | rewritten: served for thick; for thin a dated row if stage 6 is left out. What upstream answers in each row of the table in 8.1 has not been compared against an oracle (E8), so the row says "served, not compared" instead of claiming parity |
+| known-deltas row 113, `MISSING_FEATURE`, permanent | rewritten: served for `SHARED_LVM`; the refusal of the qcow2 kind is row 123. What upstream answers in each row of the table in 8.1 has not been compared against an oracle (E8), so the row says "served, not compared" instead of claiming parity |
 | `docs/linstor-csi-compatibility.md` "Not served", `docs/live-migration.md` last paragraph | updated in stage 7 |
 
 **Decision (D25): `place_count > 1` on a shared pool means more attachment rows, not more copies.** It is the only reading that keeps a StorageClass with a placement count above one from failing. It adds nothing a volume needs: rows are created on demand by `make-available`, and where a volume may be scheduled is decided by the topology key of 10.4, not by where rows exist.
@@ -723,15 +589,15 @@ The node plugin reports its segments when it registers, so a node that gains the
 
 ## 11. Migrations
 
-**CRDs.** Two new kinds, `SharedSpace` and `SharedVolume`; two values added to the `providerKind` enum of `StoragePool` with a CEL rule that they require an immutable `sharedSpaceID`; an optional `status.shared` on `Resource`; the field comment of `status.inUse`, which says "DRBD reports the resource as primary" (`api/v1alpha1/resource_types.go:412-414`), is widened to the open count it now also carries. All additive, `v1alpha1` stays. RBAC: only the controller and the API server write `SharedVolume` and `SharedSpace` specs; satellites read both kinds and write their status, and from stage 6 `get` the one key Secret.
+**CRDs.** Two new kinds, `SharedSpace` and `SharedVolume`; two values added to the `providerKind` enum of `StoragePool` (`SHARED_LVM_THIN` refused until the qcow2 design, D37) with a CEL rule that they require an immutable `sharedSpaceID`; an optional `status.shared` on `Resource`; the field comment of `status.inUse`, which says "DRBD reports the resource as primary" (`api/v1alpha1/resource_types.go:412-414`), is widened to the open count it now also carries. All additive, `v1alpha1` stays. RBAC: only the controller and the API server write `SharedVolume` and `SharedSpace` specs; satellites read both kinds and write their status.
 
-**Existing clusters.** A pool with kind `LVM` and a `sharedSpaceID` keeps today's meaning, an anti-affinity label, and is never converted. Nothing changes for a cluster without pools of the new kinds: no Lease is created, no new process runs, the QSD DaemonSet is not part of the default install until thin pools are used. A satellite older than this change does not know the new kinds, so a shared pool is created only after every satellite is upgraded; the create call checks the kind against what the node's satellite registered support for and refuses otherwise. The satellite's heartbeat writes the kinds it serves to `Node.status.storageProviders`.
+**Existing clusters.** A pool with kind `LVM` and a `sharedSpaceID` keeps today's meaning, an anti-affinity label, and is never converted. Nothing changes for a cluster without pools of the new kinds: no Lease is created and no new process runs. A satellite older than this change does not know the new kinds, so a shared pool is created only after every satellite is upgraded; the create call checks the kind against what the node's satellite registered support for and refuses otherwise. The satellite's heartbeat writes the kinds it serves to `Node.status.storageProviders`.
 
 **The LINSTOR converter.** `linstor-migrate` does not read LINSTOR's shared space name today. **Decision (D27):** a LINSTOR pool with one is skipped together with the replicas in it, and reported. Adopting it would need the VG to match section 4.3 (autoactivation off) and LINSTOR's activation state to be mapped, and no such cluster is known to exist. The runbook in `docs/linstor-migration.md` gets the line.
 
 ## 12. Plan
 
-The whole implementation is one draft pull request. Its commits are grouped in stages, in this order; each stage is reviewable and testable on its own, and none leaves the tree in a state where a volume can be attached without the guards that protect it.
+The work ships in two phases (D37). Phase 1, this document, is one pull request with stages 1 to 4 and 7; stages 5 and 6 are phase 2 and belong to the qcow2 design. Commits are grouped in stages, in this order; each stage is reviewable and testable on its own, and none leaves the tree in a state where a volume can be attached without the guards that protect it.
 
 | Stage | Content | What works after it | Gated by |
 |---|---|---|---|
@@ -739,16 +605,17 @@ The whole implementation is one draft pull request. Its commits are grouped in s
 | 2 Coordinator | The Lease, takeover on evidence, the deadline, the metadata check and copy (5.2). Pool creation through the three doors (4.3). `SharedVolume` create, extend, delete (5.3). Capacity (4.4) | a shared pool exists and volumes are created and deleted on the LUN; nothing attaches | E2, E7 |
 | 3 Attach, thick | The attach provider. The permission model and the transitions of 8.2 for one active node. `make-available`, `unmake-available`, `activate`, `deactivate`; `auto_manage_dual_primary` accepted, the "in use elsewhere" row refused. The fencing gate (9.2) and D23. The node property and topology (10.4). Thick resize | a thick RWO or RWX volume created, attached, resized, moved between nodes and deleted through linstor-csi; coordinator failover | E3 |
 | 4 Second consumer, thick | The two-node rows of 8.1 and 8.2 for raw | KubeVirt live migration on a thick volume | stage 3 on the stand |
-| 5 QSD and thin | The QSD image, DaemonSet and supervisor (7.1); the machine configuration for the modules (7.2). The thin kind: qcow2 create, attach and detach (7.3), write-through (D33), growth and suspend (6.3, 6.4), virtual resize, crash recovery (7.4). The "in use elsewhere" row refused on thin | a thin RWO or RWX volume through linstor-csi; a daemon killed under load loses nothing | E1, E5, E6, E9, E10 |
-| 6 Second consumer, thin | Forwarding and handover (8.4), the key Secret | KubeVirt live migration on a thin volume | E4; left out if E4 fails |
-| 7 Documentation and stand | known-deltas row 113, `docs/linstor-csi-compatibility.md`, `docs/live-migration.md`, `docs/usage.md`, the README roadmap; the e2e scripts; the run on the OCI stand | the two roadmap items are closed | N3 |
+| 5 QSD and thin (phase 2) | The QSD image, DaemonSet and supervisor (7.1); the machine configuration for the modules (7.2). The thin kind: qcow2 create, attach and detach (7.3), write-through (D33), growth and suspend (6.3, 6.4), virtual resize, crash recovery (7.4). The "in use elsewhere" row refused on thin | a thin RWO or RWX volume through linstor-csi; a daemon killed under load loses nothing | E1, E5, E6, E9, E10 |
+| 6 Second consumer, thin (phase 2) | Forwarding and handover (8.4), the key Secret | KubeVirt live migration on a thin volume | E4; left out if E4 fails |
+| 7 Documentation and stand | known-deltas rows 113 and 123, `docs/linstor-csi-compatibility.md`, `docs/live-migration.md`, `docs/usage.md`, the README roadmap; the cli-matrix script and replay file; the run on the OCI stand | the "Shared-LUN provisioning" roadmap item is closed | N3 |
 
-Stages 1 to 5 and 7 are the pull request's fixed scope: thick and thin volumes and the VDUSE export. Stage 6 is in the pull request when E4 passes.
+Stages 1 to 4 and 7 are phase 1: shared thick LVM. Stages 5 and 6 are listed so that the order of D28 stays readable; their content is the qcow2 design.
 
 Follow-ups, each its own pull request:
 
 | Follow-up | Why not now |
 |---|---|
+| Thin volumes: qcow2 on an LV, the VDUSE export, the second consumer by forwarding (stages 5 and 6) | phase 2, the qcow2 design (D37) |
 | Snapshots and clones of thin volumes as qcow2 chains (6.6) | needs its own design section; independent delete of a layer means online merges |
 | SCSI-3 persistent reservation fencing (9.3) | needs an iSCSI LUN with reservations on the stand, and a multipath design |
 | LUKS on shared pools | one password per volume instead of per replica |
@@ -761,47 +628,32 @@ Follow-ups, each its own pull request:
 
 ## 13. What is not verified
 
-A first set of runs was made on a three-node stand: Talos v1.14.2, kernel 6.18.54, a privileged Debian trixie pod with `qemu-storage-daemon` 10.0.13, a qcow2 on a file. No LVM on a shared LUN, no KubeVirt and no performance run has been done yet.
-
-| Measured | Result | Used in |
-|---|---|---|
-| `modprobe` from a privileged container on Talos | refused; modules loaded through the machine configuration without a reboot | 7.2 |
-| `vdpa` netlink from a pod network namespace | fails; works with host network | 7.1 |
-| `vduse-blk` export in the distribution's QEMU, `vdpa dev add`, O_DIRECT write and read-back of 64 MiB | works | 7.2, 7.3 |
-| bus driver with `vhost_vdpa` loaded | binds to `vhost_vdpa`; `driver_override` and rebind give `/dev/vdX` | 7.2 |
-| `block_resize` on the qcow2 node | host disk size changes at once | 6.3 |
-| `block-set-write-threshold` on the protocol node | `BLOCK_WRITE_THRESHOLD` fires | 6.3 |
-| SIGKILL and restart with the same name and `TMPDIR` | reattaches; I/O issued meanwhile completes | 7.4 |
-| the same, write-back defaults | acknowledged writes lost (8 of 32 MiB), image reported clean | D33 |
-| the same, `cache.direct=on` and `writethrough=on` | no loss in three rounds of 64 MiB | D33 |
-
-Everything else rests on what the table below says. An experiment is a throwaway run on the stand before the stage it gates; its result is recorded here.
+The measurements made so far on the three-node stand (Talos v1.14.2, kernel 6.18.54) concern the qcow2 export and moved with it to the qcow2 design. No run on a shared LUN has been made yet for phase 1. An experiment is a throwaway run on the stand before the stage it gates; its result is recorded here.
 
 | # | Question | Rests on | If the answer is no |
 |---|---|---|---|
-| E1 | Partly done (table above). Open: does a restarted daemon with a different graph behind the same name reattach, and one under sustained write load; what happens to a control message during the gap; a restart of the whole QSD pod; how long is a thin attach against the 10 s bound of 8.1 | one successful reattach on the stand; source reading for the rest | for a failed reattach, D33's fallback applies: the device gets the error target on a daemon death |
+| E1 | Moved to the qcow2 design | | |
 | E2 | Do `lvchange -ay`, `-an`, `--refresh` work with `metadata_read_only=1` | lvm.conf documentation | drop the setting (D11) |
-| E3 | After a Talos reboot is nothing of the shared VG active; does the host leave guest VGs on exported disks and LVs alone with the filter of 7.5 | Talos source, lvmautoactivation(7) | the filter needs another discriminator, or guest VGs are a documented limitation |
-| E4 | Section 8.4 under a real KubeVirt migration: does the target QEMU stay silent until switchover; how long is the forwarding window and what does the guest's I/O cost during it; how long is the pause of the handover; does anything time out | QEMU migration design; inference | thin volumes do not live-migrate; stage 6 is left out |
-| E5 | The extension round trip under the highest write rate the LUN gives; the cost of write-through with `cache.direct=on` against write-back, with `fio`, on that LUN | assumption | change the defaults of D10 and D14; reconsider D33's choice |
-| E6 | Memory and CPU of one daemon | none | sizing only |
+| E3 | After a Talos reboot is nothing of the shared VG active; does the host leave guest VGs on active LVs alone with the filter of 7.5 | Talos source, lvmautoactivation(7) | the filter needs another discriminator, or guest VGs are a documented limitation |
+| E4 | Moved to the qcow2 design | | |
+| E5 | Moved to the qcow2 design | | |
+| E6 | Moved to the qcow2 design | | |
 | E7 | LVM command time and metadata use at 1000 and 5000 LVs with a 64 MiB metadata area; size of one `vgcfgbackup` file | assumption | change D7 before the first VG is created; it cannot be changed after |
 | E8 | What LINSTOR answers to `make-available`, `unmake-available` and `resource create` on a shared pool, whether its first replica is active, and what its replicas look like on the wire | golinstor comments only | record the differences in the known-deltas file |
-| E9 | `dmsetup suspend --nolockfs` at the margin under a mounted filesystem with a full page cache, and under a VM: how much reaches the device after the call returns | device-mapper documentation | raise `suspendBelowMiB`, or limit thin volumes to block mode |
-| E10 | Done on a file-backed image, three rounds (table above). Open: the same on an LV of the shared VG, with a filesystem on the device, and many rounds | the stand result | D33's fallback |
+| E9 | Moved to the qcow2 design | | |
+| E10 | Moved to the qcow2 design | | |
 | E11 | Does a node that gains the space property after the CSI node plugin registered become schedulable without restarting the plugin | linstor-csi source | restart the plugin as part of adding a node to a space; document it |
 
-Also not verified: that a blockstor satellite can run next to a `linstor-satellite` on one node without touching DRBD resources and volume groups it has no object for (section 14, the stand); whether KubeVirt resumes a VM it paused on an I/O error, which 6.4 is designed not to depend on; that the python client's `physical-storage create-device-pool` can send `shared_space` (golinstor's struct has it); the compiled default of `use_devicesfile` in the image's lvm2, which D8 sets explicitly for that reason; that qcow2 writes its metadata cache only at flush or eviction, which is from knowledge of QEMU and was not re-read.
+Also not verified: that a blockstor satellite can run next to a `linstor-satellite` on one node without touching DRBD resources and volume groups it has no object for (section 14, the stand); that the python client's `physical-storage create-device-pool` can send `shared_space` (golinstor's struct has it); the compiled default of `use_devicesfile` in the image's lvm2, which D8 sets explicitly for that reason.
 
 ## 14. Tests
 
 **L1 unit**
 
-- Coordinator, with `storage.FakeExec`: the exact command lines of create (raw and qcow2), extend and delete; no `--force` and no `--activate y` anywhere; `--setautoactivation n` on `vgcreate`; a device with a signature is refused; a leftover with the creating tag is cleaned; a metadata hash that differs stops every write, also when the sequence numbers are equal; a Lease holder does not write while `coordinator.node` names another node that is neither fenced nor reporting; the create path writes `creatingNode` before it activates; a create leftover is not removed while its creating node is unreachable; initialisation resumes on a PV with the recorded UUID and no VG, and refuses any other signature; a command is not started with less than its timeout left on the Lease; nothing runs without the Lease.
+- Coordinator, with `storage.FakeExec`: the exact command lines of create, extend and delete; no `--force` and no `--activate y` anywhere; `--setautoactivation n` on `vgcreate`; a device with a signature is refused; a leftover with the creating tag is cleaned; a metadata hash that differs stops every write, also when the sequence numbers are equal; a Lease holder does not write while `coordinator.node` names another node that is neither fenced nor reporting; the create path writes `creatingNode` before it activates; a create leftover is not removed while its creating node is unreachable; initialisation resumes on a PV with the recorded UUID and no VG, and refuses any other signature; a command is not started with less than its timeout left on the Lease; nothing runs without the Lease.
 - Attach provider: only `lvchange` and reports are ever issued; delete and diskless-toggle deactivate and do not remove; the filter is an accept-list built from PV UUIDs; the intent write precedes every `lvchange -ay`; the direct read refuses with `releasing` not empty or with another attachment reporting a state other than `Inactive`; an orphan is wiped only after informer sync and a direct read, and never when it is the coordinator's own create; an LV found active without permission is wiped, not closed.
-- Thin: threshold arithmetic at the boundaries (volume smaller than a step, at the cap, request rounding); the QMP sequences of attach, detach, extend, virtual resize against a fake QMP server; suspend below the margin and resume after refresh; kill instead of close on a stale epoch.
-- Permission model: the CEL rules of 6.1 against every transition of 8.2 and against the illegal ones (epoch not incremented, three nodes, a writer outside `nodes`, a node dropped without `releasing`, `writerNode` swapped between two members of `nodes`); a qcow2 member of `nodes` that is not the writer never maps or opens, and a writer does not open while another attachment reports `imageOpenEpoch`; the same through `pkg/validate`; `resource activate` and `deactivate`, the native CLI and a direct update of the `INACTIVE` flag all end at the same gate or change nothing.
-- REST: every row of the table in 8.1, for thick and thin; the wire mapping of 4.2; `external_locking: true` refused; LUKS, DRBD, mixed pools, `toggle-disk`, snapshot refused on shared pools; `ps cdp` with `shared_space` claims once under two racing requests.
+- Permission model: the CEL rules of 6.1 against every transition of 8.2 and against the illegal ones (epoch not incremented, three nodes, a writer outside `nodes`, a node dropped without `releasing`, `writerNode` swapped between two members of `nodes`); the same through `pkg/validate`; `resource activate` and `deactivate`, the native CLI and a direct update of the `INACTIVE` flag all end at the same gate or change nothing.
+- REST: every row of the table in 8.1; the qcow2 kind refused at every door and a qcow2 volume never mapped (D37); a shared replica's wire and `r l` state equal a local STORAGE-only one's (D38); the resize wait over two active replicas (6.2); the wire mapping of 4.2; `external_locking: true` refused; LUKS, DRBD, mixed pools, `toggle-disk`, snapshot refused on shared pools; `ps cdp` with `shared_space` claims once under two racing requests.
 - Placer and capacity: inverted affinity for the shared kinds and unchanged anti-affinity for `LVM` with a `sharedSpaceID`; per-space reservation; the CLI's `query-size-info` counts a space once.
 - Store suite (`pkg/store/storetest`): round trip of the new kinds and fields on both stores; immutability of `vgUUID`, `format`, `sharedSpaceID`; `physicalSizeKib` never decreases.
 - Guards: one test per row of 10.3, and each is checked to fail with its guard reverted, as the repository does for refusals.
@@ -815,30 +667,26 @@ Also not verified: that a blockstor satellite can run next to a `linstor-satelli
 - a stale status: the status a node wrote before an activation is replayed to the controller after it, with the `Resource` informer held back behind the `SharedVolume` one, and no second node is granted;
 - a node fenced by the taint returns after the taint is removed: it is in `fenced`, does not reactivate, and takes the kill path;
 - a new replay next to `linstor_csi_v113_test.go`: linstor-csi's calls for an RWX block volume on a shared pool through golinstor, in its order: create, with the accessible topology asserted to be the space's key for the StorageClass of 10.1 and one hostname without `allowRemoteVolumeAccess`; with the property missing on the node, no row is placed there, so the topology never degrades to "anywhere"; publish on A, publish on B with the volume in use on A, unpublish A, expand, delete; and the same with A offline, where the second publish must fail until A is fenced;
-- the thin handover as a state machine over the objects: each step happens only on the confirmation before it, and killing either side at each step never leaves two writers; the source does not close on an unrelated status write of the target at the handover epoch, only on `forwardStoppedEpoch`; a growth refresh during the handover does not resume the device.
 
 **L2 golden.** `sp l`, `r l` and `v l` responses for a shared pool with one active and one inactive attachment.
 
-**e2e** (`tests/e2e`, on the QEMU stand). The stand gains a disk shared by all VMs: `stand/up.sh` gives every VM its own disks today (`:197-205`), so the shared one is an image attached to each VM with sharing enabled, or an iSCSI target on the host with the `siderolabs/iscsi-tools` extension; which one `talosctl cluster create qemu` allows is to be found out with PR 1.
+**e2e** (`tests/e2e`, on the QEMU stand; written, run by the stand validation). The stand gains a disk shared by all VMs: `stand/up.sh` gives every VM its own disks today (`:197-205`), so the shared one is an image attached to each VM with sharing enabled, or an iSCSI target on the host with the `siderolabs/iscsi-tools` extension; which one `talosctl cluster create qemu` allows is to be found out with PR 1.
 
 - `shared-lvm-lifecycle.sh`: `ps cdp` on one node, `sp c` on the others, create through linstor-csi and assert the PV's node affinity is the space's key, write, checksum, move to another node, read back, resize, delete; no LV and no mapping left on any node.
 - `shared-lvm-init-once.sh`: `ps cdp` from a second node does not touch the LUN; data written before is intact.
 - `shared-lvm-coordinator-failover.sh`: kill the coordinator's satellite, then its node, during a create loop; every volume is created exactly once.
 - `shared-lvm-node-reboot.sh`: after a reboot no LV of the VG is active before the satellite attaches one.
 - `shared-lvm-fence.sh`: partition a node with a mounted volume; the attach elsewhere is refused; taint; it succeeds; heal; the old node's mapping is wiped.
-- `shared-thin-growth.sh`: write a thin volume to its cap at full speed with no I/O error; the same with the coordinator killed mid-way; the same with the API server stopped, where the writer must pause and then continue.
-- `shared-thin-qsd-crash.sh`: write a known pattern without any flush from the consumer, SIGKILL the daemon while the data is acknowledged and unflushed, let it reattach, then read the pattern back; the same with a filesystem on the device and a restart of the QSD pod. `fio --verify` over flushed data alone would pass without write-through.
-- `shared-thin-suspend.sh`: fill a thin volume under a mounted filesystem with the coordinator stopped; the device suspends before the LV is full and no error reaches the filesystem.
-- `shared-thin-migrate.sh` (stage 6): attach on two nodes, write through both ends, hand over, verify; kill the source at each step.
-- A replay file `tests/operator-harness/replay/shared-lvm-lifecycle.yaml` with `replica_count`, `vd_size_kib`, `resource_absent`, `rd_absent` and the `no_orphans` invariant, and a cli-matrix cell for `sp c --shared-space`, `r activate`, `r deactivate`.
+- `tests/e2e/cli-matrix/shared-lvm-lifecycle.sh`: through the `linstor` client, pools on three nodes, `rd c`, `vd c`, `r c`, `make-available` and `unmake-available` handover, a second consumer, resize, the refusals (DRBD and LUKS stacks, `lvmthin` device pool, a third active node), delete; no LV or mapping left.
+- A replay file `tests/operator-harness/replay/shared-lvm-lifecycle.yaml` with `replica_count`, `vd_size_kib`, `resource_absent`, `rd_absent` and the `no_orphans` invariant.
 
 **The OCI stand.** Three Talos v1.14.2 nodes, kernel 6.18, with LINSTOR installed as the storage backend and in use.
 
 - One block volume attached to all three instances as shareable read/write. Paravirtualized for this pull request, which needs no extension on the nodes; iSCSI with reservations enabled for the fencing follow-up.
-- Talos machine configuration: modules `vdpa`, `vduse` and `virtio_vdpa` (already applied on the stand, together with `vhost_vdpa`, which the attach handles through `driver_override`), and the host LVM filter of 7.5.
+- Talos machine configuration: the host LVM filter of 7.5.
 - **Decision (D29): blockstor is installed next to LINSTOR, not in place of it.** Its own namespace, its own API service, satellites on the three nodes with only the shared pool registered. The stand's volumes stay with LINSTOR. Before the satellites start, it must be confirmed that a blockstor satellite leaves alone DRBD resources and volume groups it has no object for (section 13); if it does not, that is fixed first or the test moves to a cluster without LINSTOR.
-- First, without CSI: the lifecycle, failover, reboot, fence and thin scenarios above, driven through the `linstor` client pointed at blockstor's API, with privileged pods using the devices.
-- Then, with KubeVirt: live migration of a VM on a thick and on a thin volume, under I/O with verification in the guest. This needs a CSI driver that talks to blockstor, and linstor-csi's driver name is a constant (`pkg/linstor/const.go:27`), so a second instance cannot be registered next to the first.
+- First, without CSI: the lifecycle, failover, reboot and fence scenarios above, driven through the `linstor` client pointed at blockstor's API, with privileged pods using the devices.
+- Then, with KubeVirt: live migration of a VM on a thick volume, under I/O with verification in the guest. This needs a CSI driver that talks to blockstor, and linstor-csi's driver name is a constant (`pkg/linstor/const.go:27`), so a second instance cannot be registered next to the first.
 
 **Needs owner (N3): the stand.** The shareable volume costs money. The KubeVirt run needs either a build of linstor-csi with another driver name deployed as a second driver for the test only, or the stand's backend switched from LINSTOR to blockstor with the migration tool. The first is the smaller intervention.
 
@@ -850,7 +698,7 @@ The pull request's Testing section names which of these ran and on which pre-rel
 |---|---|---|
 | D1 | Channel between nodes | The Kubernetes API; no on-disk mailbox |
 | D2 | How a shared pool is told apart | Two new provider kinds, not `LVM` plus `sharedSpaceID` |
-| D3 | Thick or thin | A pool kind each, over one VG, one shared space id |
+| D3 | Thick or thin | A pool kind each, over one VG, one shared space id; phase 1 serves thick only (D37) |
 | D4 | Where the LUN's identity and policy live | A cluster-scoped `SharedSpace` |
 | D5 | Kind on the wire | `LVM` and `LVM_THIN` with `shared_space` |
 | D6 | `external_locking: true` | Refused |
@@ -861,26 +709,26 @@ The pull request's Testing section names which of these ran and on which pre-rel
 | D11 | LVM-level guard on other nodes | `metadata_read_only=1` if E2 allows |
 | D12 | Lifetime of the LV | Its own `SharedVolume`; removed by explicit deletes only, never by the node-lost cascade |
 | D13 | Shape of replicas | Symmetric attachments with the pool set |
-| D14 | Thin size policy | Start at one step, extend by 4 GiB below 2 GiB free, cap at the measured full size |
-| D15 | LV full before the extension | `dmsetup suspend --nolockfs`; no I/O error |
+| D14 | Thin size policy | Moved to the qcow2 design |
+| D15 | LV full before the extension | Moved to the qcow2 design |
 | D16 | Snapshots and clones | None in this pull request; qcow2 chains as a follow-up; no LVM snapshots |
-| D17 | Storage daemon granularity | One process per attached thin volume |
-| D18 | Where the daemons run | Their own DaemonSet with a supervisor |
-| D19 | The consumer's device for thin | `dm-linear` over the VDUSE disk |
+| D17 | Storage daemon granularity | Moved to the qcow2 design |
+| D18 | Where the daemons run | Moved to the qcow2 design |
+| D19 | The consumer's device for thin | Moved to the qcow2 design |
 | D20 | How many nodes may be active | One; two for a second RWX consumer |
-| D21 | Two consumers of a thin volume | Forward through the first node's daemon, hand over after it lets go |
+| D21 | Two consumers of a thin volume | Moved to the qcow2 design |
 | D22 | Unreachable node with a mapping | Blocks until fenced; the evidence is written into the volume when acted on |
 | D23 | Deactivation | Close when in `releasing`, kill when overruled; orphans only after a direct read |
 | D24 | Self-fencing on API loss | No |
 | D25 | `place_count > 1` on a shared pool | More attachment rows over one LV |
 | D26 | Topology | A node property per space, used through `allowRemoteVolumeAccess: fromSame` |
 | D27 | LINSTOR converter | Shared pools are skipped and reported |
-| D28 | Order of work | One pull request in seven stages; thick before thin, no QEMU before stage 5 |
+| D28 | Order of work | Seven stages in two phases; thick before thin, no QEMU before stage 5 |
 | D29 | The OCI stand | blockstor next to LINSTOR |
 | D30 | Coordinator takeover | Only on evidence about the previous coordinator; metadata hash check behind it, `vgcfgbackup` files on the coordinator's node |
-| D31 | Where the permission to map lives | `SharedVolume.spec.attach` with an epoch; CEL transition rules; only `writerNode` opens a qcow2; satellites re-read before acting; confirmations name their epoch and their act |
+| D31 | Where the permission to map lives | `SharedVolume.spec.attach` with an epoch; CEL transition rules; satellites re-read before acting; confirmations name their epoch and their act |
 | D32 | State of a new attachment | Inactive, the first one included |
-| D33 | Write cache of thin exports | Write-through; error target on daemon death as the fallback |
+| D33 | Write cache of thin exports | Moved to the qcow2 design |
 | D34 | What two consumers may do | Their contract, as ReadWriteMany block means; two nodes at most |
 | D35 | A call the gate cannot answer at once | Wait out "not created yet" and "still letting go" inside the 10 s bound; an unconfirmed report of another node counts as in use; refusals write nothing |
 | D36 | A deleted replica | Released by the controller like an unmake; the satellite keeps the finalizer until unmapped and out of `nodes`; 5 s poll, 30 s orphan sweep, `fenced` trimmed oldest first at 64 |
@@ -894,7 +742,7 @@ The pull request's Testing section names which of these ran and on which pre-rel
 | N1 | Does `LVM` or `LVM_THIN` with `shared_space` on the create call map to the new kinds (section 4.3) | Yes; otherwise the `linstor` client cannot create a shared pool |
 | N2 | Is "no failover from an unreachable node until it is fenced" the default (section 9.2) | Yes, with no opt-out in this design |
 | N3 | The stand: a paid shareable volume, and how a CSI driver reaches blockstor there (section 14) | Paravirtualized shareable volume; a renamed linstor-csi build as a second driver |
-| N4 | New API surface: the kinds `SharedSpace` and `SharedVolume`, the values `SHARED_LVM` and `SHARED_LVM_THIN`, `Resource.status.shared`, the node property `Aux/shared-space.blockstor.org/<id>` | As written in sections 4.1, 5.3, 6.1 and 10.4 |
+| N4 | New API surface: the kinds `SharedSpace` and `SharedVolume`, the values `SHARED_LVM` and `SHARED_LVM_THIN` (the second refused in phase 1), `Resource.status.shared`, the node property `Aux/shared-space.blockstor.org/<id>` | As written in sections 4.1, 5.3, 6.1 and 10.4 |
 | N5 | Should blockstor check for a KubeVirt migration before admitting a second RWX consumer (section 8.3) | No; same contract as linstor-csi for these stacks |
 | N6 | Zeroing new thick volumes on a LUN shared by tenants (section 5.3) | An option per space, default off |
 | N7 | A timed coordinator takeover as an opt-in exception to rule 4 (section 5.2) | Not offered; metadata stays frozen until the old coordinator is fenced or back |
