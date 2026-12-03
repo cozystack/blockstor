@@ -1,0 +1,245 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/*
+Copyright 2026 Cozystack contributors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package member
+
+import (
+	"errors"
+	"testing"
+	"time"
+
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	"github.com/cozystack/blockstor/pkg/sharedlun/reservation"
+)
+
+const lvName = "pvc-1_00000"
+
+// newMultipathWorld is newRegWorld with node-b on a multipath map of the
+// paths sdc and sdd, registered on both, with an LV mapped, and node-a
+// registered and holding the reservation.
+func newMultipathWorld(t *testing.T) *regWorld {
+	t.Helper()
+
+	w := newRegWorld(t, 1, nil)
+	w.runner.Swept.Mark("san-a")
+	w.target.Multipath = map[string][]string{node: {"sdc", "sdd"}}
+
+	a, err := w.target.Opener("node-a").Open("")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ka := reservation.Key("node-a", 1)
+
+	for _, step := range []error{a.Register(0, ka), a.Reserve(ka), w.register(t)} {
+		if step != nil {
+			t.Fatal(step)
+		}
+	}
+
+	if e := w.entry(t); e.State != crdv1alpha1.SharedSpaceNodeRegistered {
+		t.Fatalf("want node-b registered, got %+v", e)
+	}
+
+	w.mapLV(t, lvName, false)
+
+	return w
+}
+
+func (w *regWorld) pathKey(path string) bool {
+	k, ok := w.target.RegisteredPath(node, path)
+
+	return ok && k == reservation.Key(node, 1)
+}
+
+// D52: a path that came back without the key (a new session) gets it on
+// the next pass while another path holds it; nothing is lost or killed.
+func TestAPathThatCameBackIsRegistered(t *testing.T) {
+	t.Parallel()
+
+	w := newMultipathWorld(t)
+	if !w.pathKey("sdc") || !w.pathKey("sdd") {
+		t.Fatal("a fresh registration must register every live path")
+	}
+
+	w.target.ReloginPath(node, "sdd")
+
+	err := w.register(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !w.pathKey("sdd") || w.entry(t).State != crdv1alpha1.SharedSpaceNodeRegistered || !w.active(t, lvName) {
+		t.Fatalf("want the path registered and the node untouched, got %+v", w.entry(t))
+	}
+}
+
+// D52: a dead path is left out of the check; the node stays registered
+// and reports nothing.
+func TestADeadPathDoesNotFailTheCheck(t *testing.T) {
+	t.Parallel()
+
+	w := newMultipathWorld(t)
+	w.target.DownPaths = map[string]bool{node + "/sdd": true}
+
+	for range CheckFailingAfter {
+		err := w.register(t)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if e := w.entry(t); e.State != crdv1alpha1.SharedSpaceNodeRegistered || e.CheckFailing != "" {
+		t.Fatalf("a dead path must not touch the registration, got %+v", e)
+	}
+}
+
+// D52, guard before: a member fenced in the API since the node last read
+// it gets no new path, whatever the other path says.
+func TestAFencedMemberRegistersNoPath(t *testing.T) {
+	t.Parallel()
+
+	w := newMultipathWorld(t)
+	w.target.ReloginPath(node, "sdd")
+
+	// The fence lands between the pass's first read and the read before
+	// the path is registered.
+	fenced := false
+	w.target.BeforeRegister = func(_ string, oldKey, newKey uint64) {
+		if fenced || oldKey != newKey {
+			return
+		}
+
+		fenced = true
+
+		var spc crdv1alpha1.SharedSpace
+
+		err := w.cli.Get(t.Context(), client.ObjectKey{Name: "san-a"}, &spc)
+		if err == nil {
+			spc.Spec.Members[1].Fenced, spc.Spec.Members[1].Evidence = true, "tainted"
+			err = w.cli.Update(t.Context(), &spc)
+		}
+
+		if err != nil {
+			t.Error(err)
+		}
+	}
+
+	err := w.register(t)
+	if !errors.Is(err, errEpochMoved) {
+		t.Fatalf("want the add refused, got %v", err)
+	}
+
+	if w.pathKey("sdd") {
+		t.Fatal("a fenced member must register no path")
+	}
+}
+
+// D52, guard after: a preempt that lands between the check of the other
+// path and the register of the new one leaves the new path registered;
+// the check after it finds the conflict, takes the path back, reports
+// the key lost and kills the node's mappings.
+func TestAPreemptAroundAPathRegisterIsUndone(t *testing.T) {
+	t.Parallel()
+
+	w := newMultipathWorld(t)
+	w.target.ReloginPath(node, "sdd")
+
+	a, err := w.target.Opener("node-a").Open("")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	kb := reservation.Key(node, 1)
+	w.target.BeforeRegister = func(_ string, oldKey, newKey uint64) {
+		if oldKey == 0 && newKey == kb {
+			w.target.BeforeRegister = nil
+
+			err := a.PreemptAbort(reservation.Key("node-a", 1), kb)
+			if err != nil {
+				t.Error(err)
+			}
+		}
+	}
+
+	err = w.register(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if w.pathKey("sdc") || w.pathKey("sdd") {
+		t.Fatal("the path registered after the preempt must be taken back")
+	}
+
+	if e := w.entry(t); e.State != crdv1alpha1.SharedSpaceNodeUnregistered || e.Reason != reservation.ReasonRegistrationLost {
+		t.Fatalf("want RegistrationLost, got %+v", e)
+	}
+
+	if w.active(t, lvName) {
+		t.Fatal("the node's mappings must be killed")
+	}
+}
+
+// D52: a node slower than PathAddDeadline from its read of the member
+// registers nothing and tries again on the next pass.
+func TestASlowPathAddRegistersNothing(t *testing.T) {
+	t.Parallel()
+
+	w := newMultipathWorld(t)
+	w.target.ReloginPath(node, "sdd")
+
+	now := time.Now()
+	w.runner.now = func() time.Time {
+		now = now.Add(PathAddDeadline + time.Second)
+
+		return now
+	}
+
+	err := w.register(t)
+	if !errors.Is(err, errPathAddLate) || w.pathKey("sdd") {
+		t.Fatalf("want the late add refused, got %v", err)
+	}
+
+	if e := w.entry(t); e.State != crdv1alpha1.SharedSpaceNodeRegistered {
+		t.Fatalf("a late add loses nothing, got %+v", e)
+	}
+}
+
+// D52: a node whose multipathd manages keys, or whose map is not a
+// multipath map, takes no part, with the reason in its entry.
+func TestARefusedMapIsReported(t *testing.T) {
+	t.Parallel()
+
+	for _, reason := range []string{reservation.ReasonMultipathdKeys, reservation.ReasonDeviceMapper} {
+		w := newRegWorld(t, 1, nil)
+		w.runner.Swept.Mark("san-a")
+		w.target.Refused = map[string]string{node: reason}
+
+		err := w.register(t)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		e := w.entry(t)
+		if e.State != crdv1alpha1.SharedSpaceNodeUnregistered || e.Reason != reason || !reservation.DeviceUnsupported(e.Reason) {
+			t.Fatalf("want the reason %q, got %+v", reason, e)
+		}
+	}
+}

@@ -140,7 +140,7 @@ func (r *Runner) register(ctx context.Context, spaceID string) error {
 	if seen.KeyEpoch == member.KeyEpoch {
 		switch {
 		case seen.State == crdv1alpha1.SharedSpaceNodeRegistered:
-			return r.check(ctx, spaceID, dev, member, key, nil)
+			return r.check(ctx, spaceID, dev, member, key, devs, nil)
 		case seen.Reason == reservation.ReasonRegistrationLost:
 			return nil // the controller gives the next epoch (D44)
 		}
@@ -216,7 +216,7 @@ func (r *Runner) registerFresh(ctx context.Context, space *crdv1alpha1.SharedSpa
 	// The key is checked as every pass checks it before Registered is
 	// written: a key the device listed already may be another nexus's
 	// (m5 of review r3).
-	return r.check(ctx, space.Name, dev, member, key, func() error {
+	return r.check(ctx, space.Name, dev, member, key, devs, func() error {
 		r.Log.Info("registered the reservation key", "space", space.Name, "key", reservation.FormatKey(key))
 
 		return r.writeEntry(ctx, space.Name, member, crdv1alpha1.SharedSpaceNodeRegistered, "")
@@ -411,9 +411,23 @@ func (r *Runner) ownMember(ctx context.Context, spaceID string) (*crdv1alpha1.Sh
 // gives a new epoch, and the node is admitted again by the ordinary path
 // (kill, fresh registration). Any other failure is retried.
 func (r *Runner) check(ctx context.Context, spaceID string, dev reservation.Device,
-	member crdv1alpha1.SharedSpaceMember, key uint64, onHeld func() error,
+	member crdv1alpha1.SharedSpaceMember, key uint64, devs []string, onHeld func() error,
 ) error {
 	ok, err := held(dev, key)
+
+	// A multipath map with the key on some paths: a path came back or is
+	// new, and gets the key under the guards of D52.
+	if mp, isMP := dev.(reservation.Multipath); isMP && errors.Is(err, reservation.ErrPartial) {
+		var lost bool
+
+		lost, err = r.addPaths(ctx, spaceID, mp, member, key, devs)
+		ok = !lost && err == nil
+
+		if lost {
+			err = nil
+		}
+	}
+
 	if err != nil {
 		if onHeld == nil {
 			r.noteCheck(ctx, spaceID, member, err.Error())
@@ -554,6 +568,106 @@ func (r *Runner) noteCheck(ctx context.Context, spaceID string, member crdv1alph
 	if err != nil {
 		r.Log.Info("record the registration check", "space", spaceID, "err", err)
 	}
+}
+
+// PathAddDeadline bounds the time from the direct read of the member to
+// the register of a path (D52): a node slower than that registers
+// nothing and tries on the next pass. The coordinator's settle interval
+// (coordinator.Timings.SettleAfter) is longer than this plus a command's
+// timeout, so a register that lands after a fence is found before the
+// fence is recorded.
+const PathAddDeadline = 5 * time.Second
+
+// errPathAddLate: the deadline passed before a path was registered.
+var errPathAddLate = errors.New("the member was read too long ago to register a path")
+
+// addPaths registers key on the live paths of a multipath map that do
+// not hold it, while another live path does (D52). The guards against a
+// fence that lands meanwhile:
+//   - before: the member is read directly from the API server and must be
+//     neither fenced nor at another epoch, and another path must hold the
+//     key right now;
+//   - after: the path that held the key is checked again; a conflict
+//     there means the key was preempted around the register, which is
+//     then taken back, and the node reports its key lost (lost true) and
+//     kills its mappings of the space.
+//
+// The coordinator settles before it records a fence and reads the keys
+// again, for a register that lands after its preempt.
+func (r *Runner) addPaths(ctx context.Context, spaceID string, mpath reservation.Multipath,
+	member crdv1alpha1.SharedSpaceMember, key uint64, devs []string,
+) (bool, error) {
+	deadline := r.clock().Add(PathAddDeadline)
+
+	space, again, err := r.ownMember(ctx, spaceID)
+	if err != nil {
+		return false, err
+	}
+
+	if again.Fenced || again.KeyEpoch != member.KeyEpoch {
+		return false, fmt.Errorf("%w: no path is registered", errEpochMoved)
+	}
+
+	var holder *reservation.Path
+
+	var missing []reservation.Path
+
+	for _, path := range mpath.Paths() {
+		err := path.Register(key, key)
+
+		switch {
+		case err == nil && holder == nil:
+			holder = &path
+		case errors.Is(err, reservation.ErrConflict):
+			missing = append(missing, path)
+		}
+	}
+
+	if holder == nil {
+		return len(missing) > 0, nil // held on no live path: lost, unless no path answered
+	}
+
+	for _, path := range missing {
+		if r.clock().After(deadline) {
+			return false, errPathAddLate
+		}
+
+		lost, err := r.addPath(ctx, space, path, *holder, key, devs)
+		if lost || err != nil {
+			return lost, err
+		}
+	}
+
+	return false, nil
+}
+
+// addPath registers key on path and checks holder again (D52).
+func (r *Runner) addPath(ctx context.Context, space *crdv1alpha1.SharedSpace, path, holder reservation.Path,
+	key uint64, devs []string,
+) (bool, error) {
+	err := path.Register(0, key)
+	if err != nil {
+		return false, fmt.Errorf("register %s on path %s: %w", reservation.FormatKey(key), path.Name, err)
+	}
+
+	post := holder.Register(key, key)
+	if post == nil {
+		r.Log.Info("registered the reservation key on a path that came back", "space", space.Name,
+			"path", path.Name, "key", reservation.FormatKey(key))
+
+		return false, nil
+	}
+
+	undo := path.Register(key, 0)
+
+	if errors.Is(post, reservation.ErrConflict) {
+		r.Log.Info("the reservation key was preempted while a path was registered; taken back", "space", space.Name,
+			"path", path.Name, "key", reservation.FormatKey(key))
+
+		return true, errors.Join(undo, r.killMappings(ctx, space, devs))
+	}
+
+	return false, errors.Join(fmt.Errorf("check path %s again after a path was registered: %w", holder.Name, post), undo)
 }
 
 // held reports whether this node's device holds key: the device lists it,
