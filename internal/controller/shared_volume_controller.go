@@ -229,9 +229,9 @@ func (r *SharedVolumeReconciler) thinSizes(ctx context.Context, spaceID string, 
 
 	extent := space.Status.ExtentSizeKib << kibShift
 
-	maxBytes := thin.Cap(virtualKib<<kibShift, extent)
-
-	pol := thin.PolicyOf(&space.Spec.Qcow2, maxBytes, extent)
+	pol := thin.PolicyOf(&space.Spec.Qcow2, 0, extent)
+	pol.MaxPhysical = thin.Cap(virtualKib<<kibShift, extent, pol.SuspendBelow)
+	maxBytes := pol.MaxPhysical
 
 	return supervisor.InitialSize(&pol) >> kibShift, maxBytes >> kibShift, nil
 }

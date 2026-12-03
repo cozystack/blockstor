@@ -18,6 +18,8 @@ limitations under the License.
 
 package thin
 
+import "github.com/cozystack/blockstor/pkg/qsd/supervisor"
+
 // The qcow2 layout every blockstor image is created with
 // (pkg/qsd/server.QemuImg): 64 KiB clusters, 16-bit refcounts.
 const (
@@ -26,9 +28,9 @@ const (
 	entryBytes    = 8
 	bitsPerByte   = 8
 	defaultExtent = int64(4) << 20
-	// minHeadroom and headroomPercent bound the room left for clusters
-	// a killed daemon leaks (docs/shared-lun-qcow2.md 4.3).
-	minHeadroom     = int64(256) << 20
+	// headroomPercent is the room left for clusters a killed daemon
+	// leaks, as a share of the virtual size (docs/shared-lun-qcow2.md
+	// 4.3).
 	headroomPercent = 100
 )
 
@@ -69,13 +71,21 @@ func Measure(virtualBytes int64) int64 {
 
 // Cap is maxPhysicalSizeKib in bytes (Q3): the fully allocated image
 // plus headroom for leaked clusters, max(1 % of the virtual size,
-// 256 MiB), rounded up to an extent. The LV never needs to be larger.
-func Cap(virtualBytes, extentBytes int64) int64 {
+// suspendBelow), rounded up to an extent. The LV never needs to be
+// larger. The headroom is never below suspendBelow so that the final
+// mark at the cap (4.3) always leaves suspendBelow for what is in flight
+// below the device: a volume pauses there and never gets ENOSPC.
+// suspendBelow of 0 is the default policy's.
+func Cap(virtualBytes, extentBytes, suspendBelow int64) int64 {
 	if extentBytes <= 0 {
 		extentBytes = defaultExtent
 	}
 
-	headroom := max(virtualBytes/headroomPercent, minHeadroom)
+	if suspendBelow <= 0 {
+		suspendBelow = supervisor.DefaultSuspendBelow
+	}
+
+	headroom := max(virtualBytes/headroomPercent, suspendBelow)
 
 	return ceilDiv(Measure(virtualBytes)+headroom, extentBytes) * extentBytes
 }

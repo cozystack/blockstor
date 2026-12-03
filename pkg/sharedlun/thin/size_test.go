@@ -48,20 +48,23 @@ func TestMeasureMatchesQemuImg(t *testing.T) {
 }
 
 // Q3: the headroom for leaked clusters is 1 % of the virtual size, at
-// least 256 MiB, and the cap is a whole number of extents.
+// least suspendBelow, so that the final mark always leaves suspendBelow
+// for what is in flight, and the cap is a whole number of extents.
 func TestCap(t *testing.T) {
 	t.Parallel()
 
 	const extent = 4 * mib
 
 	for _, tc := range []struct {
-		virtual, headroom int64
+		virtual, suspend, headroom int64
 	}{
-		{10 * gib, 256 * mib},
-		{100 * gib, gib},
-		{tib, tib / 100},
+		{10 * gib, 0, gib}, // the default suspendBelow
+		{10 * gib, 512 * mib, 512 * mib},
+		{100 * gib, 0, gib}, // 1 % and suspendBelow meet
+		{100 * gib, 2 * gib, 2 * gib},
+		{tib, 0, tib / 100},
 	} {
-		got := thin.Cap(tc.virtual, extent)
+		got := thin.Cap(tc.virtual, extent, tc.suspend)
 		measured := thin.Measure(tc.virtual)
 
 		if got%extent != 0 || got < measured+tc.headroom || got >= measured+tc.headroom+extent {

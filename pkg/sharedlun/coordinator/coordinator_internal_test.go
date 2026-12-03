@@ -358,7 +358,7 @@ func TestImageFull(t *testing.T) {
 
 	const virtualKib = 1 << 20 // 1 GiB
 
-	capKib := thin.Cap(virtualKib<<10, 4<<20) >> 10
+	capKib := thin.Cap(virtualKib<<10, 4<<20, 0) >> 10
 	fullKib := thin.Measure(virtualKib<<10) >> 10
 
 	for name, tc := range map[string]struct {

@@ -662,12 +662,12 @@ const kib = int64(1) << 10
 // policy is the growth policy of vol in the space sp: its spec.qcow2
 // (docs/shared-lun-qcow2.md 7).
 func policy(sp space, vol *crdv1alpha1.SharedVolume) supervisor.Policy {
-	maxPhysical := vol.Spec.MaxPhysicalSizeKib * kib
-	if maxPhysical <= 0 {
-		maxPhysical = thin.Cap(vol.Spec.VirtualSizeKib*kib, sp.extentKib*kib)
+	pol := thin.PolicyOf(sp.qcow2, vol.Spec.MaxPhysicalSizeKib*kib, sp.extentKib*kib)
+	if pol.MaxPhysical <= 0 {
+		pol.MaxPhysical = thin.Cap(vol.Spec.VirtualSizeKib*kib, pol.Extent, pol.SuspendBelow)
 	}
 
-	pol := thin.PolicyOf(sp.qcow2, maxPhysical, sp.extentKib*kib)
+	maxPhysical := pol.MaxPhysical
 	pol.FullImage = min(thin.Measure(vol.Spec.VirtualSizeKib*kib), maxPhysical)
 
 	return pol
