@@ -148,39 +148,53 @@ func TestMultipathdKeysAreFound(t *testing.T) {
 		})
 	}
 
-	// Nothing mounted: the host has no multipath configuration.
+	// The satellite deployed without the host's /etc.
 	err := MultipathdKeys(filepath.Join(t.TempDir(), "absent"))
-	if err != nil {
-		t.Fatalf("an absent configuration has no keys, got %v", err)
+	if DeviceReason(err) != ReasonHostEtcNotMounted {
+		t.Fatalf("an unmounted /etc must refuse, got %v", err)
 	}
 
-	// The runtime's mount point of a file the host does not have.
-	etc := t.TempDir()
-	mkdir(t, filepath.Join(etc, "multipath.conf"))
-
-	err = MultipathdKeys(etc)
-	if err != nil {
-		t.Fatalf("an empty directory in place of multipath.conf has no keys, got %v", err)
-	}
-
-	// There but not readable: unknown.
-	for name, setup := range map[string]func(etc string){
-		"a directory with files in place of multipath.conf": func(etc string) {
-			writeFile(t, filepath.Join(etc, "multipath.conf", "x"), "")
-		},
-		"conf.d not a directory": func(etc string) {
+	for name, tc := range map[string]struct {
+		setup func(etc string)
+		want  string
+	}{
+		"a directory in place of multipath.conf": {func(etc string) {
+			mkdir(t, filepath.Join(etc, "multipath.conf"))
+		}, ReasonMultipathConfigUnreadable},
+		"conf.d not a directory": {func(etc string) {
 			writeFile(t, filepath.Join(etc, "multipath", "conf.d"), "")
-		},
-		"prkeys a directory with files": func(etc string) {
-			writeFile(t, filepath.Join(etc, "multipath", "prkeys", "x"), "")
-		},
+		}, ReasonMultipathConfigUnreadable},
+		"prkeys a directory": {func(etc string) {
+			mkdir(t, filepath.Join(etc, "multipath", "prkeys"))
+		}, ReasonMultipathConfigUnreadable},
+		"config_dir outside /etc/multipath": {func(etc string) {
+			writeFile(t, filepath.Join(etc, "multipath.conf"), "defaults {\n config_dir \"/etc/multipath.conf.d\"\n}\n")
+		}, ReasonMultipathConfigElsewhere},
+		"prkeys_file outside /etc/multipath": {func(etc string) {
+			writeFile(t, filepath.Join(etc, "multipath.conf"), "defaults {\n prkeys_file /var/lib/prkeys\n}\n")
+		}, ReasonMultipathConfigElsewhere},
+		"config_dir climbing out": {func(etc string) {
+			writeFile(t, filepath.Join(etc, "multipath.conf"), "defaults {\n config_dir /etc/multipath/../x\n}\n")
+		}, ReasonMultipathConfigElsewhere},
+		"a key in a config_dir of its own": {func(etc string) {
+			writeFile(t, filepath.Join(etc, "multipath.conf"), "defaults {\n config_dir /etc/multipath/local\n}\n")
+			writeFile(t, filepath.Join(etc, "multipath", "local", "pr.conf"), "defaults {\n reservation_key 0x1\n}\n")
+		}, ReasonMultipathdKeys},
+		"a key in a prkeys_file of its own": {func(etc string) {
+			writeFile(t, filepath.Join(etc, "multipath.conf"), "defaults {\n prkeys_file \"/etc/multipath/keys\"\n}\n")
+			writeFile(t, filepath.Join(etc, "multipath", "keys"), "0x1 36001405abc\n")
+		}, ReasonMultipathdKeys},
+		"conf.d left aside by config_dir": {func(etc string) {
+			writeFile(t, filepath.Join(etc, "multipath.conf"), "defaults {\n config_dir /etc/multipath/local\n}\n")
+			writeFile(t, filepath.Join(etc, "multipath", "conf.d", "pr.conf"), "defaults {\n reservation_key 0x1\n}\n")
+		}, ""},
 	} {
 		etc := t.TempDir()
-		setup(etc)
+		tc.setup(etc)
 
 		err := MultipathdKeys(etc)
-		if DeviceReason(err) != ReasonMultipathConfigUnreadable {
-			t.Fatalf("%s: want unreadable, got %v", name, err)
+		if got := DeviceReason(err); got != tc.want || (tc.want == "" && err != nil) {
+			t.Fatalf("%s: want %q, got %v", name, tc.want, err)
 		}
 	}
 }

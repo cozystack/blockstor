@@ -7,8 +7,7 @@
 #   - hostPID  for /proc namespace access by drbdadm / drbdsetup
 #   - privileged for /dev/drbd* + LV/zvol opens
 #   - hostPath /dev /lib/modules /run/lvm /var/lib/blockstor-satellite
-#   - hostPath /etc/multipath.conf and /etc/multipath read-only below
-#     /host/etc (multipath configuration)
+#   - hostPath /etc read-only at /host/etc (multipath configuration)
 #
 # We don't yet replace the piraeus satellite. This DaemonSet runs
 # alongside it (different state dir, different controller endpoint) so
@@ -316,13 +315,15 @@ spec:
             # which libzfs treats as "partition not present" and aborts.
             # Piraeus's satellite ships this as ro; we do the same.
             - {name: run-udev, mountPath: /run/udev, readOnly: true}
-            # The host's multipath configuration, and nothing else of
-            # /etc: a shared-LUN node whose multipathd manages
-            # reservation keys takes no part in the reservation
-            # (docs/shared-lun.md D52). /etc/multipath holds conf.d and
-            # prkeys. A path the host does not have reads as no keys.
-            - {name: multipath-conf, mountPath: /host/etc/multipath.conf, readOnly: true}
-            - {name: multipath-dir, mountPath: /host/etc/multipath, readOnly: true}
+            # The host's /etc, read-only, for its multipath
+            # configuration only (multipath.conf, multipath/conf.d,
+            # multipath/prkeys): a shared-LUN node whose multipathd
+            # manages reservation keys takes no part in the reservation
+            # (docs/shared-lun.md D52). /etc is mounted rather than those
+            # files because it always exists: a missing bind source is
+            # created by containerd, which fails on a read-only /etc
+            # (Talos) and stops the pod.
+            - {name: host-etc, mountPath: /host/etc, readOnly: true}
             - {name: state, mountPath: /var/lib/blockstor-satellite}
             - {name: pool, mountPath: /var/lib/blockstor-pool}
             # Bug 310: host-shared /etc/drbd.d/ inside the container,
@@ -407,11 +408,7 @@ spec:
         - {name: modules, hostPath: {path: /lib/modules}}
         - {name: lvm-run, hostPath: {path: /run/lvm, type: DirectoryOrCreate}}
         - {name: run-udev, hostPath: {path: /run/udev, type: Directory}}
-        # No type: kubelet checks nothing. A runtime that creates a
-        # missing source (containerd does) leaves an empty directory,
-        # which reads as no keys.
-        - {name: multipath-conf, hostPath: {path: /etc/multipath.conf}}
-        - {name: multipath-dir, hostPath: {path: /etc/multipath}}
+        - {name: host-etc, hostPath: {path: /etc, type: Directory}}
         - {name: state, hostPath: {path: /var/lib/blockstor-satellite, type: DirectoryOrCreate}}
         - {name: pool, hostPath: {path: /var/lib/blockstor-pool, type: DirectoryOrCreate}}
         # Bug 305: shared with piraeus-satellite (LinstorSatellite-
