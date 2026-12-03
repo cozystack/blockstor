@@ -310,9 +310,41 @@ func TestSharedSpaceCEL(t *testing.T) {
 		}
 
 		thin := got.Spec.Thin
-		if got.Spec.Fencing != blockstoriov1alpha1.SharedSpaceFencingManual ||
+		if got.Spec.Reservations != blockstoriov1alpha1.SharedSpaceReservationsAuto ||
 			thin.ExtendStepMiB != 4096 || thin.ExtendBelowMiB != 2048 || thin.SuspendBelowMiB != 1024 {
-			t.Fatalf("defaults not applied: fencing %q thin %+v", got.Spec.Fencing, thin)
+			t.Fatalf("defaults not applied: reservations %q thin %+v", got.Spec.Reservations, thin)
+		}
+	})
+
+	t.Run("reservations-enum", func(t *testing.T) {
+		space := newSpace("san-reservations-enum")
+		space.Spec.Reservations = "ScsiPR"
+		expectRefusal(t, env.Client.Create(ctx, space), "spec.reservations")
+	})
+
+	t.Run("reservation-entry", func(t *testing.T) {
+		space := newSpace("san-reservation-entry")
+
+		err := env.Client.Create(ctx, space)
+		if err != nil {
+			t.Fatalf("create: %v", err)
+		}
+
+		space.Status.Reservations = blockstoriov1alpha1.SharedSpaceReservations{
+			State: blockstoriov1alpha1.SharedSpaceReservationsEnabled,
+			Nodes: []blockstoriov1alpha1.SharedSpaceNodeReservation{{Node: "a", State: "Gone", KeyEpoch: 1}},
+		}
+		expectRefusal(t, env.Client.Status().Update(ctx, space), "state")
+
+		space.Status.Reservations.Nodes[0].State = blockstoriov1alpha1.SharedSpaceNodeRegistered
+		space.Status.Reservations.Nodes[0].KeyEpoch = 0
+		expectRefusal(t, env.Client.Status().Update(ctx, space), "keyEpoch")
+
+		space.Status.Reservations.Nodes[0].KeyEpoch = 1
+
+		err = env.Client.Status().Update(ctx, space)
+		if err != nil {
+			t.Fatalf("a valid entry: %v", err)
 		}
 	})
 

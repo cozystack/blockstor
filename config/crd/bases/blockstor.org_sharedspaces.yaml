@@ -21,6 +21,12 @@ spec:
     - jsonPath: .status.coordinator.node
       name: Coordinator
       type: string
+    - jsonPath: .status.reservations.state
+      name: Reservations
+      type: string
+    - jsonPath: .status.reservations.persistThroughPowerLoss
+      name: Persistent
+      type: boolean
     - jsonPath: .status.freeCapacity
       name: Free-KiB
       type: integer
@@ -59,11 +65,14 @@ spec:
           spec:
             description: spec defines the desired state of SharedSpace
             properties:
-              fencing:
-                default: Manual
-                description: fencing says what counts as evidence that a node is dead.
+              reservations:
+                default: Auto
+                description: |-
+                  reservations is Auto to fence nodes with the LUN's persistent
+                  reservations when it supports them, or Disabled.
                 enum:
-                - Manual
+                - Auto
+                - Disabled
                 type: string
               thick:
                 description: thick is the policy for thick volumes.
@@ -127,7 +136,9 @@ spec:
             description: status defines the observed state of SharedSpace
             properties:
               conditions:
-                description: 'conditions: Initialized, CoordinatorReady, MetadataConsistent.'
+                description: |-
+                  conditions: Initialized, CoordinatorReady, MetadataConsistent,
+                  Reservations.
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.
@@ -220,6 +231,70 @@ spec:
                 maxItems: 64
                 type: array
                 x-kubernetes-list-type: set
+              reservations:
+                description: reservations is the state of the LUN's persistent reservation.
+                properties:
+                  nodes:
+                    description: nodes are the member nodes' entries.
+                    items:
+                      description: |-
+                        SharedSpaceNodeReservation is one member node's entry in the
+                        reservation (D43). The coordinator creates it, fences it and admits it
+                        again under a new epoch; the node's satellite moves it between
+                        Unregistered and Registered at the same epoch.
+                      properties:
+                        keyEpoch:
+                          description: |-
+                            keyEpoch is the epoch the node's key is derived from; it rises
+                            each time the node is admitted again.
+                          format: int64
+                          maximum: 16777215
+                          minimum: 1
+                          type: integer
+                        node:
+                          description: node is the member node.
+                          maxLength: 253
+                          minLength: 1
+                          type: string
+                        reason:
+                          description: reason says why the node is not registered,
+                            when it is not.
+                          maxLength: 1024
+                          type: string
+                        state:
+                          description: state is Registered, Fenced or Unregistered.
+                          enum:
+                          - Registered
+                          - Fenced
+                          - Unregistered
+                          type: string
+                      required:
+                      - keyEpoch
+                      - node
+                      - state
+                      type: object
+                    maxItems: 256
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - node
+                    x-kubernetes-list-type: map
+                  persistThroughPowerLoss:
+                    description: |-
+                      persistThroughPowerLoss is true when the target reports that the
+                      reservation survives its restart (PTPL_A).
+                    type: boolean
+                  reason:
+                    description: reason explains the state.
+                    maxLength: 1024
+                    type: string
+                  state:
+                    description: state is Enabled, Unsupported or Disabled.
+                    enum:
+                    - Enabled
+                    - Unsupported
+                    - Disabled
+                    type: string
+                type: object
               totalCapacity:
                 description: totalCapacity is the VG size in KiB.
                 format: int64

@@ -22,16 +22,54 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-// SharedSpaceFencing names how a node of a shared space is fenced.
-// +kubebuilder:validation:Enum=Manual
-type SharedSpaceFencing string
+// SharedSpaceReservationsMode says whether a shared space uses the
+// LUN's persistent reservations to fence nodes (docs/shared-lun.md 9.6).
+// +kubebuilder:validation:Enum=Auto;Disabled
+type SharedSpaceReservationsMode string
 
 const (
-	// SharedSpaceFencingManual acts only on the evidence an operator or
-	// an existing automation gives: the out-of-service taint, `node lost`,
-	// `node delete --force`, or the node coming back and reporting.
-	// SCSI-3 persistent reservations are a later value of this enum.
-	SharedSpaceFencingManual SharedSpaceFencing = "Manual"
+	// SharedSpaceReservationsAuto probes the LUN and fences with a
+	// persistent reservation when it supports one.
+	SharedSpaceReservationsAuto SharedSpaceReservationsMode = "Auto"
+	// SharedSpaceReservationsDisabled never uses reservations: the API
+	// lock only, for a target whose implementation misbehaves.
+	SharedSpaceReservationsDisabled SharedSpaceReservationsMode = "Disabled"
+)
+
+// SharedSpaceReservationsState is the level a shared space's lock runs
+// at (9.2).
+// +kubebuilder:validation:Enum=Enabled;Unsupported;Disabled
+type SharedSpaceReservationsState string
+
+const (
+	// SharedSpaceReservationsEnabled: a reservation of type Write
+	// Exclusive - All Registrants is held and nodes are fenced by a
+	// preempt of their key.
+	SharedSpaceReservationsEnabled SharedSpaceReservationsState = "Enabled"
+	// SharedSpaceReservationsUnsupported: the probe found no usable
+	// reservations; the API lock only.
+	SharedSpaceReservationsUnsupported SharedSpaceReservationsState = "Unsupported"
+	// SharedSpaceReservationsStateDisabled: spec.reservations is
+	// Disabled; the API lock only.
+	SharedSpaceReservationsStateDisabled SharedSpaceReservationsState = "Disabled"
+)
+
+// SharedSpaceNodeReservationState is one member node's place in the
+// reservation (D43).
+// +kubebuilder:validation:Enum=Registered;Fenced;Unregistered
+type SharedSpaceNodeReservationState string
+
+const (
+	// SharedSpaceNodeRegistered: the node's key of keyEpoch is
+	// registered and the node may write.
+	SharedSpaceNodeRegistered SharedSpaceNodeReservationState = "Registered"
+	// SharedSpaceNodeFenced: the coordinator decided to take the node
+	// out; its key is or is being preempted, and it must not register
+	// again until it is admitted under a new epoch (D45, D49).
+	SharedSpaceNodeFenced SharedSpaceNodeReservationState = "Fenced"
+	// SharedSpaceNodeUnregistered: the node may register the key of
+	// keyEpoch, or has not managed to; reason says why.
+	SharedSpaceNodeUnregistered SharedSpaceNodeReservationState = "Unregistered"
 )
 
 // Annotations and conditions of a SharedSpace (docs/shared-lun.md 4.3, 5.2).
@@ -58,6 +96,9 @@ const (
 	// metadata differs from what the last coordinator wrote; nobody
 	// writes until it is True again (5.2).
 	SharedSpaceConditionMetadataConsistent = "MetadataConsistent"
+	// SharedSpaceConditionReservations is True while the space's
+	// reservation is held and enforced (9.6).
+	SharedSpaceConditionReservations = "Reservations"
 )
 
 // SharedSpaceThick is the policy for thick volumes of a shared space.
@@ -105,10 +146,11 @@ type SharedSpaceSpec struct {
 	// +required
 	VGName string `json:"vgName"`
 
-	// fencing says what counts as evidence that a node is dead.
-	// +kubebuilder:default=Manual
+	// reservations is Auto to fence nodes with the LUN's persistent
+	// reservations when it supports them, or Disabled.
+	// +kubebuilder:default=Auto
 	// +optional
-	Fencing SharedSpaceFencing `json:"fencing,omitempty"`
+	Reservations SharedSpaceReservationsMode `json:"reservations,omitempty"`
 
 	// thick is the policy for thick volumes.
 	// +optional
@@ -132,6 +174,59 @@ type SharedSpaceCoordinator struct {
 	// since is when that node took the role.
 	// +optional
 	Since *metav1.Time `json:"since,omitempty"`
+}
+
+// SharedSpaceNodeReservation is one member node's entry in the
+// reservation (D43). The coordinator creates it, fences it and admits it
+// again under a new epoch; the node's satellite moves it between
+// Unregistered and Registered at the same epoch.
+type SharedSpaceNodeReservation struct {
+	// node is the member node.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +required
+	Node string `json:"node"`
+
+	// state is Registered, Fenced or Unregistered.
+	// +required
+	State SharedSpaceNodeReservationState `json:"state"`
+
+	// keyEpoch is the epoch the node's key is derived from; it rises
+	// each time the node is admitted again.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=16777215
+	// +required
+	KeyEpoch int64 `json:"keyEpoch"`
+
+	// reason says why the node is not registered, when it is not.
+	// +kubebuilder:validation:MaxLength=1024
+	// +optional
+	Reason string `json:"reason,omitempty"`
+}
+
+// SharedSpaceReservations is the state of the space's persistent
+// reservation (9.6).
+type SharedSpaceReservations struct {
+	// state is Enabled, Unsupported or Disabled.
+	// +optional
+	State SharedSpaceReservationsState `json:"state,omitempty"`
+
+	// persistThroughPowerLoss is true when the target reports that the
+	// reservation survives its restart (PTPL_A).
+	// +optional
+	PersistThroughPowerLoss bool `json:"persistThroughPowerLoss,omitempty"`
+
+	// reason explains the state.
+	// +kubebuilder:validation:MaxLength=1024
+	// +optional
+	Reason string `json:"reason,omitempty"`
+
+	// nodes are the member nodes' entries.
+	// +kubebuilder:validation:MaxItems=256
+	// +listType=map
+	// +listMapKey=node
+	// +optional
+	Nodes []SharedSpaceNodeReservation `json:"nodes,omitempty"`
 }
 
 // SharedSpaceStatus is the observed state of a shared space, written by
@@ -179,7 +274,12 @@ type SharedSpaceStatus struct {
 	// +optional
 	Coordinator SharedSpaceCoordinator `json:"coordinator,omitzero"`
 
-	// conditions: Initialized, CoordinatorReady, MetadataConsistent.
+	// reservations is the state of the LUN's persistent reservation.
+	// +optional
+	Reservations SharedSpaceReservations `json:"reservations,omitzero"`
+
+	// conditions: Initialized, CoordinatorReady, MetadataConsistent,
+	// Reservations.
 	// +listType=map
 	// +listMapKey=type
 	// +optional
@@ -197,6 +297,8 @@ type SharedSpaceStatus struct {
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || !has(oldSelf.status.pvUUIDs) || (has(self.status) && has(self.status.pvUUIDs) && oldSelf.status.pvUUIDs.all(u, u in self.status.pvUUIDs))",message="a recorded status.pvUUIDs entry cannot be removed"
 // +kubebuilder:printcolumn:name="VG",type=string,JSONPath=`.spec.vgName`
 // +kubebuilder:printcolumn:name="Coordinator",type=string,JSONPath=`.status.coordinator.node`
+// +kubebuilder:printcolumn:name="Reservations",type=string,JSONPath=`.status.reservations.state`
+// +kubebuilder:printcolumn:name="Persistent",type=boolean,JSONPath=`.status.reservations.persistThroughPowerLoss`
 // +kubebuilder:printcolumn:name="Free-KiB",type=integer,JSONPath=`.status.freeCapacity`
 // +kubebuilder:printcolumn:name="Total-KiB",type=integer,JSONPath=`.status.totalCapacity`
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
