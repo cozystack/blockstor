@@ -165,6 +165,63 @@ func (s *sharedVolumes) PatchStatus(ctx context.Context, name string, mutate fun
 	return nil
 }
 
+func (s *sharedVolumes) UpdateAttach(ctx context.Context, name string, decide store.AttachDecision) (crdv1alpha1.SharedVolume, error) {
+	var out crdv1alpha1.SharedVolume
+
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var vol crdv1alpha1.SharedVolume
+
+		err := s.c.Get(ctx, ctrlclient.ObjectKey{Name: name}, &vol)
+		if err != nil {
+			return err //nolint:wrapcheck // wrapped below
+		}
+
+		out = vol
+
+		next, changed, err := decide(vol.DeepCopy())
+		if err != nil {
+			return &decided{err: err}
+		}
+
+		if !changed {
+			return nil
+		}
+
+		err = store.CheckAttachWrite(&vol, &next)
+		if err != nil {
+			return &decided{err: err}
+		}
+
+		vol.Spec.Attach = next
+
+		err = s.c.Update(ctx, &vol)
+		if err == nil {
+			out = vol
+		}
+
+		return err //nolint:wrapcheck // wrapped below
+	})
+
+	var stop *decided
+	if errors.As(err, &stop) {
+		return out, stop.err
+	}
+
+	if err != nil {
+		return out, sharedErr(err, "shared volume", name)
+	}
+
+	return out, nil
+}
+
+// decided carries an error of the decision, or of the rules, out of the
+// conflict retry, which retries only conflicts and returns it as is.
+type decided struct{ err error }
+
+func (d *decided) Error() string { return d.err.Error() }
+
+func (d *decided) Unwrap() error { return d.err }
+
 func sharedErr(err error, kind, name string) error {
 	switch {
 	case apierrors.IsNotFound(err):

@@ -83,6 +83,12 @@ type Resource struct {
 	// replica with no satellite state (ForgetStaleSatelliteState).
 	KernelSlotDestroyed bool `json:"-"`
 
+	// Shared mirrors the CRD's Status.Shared: the satellite's report
+	// about its attachment of each volume in a pool of a shared kind
+	// (docs/shared-lun.md 6.1). Not on the wire; the attach gate reads
+	// it.
+	Shared []SharedAttachment `json:"-"`
+
 	// Volumes is the per-replica volume slice — sourced from
 	// Resource.Status.Volumes which the satellite observer writes.
 	// Upstream LINSTOR's `Resource` carries volumes inline; the
@@ -543,4 +549,19 @@ func (r *Resource) ConfirmedVolumeDelete(vn int32, deleteID string) bool {
 	}
 
 	return false
+}
+
+// SharedAttachment is one node's report about one volume of a definition
+// in a shared pool, mirroring the CRD's ResourceSharedStatus. Every epoch
+// in it names the SharedVolume attach epoch the report answers.
+type SharedAttachment struct {
+	VolumeNumber             int32
+	ObservedEpoch            int64
+	State                    string
+	ReleasedEpoch            int64
+	ImageOpenEpoch           *int64
+	ForwardStoppedEpoch      int64
+	RefreshedSizeKib         int64
+	RequestedPhysicalSizeKib int64
+	ForwardEndpoint          string
 }

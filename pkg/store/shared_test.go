@@ -116,3 +116,75 @@ func TestSharedSpaceCreateIsAClaim(t *testing.T) {
 		t.Fatalf("second create: %v", err)
 	}
 }
+
+// 9.2: acting on fence evidence moves the node from nodes and releasing
+// of every volume to fenced, at the next epoch; volumes it has no place
+// in are not written.
+func TestForgetSharedNodeFencesAttachments(t *testing.T) {
+	t.Parallel()
+
+	st := store.NewInMemory()
+
+	active := sharedVolume("pvc-1", 0)
+	active.Spec.Attach = crdv1alpha1.SharedVolumeAttach{Epoch: 4, Nodes: []string{"node-a"}}
+	releasing := sharedVolume("pvc-2", 0)
+	releasing.Spec.Attach = crdv1alpha1.SharedVolumeAttach{
+		Epoch: 7, Nodes: []string{"node-b"}, Releasing: []crdv1alpha1.SharedVolumeRelease{{Node: "node-a", SinceEpoch: 7}},
+	}
+	other := sharedVolume("pvc-3", 0)
+	other.Spec.Attach = crdv1alpha1.SharedVolumeAttach{Epoch: 2, Nodes: []string{"node-b"}}
+
+	for _, vol := range []*crdv1alpha1.SharedVolume{active, releasing, other} {
+		if err := st.SharedVolumes().Create(t.Context(), vol); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := store.ForgetSharedNode(t.Context(), st, "Node-A"); err != nil {
+		t.Fatal(err)
+	}
+
+	got, _ := st.SharedVolumes().Get(t.Context(), active.Name)
+	if got.Spec.Attach.Epoch != 5 || len(got.Spec.Attach.Nodes) != 0 ||
+		len(got.Spec.Attach.Fenced) != 1 || got.Spec.Attach.Fenced[0] != (crdv1alpha1.SharedVolumeFence{Node: "node-a", Epoch: 5}) {
+		t.Fatalf("active: %+v", got.Spec.Attach)
+	}
+
+	got, _ = st.SharedVolumes().Get(t.Context(), releasing.Name)
+	if got.Spec.Attach.Epoch != 8 || len(got.Spec.Attach.Releasing) != 0 || len(got.Spec.Attach.Fenced) != 1 {
+		t.Fatalf("releasing: %+v", got.Spec.Attach)
+	}
+
+	got, _ = st.SharedVolumes().Get(t.Context(), other.Name)
+	if got.Spec.Attach.Epoch != 2 || len(got.Spec.Attach.Fenced) != 0 {
+		t.Fatalf("a volume node-a has no place in was written: %+v", got.Spec.Attach)
+	}
+}
+
+// UpdateAttach refuses a write the CEL rules of 6.1 refuse, on the
+// in-memory store as the API server does on the Kubernetes one.
+func TestUpdateAttachChecksTheRules(t *testing.T) {
+	t.Parallel()
+
+	st := store.NewInMemory()
+	vol := sharedVolume("pvc-1", 0)
+	vol.Spec.Attach = crdv1alpha1.SharedVolumeAttach{Epoch: 1, Nodes: []string{"node-a"}}
+
+	if err := st.SharedVolumes().Create(t.Context(), vol); err != nil {
+		t.Fatal(err)
+	}
+
+	// node-a dropped without entering releasing or fenced.
+	_, err := st.SharedVolumes().UpdateAttach(t.Context(), vol.Name,
+		func(*crdv1alpha1.SharedVolume) (crdv1alpha1.SharedVolumeAttach, bool, error) {
+			return crdv1alpha1.SharedVolumeAttach{Epoch: 2, Nodes: []string{"node-b"}}, true, nil
+		})
+	if !errors.Is(err, store.ErrSharedAttachRefused) {
+		t.Fatalf("err %v, want ErrSharedAttachRefused", err)
+	}
+
+	got, _ := st.SharedVolumes().Get(t.Context(), vol.Name)
+	if got.Spec.Attach.Epoch != 1 {
+		t.Fatalf("a refused write landed: %+v", got.Spec.Attach)
+	}
+}

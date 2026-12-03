@@ -30,6 +30,8 @@ import (
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/naming"
+	"github.com/cozystack/blockstor/pkg/sharedlun/attach"
+	"github.com/cozystack/blockstor/pkg/validate"
 )
 
 // SharedSpaceStore persists the SharedSpace objects (docs/shared-lun.md
@@ -57,6 +59,30 @@ type SharedVolumeStore interface {
 	Delete(ctx context.Context, name string) error
 	// PatchStatus applies mutate to the object's status.
 	PatchStatus(ctx context.Context, name string, mutate func(*crdv1alpha1.SharedVolumeStatus)) error
+	// UpdateAttach writes the attach value decide returns for a fresh
+	// copy of the volume, when decide reports a change; it retries decide
+	// on a conflict. The write is checked against the rules of 6.1 the
+	// CRD enforces in CEL. It returns the volume as written, or as read
+	// when nothing changed. An error from decide is returned as is.
+	UpdateAttach(ctx context.Context, name string, decide AttachDecision) (crdv1alpha1.SharedVolume, error)
+}
+
+// AttachDecision is the write to SharedVolume.spec.attach a door makes:
+// the new value and whether it differs from vol's.
+type AttachDecision func(vol *crdv1alpha1.SharedVolume) (crdv1alpha1.SharedVolumeAttach, bool, error)
+
+// ErrSharedAttachRefused wraps a write to spec.attach the rules of 6.1
+// refuse.
+var ErrSharedAttachRefused = errors.New("shared volume attach write refused")
+
+// CheckAttachWrite is the in-process copy of the CEL transition rules.
+func CheckAttachWrite(vol *crdv1alpha1.SharedVolume, next *crdv1alpha1.SharedVolumeAttach) error {
+	err := validate.SharedVolumeAttachChange(vol.Spec.Format, &vol.Spec.Attach, next)
+	if err != nil {
+		return fmt.Errorf("%w: shared volume %s: %w", ErrSharedAttachRefused, vol.Name, err)
+	}
+
+	return nil
 }
 
 // SharedStore is implemented by the stores that hold shared-LUN objects.
@@ -129,9 +155,11 @@ func DeleteSharedVolumesWithLastReplica(ctx context.Context, st Store, definitio
 }
 
 // ForgetSharedNode clears node from coordinator.node of every space and
-// from creatingNode of every volume: the write that acting on fence
-// evidence is (9.2). From it on, the node's earlier role is overruled
-// whatever happens to the evidence.
+// from creatingNode of every volume, and moves it from attach.nodes and
+// attach.releasing of every volume to attach.fenced: the write that
+// acting on fence evidence is (9.2). From it on, the node's earlier role
+// is overruled whatever happens to the evidence: when it comes back it
+// finds itself fenced and kills what it still maps (D23).
 func ForgetSharedNode(ctx context.Context, st Store, node string) error {
 	shared, ok := st.(SharedStore)
 	if !ok {
@@ -164,6 +192,11 @@ func ForgetSharedNode(ctx context.Context, st Store, node string) error {
 	}
 
 	for i := range vols {
+		err = fenceAttachment(ctx, shared.SharedVolumes(), &vols[i], node)
+		if err != nil {
+			return err
+		}
+
 		if !strings.EqualFold(vols[i].Status.CreatingNode, node) {
 			continue
 		}
@@ -176,6 +209,24 @@ func ForgetSharedNode(ctx context.Context, st Store, node string) error {
 		if err != nil {
 			return fmt.Errorf("clear the creator of %s: %w", vols[i].Name, err)
 		}
+	}
+
+	return nil
+}
+
+// fenceAttachment moves node to attach.fenced of vol when it may map it.
+func fenceAttachment(ctx context.Context, vols SharedVolumeStore, vol *crdv1alpha1.SharedVolume, node string) error {
+	if !attach.InNodes(&vol.Spec.Attach, node) && !attach.Releasing(&vol.Spec.Attach, node) {
+		return nil
+	}
+
+	_, err := vols.UpdateAttach(ctx, vol.Name, func(fresh *crdv1alpha1.SharedVolume) (crdv1alpha1.SharedVolumeAttach, bool, error) {
+		change := attach.Fence(&fresh.Spec.Attach, node)
+
+		return change.Attach, change.Changed, nil
+	})
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		return fmt.Errorf("fence %s on shared volume %s: %w", node, vol.Name, err)
 	}
 
 	return nil
@@ -312,6 +363,31 @@ func (s *inMemorySharedVolumes) PatchStatus(_ context.Context, name string, muta
 	s.m[name] = vol
 
 	return nil
+}
+
+func (s *inMemorySharedVolumes) UpdateAttach(_ context.Context, name string, decide AttachDecision) (crdv1alpha1.SharedVolume, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	vol, ok := s.m[name]
+	if !ok {
+		return crdv1alpha1.SharedVolume{}, fmt.Errorf("shared volume %q: %w", name, ErrNotFound)
+	}
+
+	next, changed, err := decide(vol.DeepCopy())
+	if err != nil || !changed {
+		return *vol.DeepCopy(), err
+	}
+
+	err = CheckAttachWrite(&vol, &next)
+	if err != nil {
+		return *vol.DeepCopy(), err
+	}
+
+	vol.Spec.Attach = next
+	s.m[name] = vol
+
+	return *vol.DeepCopy(), nil
 }
 
 // SharedSpaces implements SharedStore.
