@@ -55,18 +55,22 @@ func sharedFixture(t *testing.T, extra ...client.Object) client.Client {
 				NodeName: "n1", PoolName: "san", ProviderKind: apiv1.StoragePoolKindSharedLVMThin, SharedSpaceID: "san-a",
 			},
 		},
-		&blockstoriov1alpha1.SharedSpace{
-			ObjectMeta: metav1.ObjectMeta{Name: "san-a"},
-			Spec: blockstoriov1alpha1.SharedSpaceSpec{
-				VGName: "san_a", Thin: blockstoriov1alpha1.SharedSpaceThin{ExtendStepMiB: 4096, ExtendBelowMiB: 2048, SuspendBelowMiB: 1024},
-			},
-			Status: blockstoriov1alpha1.SharedSpaceStatus{ExtentSizeKib: 4096},
-		},
 		&blockstoriov1alpha1.StoragePool{
 			ObjectMeta: metav1.ObjectMeta{Name: "thin.n1"},
 			Spec:       blockstoriov1alpha1.StoragePoolSpec{NodeName: "n1", PoolName: "thin", ProviderKind: apiv1.StoragePoolKindLVMThin},
 		},
 	)
+
+	// The space san-a, unless the test brings its own.
+	if !slices.ContainsFunc(extra, func(o client.Object) bool { _, ok := o.(*blockstoriov1alpha1.SharedSpace); return ok }) {
+		objs = append(objs, &blockstoriov1alpha1.SharedSpace{
+			ObjectMeta: metav1.ObjectMeta{Name: "san-a"},
+			Spec: blockstoriov1alpha1.SharedSpaceSpec{
+				VGName: "san_a", Thin: blockstoriov1alpha1.SharedSpaceThin{ExtendStepMiB: 4096, ExtendBelowMiB: 2048, SuspendBelowMiB: 1024},
+			},
+			Status: blockstoriov1alpha1.SharedSpaceStatus{ExtentSizeKib: 4096},
+		})
+	}
 
 	return fake.NewClientBuilder().WithScheme(newScheme(t)).
 		WithStatusSubresource(&blockstoriov1alpha1.SharedVolume{}, &blockstoriov1alpha1.SharedSpace{}).
