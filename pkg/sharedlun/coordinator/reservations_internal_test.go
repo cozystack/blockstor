@@ -442,6 +442,18 @@ func TestADeviceMapperDeviceMakesTheSpaceUnsupported(t *testing.T) {
 		t.Fatalf("want no decision and the coordinator unfit for %s, got %q %q", peer, got, single.coord.unfit(t.Context()))
 	}
 
+	// m3 of review r5: once the map is gone within the term, the device
+	// is usable and the coordinator is fit again.
+	single.target.DeviceMapper = nil
+	mustPass(t, single)
+
+	if reason := single.coord.unfit(t.Context()); reason != "" {
+		t.Fatalf("a usable device makes the coordinator fit again, got %q", reason)
+	}
+
+	single.target.DeviceMapper = map[string]bool{self: true}
+	mustPass(t, single)
+
 	// With that member offline there is no better node: it stays.
 	var peerNode crdv1alpha1.Node
 

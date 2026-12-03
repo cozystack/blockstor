@@ -152,6 +152,11 @@ func (c *Coordinator) reservations(ctx context.Context, space *crdv1alpha1.Share
 		return fmt.Errorf("open %s: %w", devs[0], err)
 	}
 
+	// The device is one commands are sent through again: a multipath map
+	// removed within the term no longer makes this node unfit (m3 of
+	// review r5).
+	c.unsupportedDevice = false
+
 	defer func() { _ = dev.Close() }()
 
 	switch state {
