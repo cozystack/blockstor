@@ -106,8 +106,8 @@ func DrainsWait(holder, writerHolder v1alpha1.ResourceSharedHolder) bool {
 // member is gone, or when nothing makes it give the image up and its
 // own holder may write: the holder has the write lock again (the source
 // of a cancelled migration), the locks are not read, or requests wait
-// on a holder that takes no locks. A writer whose holder closed the
-// device keeps the image released: whoever opens it next takes it,
+// on a holder whose locks are not seen. A writer whose holder closed
+// the device keeps the image released: whoever opens it next takes it,
 // here by taking the write lock, on the other member by asking.
 func Retakes(vol *v1alpha1.SharedVolume, node string, holder v1alpha1.ResourceSharedHolder, waiting bool,
 	reports Reports,
@@ -123,10 +123,13 @@ func Retakes(vol *v1alpha1.SharedVolume, node string, holder v1alpha1.ResourceSh
 	switch holder {
 	case "", v1alpha1.ResourceSharedHolderWriteLocked:
 		return true
-	case v1alpha1.ResourceSharedHolderNoLocks:
+	case v1alpha1.ResourceSharedHolderNoLocks, v1alpha1.ResourceSharedHolderNone:
+		// Requests are listed as waiting only while something holds the
+		// device (R2): with no holder seen, the pod cannot see the
+		// holders' locks (no host PID namespace), and the waiting
+		// requests decide as before.
 		return waiting
-	case v1alpha1.ResourceSharedHolderNone, v1alpha1.ResourceSharedHolderWriteReleased,
-		v1alpha1.ResourceSharedHolderUnlocked:
+	case v1alpha1.ResourceSharedHolderWriteReleased, v1alpha1.ResourceSharedHolderUnlocked:
 	}
 
 	return false

@@ -103,6 +103,7 @@ func TestRetakes(t *testing.T) {
 		{"cancelled: the source locks again", locked, false, idle, true},
 		{"still inactivated", released, false, idle, false},
 		{"the source QEMU is gone", noHolder, false, idle, false},
+		{"no holder seen, yet requests wait (no host PIDs)", noHolder, true, idle, true},
 		{"a probe on the source", unlocked, true, idle, false},
 		{"locking=off and the guest waits", noLocks, true, idle, true},
 		{"locking=off and nothing waits", noLocks, false, idle, false},
