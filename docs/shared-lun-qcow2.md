@@ -725,6 +725,21 @@ The stall is T, once, on the target, right after the switchover, or at the guest
 ### 9.5 What remains at risk
 
 - **Two consumers that both do I/O stall each other.** Each change of hands costs both sides T. It is correct and unusable. Two nodes on a qcow2 volume are for a live migration; a workload that needs two nodes on a block device at once belongs on the raw pool. A volume whose image changes hands more than a few times a minute carries a condition `Contended`, and there is a counter per volume.
+
+**Decision (QN7): two nodes on a qcow2 volume take turns, they do not share it; this is a known difference from a raw volume on shared storage, and it matches the contract linstor-csi enforces for DRBD.** What linstor-csi does with a ReadWriteMany block volume (master `4810c26f`, read 2026-12-03):
+
+| Where | What it does |
+|---|---|
+| `CreateVolume`, `pkg/driver/driver.go:514-541` | without DRBD, ReadWriteMany must be a block volume, the layer stack one of `[STORAGE]` or `[LUKS, STORAGE]` (`SharedStorageSafeLayerStacks`, `pkg/volume/parameter.go:443-448`), and every storage pool shared |
+| `ControllerPublishVolume`, `pkg/driver/driver.go:856-865` | for a ReadWriteMany block volume whose stack is not one of those, that is with DRBD, it checks that every pod using the claim belongs to one KubeVirt VM (`pkg/utils/rwx_validation.go`: the label `vm.kubevirt.io/name`, or the owner of a hotplug-disk pod) and refuses the attach otherwise: "RWX block volumes with allow-two-primaries are only supported for KubeVirt live migration". `--disable-rwx-block-validation` turns the check off. A volume on shared storage without DRBD is not checked: "coordinating concurrent access is left to the users" (`cmd/linstor-csi/linstor-csi.go:64`) |
+| `Attach`, `pkg/client/linstor.go:1031-1035` | calls `make-available` with `auto_manage_dual_primary` for a ReadWriteMany block volume; LINSTOR keeps two primaries, or the activation on both nodes on shared storage, only while a live migration needs them |
+
+So for DRBD the contract is "ReadWriteMany block is for a live migration of one VM", and linstor-csi enforces it; for raw volumes on shared storage it is "both nodes write, the users coordinate". A qcow2 volume has the stack `[STORAGE]` on a shared pool, so linstor-csi treats it like a raw one and does not check who attaches it; what it gets is the DRBD contract: one node at a time does I/O and the other waits (9.1), which serves a live migration and nothing else. Two pods of different workloads that attach one qcow2 volume on two nodes do not corrupt it, they stall each other and the volume shows `Contended`. The difference is recorded as a known delta (`docs/cli-parity-known-deltas.md`, row 125). Workloads that need two writers belong on the raw pool.
+
+| Alternative | Why not |
+|---|---|
+| Refuse a second node unless it is a migration | blockstor does not see pods and cannot tell a migration from a second workload; linstor-csi can, and checks it for DRBD only |
+| Ask linstor-csi to check qcow2 volumes as it checks DRBD | the right place for the check, but a change of an upstream project; proposed as a follow-up, not a dependency of this phase |
 - **The arming rule is a rule about time**, because no event exists for what it wants to know (9.2). Its failure modes are a stall of the source or a paused VM, not damage, but the second is a failed migration that a user sees. The fallback has no such case and costs a stall of the source in every migration.
 - **Anything on the target node that reads an armed device takes the image from the running VM.** The design itself no longer causes such a read: nothing about the device changes at arming. What else on a host reads block devices unasked (a monitoring agent, an LVM scan without a filter, a second udev rule set) is X12, and an LVM scan that meets a device without a daemon hangs on it (measured on the stand), which is one more reason for the filter phase 1 requires.
 - **Something on the target might need a successful read before the switchover**: a version of QEMU, libvirt or KubeVirt other than the ones read here. The migration then fails at the target's start, loudly, and the answer is the fallback.
@@ -867,6 +882,8 @@ Section 6.2. Decided on X11's numbers.
 
 ### 13.4 Others
 
+- linstor-csi checks KubeVirt VM ownership of a ReadWriteMany block volume only for DRBD stacks (QN7). A change upstream that applies the check to qcow2 pools, for example by pool kind, would refuse a second workload on a qcow2 volume at publish instead of letting it stall.
+
 | Follow-up | Note |
 |---|---|
 | Reclaim: shrink an LV to what its image holds | only detached; `qemu-img check` for the image's end, then `lvreduce` by the coordinator |
@@ -991,6 +1008,7 @@ Stages 1 to 4 are the fixed scope. Stage 2 can start before phase 1 is merged, b
 | QN2 | Default growth policy | oVirt's: a fixed 2560 MiB step asked for below 2048 MiB free (vdsm `volume_utilization_chunk_mb`, `volume_utilization_percent`, commit a90335c); `suspendBelowMiB` 1024; the rate is an opt-in by widening the step range (7.2) |
 | QN3 | Upgrading the QSD image | a surge rollout, `maxSurge: 1`, `maxUnavailable: 0`: the new pod takes the volumes over one at a time, the old one quits each daemon and leaves the devices; the ownership between supervisors is a per-volume `flock`, separate from the satellite's permit; volumes move only to a newer pod generation; the new pod is ready when it holds them all (5.6) |
 | QN6 | A hung supervisor | stays the one case where a full LV fails a write; the pod's liveness probe (`GET /v1/live`: state readable in 2 s, no watcher observation under way for over 30 s) restarts it, and the new supervisor revives every volume (7.4) |
+| QN7 | Two nodes on a qcow2 volume | they take turns, one node does I/O and the other waits: linstor-csi's contract for DRBD (ReadWriteMany block for a KubeVirt live migration), which linstor-csi checks for DRBD and not for a `[STORAGE]` stack on shared storage; a known delta, row 125 (9.5) |
 | QN5 | A filling VG | as in LINSTOR: the oversubscription ratios alone, as for `LVM_THIN`; `growthReservePercent` optional, 0 by default (10) |
 
 **Needs owner**
@@ -998,5 +1016,4 @@ Stages 1 to 4 are the fixed scope. Stage 2 can start before phase 1 is merged, b
 | # | Question | Proposed |
 |---|---|---|
 | QN4 | Live migration of qcow2 volumes is the last stage and is dropped if X9 fails. It stalls the target guest once, for one takeover after the switchover: 1 to 2.5 s by estimate plus the lock's release and acquire, not measured (9.3). Until then VMs that must migrate live use the raw pool | yes |
-| QN7 | Two nodes on a qcow2 volume are not concurrent sharing: one node at a time does I/O and the other waits (9.5) | accept, as a known delta; the raw pool is the one that shares |
 | QN8 | The standby device is armed by a rule about who has it open, not by an event (9.2). If X9 shows it arming too late even once, the fallback arms from the start and every migration then stalls the source guest once, for up to two takeovers | the rule first, the fallback on evidence |
