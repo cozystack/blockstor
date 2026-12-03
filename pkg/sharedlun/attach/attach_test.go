@@ -271,7 +271,7 @@ func TestUnmakeAvailable(t *testing.T) {
 
 	raw := v1alpha1.SharedVolumeFormatRaw
 
-	// D40: a report of inUse, current or one poll old, does not refuse
+	// D52: a report of inUse, current or one poll old, does not refuse
 	// the release. linstor-csi answers success to a refused unpublish and
 	// never asks again, so the release is recorded; the node lets go once
 	// its device is closed.

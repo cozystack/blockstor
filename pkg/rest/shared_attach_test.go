@@ -293,7 +293,7 @@ func TestSharedSecondConsumerRaw(t *testing.T) {
 
 	unmake := base + "/v1/resource-definitions/pvc-t/resources/n1/unmake-available"
 
-	// D40: the source's inUse may be one satellite poll old when
+	// D52: the source's inUse may be one satellite poll old when
 	// linstor-csi unpublishes it after the migration; the release is
 	// recorded, and n1 lets go once its device is closed.
 	code, body = sharedCall(t, http.MethodPost, unmake, "")
@@ -374,7 +374,7 @@ func TestSharedMakeAvailableOutsideTheSpace(t *testing.T) {
 	}
 }
 
-// 8.1, D40: unmake-available moves the node to releasing even while its
+// 8.1, D52: unmake-available moves the node to releasing even while its
 // device is reported open, and its replica stays (D13); the node lets go
 // once the device is closed. resource activate and deactivate are the
 // same gate (6.1).

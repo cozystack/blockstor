@@ -240,7 +240,7 @@ func blockedByUnfenced(cur *v1alpha1.SharedVolumeAttach, target string, reports 
 
 // UnmakeAvailable is the write an unmake-available or resource deactivate
 // on node makes: the node moves from nodes to releasing (8.1). It is never
-// refused (D40). The report's inUse may be up to one satellite poll old,
+// refused (D52). The report's inUse may be up to one satellite poll old,
 // and linstor-csi takes a refusal for success and never asks again, so a
 // refused release after the consumer left would be lost. A node in
 // releasing whose device is still open keeps its mapping until its holder

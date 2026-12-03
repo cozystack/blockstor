@@ -25,7 +25,7 @@ import (
 	"github.com/cozystack/blockstor/pkg/sharedlun/vg"
 )
 
-// D40: an unmake recorded while the replica still reported inUse, from a
+// D52: an unmake recorded while the replica still reported inUse, from a
 // poll made before the consumer left, is completed at once: the node
 // reads its device's open count fresh, not the reported one.
 // TestSyncReleases covers the device that is really still open.
