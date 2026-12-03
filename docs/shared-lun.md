@@ -459,112 +459,147 @@ Both nodes map the LV. There is no cache between the consumer and the LUN on eit
 
 Moved to the qcow2 design, a follow-up, with decision D21. In phase 1 a definition holding a qcow2 volume is refused before the gate (D37).
 
-## 9. A second node and live migration
+## 9. The attach lock and node loss
 
-KubeVirt needs the volume on two nodes at once. It publishes the volume on the target when the target pod starts, before any memory is copied. The target QEMU opens the disk and then stays silent until the switchover, except for one thing: a disk opened with O_DIRECT is probed for its alignment with a read of the first sector (QEMU's `block/file-posix.c`, from knowledge). At the switchover the source QEMU flushes its disks and stops for good, and the target starts doing I/O. The source is unpublished only after the source pod is gone, seconds to tens of seconds later. Nothing tells the storage layer when the switchover happens.
+### 9.1 What has to be excluded
 
-The owner's decision: no NBD forwarding. A volume with two nodes is in a **shared mode** that it enters and leaves, and outside of it the volume is exclusive, as in every section above.
+| # | Double access | Consequence | Excluded by |
+|---|---|---|---|
+| F1 | two coordinators write VG metadata | the VG loses or double-allocates LVs | the Lease, takeover on evidence only, the command deadline, the metadata check (5.2); on a space with reservations, the previous coordinator's key is preempted before the new one writes (9.5) |
+| F2 | an LV's extents are reused while a node still maps them | one volume is written into another | rule 2: removal waits for `nodes` and `releasing` to empty, and for `creatingNode` (5.3) |
+| F3 | two daemons have one qcow2 open | the image is corrupted | the qcow2 design; in phase 1 no qcow2 volume is mapped (D37) |
+| F4 | a volume is attached and written on node B while the workload on unreachable node A is still running | a filesystem or a guest disk is corrupted | the lock of 9.2: API state between healthy nodes, and on a space with reservations the fence of 9.4 before anything is taken from A |
 
-### 9.1 Shared mode
+F4 is not hypothetical. Kubernetes detaches a volume from an unreachable node on its own after six minutes, or at once when the pod is force-deleted, and then asks for it on another node. With DRBD the isolated node has lost quorum by then. On a LUN it has lost nothing.
 
-A volume is in shared mode while `attach.nodes` has two members. Entering it, when `make-available` arrives for B while A has the volume:
+### 9.2 The lock
 
-1. The gate writes `nodes: [A, B]`, `writerNode: A`, epoch e, and in the same write raises `spec.physicalSizeKib` to `spec.maxPhysicalSizeKib`.
-2. The coordinator extends the LV to the cap, ahead of everything else in its pass. A refreshes and reports `refreshedSizeKib` equal to the cap. A's growth marks are off from here on (7.1).
-3. B waits until the volume's status and A's report both show the cap. Then it runs `lvchange -ay`: the LV is active on both nodes. It asks its supervisor for a parked device (9.2) and reports `Active` with the device path.
+**Decision (D39, replaces D22): the attach lock has two parts, and how far it goes depends on what the LUN offers.** blockstor does not decide that a node is dead; a fencing agent (medik8s, piraeus-ha-controller) or an administrator does. What blockstor provides is the lock, enforced in the data plane the way DRBD quorum stops an isolated Primary: a node that still has a volume mapped, even one deleted from the cluster, cannot go on writing once the volume is given to another node.
 
-When the VG cannot hold the cap, the extension fails, B's `make-available` is refused with `FAIL_NOT_ENOUGH_FREE_SPACE`, the gate takes B out again, and the volume goes on running on A.
+- **The exclusion, per volume**, is API state: `SharedVolume.spec.attach` with its epoch (6.1), a cooperative handover between healthy nodes as before. A node that is not `ONLINE` and is in `nodes` or `releasing` of a volume blocks every new activation of that volume and the removal of its LV; so does a node named in `creatingNode`, and the previous coordinator (D30).
+- **The fence, per node and per LUN**, is a SCSI-3 (or NVMe) persistent reservation, when the LUN supports one. Every member node registers its own key; the reservation is Write Exclusive – All Registrants. A node is taken out by the coordinator preempting its key with abort; from that moment the target rejects its writes, the ones already queued at the target included, and nothing on that node has to cooperate.
 
-Leaving it, when one of the two is unpublished: the gate drops that node into `releasing`, makes the other the writer if it is not, and the leaving node detaches (9.2). The volume is exclusive again and its marks are armed again; with the LV at its cap they have nothing to do.
+Which of the two levels a space runs at is chosen per space, automatically, from a probe of the LUN (9.6), and shown in `SharedSpace.status.reservations.state`:
 
-What shared mode buys:
+| Level | When | A node that is not `ONLINE` and holds a volume | Evidence that releases its volumes |
+|---|---|---|---|
+| **Enabled**: API lock and reservation fence | the probe found persistent reservations and `spec.reservations` is `Auto` | blocks until it is fenced | the node comes back and reports `releasedEpoch` itself; or a statement that it is dead (below) followed by a preempt of its key that succeeded |
+| **Unsupported** or **Disabled**: API lock only | the LUN has no reservations, or the administrator switched them off | blocks until it comes back and releases | the node comes back and reports `releasedEpoch`; or `linstor node lost` / `node delete --force`, an explicit override at the administrator's risk |
 
-- While two nodes map the LV, its size and the VG metadata do not change, and neither node has to refresh.
-- Moving the image between the two nodes takes no LVM command and does not involve the coordinator.
-- A takeover never meets a growth suspend. The only thing I/O can wait for is the other node.
-- Every daemon opens the LV with `cache.direct=on`, as always (Q11), so no host page cache holds blocks of the image on either node.
+The statements a space with reservations acts on:
 
-What it costs, and this is the price of the decision:
-
-- **The volume is thick from its first live migration on.** `spec.physicalSizeKib` never decreases and an attached LV is not shrunk. A 1 TiB volume with 100 GiB written takes about 920 GiB of the VG the first time its VM migrates, and keeps it. On a platform that drains nodes by migrating VMs, a qcow2 pool turns into a thick pool with qcow2 overhead over time, until the give-back of 13.4 exists. This is QN9.
-- **A migration needs that space free** at the moment it starts, and it needs the coordinator: with the coordinator away no volume can enter shared mode, so no VM on a qcow2 volume migrates.
-- The growth reserve of section 10 does not protect other volumes from it: the extension to the cap uses everything, like any extension.
-
-### 9.2 One opener, also in shared mode
-
-Bypassing the host page cache is necessary and not sufficient. A daemon that has a qcow2 open keeps, in its own memory: the header and the L1 table, read once at open; a cache of L2 tables and of refcount blocks; and the position from which it searches for free clusters. None of it is re-read. The source writes into a region the image has never touched: its daemon allocates a new L2 table, writes it, and updates one L1 entry on the LUN. A daemon on the target that opened the image earlier still has the old L1 in memory. It reads that region as zeros. When it writes, it allocates from refcounts it read earlier, hands out clusters the source has used since, and overwrites them. O_DIRECT changes nothing here, on either node.
-
-**Decision (Q16): in shared mode the LV is active on both nodes, and the image is open on one of them at a time. The right to open it goes to the node that has I/O; the other node's device holds its requests until the image arrives.** Rule 3 stands as it is. The daemon that serves a node is started after the previous holder's daemon is gone, so everything it knows it read from the LUN after the last flush: there is no cache to invalidate, because there is no cache yet.
-
-The node without the image has a **parked device**: the VDUSE device and the consumer's `dm-linear` exist, the LV is active, and no daemon is behind the device. A request sent to it waits in the virtqueue, without an error and without a timeout, and is served by the daemon that comes next. This is the state a volume is in for a moment whenever its daemon is restarted, and it is measured (2.3): a read issued while no daemon ran completed after the restart.
-
-A takeover, B without the image, A with it, epoch e:
-
-1. A request arrives on B's parked device. B's supervisor sees it (it polls the disk's `inflight` counter every 100 ms) and lists the device as waiting; B's satellite writes `ioWaitingEpoch: e` into its report.
-2. The controller, for a member of `nodes` that is not the writer, is not in `releasing` and reports `ioWaitingEpoch` equal to the current epoch: `writerNode: B`, epoch e+1.
-3. A's satellite sees that it is not the writer. It tells the supervisor to park the device: `quit` to the daemon, which completes the requests it has, flushes, closes the image and leaves the kernel device; after the stop timeout, SIGKILL. Only when the process is gone does A remove `imageOpenEpoch` and report under e+1. From here A's own requests wait as B's did.
-4. B's satellite follows the attach of 8.2 from step 1: intent with `imageOpenEpoch: e+1`, a direct read that shows no other `imageOpenEpoch`, then the supervisor starts a daemon on the image under the same VDUSE name. Before the daemon starts, the supervisor drops the page cache of the consumer's device and of the VDUSE disk on B (`BLKFLSBUF`), so that a buffered reader does not see what the node cached when it had the image before.
-5. The daemon opens the image, attaches to the device, and the waiting requests are served.
-
-Why this is safe: step 4 is the check every attach makes, and it passes only on A's own statement, under the new epoch, that its process is gone. Whatever A acknowledged is on the LUN, because A's export is write-through; a SIGKILL in step 3 can leak clusters and cannot lose a write. If A does not answer, B waits; if A is dead, B waits for the fence evidence, as any attach does. Nothing in the path guesses that the other side has stopped.
-
-How a parked device comes to exist on a node that has never had the image: the supervisor starts a drain daemon (8.4) under the volume's VDUSE name, which creates the device and answers the kernel's partition scan with errors; it binds the device, creates the `dm-linear`, and quits the drain daemon. The image is not opened.
-
-Detaching a parked device: a drain daemon again, so that a request that is waiting fails instead of blocking the teardown, then the order of 8.3 and `lvchange -an`.
-
-### 9.3 A KubeVirt migration, step by step
-
-T is the time of one takeover: up to 0.1 s to notice, three writes through the API, one daemon stopped and one started. The target is 2 s. It is not measured (X9).
-
-| Step | What the storage does | Who waits |
-|---|---|---|
-| the target pod starts; the volume is published on B | enters shared mode (9.1) | nobody; the target pod's start is longer by the extension round trip |
-| the target QEMU opens the disk and probes it with one read | a takeover A to B: the probe is I/O like any other | the target's open, for T. The source guest's I/O, from the moment A parks until the image is back: up to 2 T, once |
-| the source guest's next request | a takeover B to A | counted above |
-| memory is copied | nothing; A has the image, B is parked and silent | nobody |
-| switchover: the source flushes and stops, the target runs | the target's first request: a takeover A to B | the target guest, for T, on top of the migration's own downtime |
-| the source pod ends; the volume is unpublished on A | leaves shared mode; A's parked device is removed | nobody |
-| the migration fails or is cancelled before the switchover | B is unpublished; leaves shared mode | nobody. The volume stays at its cap |
-
-So there is no hook at the switchover and none is needed: the trigger is the first request of the node that does not have the image. The target guest's stall of T is well inside the 30 s of a virtio-scsi guest; the source's stall of up to 2 T at the start is the visible cost of every migration, also of one that fails later.
-
-The other trigger that was considered is the source's release: hold the target's device, suspended or parked, until the source node is unpublished. Its stall is the time from the switchover to `ControllerUnpublish` on the source: the source pod's termination, the kubelet's unmap, the deletion of the VolumeAttachment. That is 10 to 40 s by estimate, not measured, with nothing that bounds it, against T. And it deadlocks before that: the target's open-time read would wait for a release that comes only after the migration, so the migration never starts.
-
-### 9.4 What remains at risk
-
-- **Two consumers that both do I/O stall each other.** Each change of hands costs both sides T. It is correct and unusable. Two nodes on a qcow2 volume are for a live migration; a workload that needs two nodes on a block device at once belongs on the raw pool. The space reports a condition `Contended` on a volume whose image changes hands more than a few times a minute, and a counter per volume.
-- **Anything on the target node that reads the device takes the image from the running VM.** The one expected read is QEMU's probe. Host udev or an agent that scans block devices would add more, each a stall of the source; X12 has to show that the host leaves these devices alone.
-- **The takeover at open hits a running VM** on every migration. Avoiding it needs a way to tell that read from a guest's, which the storage layer does not have (13.4).
-- **A parked device has no daemon for the whole of the memory copy.** The kernel gives a VDUSE daemon 30 s to answer a control message and marks the device broken after that (`drivers/vdpa/vdpa_user`, from knowledge). Control messages come with changes of the device's state, not with I/O, and none is expected while a device is parked; that has to be shown for an hour, not for the seconds measured so far.
-- **A takeover needs the API and the controller.** With the API away at the switchover the target guest's I/O waits: a pause, with the virtio-scsi limit of 30 s.
-- **Noticing waiting I/O rests on a sysfs counter**, and on a 100 ms poll.
-- **A VM whose disk is not opened with O_DIRECT** reads through the host page cache of the consumer's device. Step 4 drops that cache; a page read between the drop and the first write of the other side is the same data and harmless, but the drop is one more thing that must not be forgotten on any path that gives a node the image.
-- Unchanged from phase 1: a node declared dead that was not, and wrote.
-
-### 9.5 Alternatives and the experiment
-
-| Rejected | Why |
+| Statement | Why it is accepted |
 |---|---|
-| **NBD forwarding**: the second node's daemon is a client of the first node's daemon, one open image serves both | the owner's decision. For the record: it gives both nodes coherent reads and writes, so no takeover at open and no thick LV; it costs a network hop for the guest's I/O from the switchover to the unpublish, an NBD server and a key per volume |
-| Both daemons open the image, with O_DIRECT | 9.2: stale L1, L2 and refcounts; reads of zeros, clusters allocated twice |
-| The target's daemon opens the image inactive and is activated at the handover (`blockdev-add` with `active: false`, `blockdev-set-active`, QEMU 10) | activation re-reads what a fresh open reads, so it is no safer and hardly faster than starting the daemon after the other is gone. And the `vduse-blk` export refuses an inactive node, so the target would still have no device behind which to wait; only the NBD export accepts one. Worth another look if upstream lets `vduse-blk` export an inactive node and hold its requests |
-| A reader on the target that drops its caches periodically | stale between two drops |
-| Allocate all metadata on entering shared mode, so that no write changes L1, L2 or refcounts and two openers behave as on a raw LV | this would remove the takeover altogether. QEMU has no operation that preallocates the unallocated part of an open image; writing zeros over it takes as long as filling the disk, and allocating without writing shows the guest whatever was on those extents before |
-| Hold the target until the source is unpublished | 9.3: a stall of tens of seconds, and the migration cannot start |
-| Serve reads on the target from somewhere, hold only writes | after the switchover the guest's reads need the real data, and the probe at open cannot be told from them |
-| Watch KubeVirt's migration objects for the phase | ties the storage to one consumer's API, and the target's requests still have to wait for a takeover |
+| the Kubernetes Node carries the `node.kubernetes.io/out-of-service` taint | Kubernetes defines the taint as a statement that the node is shut down, and medik8s and similar agents set it after they fenced the node |
+| blockstor's `Node` object is gone: `linstor node lost`, `node delete --force` (`pkg/rest/node_lifecycle.go:436`, `pkg/rest/nodes.go:1129-1131`) | the operator's statement in LINSTOR's terms |
 
-**X9**, on the stand, with real KubeVirt migrations. It passes only if all of this holds:
+Neither statement moves a volume by itself. It makes the coordinator preempt the node's key, and only the preempt, once it has succeeded, lets the node's volumes go to another node (9.4). A statement that was false therefore costs the node its writes, not the data. Deleting the Kubernetes Node object is not a statement: a cloud controller does it for a terminated instance and also for one that is only stopped, and so does a mistaken `kubectl delete node`.
 
-1. A VM with a qcow2 volume runs `fio` with verification that keeps writing into regions the image has not allocated yet, so that the source allocates L2 tables and updates L1 while the target is attached. Migrate it back and forth 50 times, some migrations cancelled half-way.
-2. In the guest: no I/O error, no timeout, `fio` verifies. Guests with virtio-blk and with virtio-scsi.
-3. After the run, with the VM stopped: `qemu-img check` on the LV reports no errors (leaks only if a daemon was killed), and the data read through a fresh daemon equals a checksum the guest took before it stopped.
-4. Recorded per migration: the number of takeovers (three are expected), T for each, the longest request latency the guest saw on the source at the start and on the target after the switchover.
-5. The source's daemon, satellite and node killed at each step of 9.2: two reports with `imageOpenEpoch` never exist at once, and the target gets the image only after the fence evidence.
-6. A device left parked for an hour, then used.
-7. A negative control on a scratch volume: two daemons opened on one image on purpose, the same workload, and the checks of point 3 must fail. A test that cannot see the corruption proves nothing.
+Without reservations, the taint is not accepted. The design cannot check it, a false one corrupts data, and the owner's rule is that a volume held by an unreachable node is never taken over automatically on such a LUN. `node lost` and `node delete --force` stay as the administrator's override: they are LINSTOR's own way to say "this node is gone for good", and refusing them would leave a volume stuck forever after a node is really destroyed. `docs/usage.md` states that running them while the node may still be alive is at the administrator's risk.
 
-If X9 fails, stage 5 is left out, the second node stays refused with `FAIL_INVLD_LAYER_STACK`, and a migration fails loudly with nothing at risk.
+**Acting on evidence is a write, not a reading.** Once the decision is taken (the preempt succeeded, or on a space without reservations the override ran), the node is removed from `nodes` and `releasing` of every volume of the space and added to `attach.fenced` with the new epoch, and `creatingNode` and `coordinator.node` are cleared where they name it. From that write on, the node is overruled whatever happens to the taint: when it returns, it finds itself in `fenced` and follows D23. `attach.fenced` keeps its shape: a node and the epoch at which it was overruled, which is all a returning node needs to know that it must kill what it maps.
+
+The cost, stated plainly: on a LUN without reservations a node that fails keeps its volumes until it comes back or an administrator runs `node lost`. On a LUN with them, the volumes move as soon as something that can know says the node is dead, and the storage, not the statement, guarantees that the node no longer writes. DRBD-backed volumes on the same cluster fail over on their own.
+
+**Decision (D23): a node told to stop closes gracefully; a node that finds it was overruled kills.** Unchanged. A satellite deactivates the LV once its open count is zero, only when it finds itself in `releasing`. When it finds itself in `fenced`, or in none of the lists while it holds a mapping, another node may already be writing: the device-mapper table is replaced with the error target (`dmsetup wipe_table`), and the LV is deactivated. An LV of the shared VG found mapped with no object permitting it is handled the same way, with two conditions that keep a starting satellite from wiping healthy volumes: its informers have synced, and a direct read from the API server confirms that the `SharedVolume` or the node's place in it is really absent. An LV carrying the creating tag whose `creatingNode` is this node is the coordinator's own work and is exempt. On a space with reservations the node's writes were already refused by the target; on one without, this limits the damage when the override was wrong and cannot undo writes made before the node found out.
+
+**Decision (D24): no self-fencing on loss of the API server.** Unchanged. A satellite that tore down its attachments after losing the API for some time would turn a control-plane outage into an outage of every volume, and would still prove nothing to the other nodes: a hung process fences nothing. Without a watchdog a timeout is not evidence.
+
+### 9.3 Why persistent reservations
+
+**Decision (D40): the fence is a persistent reservation on the LUN, not lvmlockd with sanlock and not a timeout.** Both were run on the stand (three Talos nodes, kernel 6.18, an iSCSI LUN from a userspace target).
+
+- lvmlockd with sanlock runs from a privileged container without host changes and refuses a second activation while the lock daemons of both nodes are healthy. Without a watchdog it is not a fence: when the holder's lock daemons were killed, another node got the LV lock about 140 s later, and after a restart of their container within 16 s, and in both cases the old holder's device-mapper mapping stayed and its writes landed in data the new holder read. Its timeout turns "stopped renewing" into "free", the reverse of rule 4. With a watchdog (wdmd) the host is reset instead, which in a DaemonSet means every rollout, eviction or OOM kill of the lock container with LVs active resets the node with its VMs; lock adoption, the documented way around that, hung in both attempts with the image's lvm2. It also brings a host id registry, a lockstart of about 20 s per node and VG, and `vgremove` and `--locktype none` failures that needed killed daemons and a `wipefs`. The VG lock does serialise metadata writers across nodes, but it expires the same way, so it does not remove D30's hazard either.
+- A persistent reservation stops writes in the target. After a preempt-and-abort of a node's key, that node's writes were rejected at once with RESERVATION CONFLICT, which the block layer returns as `EBADE`: raw writes, writes through a device-mapper device that was already active, and a bare SCSI WRITE alike. Reads still worked, which a fenced node needs to shut down cleanly. Every operation took 2 to 8 ms. Nothing on the fenced node takes part, and nothing times out: the guarantee does not depend on a daemon's health, which is what the two lvmlockd variants lack.
+
+What the same runs showed about its limits, and how 9.4 answers each:
+
+- a preempted node could register a new key on its own and write again: the storage does not forbid it, so the rule that nothing registers without permission carries the guarantee (D44);
+- registrations belong to the initiator port, not to the host: an iSCSI re-login that picks a new session identifier leaves the node unregistered (writes rejected, fail-safe) and a stale registration behind (D44, D46);
+- the userspace target had no persistence through power loss: a restart of the target releases every fence (D46, D47);
+- the same target mislabelled keys after a preempt (the preempting node's registration took the preempted key's value) while enforcing correctly: its key list cannot be trusted, and fencing tests need a conforming target (experiment E12);
+- a reservation is per LUN: fencing a node for one volume takes every volume of that space from it, which is the unit 9.2 already fences by (a node).
+
+**Decision (D41): the reservation is driven through the block device, with the kernel's generic ioctls.** `IOC_PR_REGISTER`, `IOC_PR_RESERVE`, `IOC_PR_RELEASE`, `IOC_PR_PREEMPT_ABORT` and `IOC_PR_CLEAR` (`include/uapi/linux/pr.h`) on the device node the satellite already resolved by PV UUID (D8). They work the same on a SCSI disk, an NVMe namespace and a dm-multipath device, where the kernel registers every path. Reading keys and the reservation uses `IOC_PR_READ_KEYS` and `IOC_PR_READ_RESERVATION` where the kernel has them (they are newer than the 6.18 kernel of the stand), and otherwise `SG_IO` with PERSISTENT RESERVE IN (READ KEYS, READ RESERVATION, REPORT CAPABILITIES) on SCSI devices only, behind the same interface. Nothing runs outside the satellite: no `sg3-utils`, no `sg_persist`, no access to the iSCSI daemon, no sysfs. An NVMe namespace on a kernel without the read ioctls cannot be read and is `Unsupported`, with that reason. The package is `pkg/sharedlun/reservation`, an interface with a fake for tests.
+
+**Decision (D42): the reservation type is Write Exclusive – All Registrants** (SCSI type 7; `PR_WRITE_EXCLUSIVE_ALL_REGS` in the kernel's enum). All registered nodes write; an unregistered one only reads. The reservation belongs to no single node, so it does not have to move when a node is fenced, and preempting one node's key leaves it in place; with Registrants Only (type 5) preempting the holder's key also moves the reservation. Both types were enforced the same on the stand.
+
+### 9.4 The fence on a space with reservations
+
+**Decision (D43): one key per node and per fence epoch.** The key is `0xB5` in the top byte, a 32-bit FNV-1a hash of the lowercased node name in the next four bytes, and the node's `keyEpoch` in the low three bytes. The same key is used on every path of the node, so that one preempt removes all of them. The epoch changes every time the node is admitted again (D49), so a registration left behind by an earlier admission is never taken for the current one and can be preempted without touching it. A satellite whose key would equal another member's (a collision of the hash) does not register and says so in its entry's `reason` (`KeyCollision`); it cannot attach (D50) until one of the two nodes is renamed.
+
+The state of each member lives in `SharedSpace.status.reservations.nodes`, one entry per node: `{node, state, keyEpoch, reason, preempted}`, `state` one of `Registered`, `Fenced`, `Unregistered`. The coordinator creates an entry (`Unregistered`, `keyEpoch` 1) when a node gets a pool of the space, and is the only one that moves an entry to `Fenced`, sets `preempted` or changes `keyEpoch`. A satellite changes only its own entry, and only between `Unregistered` and `Registered` at the same epoch.
+
+**Decision (D44): a satellite registers only with permission, and never registers again by itself.**
+
+- It registers its key only after a direct read from the API server (not its cache) shows: the node has a pool of the space that is not being deleted; its entry is `Unregistered` with an epoch; the space's reservations are `Enabled` or being enabled (9.6); and its orphan sweep of the space (D23) has run since the satellite started. Then `IOC_PR_REGISTER` with the key of that epoch, `IOC_PR_RESERVE` of type 7 (a no-op when the reservation is already held, since every registrant holds it), and the entry goes to `Registered`. A node that cannot reach the API cannot register.
+- It checks its own registration at start, every 30 s, and whenever the device it resolved for the space changed, by registering its current key over itself (old key and new key equal). That command succeeds only for an initiator port registered with that key and changes nothing for one that is not, so it answers "am I registered" without ever registering. Listing the keys cannot answer it: after a re-login the old registration is still listed under the node's key and belongs to a port the node no longer uses.
+- When the check fails, it reads its entry directly. `Fenced`: it does nothing to the reservation and follows D23. `Registered`: the registration was lost without a fence (a session change, a restart of the target); it writes its entry back to `Unregistered` at the same epoch with `reason` `RegistrationLost`, and waits. Only the coordinator grants a new epoch (D46), and the satellite registers again only through the first rule. It never registers a key on its own after finding its own gone.
+- A satellite whose node leaves the space (its last pool of the space deleted) unregisters its key first.
+- multipathd's `reservation_key` stays unset, so that nothing outside the satellite registers.
+
+**Decision (D45): the coordinator preempts, on evidence, and records the decision before the act.** For each member node N that is not `ONLINE`, or is named by the evidence:
+
+1. it reads the evidence directly from the API server: the out-of-service taint on N's Kubernetes Node, or N's blockstor `Node` absent;
+2. it writes N's entry `Fenced` at N's current epoch. From this write on, N's satellite will not register again, whatever it reads later, because the write is ordered before the preempt and N's own check reads the entry after finding its key gone;
+3. it issues `IOC_PR_PREEMPT_ABORT` with its own key over N's key, type 7;
+4. it reads the keys and the reservation: N's key absent, its own present, a reservation of type 7 held. A failure leaves N `Fenced` in the space and its volumes blocked; the next pass repeats 3 and 4;
+5. only then it sets `preempted` on N's entry and emits a Kubernetes Event `NodeFenced` on the `SharedSpace`. The controller, which alone writes `SharedVolume` specs, sees a `Fenced` entry with `preempted` and makes the write of 9.2 for every volume of the space (N to `attach.fenced`, `creatingNode` and `coordinator.node` cleared where they name N).
+
+A coordinator that dies between 2 and 5 leaves `Fenced` without `preempted`, with volumes still naming N; its successor sees that and repeats from 3, which is idempotent: a key already absent needs no preempt. The order means a node's volumes are never given away before the storage refuses its writes, and a statement about a node that was in fact alive costs it every volume of the space at once, which its satellite then kills (D23).
+
+`node lost` and `node delete --force` on a space with reservations do not write `attach.fenced` themselves: they remove the node, and the coordinator fences it as above. The cascade's own write (9.2) is kept only for spaces without reservations. Until the preempt is verified, a replica of N that is gone from the API does not count as released either: N may still write, so the volume keeps N in its lists and stays blocked.
+
+**Decision (D46): the coordinator reconciles the key list with the API.** Every pass it reads the keys and the reservation, and:
+
+- preempts any key of blockstor's layout that is not the current key of a `Registered` entry: a key of an older epoch (a stale registration after a re-login), of a `Fenced` node (registered again by something that ignored D44), or of a node that is no longer a member and is in no volume's lists;
+- grants a new epoch to an entry its satellite set back to `Unregistered` (D44): it preempts the old key if it is still listed, then raises `keyEpoch` by one, and the satellite registers the new one;
+- detects a lost reservation state: no reservation held, or the keys of several `Registered` nodes missing at once, as after a restart of a target without persistence. It sets `Reservations=False` with reason `StateLost`, registers itself again under a new epoch, lets the reachable members register again the same way, and reserves again once every member that has a volume mapped is registered; until then the reservation does not hold and a fenced node could write, which is the risk `persistThroughPowerLoss: false` announces. Keys that are not of blockstor's layout are left alone and reported in `reason`.
+
+Before every pass that may write metadata, the coordinator checks its own registration the way a satellite does (D44); a coordinator that is not registered on a space with reservations steps down.
+
+**Decision (D49): a fenced node is admitted again when it is back and clean.** The coordinator moves a `Fenced` entry to `Unregistered` with `keyEpoch` raised by one when the node is `ONLINE` in blockstor, its Kubernetes Node has no out-of-service taint, no volume of the space names it in `nodes`, `releasing` or `fenced` (it reported `releasedEpoch` after its kill, or its replicas are gone), and no `creatingNode` or `coordinator.node` names it. Its satellite registers only after its orphan sweep of the space has run (D44), so a node that kept a mapping through the fence wipes it before its writes are let through again. After `node lost` the node returns as a new node and is admitted the same way once its satellite reports.
+
+**Decision (D50): on a space with reservations, a volume is attached only on a registered node.** `make-available` and `resource activate` refuse a node whose entry is not `Registered` with `FAIL_IN_USE` and a message naming the state; the satellite does not map an LV while its own check fails. Mapped on an unregistered node, every write would fail with `EBADE`.
+
+### 9.5 The coordinator on a space with reservations
+
+D30 keeps its rule: a new Lease holder writes only when `coordinator.node` is empty or names itself. On a space with reservations, the evidence about a previous coordinator that went away without stepping down is the same as for any node (9.2), and the new holder acts on it itself: it fences the previous coordinator's node as in D45, which clears `coordinator.node`, and only then claims the space and writes metadata. The preempt aborts what the previous coordinator still had queued at the target and refuses what it sends later, so a metadata write stuck behind a stalled path can no longer land after the new coordinator's. The command deadline and the metadata check (5.2) stay behind it, for a target that does not abort as it should. On a space without reservations nothing changes: the new holder waits until the previous coordinator is back and idle, or `node lost` is run for it.
+
+### 9.6 Detection and the switch
+
+**Decision (D47): the level is probed, shown, and never changed silently.** `SharedSpace.spec.reservations` is `Auto` (default) or `Disabled`.
+
+- **Probe.** With `Auto`, the node that initialises the LUN (`ps cdp`) probes before `pvcreate`, and every coordinator probes when it takes the role: register its key, read the keys back, read the reservation, and on SCSI devices REPORT CAPABILITIES. When the target reports a type mask without Write Exclusive – All Registrants, or any step is refused as not supported, the state is `Unsupported` with the reason, and the probe key is removed. Otherwise the coordinator reserves type 7 and the state is `Enabled`. `persistThroughPowerLoss` is REPORT CAPABILITIES' PTPL_A (persistence active); it is `false` when the target does not report it, with the reason. Linux's generic register does not set APTPL, so persistence depends on how the target is configured.
+- **At satellite start** every member satellite runs the same register-and-read on its own path, as D44's first registration, and a failure is that node's `reason`: a node whose path does not support reservations (on OCI, a paravirtualized attachment next to iSCSI ones) stays `Unregistered` and cannot attach (D50), and its pool reports it.
+- **No silent fallback.** `Enabled` never becomes `Unsupported` by itself: a probe that fails on a space already `Enabled` is a node's problem, or a lost state (D46), and is reported as such. `Unsupported` is probed again only when the administrator asks for it by switching `Disabled` and back to `Auto`.
+- **Switching off.** `Disabled` makes the coordinator clear the reservation and every registration (`IOC_PR_CLEAR`), and the space runs with the API lock only. It is meant for a target whose implementation is broken. Entries and `attach.fenced` are kept; fenced nodes stay overruled in the API.
+- **Switching on** (`Disabled` to `Auto`, or an `Unsupported` space probed again): the coordinator probes, creates the entries, lets members register, and reserves only once every member that has a volume mapped is registered, since the reservation refuses the writes of every member that is not. Until then the state stays what it was, with the reason naming the nodes it waits for.
+
+**Decision (D48): what the operator sees.** Approved by the owner on 2026-12-03.
+
+- `SharedSpace.status.reservations`: `state` (`Enabled`, `Unsupported`, `Disabled`), `persistThroughPowerLoss`, `reason`, and the per-node list of D43. A condition `Reservations` on the space; a Kubernetes Event on every preempt. `kubectl get sharedspaces` shows `RESERVATIONS` and `PERSISTENT` columns.
+- On the LINSTOR wire, each pool of the space carries a Warning in its `reports`, so that `linstor sp l` shows `Warning` in State and the python client prints the text, when: the space is `Unsupported` ("shared space X: the LUN does not support persistent reservations; volumes of an unreachable node are not taken over automatically"); `persistThroughPowerLoss` is false ("shared space X: persistent reservations do not survive a restart of the target; fences are lost if the target restarts"); the pool's node is `Fenced` ("node N is fenced on shared space X (reservation key preempted); its volumes are stopped"); or the node cannot register ("node N cannot register its reservation key on shared space X; no volume of the space is attached on it", with the entry's `reason` as the cause). `Ok` otherwise. `Disabled` is the administrator's choice and still warns: "shared space X: persistent reservations are disabled; volumes of an unreachable node are not taken over automatically". The warnings use upstream's warning mask, so `linstor sp l` and `blockstor sp l` both show `Warning`; the reports are computed when the pool is read, not stored. `ps cdp` waits up to 10 s for the probe and returns the same warning in its ApiCallRc list; when the probe has not finished by then it returns an Info saying so, and the result shows in `sp l` and in the space's status once it is in.
+- Metrics: `blockstor_shared_space_reservations{space,state}` (1 for the current state, 0 for the others) and `blockstor_shared_space_node_fenced{space,node}`.
+- The native CLI shows the state, persistence and each node's state and key.
+
+### 9.7 What happens when
+
+| Event | Effect | Recovery |
+|---|---|---|
+| satellite restart on any node | none on I/O; the mappings are kernel state and the registration is the target's | the satellite reads the mappings, checks its registration and continues |
+| coordinator's satellite stops cleanly | metadata changes pause for seconds | it clears `coordinator.node`, releases the Lease, another node continues |
+| coordinator node dies | metadata is frozen: no create, delete or resize in the space; attached volumes run | with reservations: on the taint or `node lost` the next coordinator preempts it and continues (9.5). Without: the node reboots and its satellite clears the field, or `node lost` is run (D30) |
+| coordinator loses the LUN but keeps the API | it stops taking work; when no metadata command of its own is stuck it clears `coordinator.node` and releases the Lease. With a command stuck it cannot | another node takes over at once in the first case; in the second after the evidence and, with reservations, the preempt (D30, 9.5) |
+| API server unreachable | no create, delete, attach, detach or resize; attached volumes run; nobody is fenced | everything resumes with the API |
+| a node with attachments dies | its volumes are attachable nowhere else | with reservations: the taint or `node lost`, then the preempt, then the attach elsewhere. Without: the node reboots and reports, or `node lost` at the administrator's risk |
+| a node with attachments is partitioned from the API only | the same; its workloads keep running on the LUN | when the partition heals the satellite applies what changed meanwhile: a graceful close if it is in `releasing`, a kill if it is in `fenced` (D23) |
+| a node comes back after a statement without having rebooted | with reservations: its writes have been refused since the preempt, and it cannot register again. Without: the override was false and data written elsewhere since may be damaged | the satellite finds itself in `fenced`, or its objects gone, and wipes its mappings (D23); with reservations it is admitted again afterwards (D49) |
+| an iSCSI re-login gives a node a new initiator port | its writes are refused (it is unregistered); a stale registration stays | its check fails within 30 s, it reports, the coordinator preempts the stale key and grants a new epoch, the node registers (D44, D46) |
+| the target restarts without persistence | every registration and the reservation are gone; everybody writes, fenced nodes included | the coordinator detects it, reports `StateLost`, members register again under new epochs, the reservation is taken again (D46) |
+| the LUN disappears from one node | that node's pool reports `Faulty` (`poolMissing`), its attachments fail I/O | the placer and `make-available` skip the node |
+| the VG is full | creates and resizes fail | free or add space |
+| `MetadataConsistent=False` | no metadata change by anyone | an operator restores with `vgcfgrestore` from the coordinator's file that matches the recorded hash (5.2) |
 
 ## 10. Compatibility with the LINSTOR API and linstor-csi
 
