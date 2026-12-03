@@ -1,6 +1,6 @@
 # Shared-LUN storage pools: thick LVM, thin qcow2-on-LVM, VDUSE export
 
-Status: design, nothing implemented; revised after one review round. Written against `cozystack/blockstor` `main` at `5c103c92f` (v0.4.1), `piraeusdatastore/linstor-csi` master at `ca89b950`, golinstor v0.65.4, `oVirt/vdsm` master at `c615b104d`, QEMU, Linux and lvm2 sources as of 2026-12-03, and Talos v1.14.2 with kernel 6.18. vdsm and the LINSTOR sources are GPL and were read for behaviour only.
+Status: design, nothing implemented; revised after one review round and after a first set of measurements on a three-node stand (Talos v1.14.2, kernel 6.18.54, Debian trixie `qemu-storage-daemon` 10.0.13), which section 13 lists. Written against `cozystack/blockstor` `main` at `5c103c92f` (v0.4.1), `piraeusdatastore/linstor-csi` master at `ca89b950`, golinstor v0.65.4, `oVirt/vdsm` master at `c615b104d`, QEMU, Linux and lvm2 sources as of 2026-12-03, and Talos v1.14.2 with kernel 6.18. vdsm and the LINSTOR sources are GPL and were read for behaviour only.
 
 A shared-LUN pool is one LVM volume group on a block device that several nodes see at once (a SAN LUN, a shareable cloud volume). There is one copy of the data and many nodes that can attach it. A thick volume is a raw LV; a thin volume is a qcow2 image written straight onto an LV that grows on demand, exported to the node as a block device by `qemu-storage-daemon` over VDUSE. One satellite at a time, the holder of a Kubernetes Lease, is the only writer of VG metadata; every other node only activates, refreshes and deactivates. This closes two roadmap items of the README: "Shared-LUN provisioning" and "VDUSE backend".
 
@@ -79,7 +79,7 @@ What LINSTOR itself does for a shared pool was not read in its source. golinstor
 |---|---|
 | The `vduse-blk` export exists since QEMU 7.1, with `name`, `serial`, `num-queues`, `queue-size`, `logical-block-size`, resize and reconnect | QEMU `qapi/block-export.json`, `block/export/vduse-blk.c` |
 | After the export is created the device must be put on the vDPA bus with `vdpa dev add name <n> mgmtdev vduse`; removal is the reverse order | QEMU `docs/tools/qemu-storage-daemon.rst` |
-| When the daemon dies the kernel device stays and I/O waits in the virtqueue with no timeout. A daemon started with the same `name` reattaches if `$TMPDIR/vduse-blk-<name>` survived | Linux `drivers/vdpa/vdpa_user/vduse_dev.c`, QEMU `subprojects/libvduse/libvduse.c` (read, not run) |
+| When the daemon dies the kernel device stays and I/O waits in the virtqueue with no timeout. A daemon started with the same `name` reattaches if `$TMPDIR/vduse-blk-<name>` survived | Linux `drivers/vdpa/vdpa_user/vduse_dev.c`, QEMU `subprojects/libvduse/libvduse.c`; confirmed on the stand (7.4) |
 | A failed write in the export is answered `VIRTIO_BLK_S_IOERR`. There is no pause-on-ENOSPC as in a VM | QEMU `block/export/virtio-blk-handler.c` |
 | `block-set-write-threshold` and the `BLOCK_WRITE_THRESHOLD` event are available in the storage daemon | QEMU `storage-daemon/qapi/qapi-schema.json` |
 | QEMU 10.0 added `blockdev-set-active` and `allow-inactive` for migration handover between storage daemons, but only the NBD export can serve an inactive node; `vduse-blk` cannot | QEMU `qapi/block-export.json` and the export drivers |
@@ -369,7 +369,9 @@ The LV holds a qcow2 image created with the defaults measured in section 2.3: 64
 
 **Decision (D33): every thin export is write-through.** qcow2 keeps updated L2 and refcount entries in the daemon's memory and writes them at a flush or on eviction; `cache.direct=on` does not change that. The `vduse-blk` export advertises `VIRTIO_BLK_F_FLUSH` and its block backend runs with the write cache on unless the export says `writethrough` (`block/export/vduse-blk.c:338`, `block/export/export.c:220-223`). So by default a write the consumer was told is complete can have its cluster mapping only in the daemon's memory. Section 7.4 keeps the kernel device alive across a daemon's death and resubmits only what was in flight; the consumer is told nothing and keeps running. Without write-through that is a power loss the consumer never notices: its next flush succeeds over data that is gone, which a journaling filesystem does not survive. With `writethrough=on` on the `vduse-blk` export, and on the NBD export of 8.4, a completion means the data and the qcow2 metadata for it are on the LUN, and a daemon's death loses nothing that was acknowledged.
 
-The cost is a flush after every write. On a SAN with a non-volatile cache that is cheap; how cheap on a given LUN is measured in E5 and E10. The alternative keeps the write cache and treats a daemon's death as what it then is: the satellite replaces the `dm-linear` table with the error target, the consumer sees I/O errors and restarts, and the transparent reattach of 7.4 is not used. That is the fallback if write-through proves too slow or E10 fails; it is not offered as a per-volume choice, because the wrong choice is silent corruption.
+This was measured on the stand, with a qcow2 on a file instead of an LV. With the daemon's defaults (`cache.direct=off`, no write-through), 32 MiB were written with O_DIRECT and acknowledged, the daemon was killed with SIGKILL and restarted: the last 8 MiB read back different, and `qemu-img check` reported no error, because the image is consistent and the allocations simply never happened. With `cache.direct=on` and `writethrough=on`, three rounds of 64 MiB, kill and restart lost nothing. Three rounds are a result, not a proof; the e2e scenario of section 14 repeats it on an LV. Both options are therefore the default and are not configurable.
+
+The cost is a flush after every write. On a SAN with a non-volatile cache that should be cheap; it has not been measured, and experiment E5 does it with `fio` against the same volume in write-back mode. The alternative keeps the write cache and treats a daemon's death as what it then is: the satellite replaces the `dm-linear` table with the error target, the consumer sees I/O errors and restarts, and the transparent reattach of 7.4 is not used. That is the fallback if write-through proves too slow; it is not offered as a per-volume choice, because the wrong choice is silent corruption.
 
 **Decision (D14): size policy.** Per shared space, in `spec.thin`:
 
@@ -383,9 +385,9 @@ The cost is a flush after every write. On a SAN with a non-volatile cache that i
 
 vdsm caps at 1.1 times the virtual size to leave room for internal snapshots and bitmaps; neither is used here, and the measured overhead is 0.016 %. The step and thresholds are larger than they would need to be with a VM-level pause; they are assumptions until experiment E5 measures the extension round trip under load.
 
-**Growth.** The writer's satellite sets `block-set-write-threshold` on the protocol node (the LV) at `LV size - extendBelowMiB` and re-arms it after every extension. A 2 s poll of the highest written offset stands behind the event, as in vdsm. On the event it writes `requestedPhysicalSizeKib` into its `Resource` status. The coordinator extends and reports. The writer's satellite sees the new `status.physicalSizeKib`, runs `lvchange --refresh`, and re-arms. QEMU needs no call to see a larger LV. Only the writer has the LV mapped (section 8.4), so there is one node to refresh and no ordering between nodes to get wrong.
+**Growth.** The writer's satellite sets `block-set-write-threshold` on the protocol node (the LV) at `LV size - extendBelowMiB` and re-arms it after every extension. A 2 s poll of the highest written offset stands behind the event, as in vdsm. On the event it writes `requestedPhysicalSizeKib` into its `Resource` status. The coordinator extends and reports. The writer's satellite sees the new `status.physicalSizeKib`, runs `lvchange --refresh`, and re-arms. QEMU needs no call to see a larger LV. The event itself was seen on the stand: with the threshold at 100 MiB on the protocol node, a write at 200 MiB produced `BLOCK_WRITE_THRESHOLD` with `amount-exceeded`. Only the writer has the LV mapped (section 8.4), so there is one node to refresh and no ordering between nodes to get wrong.
 
-**Virtual resize.** On the writer node, QMP `block_resize` on the qcow2 node; the export announces the new capacity and the device-mapper table above it is reloaded with the new length. A thin volume that is attached nowhere is resized by the next node that opens it, which compares the image's virtual size with `spec.virtualSizeKib`. Shrinking is refused, as everywhere in blockstor.
+**Virtual resize.** On the writer node, QMP `block_resize` on the qcow2 node; the export announces the new capacity (measured: the host disk showed the new size at once) and the device-mapper table above it is reloaded with the new length. A thin volume that is attached nowhere is resized by the next node that opens it, which compares the image's virtual size with `spec.virtualSizeKib`. Shrinking is refused, as everywhere in blockstor.
 
 ### 6.4 When the LV is full
 
@@ -429,11 +431,23 @@ Thin volumes only. A thick volume has no daemon in its path.
 
 The satellite talks QMP to each daemon directly over `/run/blockstor/qsd/<name>.qmp`. After every change it makes to a daemon's graph it rewrites that daemon's launch spec, so a restart by the supervisor reproduces the current graph.
 
-What the QSD pod needs: privileged; hostPath `/dev` (for `/dev/vduse/*` and the LVs); hostPath `/run/blockstor/qsd` shared with the satellite, for the sockets, the launch specs and `TMPDIR`; host network, for the forwarding of section 8.4. `TMPDIR` is on `/run` because the reconnect file `vduse-blk-<name>` must survive a pod restart and must not survive a reboot, after which the kernel devices are gone.
+What the QSD pod needs: privileged; hostPath `/dev` (for `/dev/vduse/*` and the LVs); hostPath `/run/blockstor/qsd` shared with the satellite, for the sockets, the launch specs and `TMPDIR`; host network, for two reasons: the `vdpa` netlink family is reachable only from the host network namespace (measured: from a pod namespace `vdpa mgmtdev show` fails with "Failed to connect to vdpa Netlink"), and the forwarding of section 8.4 listens on the node's address. `vdpa` is run by the supervisor, in this pod. `TMPDIR` is on `/run` because the reconnect file `vduse-blk-<name>` must survive a pod restart and must not survive a reboot, after which the kernel devices are gone.
 
 ### 7.2 Kernel and image
 
-Modules `vduse` and `virtio_vdpa` (`vdpa` comes as a dependency), loaded through the Talos machine configuration; present in the Talos base image from v1.12.0, no extension. `vhost_vdpa` is not loaded: a vDPA device binds to whichever bus driver came first, and the satellite verifies the device is bound to `virtio_vdpa` and rebinds it otherwise. The satellite image gains nothing: `dmsetup` comes with lvm2, and `qemu-img` runs in the QSD pod. Whether the distribution's QEMU build has the `vduse-blk` export enabled, and what `vdpa dev add` needs inside a container, are experiment E1.
+Modules `vdpa`, `vduse` and `virtio_vdpa`, present in the Talos base image from v1.12.0, no extension. They have to come from the machine configuration:
+
+```yaml
+machine:
+  kernel:
+    modules: [{name: vdpa}, {name: vduse}, {name: virtio_vdpa}]
+```
+
+A container cannot load them: on Talos `modprobe` from a privileged pod fails with "Operation not permitted" (measured). The patch applies without a reboot (measured with `--mode no-reboot`), and `/dev/vduse/control` appears with the module. The QSD pod checks for the three modules at start and reports a condition naming the machine configuration when one is missing, instead of trying to load it.
+
+A vDPA device binds to whichever bus driver takes it. With `vhost_vdpa` loaded as well, the device bound to `vhost_vdpa` and no disk appeared (measured). So `vhost_vdpa` is not asked for, and the attach does not rely on that: after `vdpa dev add` it writes `virtio_vdpa` into `/sys/bus/vdpa/devices/<name>/driver_override` and, when the device is bound elsewhere, unbinds and binds it. That sequence produced `/dev/vdX` with the image's size on the stand.
+
+Debian trixie's `qemu-system-common` 10.0.13 carries a `qemu-storage-daemon` with the `vduse-blk` export (measured); the QSD image is built from it. The satellite image gains nothing: `dmsetup` comes with lvm2, and `qemu-img` runs in the QSD pod.
 
 ### 7.3 Attach and detach
 
@@ -441,7 +455,7 @@ Attach, on the writer node, after the direct read and the intent write of 6.1:
 
 1. `lvchange -ay` on the LV.
 2. Start the daemon: `host_device` on the LV (`cache.direct=on`), `qcow2` on top, a `vduse-blk` export named after the volume, writable, `writethrough=on`.
-3. `vdpa dev add name <name> mgmtdev vduse`; wait for the disk under `/sys/bus/vdpa/devices/<name>/`.
+3. `vdpa dev add name <name> mgmtdev vduse`; set `driver_override` to `virtio_vdpa` and rebind if needed (7.2); wait for the disk under `/sys/bus/vdpa/devices/<name>/`.
 4. `dmsetup create bs-<definition>_<number>` with one linear target over that disk.
 5. Arm the write threshold. Report `devicePath: /dev/mapper/bs-<definition>_<number>` and `state: Active` under the epoch.
 
@@ -451,7 +465,7 @@ Detach is the reverse, and starts only at open count zero: remove the device-map
 
 ### 7.4 After a crash
 
-When a daemon dies, the kernel device and the device-mapper device stay, and I/O waits. The supervisor starts the daemon again with the same name and `TMPDIR`; it reattaches and the requests that were in flight are submitted again from the reconnect log. This is the upstream design of the export and was read in the source, not run (E1). When the supervisor's pod restarts, the same happens for every daemon of the node.
+When a daemon dies, the kernel device and the device-mapper device stay, and I/O waits. The supervisor starts the daemon again with the same name and `TMPDIR`; it reattaches and the requests that were in flight are submitted again from the reconnect log. This is the upstream design of the export, and it held on the stand on kernel 6.18: after SIGKILL and a restart with the same name and `TMPDIR`, a read issued while no daemon ran completed with success. Not yet run: the same under sustained write load, with a different graph behind the same name (8.4), and across a restart of the whole pod. When the supervisor's pod restarts, the same happens for every daemon of the node.
 
 This is safe only because the export is write-through (D33): everything the consumer was told is complete is on the LUN, and everything else is either resubmitted or was never acknowledged. qcow2 with `lazy_refcounts=off` is consistent after the kill apart from leaked clusters. The test for it has to write without a flush from the consumer's side before the kill and verify afterwards (E10); a verify that only covers data the consumer flushed proves nothing.
 
@@ -703,7 +717,7 @@ The whole implementation is one draft pull request. Its commits are grouped in s
 | 2 Coordinator | The Lease, takeover on evidence, the deadline, the metadata check and copy (5.2). Pool creation through the three doors (4.3). `SharedVolume` create, extend, delete (5.3). Capacity (4.4) | a shared pool exists and volumes are created and deleted on the LUN; nothing attaches | E2, E7 |
 | 3 Attach, thick | The attach provider. The permission model and the transitions of 8.2 for one active node. `make-available`, `unmake-available`, `activate`, `deactivate`; `auto_manage_dual_primary` accepted, the "in use elsewhere" row refused. The fencing gate (9.2) and D23. The node property and topology (10.4). Thick resize | a thick RWO or RWX volume created, attached, resized, moved between nodes and deleted through linstor-csi; coordinator failover | E3 |
 | 4 Second consumer, thick | The two-node rows of 8.1 and 8.2 for raw | KubeVirt live migration on a thick volume | stage 3 on the stand |
-| 5 QSD and thin | The QSD image, DaemonSet and supervisor (7.1). The thin kind: qcow2 create, attach and detach (7.3), write-through (D33), growth and suspend (6.3, 6.4), virtual resize, crash recovery (7.4). The "in use elsewhere" row refused on thin | a thin RWO or RWX volume through linstor-csi; a daemon killed under load loses nothing | E1, E5, E6, E9, E10 |
+| 5 QSD and thin | The QSD image, DaemonSet and supervisor (7.1); the machine configuration for the modules (7.2). The thin kind: qcow2 create, attach and detach (7.3), write-through (D33), growth and suspend (6.3, 6.4), virtual resize, crash recovery (7.4). The "in use elsewhere" row refused on thin | a thin RWO or RWX volume through linstor-csi; a daemon killed under load loses nothing | E1, E5, E6, E9, E10 |
 | 6 Second consumer, thin | Forwarding and handover (8.4), the key Secret | KubeVirt live migration on a thin volume | E4; left out if E4 fails |
 | 7 Documentation and stand | known-deltas row 113, `docs/linstor-csi-compatibility.md`, `docs/live-migration.md`, `docs/usage.md`, the README roadmap; the e2e scripts; the run on the OCI stand | the two roadmap items are closed | N3 |
 
@@ -723,23 +737,37 @@ Follow-ups, each its own pull request:
 
 ## 13. What is not verified
 
-Nothing in this document has been run. The table says what each claim rests on. An experiment is a throwaway run on the stand before the stage it gates; its result is recorded here.
+A first set of runs was made on a three-node stand: Talos v1.14.2, kernel 6.18.54, a privileged Debian trixie pod with `qemu-storage-daemon` 10.0.13, a qcow2 on a file. No LVM on a shared LUN, no KubeVirt and no performance run has been done yet.
+
+| Measured | Result | Used in |
+|---|---|---|
+| `modprobe` from a privileged container on Talos | refused; modules loaded through the machine configuration without a reboot | 7.2 |
+| `vdpa` netlink from a pod network namespace | fails; works with host network | 7.1 |
+| `vduse-blk` export in the distribution's QEMU, `vdpa dev add`, O_DIRECT write and read-back of 64 MiB | works | 7.2, 7.3 |
+| bus driver with `vhost_vdpa` loaded | binds to `vhost_vdpa`; `driver_override` and rebind give `/dev/vdX` | 7.2 |
+| `block_resize` on the qcow2 node | host disk size changes at once | 6.3 |
+| `block-set-write-threshold` on the protocol node | `BLOCK_WRITE_THRESHOLD` fires | 6.3 |
+| SIGKILL and restart with the same name and `TMPDIR` | reattaches; I/O issued meanwhile completes | 7.4 |
+| the same, write-back defaults | acknowledged writes lost (8 of 32 MiB), image reported clean | D33 |
+| the same, `cache.direct=on` and `writethrough=on` | no loss in three rounds of 64 MiB | D33 |
+
+Everything else rests on what the table below says. An experiment is a throwaway run on the stand before the stage it gates; its result is recorded here.
 
 | # | Question | Rests on | If the answer is no |
 |---|---|---|---|
-| E1 | Does the image's `qemu-storage-daemon` have `vduse-blk`; can `vdpa dev add` run in the pod; does a restarted daemon, with the same or a different graph, reattach to a device that is bound and under I/O on kernel 6.18; what happens to a control message during the gap; how long is a thin attach against the 10 s bound of 8.1 | source reading of QEMU and the kernel | build QEMU for the image; for a failed reattach, D33's fallback applies: the device gets the error target on a daemon death |
+| E1 | Partly done (table above). Open: does a restarted daemon with a different graph behind the same name reattach, and one under sustained write load; what happens to a control message during the gap; a restart of the whole QSD pod; how long is a thin attach against the 10 s bound of 8.1 | one successful reattach on the stand; source reading for the rest | for a failed reattach, D33's fallback applies: the device gets the error target on a daemon death |
 | E2 | Do `lvchange -ay`, `-an`, `--refresh` work with `metadata_read_only=1` | lvm.conf documentation | drop the setting (D11) |
 | E3 | After a Talos reboot is nothing of the shared VG active; does the host leave guest VGs on exported disks and LVs alone with the filter of 7.5 | Talos source, lvmautoactivation(7) | the filter needs another discriminator, or guest VGs are a documented limitation |
 | E4 | Section 8.4 under a real KubeVirt migration: does the target QEMU stay silent until switchover; how long is the forwarding window and what does the guest's I/O cost during it; how long is the pause of the handover; does anything time out | QEMU migration design; inference | thin volumes do not live-migrate; stage 6 is left out |
-| E5 | The extension round trip under the highest write rate the LUN gives; the cost of write-through on that LUN | assumption | change the defaults of D10 and D14; reconsider D33's choice |
+| E5 | The extension round trip under the highest write rate the LUN gives; the cost of write-through with `cache.direct=on` against write-back, with `fio`, on that LUN | assumption | change the defaults of D10 and D14; reconsider D33's choice |
 | E6 | Memory and CPU of one daemon | none | sizing only |
 | E7 | LVM command time and metadata use at 1000 and 5000 LVs with a 64 MiB metadata area; size of the stored metadata copy | assumption | change D7 before the first VG is created; it cannot be changed after |
 | E8 | What LINSTOR answers to `make-available`, `unmake-available` and `resource create` on a shared pool, whether its first replica is active, and what its replicas look like on the wire | golinstor comments only | record the differences in the known-deltas file |
 | E9 | `dmsetup suspend --nolockfs` at the margin under a mounted filesystem with a full page cache, and under a VM: how much reaches the device after the call returns | device-mapper documentation | raise `suspendBelowMiB`, or limit thin volumes to block mode |
-| E10 | Kill a daemon after writes that were completed without a flush from the consumer; restart; are they all there, with write-through on | QEMU source (`blk_set_enable_write_cache`) | D33's fallback |
+| E10 | Done on a file-backed image, three rounds (table above). Open: the same on an LV of the shared VG, with a filesystem on the device, and many rounds | the stand result | D33's fallback |
 | E11 | Does a node that gains the space property after the CSI node plugin registered become schedulable without restarting the plugin | linstor-csi source | restart the plugin as part of adding a node to a space; document it |
 
-Also not verified: that a blockstor satellite can run next to a `linstor-satellite` on one node without touching DRBD resources and volume groups it has no object for (section 14, the stand); whether KubeVirt resumes a VM it paused on an I/O error, which 6.4 is designed not to depend on; the exact name of the distribution package that ships `qemu-storage-daemon`; that the python client's `physical-storage create-device-pool` can send `shared_space` (golinstor's struct has it); the compiled default of `use_devicesfile` in the image's lvm2, which D8 sets explicitly for that reason; that qcow2 writes its metadata cache only at flush or eviction, which is from knowledge of QEMU and was not re-read.
+Also not verified: that a blockstor satellite can run next to a `linstor-satellite` on one node without touching DRBD resources and volume groups it has no object for (section 14, the stand); whether KubeVirt resumes a VM it paused on an I/O error, which 6.4 is designed not to depend on; that the python client's `physical-storage create-device-pool` can send `shared_space` (golinstor's struct has it); the compiled default of `use_devicesfile` in the image's lvm2, which D8 sets explicitly for that reason; that qcow2 writes its metadata cache only at flush or eviction, which is from knowledge of QEMU and was not re-read.
 
 ## 14. Tests
 
@@ -783,7 +811,7 @@ Also not verified: that a blockstor satellite can run next to a `linstor-satelli
 **The OCI stand.** Three Talos v1.14.2 nodes, kernel 6.18, with LINSTOR installed as the storage backend and in use.
 
 - One block volume attached to all three instances as shareable read/write. Paravirtualized for this pull request, which needs no extension on the nodes; iSCSI with reservations enabled for the fencing follow-up.
-- Talos machine configuration: modules `vduse` and `virtio_vdpa`, and the host LVM filter of 7.5.
+- Talos machine configuration: modules `vdpa`, `vduse` and `virtio_vdpa` (already applied on the stand, together with `vhost_vdpa`, which the attach handles through `driver_override`), and the host LVM filter of 7.5.
 - **Decision (D29): blockstor is installed next to LINSTOR, not in place of it.** Its own namespace, its own API service, satellites on the three nodes with only the shared pool registered. The stand's volumes stay with LINSTOR. Before the satellites start, it must be confirmed that a blockstor satellite leaves alone DRBD resources and volume groups it has no object for (section 13); if it does not, that is fixed first or the test moves to a cluster without LINSTOR.
 - First, without CSI: the lifecycle, failover, reboot, fence and thin scenarios above, driven through the `linstor` client pointed at blockstor's API, with privileged pods using the devices.
 - Then, with KubeVirt: live migration of a VM on a thick and on a thin volume, under I/O with verification in the guest. This needs a CSI driver that talks to blockstor, and linstor-csi's driver name is a constant (`pkg/linstor/const.go:27`), so a second instance cannot be registered next to the first.
