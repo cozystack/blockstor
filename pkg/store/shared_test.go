@@ -200,6 +200,7 @@ func TestForgetSharedNodeLeavesSpacesWithReservations(t *testing.T) {
 	for _, name := range []string{"san-a", "san-b"} {
 		space := &crdv1alpha1.SharedSpace{ObjectMeta: metav1.ObjectMeta{Name: name}}
 		if name == "san-a" {
+			space.Spec.ReservationsEnforced = true
 			space.Status.Reservations.State = crdv1alpha1.SharedSpaceReservationsEnabled
 		}
 

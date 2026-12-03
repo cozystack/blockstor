@@ -554,7 +554,7 @@ func (c *Coordinator) fence(ctx context.Context, dev reservation.Device, own uin
 	// A verified fence is kept: a key of the node that shows up again (a
 	// register from before the fence that landed after it) is preempted
 	// again, without a second Event (M3 of review r2).
-	if attach.Preempted(space, m.Node) {
+	if attach.Preempted(space, m.Node) || attach.PreemptReported(space, m.Node) {
 		if len(prefixKeys(keys, m.Node)) == 0 || collision(space, m.Node) != "" {
 			return nil
 		}

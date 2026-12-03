@@ -45,6 +45,10 @@ type fenceCase struct {
 	offline   bool
 	volume    *blockstoriov1alpha1.SharedVolume
 	coordNode string
+	// enforced is spec.reservationsEnforced on top of what state implies;
+	// disabled sets spec.reservations Disabled.
+	enforced bool
+	disabled bool
 }
 
 func (tc *fenceCase) run(t *testing.T) (client.Client, *blockstoriov1alpha1.SharedSpace) {
@@ -52,11 +56,18 @@ func (tc *fenceCase) run(t *testing.T) (client.Client, *blockstoriov1alpha1.Shar
 
 	space := &blockstoriov1alpha1.SharedSpace{
 		ObjectMeta: metav1.ObjectMeta{Name: "san-a"},
-		Spec:       blockstoriov1alpha1.SharedSpaceSpec{VGName: "san_a", Members: tc.members},
+		Spec: blockstoriov1alpha1.SharedSpaceSpec{
+			VGName: "san_a", Members: tc.members,
+			ReservationsEnforced: tc.enforced || tc.state == blockstoriov1alpha1.SharedSpaceReservationsEnabled,
+		},
 		Status: blockstoriov1alpha1.SharedSpaceStatus{
 			Coordinator:  blockstoriov1alpha1.SharedSpaceCoordinator{Node: tc.coordNode},
 			Reservations: blockstoriov1alpha1.SharedSpaceReservations{State: tc.state, Nodes: tc.observed},
 		},
+	}
+
+	if tc.disabled {
+		space.Spec.Reservations = blockstoriov1alpha1.SharedSpaceReservationsDisabled
 	}
 
 	objs := []client.Object{space}
@@ -170,6 +181,50 @@ func TestFenceDecision(t *testing.T) {
 				t.Fatalf("a fence without its evidence: %+v", got)
 			}
 		})
+	}
+}
+
+// M5 of review r2: the controller records Enabled and a verified preempt
+// of the member's current epoch in spec, keeps both when the status is
+// lost, and clears the enforcement only with reservations Disabled.
+func TestTheVerdictIsDurable(t *testing.T) {
+	t.Parallel()
+
+	enabled := blockstoriov1alpha1.SharedSpaceReservationsEnabled
+	verified := seen(blockstoriov1alpha1.SharedSpaceNodeFenced, 1, true, "")
+
+	_, space := (&fenceCase{state: enabled, members: member(1, true), observed: verified, offline: true}).run(t)
+	if !space.Spec.ReservationsEnforced || !space.Spec.Members[0].Preempted {
+		t.Fatalf("want Enabled and the verified preempt in spec, got %+v", space.Spec)
+	}
+
+	_, space = (&fenceCase{state: enabled, members: member(2, true), observed: verified, offline: true}).run(t)
+	if space.Spec.Members[0].Preempted {
+		t.Fatal("a preempt verified at an older epoch must not be recorded")
+	}
+
+	lost := fenceCase{members: member(1, true), offline: true}
+	lost.members[0].Preempted = true
+	lost.enforced = true
+
+	_, space = lost.run(t)
+	if !space.Spec.ReservationsEnforced || !space.Spec.Members[0].Preempted {
+		t.Fatalf("a lost status must keep the verdict, got %+v", space.Spec)
+	}
+
+	// Back and clean, the node is admitted again on the verdict in spec.
+	lost.offline = false
+
+	_, space = lost.run(t)
+	if got := space.Spec.Members[0]; got.Fenced || got.Preempted || got.KeyEpoch != 2 {
+		t.Fatalf("want the node admitted at epoch 2 on the recorded verdict, got %+v", got)
+	}
+
+	lost.disabled = true
+
+	_, space = lost.run(t)
+	if space.Spec.ReservationsEnforced {
+		t.Fatal("reservations Disabled must clear the enforcement")
 	}
 }
 

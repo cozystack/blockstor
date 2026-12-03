@@ -143,6 +143,7 @@ type SharedSpaceThin struct {
 
 // SharedSpaceMember is the fence decision about one node of a shared
 // space (D51).
+// +kubebuilder:validation:XValidation:rule="!(has(self.preempted) && self.preempted) || (has(self.fenced) && self.fenced)",message="only a fenced member can be preempted"
 type SharedSpaceMember struct {
 	// node is the member node.
 	// +kubebuilder:validation:MinLength=1
@@ -168,11 +169,20 @@ type SharedSpaceMember struct {
 	// +kubebuilder:validation:MaxLength=1024
 	// +optional
 	Evidence string `json:"evidence,omitempty"`
+
+	// preempted records that the coordinator verified the preempt of
+	// every key of the fenced node at this epoch; only then do the
+	// node's volumes go elsewhere. The controller copies it from the
+	// coordinator's report, so a lost status does not lose it. It is
+	// cleared only together with a higher epoch.
+	// +optional
+	Preempted bool `json:"preempted,omitempty"`
 }
 
 // SharedSpaceSpec is the desired state of a shared space: one LVM
 // volume group on a block device several nodes see at once.
-// +kubebuilder:validation:XValidation:rule="!has(oldSelf.members) || (has(self.members) && oldSelf.members.all(o, self.members.exists(n, n.node == o.node && n.keyEpoch >= o.keyEpoch && (!(has(o.fenced) && o.fenced) || (has(n.fenced) && n.fenced) || n.keyEpoch > o.keyEpoch))))",message="a member cannot be removed, its keyEpoch cannot go down, and fenced is cleared only with a higher keyEpoch"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.members) || (has(self.members) && oldSelf.members.all(o, self.members.exists(n, n.node == o.node && n.keyEpoch >= o.keyEpoch && (!(has(o.fenced) && o.fenced) || (has(n.fenced) && n.fenced) || n.keyEpoch > o.keyEpoch) && (!(has(o.preempted) && o.preempted) || (has(n.preempted) && n.preempted) || n.keyEpoch > o.keyEpoch))))",message="a member cannot be removed, its keyEpoch cannot go down, and fenced or preempted is cleared only with a higher keyEpoch"
+// +kubebuilder:validation:XValidation:rule="!(has(oldSelf.reservationsEnforced) && oldSelf.reservationsEnforced) || (has(self.reservationsEnforced) && self.reservationsEnforced) || (has(self.reservations) && self.reservations == 'Disabled')",message="reservationsEnforced is cleared only when reservations is Disabled"
 type SharedSpaceSpec struct {
 	// vgName is the volume group on the shared device. It names the VG
 	// on every node of the space and cannot change.
@@ -199,6 +209,14 @@ type SharedSpaceSpec struct {
 	// +listMapKey=node
 	// +optional
 	Members []SharedSpaceMember `json:"members,omitempty"`
+
+	// reservationsEnforced records that the space reached Enabled: its
+	// reservation is held and nodes write only with a registered key.
+	// The controller sets it from the coordinator's report and clears it
+	// only when reservations is Disabled, so a lost status does not make
+	// the space trust the API alone again (9.6).
+	// +optional
+	ReservationsEnforced bool `json:"reservationsEnforced,omitempty"`
 
 	// thick is the policy for thick volumes.
 	// +optional

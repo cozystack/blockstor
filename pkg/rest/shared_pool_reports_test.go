@@ -65,18 +65,20 @@ func TestSharedPoolReservationWarnings(t *testing.T) {
 			want:   map[string]string{"n1": "fences are lost if the target restarts", "n2": "fences are lost"},
 		},
 		"not probed yet": {
-			mutate: func(s *crdv1alpha1.SharedSpace) { s.Status.Reservations.State = "" },
+			mutate: func(s *crdv1alpha1.SharedSpace) { s.Status.Reservations.State, s.Spec.ReservationsEnforced = "", false },
 			want:   map[string]string{"n1": "not probed yet", "n2": "trusted as given"},
 		},
 		"enabling": {
 			mutate: func(s *crdv1alpha1.SharedSpace) {
 				s.Status.Reservations.State = crdv1alpha1.SharedSpaceReservationsEnabling
+				s.Spec.ReservationsEnforced = false
 			},
 			want: map[string]string{"n1": "reservations are being enabled", "n2": "trusted as given"},
 		},
 		"a fenced node": {
 			mutate: func(s *crdv1alpha1.SharedSpace) {
 				s.Spec.Members[1].Fenced, s.Spec.Members[1].Evidence = true, "tainted"
+				s.Spec.Members[1].Preempted = true
 				s.Status.Reservations.Nodes[1].State = crdv1alpha1.SharedSpaceNodeFenced
 				s.Status.Reservations.Nodes[1].Preempted = true
 			},
@@ -104,6 +106,7 @@ func TestSharedPoolReservationWarnings(t *testing.T) {
 			st := seedThickDefinition(t)
 			space := &crdv1alpha1.SharedSpace{ObjectMeta: metav1.ObjectMeta{Name: "san-a"}}
 			space.Spec.Members = []crdv1alpha1.SharedSpaceMember{{Node: "n1", KeyEpoch: 1}, {Node: "n2", KeyEpoch: 1}}
+			space.Spec.ReservationsEnforced = true
 			space.Status.Reservations = crdv1alpha1.SharedSpaceReservations{
 				State: crdv1alpha1.SharedSpaceReservationsEnabled, PersistThroughPowerLoss: true,
 				Nodes: []crdv1alpha1.SharedSpaceNodeReservation{

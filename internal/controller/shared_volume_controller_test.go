@@ -232,6 +232,7 @@ func TestOutOfServiceTaintOverrulesWithoutReservations(t *testing.T) {
 				},
 			}
 			if tc.enforced {
+				space.Spec.ReservationsEnforced = true
 				space.Status.Reservations.State = blockstoriov1alpha1.SharedSpaceReservationsEnabled
 			}
 

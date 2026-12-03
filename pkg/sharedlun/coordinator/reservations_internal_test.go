@@ -113,7 +113,40 @@ func (w *prWorld) pass(t *testing.T) error {
 
 	space := getSpace(t, w.cli)
 
-	return w.coord.reservations(t.Context(), &space, []string{"/dev/sdb"})
+	err := w.coord.reservations(t.Context(), &space, []string{"/dev/sdb"})
+
+	w.controller(t)
+
+	return err
+}
+
+// controller does what the fence controller does with the coordinator's
+// reports (M5 of review r2): it records Enabled and a verified preempt
+// in spec.
+func (w *prWorld) controller(t *testing.T) {
+	t.Helper()
+
+	space := getSpace(t, w.cli)
+	enforced := space.Spec.ReservationsEnforced ||
+		space.Status.Reservations.State == crdv1alpha1.SharedSpaceReservationsEnabled
+	changed := enforced != space.Spec.ReservationsEnforced
+	space.Spec.ReservationsEnforced = enforced
+
+	for i := range space.Spec.Members {
+		m := &space.Spec.Members[i]
+		if !m.Preempted && attach.PreemptReported(&space, m.Node) {
+			m.Preempted, changed = true, true
+		}
+	}
+
+	if !changed {
+		return
+	}
+
+	err := w.cli.Update(t.Context(), &space)
+	if err != nil {
+		t.Fatal(err)
+	}
 }
 
 func mustPass(t *testing.T, w *prWorld) {

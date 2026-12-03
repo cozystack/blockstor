@@ -131,11 +131,12 @@ func (r *FenceReconciler) decide(ctx context.Context, spaceID string, pools []st
 			return err
 		}
 
-		if slices.Equal(next, space.Spec.Members) {
+		enforced := enforcedNext(&space)
+		if slices.Equal(next, space.Spec.Members) && enforced == space.Spec.ReservationsEnforced {
 			return nil
 		}
 
-		space.Spec.Members = next
+		space.Spec.Members, space.Spec.ReservationsEnforced = next, enforced
 
 		return r.Update(ctx, &space)
 	})
@@ -178,6 +179,17 @@ func (r *FenceReconciler) members(ctx context.Context, space *blockstoriov1alpha
 	return next, nil
 }
 
+// enforcedNext is spec.reservationsEnforced: set once the coordinator
+// reported the space Enabled, cleared only when reservations is Disabled.
+func enforcedNext(space *blockstoriov1alpha1.SharedSpace) bool {
+	if space.Spec.Reservations == blockstoriov1alpha1.SharedSpaceReservationsDisabled {
+		return false
+	}
+
+	return space.Spec.ReservationsEnforced ||
+		space.Status.Reservations.State == blockstoriov1alpha1.SharedSpaceReservationsEnabled
+}
+
 // step moves member m by one decision: fenced on evidence where the space
 // fences, the next epoch after a lost registration, or admitted again at
 // the next epoch once nothing speaks against the node; idle says it is
@@ -185,14 +197,21 @@ func (r *FenceReconciler) members(ctx context.Context, space *blockstoriov1alpha
 func step(space *blockstoriov1alpha1.SharedSpace, m *blockstoriov1alpha1.SharedSpaceMember, fencing bool,
 	evidence string, idle bool,
 ) {
+	// The coordinator's report of a verified preempt is of this epoch
+	// and this fence (PreemptReported reads the member as it stands in
+	// spec); spec keeps it from here on (M5 of review r2).
+	if m.Fenced && attach.PreemptReported(space, m.Node) {
+		m.Preempted = true
+	}
+
 	switch {
 	case !m.Fenced && fencing && evidence != "":
 		m.Fenced, m.Evidence = true, evidence
 	case !m.Fenced && registrationLost(space, m):
 		m.KeyEpoch++
 	case m.Fenced && evidence == "" && idle && !naming.Same(space.Status.Coordinator.Node, m.Node) &&
-		(!attach.Enforced(space) || attach.Preempted(space, m.Node)):
-		m.Fenced, m.Evidence = false, ""
+		(!attach.Enforced(space) || m.Preempted):
+		m.Fenced, m.Evidence, m.Preempted = false, "", false
 		m.KeyEpoch++
 	}
 

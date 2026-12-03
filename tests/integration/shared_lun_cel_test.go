@@ -405,6 +405,51 @@ func TestSharedSpaceCEL(t *testing.T) {
 		}
 	})
 
+	// M5 of review r2: the preempt verdict and the enforcement level are
+	// durable. Only a fenced member is preempted, preempted is cleared
+	// only with a higher epoch, and reservationsEnforced is cleared only
+	// with reservations Disabled.
+	t.Run("verdict", func(t *testing.T) {
+		space := newSpace("san-verdict")
+		space.Spec.Members = []blockstoriov1alpha1.SharedSpaceMember{{Node: "a", KeyEpoch: 1, Preempted: true}}
+		expectRefusal(t, env.Client.Create(ctx, space), "only a fenced member can be preempted")
+
+		space.Spec.Members[0].Fenced = true
+		space.Spec.ReservationsEnforced = true
+
+		err := env.Client.Create(ctx, space)
+		if err != nil {
+			t.Fatalf("create: %v", err)
+		}
+
+		update := func(change func(*blockstoriov1alpha1.SharedSpace)) error {
+			fresh := &blockstoriov1alpha1.SharedSpace{}
+
+			err := env.Client.Get(ctx, client.ObjectKeyFromObject(space), fresh)
+			if err != nil {
+				t.Fatalf("get: %v", err)
+			}
+
+			change(fresh)
+
+			return env.Client.Update(ctx, fresh)
+		}
+
+		expectRefusal(t, update(func(s *blockstoriov1alpha1.SharedSpace) { s.Spec.Members[0].Preempted = false }),
+			"preempted is cleared only with a higher keyEpoch")
+		expectRefusal(t, update(func(s *blockstoriov1alpha1.SharedSpace) { s.Spec.ReservationsEnforced = false }),
+			"reservationsEnforced is cleared only when reservations is Disabled")
+
+		err = update(func(s *blockstoriov1alpha1.SharedSpace) {
+			s.Spec.Members[0] = blockstoriov1alpha1.SharedSpaceMember{Node: "a", KeyEpoch: 2}
+			s.Spec.Reservations = blockstoriov1alpha1.SharedSpaceReservationsDisabled
+			s.Spec.ReservationsEnforced = false
+		})
+		if err != nil {
+			t.Fatalf("re-admission under a new epoch with reservations disabled refused: %v", err)
+		}
+	})
+
 	t.Run("name-too-long", func(t *testing.T) {
 		expectRefusal(t, env.Client.Create(ctx, newSpace(strings.Repeat("a", 64))), "at most 63 characters")
 	})

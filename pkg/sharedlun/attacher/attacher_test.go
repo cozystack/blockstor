@@ -217,6 +217,7 @@ func TestSyncNeedsARegisteredKey(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	space.Spec.ReservationsEnforced = true
 	space.Status.Reservations = crdv1alpha1.SharedSpaceReservations{
 		State: crdv1alpha1.SharedSpaceReservationsEnabled,
 		Nodes: []crdv1alpha1.SharedSpaceNodeReservation{

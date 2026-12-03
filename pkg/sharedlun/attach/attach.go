@@ -454,7 +454,7 @@ func MayStillWrite(space *v1alpha1.SharedSpace, node string) bool {
 
 	seen, ok := Observed(space, node)
 	if !ok {
-		return false
+		return true // a lost status says nothing: fail closed
 	}
 
 	switch seen.State {
@@ -525,6 +525,15 @@ func Observed(space *v1alpha1.SharedSpace, node string) (v1alpha1.SharedSpaceNod
 // (D45). Only then may its volumes go to another node.
 func Preempted(space *v1alpha1.SharedSpace, node string) bool {
 	member, ok := Member(space, node)
+
+	return ok && member.Fenced && member.Preempted
+}
+
+// PreemptReported: the coordinator reported the verified preempt of the
+// fenced member's keys at its current epoch, in status. The controller
+// copies that into the member (Preempted); nothing else acts on it.
+func PreemptReported(space *v1alpha1.SharedSpace, node string) bool {
+	member, ok := Member(space, node)
 	if !ok || !member.Fenced {
 		return false
 	}
@@ -534,10 +543,10 @@ func Preempted(space *v1alpha1.SharedSpace, node string) bool {
 	return ok && seen.State == v1alpha1.SharedSpaceNodeFenced && seen.Preempted && seen.KeyEpoch == member.KeyEpoch
 }
 
-// Enforced reports whether space fences with a persistent reservation.
+// Enforced reports whether space fences with a persistent reservation,
+// as recorded in spec (M5 of review r2): a lost status keeps it.
 func Enforced(space *v1alpha1.SharedSpace) bool {
-	return space.Spec.Reservations != v1alpha1.SharedSpaceReservationsDisabled &&
-		space.Status.Reservations.State == v1alpha1.SharedSpaceReservationsEnabled
+	return space.Spec.Reservations != v1alpha1.SharedSpaceReservationsDisabled && space.Spec.ReservationsEnforced
 }
 
 // Inactive reports whether a node's row carries the INACTIVE flag on the

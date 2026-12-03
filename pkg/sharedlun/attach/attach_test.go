@@ -555,6 +555,44 @@ func TestMayStillWrite(t *testing.T) {
 	}
 }
 
+// M5 of review r2: the enforcement level and the preempt verdict live in
+// spec, so a lost status fails closed: no volume goes to a node, a node
+// not verified preempted may still write, and a verified one stays so.
+func TestALostStatusFailsClosed(t *testing.T) {
+	t.Parallel()
+
+	lose := func(space *v1alpha1.SharedSpace) *v1alpha1.SharedSpace {
+		space.Status = v1alpha1.SharedSpaceStatus{}
+
+		return space
+	}
+
+	member := lose(reserved(v1alpha1.SharedSpaceMember{Node: "a", KeyEpoch: 1},
+		v1alpha1.SharedSpaceNodeReservation{Node: "a", State: v1alpha1.SharedSpaceNodeRegistered, KeyEpoch: 1}))
+	verified := lose(reserved(v1alpha1.SharedSpaceMember{Node: "a", KeyEpoch: 1, Fenced: true},
+		v1alpha1.SharedSpaceNodeReservation{Node: "a", State: v1alpha1.SharedSpaceNodeFenced, KeyEpoch: 1, Preempted: true}))
+
+	if !attach.Enforced(member) || attach.Registered(member, "a") == nil {
+		t.Fatal("a lost status must keep the space enforced and give no node a volume")
+	}
+
+	if !attach.MayStillWrite(member, "a") {
+		t.Fatal("a member must count as one that may still write when its status is lost")
+	}
+
+	if !attach.Preempted(verified, "a") || attach.MayStillWrite(verified, "a") {
+		t.Fatal("a verified preempt must survive a lost status")
+	}
+
+	reported := reserved(v1alpha1.SharedSpaceMember{Node: "a", KeyEpoch: 1, Fenced: true},
+		v1alpha1.SharedSpaceNodeReservation{Node: "a", State: v1alpha1.SharedSpaceNodeFenced, KeyEpoch: 1, Preempted: true})
+	reported.Spec.Members[0].Preempted = false
+
+	if attach.Preempted(reported, "a") || !attach.PreemptReported(reported, "a") {
+		t.Fatal("a preempt only reported in status must not count until the controller copied it")
+	}
+}
+
 // D50, D51: a volume goes only to a member that is not fenced and whose
 // key of the member's epoch is registered.
 func TestRegistered(t *testing.T) {
@@ -578,9 +616,13 @@ func TestRegistered(t *testing.T) {
 	}
 }
 
+// reserved is an enforced space with member and the observation seen; the
+// member's preempted is what the controller copies from seen.
 func reserved(member v1alpha1.SharedSpaceMember, seen v1alpha1.SharedSpaceNodeReservation) *v1alpha1.SharedSpace {
+	member.Preempted = member.Fenced && seen.Preempted && seen.KeyEpoch == member.KeyEpoch
+
 	return &v1alpha1.SharedSpace{
-		Spec: v1alpha1.SharedSpaceSpec{Members: []v1alpha1.SharedSpaceMember{member}},
+		Spec: v1alpha1.SharedSpaceSpec{Members: []v1alpha1.SharedSpaceMember{member}, ReservationsEnforced: true},
 		Status: v1alpha1.SharedSpaceStatus{Reservations: v1alpha1.SharedSpaceReservations{
 			State: v1alpha1.SharedSpaceReservationsEnabled,
 			Nodes: []v1alpha1.SharedSpaceNodeReservation{seen},

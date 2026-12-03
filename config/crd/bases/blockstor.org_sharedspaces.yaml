@@ -102,10 +102,22 @@ spec:
                       maxLength: 253
                       minLength: 1
                       type: string
+                    preempted:
+                      description: |-
+                        preempted records that the coordinator verified the preempt of
+                        every key of the fenced node at this epoch; only then do the
+                        node's volumes go elsewhere. The controller copies it from the
+                        coordinator's report, so a lost status does not lose it. It is
+                        cleared only together with a higher epoch.
+                      type: boolean
                   required:
                   - keyEpoch
                   - node
                   type: object
+                  x-kubernetes-validations:
+                  - message: only a fenced member can be preempted
+                    rule: '!(has(self.preempted) && self.preempted) || (has(self.fenced)
+                      && self.fenced)'
                 maxItems: 256
                 type: array
                 x-kubernetes-list-map-keys:
@@ -120,6 +132,14 @@ spec:
                 - Auto
                 - Disabled
                 type: string
+              reservationsEnforced:
+                description: |-
+                  reservationsEnforced records that the space reached Enabled: its
+                  reservation is held and nodes write only with a registered key.
+                  The controller sets it from the coordinator's report and clears it
+                  only when reservations is Disabled, so a lost status does not make
+                  the space trust the API alone again (9.6).
+                type: boolean
               thick:
                 description: thick is the policy for thick volumes.
                 properties:
@@ -180,11 +200,16 @@ spec:
             type: object
             x-kubernetes-validations:
             - message: a member cannot be removed, its keyEpoch cannot go down, and
-                fenced is cleared only with a higher keyEpoch
+                fenced or preempted is cleared only with a higher keyEpoch
               rule: '!has(oldSelf.members) || (has(self.members) && oldSelf.members.all(o,
                 self.members.exists(n, n.node == o.node && n.keyEpoch >= o.keyEpoch
                 && (!(has(o.fenced) && o.fenced) || (has(n.fenced) && n.fenced) ||
-                n.keyEpoch > o.keyEpoch))))'
+                n.keyEpoch > o.keyEpoch) && (!(has(o.preempted) && o.preempted) ||
+                (has(n.preempted) && n.preempted) || n.keyEpoch > o.keyEpoch))))'
+            - message: reservationsEnforced is cleared only when reservations is Disabled
+              rule: '!(has(oldSelf.reservationsEnforced) && oldSelf.reservationsEnforced)
+                || (has(self.reservationsEnforced) && self.reservationsEnforced) ||
+                (has(self.reservations) && self.reservations == ''Disabled'')'
           status:
             description: status defines the observed state of SharedSpace
             properties:
