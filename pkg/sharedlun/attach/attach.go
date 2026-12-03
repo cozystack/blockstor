@@ -543,6 +543,37 @@ func PreemptReported(space *v1alpha1.SharedSpace, node string) bool {
 	return ok && seen.State == v1alpha1.SharedSpaceNodeFenced && seen.Preempted && seen.KeyEpoch == member.KeyEpoch
 }
 
+// Offered is the topology key of D26 (M6 of review r2): whether
+// linstor-csi may place volumes of space on node. It is false only for
+// a node that will not be able to take one for a while: no member, a
+// fenced member, or a member whose registrar reports a lasting refusal.
+// A lost registration or a new epoch not registered yet passes in
+// seconds; the gate of D50 (Registered) covers that window, and a
+// topology that flapped with it would make linstor-csi reschedule.
+func Offered(space *v1alpha1.SharedSpace, node string) bool {
+	if !Enforced(space) {
+		return true
+	}
+
+	member, ok := Member(space, node)
+	if !ok || member.Fenced {
+		return false
+	}
+
+	seen, ok := Observed(space, node)
+	if !ok || seen.KeyEpoch != member.KeyEpoch || seen.State != v1alpha1.SharedSpaceNodeUnregistered {
+		return true
+	}
+
+	// The prefixes of what a registrar reports when its node cannot
+	// register until something changes (another node name, another
+	// target): member.ReasonKeyCollision, member.ReasonNotSupported and
+	// coordinator.ReasonNoPersistence.
+	lasting := []string{"KeyCollision:", "NotSupported:", "NoPersistence:"}
+
+	return !slices.ContainsFunc(lasting, func(p string) bool { return strings.HasPrefix(seen.Reason, p) })
+}
+
 // Enforced reports whether space fences with a persistent reservation,
 // as recorded in spec (M5 of review r2): a lost status keeps it.
 func Enforced(space *v1alpha1.SharedSpace) bool {

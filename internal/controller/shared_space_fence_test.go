@@ -29,6 +29,8 @@ import (
 	blockstoriov1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	controllerpkg "github.com/cozystack/blockstor/internal/controller"
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
+	"github.com/cozystack/blockstor/pkg/sharedlun/coordinator"
+	sharedmember "github.com/cozystack/blockstor/pkg/sharedlun/member"
 	"github.com/cozystack/blockstor/pkg/sharedlun/reservation"
 	storek8s "github.com/cozystack/blockstor/pkg/store/k8s"
 )
@@ -284,11 +286,15 @@ func TestFencePublishesTheTopologyKey(t *testing.T) {
 
 		want string
 	}{
-		"registered":      {fenceCase{state: enabled, members: member(1, false), observed: seen(blockstoriov1alpha1.SharedSpaceNodeRegistered, 1, false, "")}, "true"},
-		"not registered":  {fenceCase{state: enabled, members: member(1, false)}, "false"},
-		"fenced":          {fenceCase{state: enabled, members: member(1, true), observed: seen(blockstoriov1alpha1.SharedSpaceNodeFenced, 1, false, ""), tainted: true}, "false"},
-		"no reservations": {fenceCase{state: blockstoriov1alpha1.SharedSpaceReservationsUnsupported}, "true"},
-		"still enabling":  {fenceCase{state: blockstoriov1alpha1.SharedSpaceReservationsEnabling}, "true"},
+		"registered":         {fenceCase{state: enabled, members: member(1, false), observed: seen(blockstoriov1alpha1.SharedSpaceNodeRegistered, 1, false, "")}, "true"},
+		"not registered yet": {fenceCase{state: enabled, members: member(1, false)}, "true"},
+		"registration lost":  {fenceCase{state: enabled, members: member(1, false), observed: seen(blockstoriov1alpha1.SharedSpaceNodeUnregistered, 1, false, reservation.ReasonRegistrationLost)}, "true"},
+		"key collision":      {fenceCase{state: enabled, members: member(1, false), observed: seen(blockstoriov1alpha1.SharedSpaceNodeUnregistered, 1, false, sharedmember.ReasonKeyCollision+"n2")}, "false"},
+		"not supported":      {fenceCase{state: enabled, members: member(1, false), observed: seen(blockstoriov1alpha1.SharedSpaceNodeUnregistered, 1, false, sharedmember.ReasonNotSupported+"EOPNOTSUPP")}, "false"},
+		"no persistence":     {fenceCase{state: enabled, members: member(1, false), observed: seen(blockstoriov1alpha1.SharedSpaceNodeUnregistered, 1, false, coordinator.ReasonNoPersistence+"refused")}, "false"},
+		"fenced":             {fenceCase{state: enabled, members: member(1, true), observed: seen(blockstoriov1alpha1.SharedSpaceNodeFenced, 1, false, ""), tainted: true}, "false"},
+		"no reservations":    {fenceCase{state: blockstoriov1alpha1.SharedSpaceReservationsUnsupported}, "true"},
+		"still enabling":     {fenceCase{state: blockstoriov1alpha1.SharedSpaceReservationsEnabling}, "true"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

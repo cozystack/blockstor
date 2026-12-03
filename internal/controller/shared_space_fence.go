@@ -322,14 +322,14 @@ func (r *FenceReconciler) namedNodes(ctx context.Context, spaceID string) (map[s
 
 // publish writes the node property of D26 for every node with a pool of
 // the space: true, or false while the space fences with a reservation and
-// the node cannot be given a volume (D50). linstor-csi reads it into the
+// the node cannot be given a volume for a while (attach.Offered). linstor-csi reads it into the
 // node's topology when its node plugin registers.
 func (r *FenceReconciler) publish(ctx context.Context, space *blockstoriov1alpha1.SharedSpace, pools []string) error {
 	prop := apiv1.SharedSpaceNodeProp(space.Name)
 
 	for _, node := range pools {
 		want := "true"
-		if attach.Registered(space, node) != nil {
+		if !attach.Offered(space, node) {
 			want = "false"
 		}
 
