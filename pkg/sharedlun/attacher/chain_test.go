@@ -95,7 +95,7 @@ func TestHandoverChainWithAPILatency(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	fb := &fakeThin{e: e}
+	fb := &fakeThin{e: e, node: other}
 	attB := &attacher.Attacher{Node: other, Client: e.cli, Reader: e.cli, LVM: e.lvm, Devices: devices{}, Thin: fb, Log: logr.Discard()}
 	syncNode := func(att *attacher.Attacher, node string) {
 		t.Helper()

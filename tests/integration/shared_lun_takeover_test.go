@@ -42,6 +42,7 @@ type takeoverReport struct {
 	epoch   int64
 	opened  *int64
 	waiting bool
+	holder  blockstoriov1alpha1.ResourceSharedHolder
 }
 
 func (e *attachEnv) takeoverReport(t *testing.T, node string, rep takeoverReport) {
@@ -57,7 +58,7 @@ func (e *attachEnv) takeoverReport(t *testing.T, node string, rep takeoverReport
 
 		res.Status.Shared = []blockstoriov1alpha1.ResourceSharedStatus{{
 			VolumeNumber: 0, ObservedEpoch: rep.epoch, State: blockstoriov1alpha1.ResourceSharedStateActive,
-			ImageOpenEpoch: rep.opened, Waiting: rep.waiting,
+			ImageOpenEpoch: rep.opened, Waiting: rep.waiting, Holder: rep.holder,
 		}}
 
 		return e.cli.Status().Update(t.Context(), &res)
@@ -192,5 +193,25 @@ func TestSharedQcow2WriterMovesOnlyAfterTheGiveUp(t *testing.T) {
 		cur := e.takeoverAttach(t)
 
 		return cur.WriterNode == w1 && cur.Epoch == 4
+	})
+
+	// QN8, through the API server's validation of the holder state: a
+	// probe waits on worker-2 while worker-1's QEMU has released its
+	// write lock (inside a migration's switchover window) and has given
+	// the image up; the writer does not move for the probe. It moves
+	// once worker-2's QEMU takes the write lock.
+	e.takeoverReport(t, w1, takeoverReport{epoch: 4, holder: blockstoriov1alpha1.ResourceSharedHolderWriteReleased})
+	e.takeoverReport(t, w2, takeoverReport{
+		epoch: 4, waiting: true, holder: blockstoriov1alpha1.ResourceSharedHolderUnlocked,
+	})
+	stays("a probe waits on the target", w1, 4)
+
+	e.takeoverReport(t, w2, takeoverReport{
+		epoch: 4, waiting: true, holder: blockstoriov1alpha1.ResourceSharedHolderWriteLocked,
+	})
+	attachEventually(t, attachWithin, "the writer moves to the QEMU that locked", func() bool {
+		cur := e.takeoverAttach(t)
+
+		return cur.WriterNode == w2 && cur.Epoch == 5
 	})
 }

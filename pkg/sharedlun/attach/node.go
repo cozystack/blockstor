@@ -144,45 +144,31 @@ func decideMember(vol *v1alpha1.SharedVolume, node string, local Local) Action {
 	return Activate
 }
 
-// OtherWaiting reports whether the other member of a two-node qcow2
-// volume reports, at the current epoch, requests waiting on its standby
-// device: the writer then gives the image up (9.2, step 2).
-func OtherWaiting(vol *v1alpha1.SharedVolume, node string, reports Reports) bool {
-	cur := &vol.Spec.Attach
-
-	if vol.Spec.Format != v1alpha1.SharedVolumeFormatQcow2 || len(cur.Nodes) != 2 || !InNodes(cur, node) {
-		return false
-	}
-
-	for _, other := range cur.Nodes {
-		if naming.Same(other, node) {
-			continue
-		}
-
-		rep, _ := reports.Lookup(other)
-
-		return rep.Shared != nil && rep.Shared.ObservedEpoch == cur.Epoch && rep.Shared.Waiting &&
-			rep.Shared.State == v1alpha1.ResourceSharedStateActive
-	}
-
-	return false
-}
-
 // MoveWriter is the controller's write of 9.2, step 3: the writer of a
-// two-node qcow2 volume moves to the other member once that member
-// reports requests waiting and the writer reports that it gave the image
-// up, both at the current epoch. The move never comes first: a writer
-// that still has the image open, or whose report is older than the
-// epoch, keeps it, so two nodes never hold the image at once.
+// two-node qcow2 volume moves to the other member once that member asks
+// for the image (TakeoverAsked) and the writer reports that it gave the
+// image up, both at the current epoch. The move never comes first: a
+// writer that still has the image open, or whose report is older than
+// the epoch, keeps it, so two nodes never hold the image at once.
 func MoveWriter(vol *v1alpha1.SharedVolume, reports Reports) Change {
 	cur := &vol.Spec.Attach
 	same := Change{Attach: *cur.DeepCopy()}
 
-	if cur.WriterNode == "" || !OtherWaiting(vol, cur.WriterNode, reports) {
+	if cur.WriterNode == "" {
 		return same
 	}
 
 	writer, _ := reports.Lookup(cur.WriterNode)
+
+	var holder v1alpha1.ResourceSharedHolder
+	if writer.Shared != nil {
+		holder = writer.Shared.Holder
+	}
+
+	if !TakeoverAsked(vol, cur.WriterNode, holder, reports) {
+		return same
+	}
+
 	if !writer.Online || writer.Shared == nil || writer.Shared.ObservedEpoch != cur.Epoch ||
 		writer.Shared.State != v1alpha1.ResourceSharedStateActive || writer.Shared.ImageOpenEpoch != nil {
 		return same

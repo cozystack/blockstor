@@ -721,6 +721,9 @@ func TestMoveWriter(t *testing.T) {
 		{"the wait is from an older epoch", qcow2, cur, reports(waiting(4), gaveUp), false},
 		{"one node", qcow2, v1alpha1.SharedVolumeAttach{Epoch: 5, Nodes: []string{"a"}, WriterNode: "a"}, reports(waiting(5), gaveUp), false},
 		{"raw", v1alpha1.SharedVolumeFormatRaw, v1alpha1.SharedVolumeAttach{Epoch: 5, Nodes: []string{"a", "b"}}, reports(waiting(5), gaveUp), false},
+		{"a probe waits while the source released", qcow2, cur, reports(withHolder(waiting(5), unlocked), withHolder(gaveUp, released)), false},
+		{"the target's QEMU locked", qcow2, cur, reports(withHolder(waiting(5), locked), withHolder(gaveUp, released)), true},
+		{"the writer's QEMU is gone", qcow2, cur, reports(withHolder(waiting(5), unlocked), withHolder(gaveUp, noHolder)), true},
 	}
 
 	for _, tc := range rows {
@@ -740,4 +743,13 @@ func TestMoveWriter(t *testing.T) {
 			}
 		})
 	}
+}
+
+// withHolder is rep with the holder state h.
+func withHolder(rep attach.Report, h v1alpha1.ResourceSharedHolder) attach.Report {
+	shared := *rep.Shared
+	shared.Holder = h
+	rep.Shared = &shared
+
+	return rep
 }

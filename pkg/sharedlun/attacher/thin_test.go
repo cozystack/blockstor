@@ -22,6 +22,7 @@ import (
 	"context"
 	"slices"
 	"testing"
+	"time"
 
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -49,6 +50,22 @@ type fakeThin struct {
 	// lvActiveAtStandby is whether the LV was active when the pod was
 	// asked to stand by.
 	lvActiveAtStandby bool
+	// node is the node the fake serves; self when empty.
+	node string
+	// holder is what the holders of the device hold (QN8); waitingSince
+	// when the requests started to wait.
+	holder       crdv1alpha1.ResourceSharedHolder
+	waitingSince time.Time
+	// refused counts the Refuse calls.
+	refused int
+}
+
+func (f *fakeThin) Refuse(context.Context, string, int32) error {
+	f.events = append(f.events, "refuse")
+	f.refused++
+	f.waiting = false
+
+	return nil
 }
 
 func (f *fakeThin) Standby(_ context.Context, vol *thin.Volume) (string, error) {
@@ -67,7 +84,12 @@ func (f *fakeThin) Attach(ctx context.Context, vol *thin.Volume) (string, error)
 
 	var res crdv1alpha1.Resource
 
-	err := f.e.cli.Get(ctx, client.ObjectKey{Name: rdName + "." + self}, &res)
+	node := f.node
+	if node == "" {
+		node = self
+	}
+
+	err := f.e.cli.Get(ctx, client.ObjectKey{Name: rdName + "." + node}, &res)
 	if err != nil {
 		return "", err //nolint:wrapcheck // a test double
 	}
@@ -83,7 +105,14 @@ func (f *fakeThin) Attach(ctx context.Context, vol *thin.Volume) (string, error)
 func (f *fakeThin) Observe(context.Context, string, int32) (thin.Usage, error) {
 	f.events = append(f.events, "observe")
 
-	return thin.Usage{Requested: f.want, Allocated: f.allocated, Standby: f.standby, Waiting: f.waiting}, nil
+	usage := thin.Usage{
+		Requested: f.want, Allocated: f.allocated, Standby: f.standby, Waiting: f.waiting, Holder: f.holder,
+	}
+	if f.waiting {
+		usage.WaitingSince = f.waitingSince
+	}
+
+	return usage, nil
 }
 
 func (f *fakeThin) Device(context.Context, string, int32) (thin.Device, error) { return f.dev, nil }

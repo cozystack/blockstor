@@ -85,9 +85,21 @@ type Attacher struct {
 	// Thin is the thin data path of this node; nil means thin volumes
 	// are not served here and are never mapped.
 	Thin Thin
+	// DrainAfter bounds how long a request may wait on a standby device
+	// without asking for the image (attach.DrainsWait); DefaultDrainAfter
+	// when zero.
+	DrainAfter time.Duration
+	// Now is the clock; time.Now when nil.
+	Now func() time.Time
 	// Log is the logger.
 	Log logr.Logger
 }
+
+// DefaultDrainAfter is how long a request may wait on a standby device
+// without asking for the image before it is failed: well below udev's
+// 180 s worker timeout, well above a switchover (docs/shared-lun-qcow2.md
+// 9.2).
+const DefaultDrainAfter = 30 * time.Second
 
 // Thin is the writer node's data path of a thin volume (pkg/sharedlun/thin).
 type Thin interface {
@@ -97,6 +109,7 @@ type Thin interface {
 	Device(ctx context.Context, rdName string, vn int32) (thin.Device, error)
 	Detach(ctx context.Context, rdName string, vn int32) error
 	Kill(ctx context.Context, rdName string, vn int32) (bool, error)
+	Refuse(ctx context.Context, rdName string, vn int32) error
 }
 
 // Result says what the caller does next.
@@ -578,11 +591,13 @@ func (a *Attacher) keep(ctx context.Context, res *crdv1alpha1.Resource, sp space
 }
 
 // keepWriter is the writer of a qcow2 volume that has its device (9.2).
-// When the other member has requests waiting it gives the image up, and
-// the controller then makes the other member the writer. A writer whose
-// device stands by takes the image as at a first attach: the intent,
-// the direct read that nobody else has the image open, then the LV and
-// the daemon, so that a crash between any two steps repeats the check.
+// It gives the image up when the other member asks for it or when its
+// own QEMU dropped the write lock (attach.GivesUp), and the controller
+// then makes the other member the writer. A writer whose device stands
+// by takes the image as at a first attach: the intent, the direct read
+// that nobody else has the image open, then the LV and the daemon, so
+// that a crash between any two steps repeats the check. One that gave
+// the image up at this epoch takes it back only as attach.Retakes says.
 func (a *Attacher) keepWriter(ctx context.Context, res *crdv1alpha1.Resource, sp space, vol *crdv1alpha1.SharedVolume,
 	logical vg.LVInfo, vn int32,
 ) error {
@@ -591,20 +606,81 @@ func (a *Attacher) keepWriter(ctx context.Context, res *crdv1alpha1.Resource, sp
 		return err
 	}
 
-	if attach.OtherWaiting(vol, a.Node, reports) {
-		return a.standby(ctx, res, sp, vol, logical, vn)
-	}
-
 	usage, err := a.Thin.Observe(ctx, res.Spec.ResourceDefinitionName, vn)
 	if err != nil {
 		return fmt.Errorf("watch %s/%s: %w", sp.vgName, logical.Name, err)
 	}
 
-	if usage.Standby {
-		return a.activate(ctx, res, sp, logical, vn)
+	if attach.GivesUp(vol, a.Node, usage.Holder, reports) {
+		return a.standby(ctx, res, sp, vol, logical, vn)
 	}
 
-	return a.keepThin(ctx, res, sp, vol, logical, vn)
+	if !usage.Standby {
+		return a.keepThin(ctx, res, sp, vol, logical, vn)
+	}
+
+	if prev := sharedOf(res, vn); gaveUp(&prev, vol.Spec.Attach.Epoch) &&
+		!attach.Retakes(vol, a.Node, usage.Holder, usage.Waiting, reports) {
+		return a.standby(ctx, res, sp, vol, logical, vn)
+	}
+
+	return a.activate(ctx, res, sp, logical, vn)
+}
+
+// gaveUp reports whether prev says that the node gave the image up at
+// epoch: Active there with the image closed. A new writer has no such
+// report at the epoch that made it the writer, so it takes the image.
+func gaveUp(prev *crdv1alpha1.ResourceSharedStatus, epoch int64) bool {
+	return prev.ObservedEpoch == epoch && prev.State == crdv1alpha1.ResourceSharedStateActive && prev.ImageOpenEpoch == nil
+}
+
+// drain fails what waits on the standby device of vol when it has waited
+// longer than DrainAfter without asking for the image (attach.DrainsWait).
+// It reports whether it did.
+func (a *Attacher) drain(ctx context.Context, rdName string, vn int32, vol *crdv1alpha1.SharedVolume,
+	usage *thin.Usage,
+) (bool, error) {
+	after := a.DrainAfter
+	if after <= 0 {
+		after = DefaultDrainAfter
+	}
+
+	now := time.Now
+	if a.Now != nil {
+		now = a.Now
+	}
+
+	if !usage.Waiting || usage.WaitingSince.IsZero() || now().Sub(usage.WaitingSince) < after {
+		return false, nil
+	}
+
+	writerHolder := usage.Holder
+
+	if !naming.Same(vol.Spec.Attach.WriterNode, a.Node) {
+		reports, err := a.reports(ctx, vol)
+		if err != nil {
+			return false, err
+		}
+
+		writerHolder = ""
+		if rep, ok := reports.Lookup(vol.Spec.Attach.WriterNode); ok && rep.Shared != nil {
+			writerHolder = rep.Shared.Holder
+		}
+	}
+
+	if !attach.DrainsWait(usage.Holder, writerHolder) {
+		return false, nil
+	}
+
+	a.Log.Info("failing requests that waited without asking for the image", "resource", rdName, "volume", vn,
+		"since", usage.WaitingSince, "holder", usage.Holder, "writerHolder", writerHolder)
+
+	err := a.Thin.Refuse(ctx, rdName, vn)
+	if err != nil {
+		return false, fmt.Errorf("refuse on %s/%d: %w", rdName, vn, err)
+	}
+
+	return true, nil
 }
 
 // standby gives this node the consumer's device without the image, and
@@ -639,9 +715,14 @@ func (a *Attacher) standby(ctx context.Context, res *crdv1alpha1.Resource, sp sp
 		return fmt.Errorf("watch %s/%s: %w", sp.vgName, logical.Name, err)
 	}
 
+	drained, err := a.drain(ctx, rdName, vn, vol, &usage)
+	if err != nil {
+		return err
+	}
+
 	report := crdv1alpha1.ResourceSharedStatus{
 		VolumeNumber: vn, ObservedEpoch: vol.Spec.Attach.Epoch, State: crdv1alpha1.ResourceSharedStateActive,
-		ReleasedEpoch: prev.ReleasedEpoch, Waiting: usage.Waiting,
+		ReleasedEpoch: prev.ReleasedEpoch, Waiting: usage.Waiting && !drained, Holder: usage.Holder,
 	}
 
 	return a.report(ctx, res, vn, &report, &crdv1alpha1.ResourceVolumeStatus{
@@ -709,6 +790,7 @@ func (a *Attacher) keepThin(ctx context.Context, res *crdv1alpha1.Resource, sp s
 		ReleasedEpoch: prev.ReleasedEpoch, ImageOpenEpoch: opened, RefreshedSizeKib: logical.SizeKib,
 		RequestedPhysicalSizeKib: max(prev.RequestedPhysicalSizeKib, ceilKib(usage.Requested)),
 		AllocatedKib:             max(allocatedKib, ceilKib(usage.Allocated)),
+		Holder:                   usage.Holder,
 	}
 
 	// Reported as a local STORAGE-only volume, as for raw (D38): the
