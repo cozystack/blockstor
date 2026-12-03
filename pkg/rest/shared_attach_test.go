@@ -1,0 +1,330 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/*
+Copyright 2026 Cozystack contributors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package rest
+
+import (
+	"net/http"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
+	"github.com/cozystack/blockstor/pkg/store"
+)
+
+const thickVolume = "pvc-t-00000"
+
+// seedThickDefinition is a thick shared definition pvc-t with one replica
+// on n1, in pool san of space san-a on n1 and n2; n3 has a pool of the
+// space but not its node property. Every node is ONLINE and the volume's
+// LV exists.
+func seedThickDefinition(t *testing.T) *store.InMemory {
+	t.Helper()
+
+	st := store.NewInMemory()
+	ctx := t.Context()
+
+	for _, n := range []string{"n1", "n2", "n3"} {
+		props := map[string]string{}
+		if n != "n3" {
+			props[apiv1.SharedSpaceNodeProp("san-a")] = "true"
+		}
+
+		must(t, st.Nodes().Create(ctx, &apiv1.Node{
+			Name: n, Type: apiv1.NodeTypeSatellite, Props: props, ConnectionStatus: apiv1.NodeTypeOnline,
+		}))
+		must(t, st.StoragePools().Create(ctx, &apiv1.StoragePool{
+			StoragePoolName: "san", NodeName: n, ProviderKind: apiv1.StoragePoolKindSharedLVM,
+			SharedSpaceID: "san-a", FreeCapacity: 1 << 30, TotalCapacity: 1 << 30,
+		}))
+	}
+
+	must(t, st.ResourceDefinitions().Create(ctx, &apiv1.ResourceDefinition{
+		Name: "pvc-t", LayerStack: []string{apiv1.LayerKindStorage},
+	}))
+	must(t, st.Resources().Create(ctx, &apiv1.Resource{
+		Name: "pvc-t", NodeName: "n1", Props: map[string]string{apiv1.KeyStorPoolName: "san"},
+		Flags: []string{apiv1.ResourceFlagInactive},
+	}))
+	must(t, st.SharedVolumes().Create(ctx, &crdv1alpha1.SharedVolume{
+		ObjectMeta: metav1.ObjectMeta{Name: thickVolume},
+		Spec: crdv1alpha1.SharedVolumeSpec{
+			SharedSpaceID: "san-a", ResourceDefinition: "pvc-t", Format: crdv1alpha1.SharedVolumeFormatRaw,
+			VirtualSizeKib: 4096, PhysicalSizeKib: 4096,
+		},
+		Status: crdv1alpha1.SharedVolumeStatus{Phase: crdv1alpha1.SharedVolumePhaseReady},
+	}))
+
+	return st
+}
+
+func must(t *testing.T, err error) {
+	t.Helper()
+
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func startSharedServer(t *testing.T, st store.Store, second SharedSecondConsumers) string {
+	t.Helper()
+
+	base, stop := startServerCustom(t, &Server{
+		Addr: pickFreeAddr(t), Store: st, Client: newFakeRESTClient(t), Namespace: testRESTNamespace,
+		SharedAttachWait: 600 * time.Millisecond, SharedSecondConsumers: second,
+	})
+	t.Cleanup(stop)
+
+	return base
+}
+
+func attachOf(t *testing.T, st *store.InMemory) crdv1alpha1.SharedVolumeAttach {
+	t.Helper()
+
+	vol, err := st.SharedVolumes().Get(t.Context(), thickVolume)
+	must(t, err)
+
+	return vol.Spec.Attach
+}
+
+// reportAs writes node's satellite report about volume 0, as the satellite
+// would after acting at epoch.
+func reportAs(t *testing.T, st *store.InMemory, node string, state crdv1alpha1.ResourceSharedState, epoch int64, inUse bool) {
+	t.Helper()
+
+	res, err := st.Resources().Get(t.Context(), "pvc-t", node)
+	must(t, err)
+
+	res.State.InUse = &inUse
+	res.Shared = []apiv1.SharedAttachment{{VolumeNumber: 0, ObservedEpoch: epoch, State: string(state)}}
+
+	if state == crdv1alpha1.ResourceSharedStateActive {
+		res.Volumes = []apiv1.Volume{{VolumeNumber: 0, DevicePath: "/dev/san_a/pvc-t_00000"}}
+	} else {
+		res.Shared[0].ReleasedEpoch = epoch
+		res.Volumes = nil
+	}
+
+	must(t, st.Resources().Update(t.Context(), &res))
+}
+
+func setOnline(t *testing.T, st *store.InMemory, node string, online bool) {
+	t.Helper()
+
+	n, err := st.Nodes().Get(t.Context(), node)
+	must(t, err)
+
+	n.ConnectionStatus = apiv1.NodeTypeOnline
+	if !online {
+		n.ConnectionStatus = apiv1.NodeTypeOffline
+	}
+
+	must(t, st.Nodes().Update(t.Context(), &n))
+}
+
+func makeAvailable(t *testing.T, base, node, body string) (int, string) {
+	t.Helper()
+
+	return sharedCall(t, http.MethodPost, base+"/v1/resource-definitions/pvc-t/resources/"+node+"/make-available", body)
+}
+
+// 8.1, first row and 8.2, first attach: the node enters attach.nodes and
+// the call answers once the node reports its device under the new epoch.
+func TestSharedMakeAvailableFirstAttach(t *testing.T) {
+	st := seedThickDefinition(t)
+	base := startSharedServer(t, st, SharedSecondConsumers{})
+
+	// The satellite of n1, played here: it reports Active with a device
+	// once it sees itself in nodes.
+	go func() {
+		for range 50 {
+			vol, err := st.SharedVolumes().Get(t.Context(), thickVolume)
+			res, resErr := st.Resources().Get(t.Context(), "pvc-t", "n1")
+
+			if err == nil && resErr == nil && slices.Contains(vol.Spec.Attach.Nodes, "n1") {
+				res.Shared = []apiv1.SharedAttachment{{
+					ObservedEpoch: vol.Spec.Attach.Epoch, State: string(crdv1alpha1.ResourceSharedStateActive),
+				}}
+				res.Volumes = []apiv1.Volume{{DevicePath: "/dev/san_a/pvc-t_00000"}}
+				_ = st.Resources().Update(t.Context(), &res)
+
+				return
+			}
+
+			time.Sleep(20 * time.Millisecond)
+		}
+	}()
+
+	code, body := makeAvailable(t, base, "n1", `{"diskful":false}`)
+	if code != http.StatusOK || strings.Contains(body, "no device yet") {
+		t.Fatalf("got %d %s", code, body)
+	}
+
+	if cur := attachOf(t, st); cur.Epoch != 1 || !slices.Equal(cur.Nodes, []string{"n1"}) {
+		t.Fatalf("attach %+v", cur)
+	}
+
+	// A repeat changes nothing.
+	code, _ = makeAvailable(t, base, "n1", "")
+	if cur := attachOf(t, st); code != http.StatusOK || cur.Epoch != 1 {
+		t.Fatalf("repeat: %d %+v", code, cur)
+	}
+}
+
+// 8.1: no replica on the node yet: one is created with the node's pool
+// of the space, never DISKLESS, born INACTIVE; the idle node lets go and
+// the call does not wait past its bound for a device that comes only
+// after that.
+func TestSharedMakeAvailableMovesFromIdleNode(t *testing.T) {
+	st := seedThickDefinition(t)
+	base := startSharedServer(t, st, SharedSecondConsumers{})
+
+	code, body := makeAvailable(t, base, "n1", "")
+	if code != http.StatusOK || !strings.Contains(body, "no device yet") {
+		t.Fatalf("first: %d %s", code, body)
+	}
+
+	reportAs(t, st, "n1", crdv1alpha1.ResourceSharedStateActive, 1, false)
+
+	code, body = makeAvailable(t, base, "n2", "")
+	if code != http.StatusOK {
+		t.Fatalf("move: %d %s", code, body)
+	}
+
+	res, err := st.Resources().Get(t.Context(), "pvc-t", "n2")
+	must(t, err)
+
+	if res.Props[apiv1.KeyStorPoolName] != "san" || slices.Contains(res.Flags, apiv1.ResourceFlagDiskless) {
+		t.Fatalf("created replica %+v", res)
+	}
+
+	cur := attachOf(t, st)
+	if cur.Epoch != 2 || !slices.Equal(cur.Nodes, []string{"n2"}) ||
+		!slices.Equal(cur.Releasing, []crdv1alpha1.SharedVolumeRelease{{Node: "n1", SinceEpoch: 2}}) {
+		t.Fatalf("attach %+v", cur)
+	}
+}
+
+// 8.1, "active elsewhere and in use": FAIL_IN_USE without
+// auto_manage_dual_primary; with it, refused while a second consumer is
+// not served. Nothing is written either way.
+func TestSharedMakeAvailableInUseElsewhere(t *testing.T) {
+	st := seedThickDefinition(t)
+	base := startSharedServer(t, st, SharedSecondConsumers{})
+
+	makeAvailable(t, base, "n1", "")
+	reportAs(t, st, "n1", crdv1alpha1.ResourceSharedStateActive, 1, true)
+
+	code, body := makeAvailable(t, base, "n2", "")
+	if code != http.StatusConflict || !strings.Contains(body, `"ret_code":`) || !strings.Contains(body, "in use") {
+		t.Fatalf("without dual primary: %d %s", code, body)
+	}
+
+	code, body = makeAvailable(t, base, "n2", `{"auto_manage_dual_primary":true}`)
+	if code != http.StatusBadRequest || !strings.Contains(body, "second consumer") {
+		t.Fatalf("with dual primary: %d %s", code, body)
+	}
+
+	if cur := attachOf(t, st); cur.Epoch != 1 || !slices.Equal(cur.Nodes, []string{"n1"}) {
+		t.Fatalf("a refusal wrote %+v", cur)
+	}
+}
+
+// 9.2, D22: a node in nodes that is not ONLINE blocks every new
+// activation until it is fenced; the fence write unblocks it.
+func TestSharedMakeAvailableWaitsForFence(t *testing.T) {
+	st := seedThickDefinition(t)
+	base := startSharedServer(t, st, SharedSecondConsumers{})
+
+	makeAvailable(t, base, "n1", "")
+	reportAs(t, st, "n1", crdv1alpha1.ResourceSharedStateActive, 1, false)
+	setOnline(t, st, "n1", false)
+
+	code, body := makeAvailable(t, base, "n2", "")
+	if code != http.StatusConflict || !strings.Contains(body, "fence") {
+		t.Fatalf("before the fence: %d %s", code, body)
+	}
+
+	must(t, store.ForgetSharedNode(t.Context(), st, "n1"))
+
+	code, body = makeAvailable(t, base, "n2", "")
+	if code != http.StatusOK {
+		t.Fatalf("after the fence: %d %s", code, body)
+	}
+
+	cur := attachOf(t, st)
+	if !slices.Equal(cur.Nodes, []string{"n2"}) || len(cur.Releasing) != 0 || len(cur.Fenced) != 1 {
+		t.Fatalf("attach %+v", cur)
+	}
+}
+
+// D26: a node that is not a member of the space gets no replica.
+func TestSharedMakeAvailableOutsideTheSpace(t *testing.T) {
+	st := seedThickDefinition(t)
+	base := startSharedServer(t, st, SharedSecondConsumers{})
+
+	code, body := makeAvailable(t, base, "n3", "")
+	if code != http.StatusBadRequest || !strings.Contains(body, "shared space") {
+		t.Fatalf("got %d %s", code, body)
+	}
+
+	if _, err := st.Resources().Get(t.Context(), "pvc-t", "n3"); err == nil {
+		t.Fatal("a replica was created outside the space")
+	}
+}
+
+// 8.1: unmake-available is FAIL_IN_USE while the device is open; then the
+// node moves to releasing and its replica stays (D13). resource activate
+// and deactivate are the same gate (6.1).
+func TestSharedUnmakeAvailableAndDeactivate(t *testing.T) {
+	st := seedThickDefinition(t)
+	base := startSharedServer(t, st, SharedSecondConsumers{})
+
+	code, _ := sharedCall(t, http.MethodPost, base+"/v1/resource-definitions/pvc-t/resources/n1/activate", "")
+	if cur := attachOf(t, st); code != http.StatusOK || !slices.Equal(cur.Nodes, []string{"n1"}) {
+		t.Fatalf("activate: %d %+v", code, cur)
+	}
+
+	reportAs(t, st, "n1", crdv1alpha1.ResourceSharedStateActive, 1, true)
+
+	code, body := sharedCall(t, http.MethodPost, base+"/v1/resource-definitions/pvc-t/resources/n1/unmake-available", "")
+	if code != http.StatusConflict || !strings.Contains(body, "in use") {
+		t.Fatalf("in use: %d %s", code, body)
+	}
+
+	reportAs(t, st, "n1", crdv1alpha1.ResourceSharedStateActive, 1, false)
+
+	code, body = sharedCall(t, http.MethodPost, base+"/v1/resource-definitions/pvc-t/resources/n1/deactivate", "")
+	if code != http.StatusOK {
+		t.Fatalf("deactivate: %d %s", code, body)
+	}
+
+	cur := attachOf(t, st)
+	if len(cur.Nodes) != 0 || !slices.Equal(cur.Releasing, []crdv1alpha1.SharedVolumeRelease{{Node: "n1", SinceEpoch: 2}}) {
+		t.Fatalf("attach %+v", cur)
+	}
+
+	if _, err := st.Resources().Get(t.Context(), "pvc-t", "n1"); err != nil {
+		t.Fatalf("the replica went: %v", err)
+	}
+}

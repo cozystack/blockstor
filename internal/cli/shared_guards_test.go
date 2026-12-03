@@ -24,6 +24,9 @@ import (
 	"strings"
 	"testing"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/store"
 )
@@ -128,10 +131,9 @@ func TestSharedPoolRefusalsNativeDoor(t *testing.T) {
 		"toggle-disk of a local definition into a shared pool": {
 			[]string{"resource", "toggle-disk", "n2", "pvc-l", "--storage-pool", "san"}, "toggle-disk is refused on shared pools",
 		},
-		"activate":   {[]string{"resource", "activate", "n1", "pvc-s"}, "not served yet"},
-		"deactivate": {[]string{"resource", "deactivate", "n1", "pvc-s"}, "not served yet"},
-		"snapshot":   {[]string{"snapshot", "create", "pvc-s", "s1"}, "shared pools have no snapshots"},
-		"clone":      {[]string{"resource-definition", "clone", "pvc-s", "pvc-c"}, "shared pools have no snapshots"},
+		"activate before the volume exists": {[]string{"resource", "activate", "n1", "pvc-s"}, "not created yet"},
+		"snapshot":                          {[]string{"snapshot", "create", "pvc-s", "s1"}, "shared pools have no snapshots"},
+		"clone":                             {[]string{"resource-definition", "clone", "pvc-s", "pvc-c"}, "shared pools have no snapshots"},
 		"diskless replica": {
 			[]string{"resource", "create", "n3", "pvc-s", "--diskless"}, "no diskless replicas",
 		},
@@ -239,5 +241,52 @@ func TestSharedReplicaCreateDefaultsToStorageNativeDoor(t *testing.T) {
 	rd, err := appStore(t, app).ResourceDefinitions().Get(t.Context(), "pvc-new")
 	if err != nil || !slices.Equal(rd.LayerStack, []string{apiv1.LayerKindStorage}) {
 		t.Fatalf("stack %v (%v); want [STORAGE]", rd.LayerStack, err)
+	}
+}
+
+// docs/shared-lun.md 6.1: activate and deactivate on a shared definition
+// are make-available and unmake-available: they write the volume's attach
+// value through the gate, and never toggle the INACTIVE flag by hand.
+func TestSharedActivateNativeDoor(t *testing.T) {
+	t.Parallel()
+
+	app, _, errBuf := newApp(t, func(ctx context.Context, backend store.Store) {
+		seedSharedCluster(ctx, backend)
+
+		shared, _ := backend.(store.SharedStore)
+		_ = shared.SharedVolumes().Create(ctx, &crdv1alpha1.SharedVolume{
+			ObjectMeta: metav1.ObjectMeta{Name: store.SharedVolumeName("pvc-s", 0)},
+			Spec: crdv1alpha1.SharedVolumeSpec{
+				SharedSpaceID: "san-a", ResourceDefinition: "pvc-s", Format: crdv1alpha1.SharedVolumeFormatQcow2,
+				VirtualSizeKib: 4096, PhysicalSizeKib: 4096,
+			},
+			Status: crdv1alpha1.SharedVolumeStatus{Phase: crdv1alpha1.SharedVolumePhaseReady},
+		})
+	})
+
+	backend := appStore(t, app)
+	shared, _ := backend.(store.SharedStore)
+	before := cliReplicaFlags(t, backend, "pvc-s")
+
+	if got := app.Run(t.Context(), []string{"resource", "activate", "n1", "pvc-s"}); got != 0 {
+		t.Fatalf("activate exit %d: %s", got, errBuf.String())
+	}
+
+	vol, err := shared.SharedVolumes().Get(t.Context(), store.SharedVolumeName("pvc-s", 0))
+	if err != nil || !slices.Equal(vol.Spec.Attach.Nodes, []string{"n1"}) || vol.Spec.Attach.WriterNode != "n1" {
+		t.Fatalf("attach %+v (%v)", vol.Spec.Attach, err)
+	}
+
+	if got := app.Run(t.Context(), []string{"resource", "deactivate", "n1", "pvc-s"}); got != 0 {
+		t.Fatalf("deactivate exit %d: %s", got, errBuf.String())
+	}
+
+	vol, _ = shared.SharedVolumes().Get(t.Context(), store.SharedVolumeName("pvc-s", 0))
+	if len(vol.Spec.Attach.Nodes) != 0 || len(vol.Spec.Attach.Releasing) != 1 {
+		t.Fatalf("attach %+v", vol.Spec.Attach)
+	}
+
+	if after := cliReplicaFlags(t, backend, "pvc-s"); !sameReplicaFlags(after, before) {
+		t.Fatalf("flags toggled by hand: %v -> %v", before, after)
 	}
 }

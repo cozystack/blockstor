@@ -85,27 +85,6 @@ func (s *Server) refuseSharedToggleDisk(w http.ResponseWriter, r *http.Request, 
 	return writeSharedRefusal(w, validate.SharedToggleDisk(replicas, pools, target), nil)
 }
 
-// refuseSharedAttach refuses make-available, activate and deactivate on
-// a definition in a shared pool, or one whose pool on node is shared,
-// until the attach stage exists. Nothing is written to the store.
-func (s *Server) refuseSharedAttach(w http.ResponseWriter, r *http.Request, rdName, node, operation string) bool {
-	replicas, pools, err := s.sharedFacts(r.Context(), rdName)
-	if err != nil {
-		return writeSharedRefusal(w, nil, err)
-	}
-
-	var target *apiv1.StoragePool
-
-	rd, rdErr := s.Store.ResourceDefinitions().Get(r.Context(), rdName)
-	if rdErr == nil {
-		if named, ok := validate.PoolNamed(pools, node, rd.Props[apiv1.KeyStorPoolName]); ok {
-			target = &named
-		}
-	}
-
-	return writeSharedRefusal(w, validate.SharedAttach(operation, replicas, pools, target), nil)
-}
-
 // sharedSnapshotRefusal returns the refusal of a snapshot or clone of
 // rdName, nil when the definition is not in a shared pool. A refusal
 // wraps validate.ErrSharedSnapshot; any other error is the store's.

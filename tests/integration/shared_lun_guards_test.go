@@ -68,8 +68,9 @@ func sharedRequest(t *testing.T, method, url, body string) (int, string) {
 
 // The shared-pool refusals of docs/shared-lun.md 10.3 against the
 // Kubernetes-backed store: a pool of a shared kind reads as LVM_THIN on
-// the wire, and toggle-disk, activate, make-available, snapshots and a
-// diskless replica are refused on a definition in it.
+// the wire, and toggle-disk, a make-available on a node outside the
+// space, snapshots and a diskless replica are refused on a definition in
+// it.
 func TestSharedPoolGuardsK8sStore(t *testing.T) {
 	stack := harness.StartStack(t)
 	harness.SeedThreeNodeCluster(t, stack)
@@ -133,8 +134,10 @@ func TestSharedPoolGuardsK8sStore(t *testing.T) {
 		method, path, body, want string
 	}{
 		{http.MethodPut, "/v1/resource-definitions/pvc-shared/resources/" + w1 + "/toggle-disk/diskless", "", "toggle-disk is refused"},
-		{http.MethodPost, "/v1/resource-definitions/pvc-shared/resources/" + w1 + "/activate", "", "not served yet"},
-		{http.MethodPost, "/v1/resource-definitions/pvc-shared/resources/" + harness.NodeWorker3 + "/make-available", "{}", "not served yet"},
+		{
+			http.MethodPost, "/v1/resource-definitions/pvc-shared/resources/" + harness.NodeWorker3 + "/make-available", "{}",
+			"has no SHARED_LVM_THIN pool of shared space san-a",
+		},
 		{http.MethodPost, "/v1/resource-definitions/pvc-shared/snapshots", `{"name":"s1"}`, "shared pools have no snapshots"},
 		{
 			http.MethodPost, "/v1/resource-definitions/pvc-shared/resources",

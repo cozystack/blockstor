@@ -127,7 +127,7 @@ func rdInUseRefusal(rdName, node string) apiv1.APICallRc {
 	return apiv1.APICallRc{
 		RetCode: apiCallRcError | apiCallRcFailInUse,
 		Message: fmt.Sprintf("Resource '%s' on node '%s' is still in use.", rdName, node),
-		Cause:   "Resource is mounted/in use.",
+		Cause:   causeInUse,
 		Correc:  fmt.Sprintf("Un-mount resource '%s' on the node '%s'.", rdName, node),
 		ObjRefs: map[string]string{objRefRscDfn: rdName, objRefNode: node},
 	}

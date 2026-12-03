@@ -20,9 +20,12 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
+	"github.com/cozystack/blockstor/pkg/sharedlun/attach"
+	"github.com/cozystack/blockstor/pkg/sharedlun/door"
 	"github.com/cozystack/blockstor/pkg/validate"
 )
 
@@ -61,15 +64,26 @@ func refuseSharedToggleDisk(ctx context.Context, run *runContext, rdName, node, 
 	return validate.SharedToggleDisk(replicas, pools, target) //nolint:wrapcheck // the refusal is the message
 }
 
-// refuseSharedAttach refuses activate and deactivate on a definition in a
-// shared pool until the attach stage exists.
-func refuseSharedAttach(ctx context.Context, run *runContext, rdName, operation string) error {
-	replicas, pools, err := sharedFacts(ctx, run, rdName)
-	if err != nil {
-		return err
+// sharedActivate runs resource activate (inactive false) or deactivate on
+// a definition in a shared pool through the attach gate, and reports
+// whether the definition is in one.
+func sharedActivate(ctx context.Context, run *runContext, rdName, node string, inactive bool) (bool, error) {
+	var err error
+	if inactive {
+		err = door.Deactivate(ctx, run.Store, rdName, node)
+	} else {
+		_, _, err = door.Activate(ctx, run.Store, rdName, node, attach.Options{})
 	}
 
-	return validate.SharedAttach(operation, replicas, pools, nil) //nolint:wrapcheck // the refusal is the message
+	if errors.Is(err, door.ErrNotShared) {
+		return false, nil
+	}
+
+	if err != nil {
+		return true, fmt.Errorf("resource %s on %s: %w", rdName, node, err)
+	}
+
+	return true, nil
 }
 
 // refuseSharedSnapshot refuses a snapshot or clone of a definition in a

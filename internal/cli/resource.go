@@ -358,8 +358,11 @@ func setInactive(ctx context.Context, run *runContext, inactive bool) error {
 		return err
 	}
 
-	err = refuseSharedAttach(ctx, run, rdName, "resource "+verb)
-	if err != nil {
+	// docs/shared-lun.md 6.1: on a shared pool the flag is derived from
+	// the volume's attach value; activate and deactivate go through the
+	// same gate as make-available and unmake-available.
+	served, err := sharedActivate(ctx, run, rdName, node, inactive)
+	if served || err != nil {
 		return err
 	}
 

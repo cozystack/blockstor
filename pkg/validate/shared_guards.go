@@ -39,10 +39,6 @@ var (
 		"toggle-disk is refused on shared pools: a replica there is an attachment of the space's single copy " +
 			"and has no disk of its own to add or drop")
 
-	// ErrSharedNotServed refuses attaching, activating and deactivating
-	// until the attach stage exists.
-	ErrSharedNotServed = errors.New("attaching volumes in a shared pool is not served yet")
-
 	// ErrSharedSnapshot refuses snapshots and clones (D16).
 	ErrSharedSnapshot = errors.New("shared pools have no snapshots")
 
@@ -121,22 +117,6 @@ func SharedToggleDisk(replicas []apiv1.Resource, pools []apiv1.StoragePool, targ
 	}
 
 	return nil
-}
-
-// SharedAttach refuses make-available, activate and deactivate on a
-// definition with a replica in a shared pool, or whose replica on the
-// node would land in one (target). No diskless replica is created there.
-func SharedAttach(operation string, replicas []apiv1.Resource, pools []apiv1.StoragePool, target *apiv1.StoragePool) error {
-	pool, ok := DefinitionSharedPool(replicas, pools)
-	if !ok && target != nil && apiv1.IsSharedPoolKind(target.ProviderKind) {
-		pool, ok = *target, true
-	}
-
-	if !ok {
-		return nil
-	}
-
-	return fmt.Errorf("%w: %s on shared space %s", ErrSharedNotServed, operation, pool.SharedSpaceID)
 }
 
 // SharedSnapshot refuses a snapshot or clone of a definition with a

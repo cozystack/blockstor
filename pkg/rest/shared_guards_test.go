@@ -199,43 +199,6 @@ func TestSharedToggleDiskLeavesLocalAlone(t *testing.T) {
 	}
 }
 
-// docs/shared-lun.md 10.3: make-available, activate and deactivate on a
-// definition in a shared pool are not served until the attach stage, and
-// no DISKLESS replica is created.
-func TestSharedAttachNotServed(t *testing.T) {
-	routes := map[string]string{
-		"make-available on a new node":   "/v1/resource-definitions/pvc-s/resources/n3/make-available",
-		"make-available on a replica":    "/v1/resource-definitions/pvc-s/resources/n1/make-available",
-		"activate":                       "/v1/resource-definitions/pvc-s/resources/n1/activate",
-		"deactivate":                     "/v1/resource-definitions/pvc-s/resources/n1/deactivate",
-		"make-available diskful request": "/v1/resource-definitions/pvc-s/resources/n3/make-available",
-	}
-
-	for name, path := range routes {
-		t.Run(name, func(t *testing.T) {
-			st := seedSharedDefinition(t)
-			before := replicaState(t, st, "pvc-s")
-
-			base, stop := startServerWithStore(t, st)
-			defer stop()
-
-			body := ""
-			if strings.Contains(name, "diskful") {
-				body = `{"diskful":true}`
-			}
-
-			code, got := sharedCall(t, http.MethodPost, base+path, body)
-			if code != http.StatusBadRequest || !strings.Contains(got, "not served yet") {
-				t.Fatalf("got %d %s; want 400 not served yet", code, got)
-			}
-
-			if after := replicaState(t, st, "pvc-s"); !mapsEqualFlags(after, before) {
-				t.Fatalf("replicas changed: %v -> %v", before, after)
-			}
-		})
-	}
-}
-
 // docs/shared-lun.md 10.3 / D16: a snapshot, a multi-snapshot or a clone
 // of a definition in a shared pool is refused, even when the replicas are
 // inactive and the pool's stored SupportsSnapshot says true.

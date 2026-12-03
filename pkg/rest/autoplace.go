@@ -2678,9 +2678,9 @@ func (s *Server) handleResourceMakeAvailable(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	// docs/shared-lun.md 10.3: a volume in a shared pool is attached by
-	// the attach stage, not by a DISKLESS replica.
-	if !s.refuseSharedAttach(w, r, rdName, node, "make-available") {
+	// docs/shared-lun.md 8.1: a volume in a shared pool is attached by
+	// the attach gate, not by a DISKLESS replica.
+	if s.sharedMakeAvailable(w, r, rdName, node, req.AutoManageDualPrimary) {
 		return
 	}
 
