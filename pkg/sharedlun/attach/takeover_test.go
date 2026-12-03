@@ -55,6 +55,8 @@ func TestTakeoverAsked(t *testing.T) {
 		{"nothing holds the writer's device", asking(unlocked, true), noHolder, true},
 		{"the writer's pod does not read locks", asking(unlocked, true), "", true},
 		{"an older satellite asks a writer that released", asking("", true), released, true},
+		{"nodes that cannot see the locks: the requests decide", asking("", true), "", true},
+		{"a visible target asks a writer that cannot see them", asking(unlocked, true), "", true},
 		{"an older satellite never takes a locked guest's image", asking("", true), locked, false},
 		{"locked but nothing waits", asking(locked, false), released, false},
 		{"M2: the asker's locks cannot be read", asking(unknown, true), released, false},

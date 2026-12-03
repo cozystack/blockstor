@@ -81,7 +81,8 @@ func (r *StoragePoolReconciler) qsdSignals(ctx context.Context) []metav1.Conditi
 	case !seen.Locks.Visible:
 		locks.Status, locks.Reason = metav1.ConditionFalse, "NotVisible"
 		locks.Message = "the qsd pod does not see QEMU's image locks (hostPID or CAP_SYS_PTRACE missing): " +
-			"holder states read Unknown and a qcow2 volume is not handed over in a live migration: " + seen.Locks.Reason
+			"the takeover of qcow2 volumes falls back to waiting requests, without QN8's protection from probes: " +
+			seen.Locks.Reason
 	case seen.Locks.Unknown > 0:
 		locks.Status, locks.Reason = metav1.ConditionFalse, "Unreadable"
 		locks.Message = fmt.Sprintf("the holders of %d volumes cannot be read", seen.Locks.Unknown)

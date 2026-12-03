@@ -446,3 +446,36 @@ func TestRetakeAndMoveRace(t *testing.T) {
 		t.Fatalf("B has no image: %+v", sharedOf(p.e.replica(t, other)))
 	}
 }
+
+// Nodes whose qsd pods cannot see the holders at all report no holder
+// state: a migration still hands the image over, as before QN8, on the
+// target's waiting request, and nothing bounds that wait.
+func TestLocksNotVisibleFallBack(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now()
+	p := newPair(t)
+	p.attB.Now = func() time.Time { return now }
+
+	p.fa.holder, p.fb.holder = "", ""
+	p.syncA(t)
+
+	p.fb.waiting, p.fb.waitingSince = true, now.Add(-time.Minute)
+	p.syncB(t)
+
+	if p.fb.refused != 0 {
+		t.Fatal("a wait was bounded on nodes that cannot see the locks")
+	}
+
+	p.syncA(t)
+
+	if p.imageA(t) != nil || !p.move(t) {
+		t.Fatalf("the writer kept the image: %+v", sharedOf(p.e.replica(t, self)))
+	}
+
+	p.syncB(t)
+
+	if p.imageB(t) == nil {
+		t.Fatal("the target did not get the image")
+	}
+}

@@ -1694,7 +1694,7 @@ func (v *volume) status(ctx context.Context) Status {
 // markStatus adds the holder state and the waiting time to st.
 func (s *Supervisor) markStatus(st *Status) {
 	holder, since := s.marks.get(st.Name)
-	if holder == "" && s.readsLocks() {
+	if holder == "" && s.readsLocks() && !s.locksInvisible() {
 		holder = HolderPending
 	}
 

@@ -38,9 +38,10 @@ const (
 	// consumer that is not QEMU. The locks say nothing there, and the
 	// takeover falls back to the waiting requests alone.
 	HolderNoLocks Holder = "NoLocksSeen"
-	// HolderUnknown: the holders or their locks could not be read: the
-	// pod is not in the host's PID namespace, lacks CAP_SYS_PTRACE, or
-	// a read failed. Never taken for "no locks".
+	// HolderUnknown: the holders or their locks of this device could not
+	// be read on a node that sees them otherwise: a read failed. Never
+	// taken for "no locks". A node that cannot see the holders at all
+	// (no host PID namespace) reports no state instead.
 	HolderUnknown Holder = "Unknown"
 	// HolderPending: the locks are read, but not yet for this device.
 	HolderPending Holder = "Pending"
@@ -472,7 +473,7 @@ func (s *Supervisor) scan(now time.Time, watch *holderWatch, rdevs map[uint64]bo
 // publish folds fresh into the tracks and tells the satellite of every
 // state that changed.
 func (s *Supervisor) publish(now time.Time, watch *holderWatch, fresh map[string][]holders.FD) {
-	visible := s.locksVisible()
+	invisible := s.locksInvisible()
 
 	for name, track := range watch.tracks {
 		fds := fresh[name]
@@ -480,8 +481,17 @@ func (s *Supervisor) publish(now time.Time, watch *holderWatch, fresh map[string
 			fds = nil
 		}
 
-		unknown := !visible || watch.unreadable
-		state := track.observe(now, fds, unknown, s.locklessAfter(), s.holderConfirm())
+		state := track.observe(now, fds, watch.unreadable, s.locklessAfter(), s.holderConfirm())
+
+		// A node that cannot see the holders at all reports no holder
+		// state: the takeover falls back to the waiting requests, as
+		// before QN8, instead of failing every migration through the
+		// node. It is degraded, not stuck; the pool condition says so.
+		if invisible {
+			*track = holderTrack{rdev: track.rdev, dmName: track.dmName, open: track.open}
+			state = ""
+		}
+
 		s.setUnknown(name, state == HolderUnknown)
 
 		if s.marks.setHolder(name, state) {
@@ -525,17 +535,19 @@ func (s *Supervisor) checkVisible() {
 
 	switch {
 	case err != nil && (!checked || was == nil):
-		s.logf("QEMU's locks are not visible: every holder state is Unknown (hostPID, CAP_SYS_PTRACE)", "err", err)
+		s.logf("QEMU's locks are not visible: the takeover falls back to waiting requests (hostPID, CAP_SYS_PTRACE)", "err", err)
 	case err == nil && was != nil:
 		s.logf("QEMU's locks are visible again")
 	}
 }
 
-func (s *Supervisor) locksVisible() bool {
+// locksInvisible reports whether the node was checked and cannot see the
+// holders of other pods at all.
+func (s *Supervisor) locksInvisible() bool {
 	s.health.mu.Lock()
 	defer s.health.mu.Unlock()
 
-	return s.health.checked && s.health.visible == nil
+	return s.health.checked && s.health.visible != nil
 }
 
 func (s *Supervisor) countUnreadable() {

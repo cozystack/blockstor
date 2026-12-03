@@ -178,11 +178,13 @@ func TestUnreadableLocksAreUnknown(t *testing.T) {
 	r.w.setLockErrors(false, nil)
 	eventually(t, "readable again", func() bool { return r.status().Holder == supervisor.HolderWriteLocked })
 
-	// No host PID namespace: nothing of other pods is visible.
+	// No host PID namespace: nothing of other pods is visible. The node
+	// reports no holder state, so the takeover falls back to the waiting
+	// requests as before QN8, and says it is degraded.
 	r.w.setLockErrors(false, errNotHost)
-	eventually(t, "unknown without host PIDs", func() bool { return r.status().Holder == supervisor.HolderUnknown })
+	eventually(t, "no state without host PIDs", func() bool { return r.status().Holder == "" })
 
-	if v := r.sup.Visibility().Locks; v.Visible || !strings.Contains(v.Reason, errNotHost.Error()) {
+	if v := r.sup.Visibility().Locks; v.Visible || v.Unknown != 0 || !strings.Contains(v.Reason, errNotHost.Error()) {
 		t.Fatalf("visibility %+v", v)
 	}
 
