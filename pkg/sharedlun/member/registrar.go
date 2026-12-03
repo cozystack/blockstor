@@ -405,12 +405,11 @@ func (r *Runner) ownMember(ctx context.Context, spaceID string) (*crdv1alpha1.Sh
 // refuses unless the initiator sending it is registered with that key,
 // must succeed. The register cannot create a registration: from an
 // unregistered nexus a nonzero old key is a reservation conflict, so a
-// check delayed past a fence only fails. Through a multipath map it goes
-// to every path; a path without the key fails it, and dm then unregisters
-// the other paths too, but that node's writes down the bad path already
-// fail. Any failure is RegistrationLost: the key is never replaced here,
-// the controller gives a new epoch, and the node is admitted again by the
-// ordinary path (kill, fresh registration).
+// check delayed past a fence only fails. A device-mapper device never gets
+// here (Route). Only a conflict or a list without the key is
+// RegistrationLost (held): the key is never replaced here, the controller
+// gives a new epoch, and the node is admitted again by the ordinary path
+// (kill, fresh registration). Any other failure is retried.
 func (r *Runner) check(ctx context.Context, spaceID string, dev reservation.Device,
 	member crdv1alpha1.SharedSpaceMember, key uint64, onHeld func() error,
 ) error {
