@@ -28,6 +28,7 @@ import (
 	"sync"
 
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/naming"
 )
 
@@ -102,6 +103,29 @@ func DeleteSharedVolumes(ctx context.Context, st Store, definition string, volum
 	}
 
 	return nil
+}
+
+// DeleteSharedVolumesWithLastReplica is the explicit delete of a replica
+// (D12): once no replica of the definition is left that is not being
+// deleted, the definition's volumes go too, as `resource delete` of the
+// last replica means in LINSTOR.
+func DeleteSharedVolumesWithLastReplica(ctx context.Context, st Store, definition string) error {
+	if _, ok := st.(SharedStore); !ok {
+		return nil
+	}
+
+	replicas, err := st.Resources().ListByDefinition(ctx, definition)
+	if err != nil {
+		return fmt.Errorf("list replicas of %s: %w", definition, err)
+	}
+
+	for i := range replicas {
+		if !slices.Contains(replicas[i].Flags, apiv1.ResourceFlagDelete) {
+			return nil
+		}
+	}
+
+	return DeleteSharedVolumes(ctx, st, definition, -1)
 }
 
 // ForgetSharedNode clears node from coordinator.node of every space and

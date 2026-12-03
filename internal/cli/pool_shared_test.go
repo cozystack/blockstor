@@ -23,6 +23,9 @@ import (
 	"strings"
 	"testing"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/store"
 )
@@ -145,5 +148,63 @@ func TestSharedDoorsNativeCLI(t *testing.T) {
 
 	if member("node-2") {
 		t.Fatal("node-2 kept the property after its last pool of the space was deleted")
+	}
+}
+
+// D12 through the native door: `r d` of the last replica and `rd d` remove
+// the definition's SharedVolume; `r d` of another replica and `n lost`
+// keep it, and `n lost` takes the node out of the coordinator field.
+func TestSharedVolumeLifetimeNativeCLI(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		argv [][]string
+		want bool
+	}{
+		"r d, not the last": {[][]string{{"r", "d", "n1", "pvc-s"}}, true},
+		"r d, the last":     {[][]string{{"r", "d", "n1", "n2", "pvc-s"}}, false},
+		"rd d":              {[][]string{{"rd", "d", "pvc-s"}}, false},
+		"n lost":            {[][]string{{"n", "lost", "n1"}, {"n", "lost", "n2"}}, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			app, _, errBuf := newApp(t, func(ctx context.Context, backend store.Store) {
+				seedSharedCluster(ctx, backend)
+
+				shared, _ := backend.(store.SharedStore)
+				_ = shared.SharedSpaces().Create(ctx, &crdv1alpha1.SharedSpace{
+					ObjectMeta: metav1.ObjectMeta{Name: "san-a"}, Spec: crdv1alpha1.SharedSpaceSpec{VGName: "san_a"},
+					Status: crdv1alpha1.SharedSpaceStatus{Coordinator: crdv1alpha1.SharedSpaceCoordinator{Node: "n1"}},
+				})
+				_ = shared.SharedVolumes().Create(ctx, &crdv1alpha1.SharedVolume{
+					ObjectMeta: metav1.ObjectMeta{Name: store.SharedVolumeName("pvc-s", 0)},
+					Spec: crdv1alpha1.SharedVolumeSpec{
+						SharedSpaceID: "san-a", ResourceDefinition: "pvc-s", Format: crdv1alpha1.SharedVolumeFormatQcow2,
+						VirtualSizeKib: 1024, PhysicalSizeKib: 1024,
+					},
+				})
+			})
+
+			for _, argv := range tc.argv {
+				if got := app.Run(t.Context(), append(argv, "--force")); got != 0 {
+					t.Fatalf("%v: exit %d (%s)", argv, got, errBuf.String())
+				}
+			}
+
+			shared, _ := appStore(t, app).(store.SharedStore)
+
+			_, err := shared.SharedVolumes().Get(t.Context(), store.SharedVolumeName("pvc-s", 0))
+			if exists := err == nil; exists != tc.want {
+				t.Fatalf("shared volume exists %v, want %v", exists, tc.want)
+			}
+
+			if name == "n lost" {
+				space, _ := shared.SharedSpaces().Get(t.Context(), "san-a")
+				if space.Status.Coordinator.Node != "" {
+					t.Fatalf("n lost kept coordinator.node %q", space.Status.Coordinator.Node)
+				}
+			}
+		})
 	}
 }

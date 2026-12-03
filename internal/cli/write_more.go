@@ -742,6 +742,13 @@ func resourceDelete(ctx context.Context, run *runContext) error {
 		}
 	}
 
+	// docs/shared-lun.md D12: the explicit delete of the last replica
+	// removes the shared volumes.
+	err = store.DeleteSharedVolumesWithLastReplica(ctx, run.Store, rdName)
+	if err != nil {
+		return fmt.Errorf("delete the shared volumes of %s: %w", rdName, err)
+	}
+
 	return nil
 }
 

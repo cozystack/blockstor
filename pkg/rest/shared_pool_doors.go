@@ -28,6 +28,14 @@ import (
 	"github.com/cozystack/blockstor/pkg/store"
 )
 
+// The doors create SharedSpaces and record the PV UUID in their status;
+// the explicit deletes of D12 delete SharedVolumes; `node lost` clears a
+// node from both kinds' status.
+// +kubebuilder:rbac:groups=blockstor.org,resources=sharedspaces,verbs=get;list;watch;create
+// +kubebuilder:rbac:groups=blockstor.org,resources=sharedspaces/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=blockstor.org,resources=sharedvolumes,verbs=get;list;watch;delete
+// +kubebuilder:rbac:groups=blockstor.org,resources=sharedvolumes/status,verbs=get;update;patch
+
 // errAdoptUnknownVG refuses to adopt a volume group the node has not
 // reported (Bug 135's check, applied only when the space is new).
 var errAdoptUnknownVG = errors.New("the node does not report this volume group")
@@ -176,4 +184,18 @@ func (s *Server) dropSharedNodeProp(ctx context.Context, pool *apiv1.StoragePool
 	}
 
 	return store.UnregisterSharedPool(ctx, s.Store, pool.NodeName, pool.SharedSpaceID) //nolint:wrapcheck // names what failed
+}
+
+// deleteSharedVolumesWithLastReplica is D12's explicit delete of the last
+// replica: it removes the definition's shared volumes once no replica is
+// left. It answers false after writing the error.
+func (s *Server) deleteSharedVolumesWithLastReplica(ctx context.Context, w http.ResponseWriter, rdName string) bool {
+	err := store.DeleteSharedVolumesWithLastReplica(ctx, s.Store, rdName)
+	if err != nil {
+		writeStoreError(w, err)
+
+		return false
+	}
+
+	return true
 }

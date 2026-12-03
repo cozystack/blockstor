@@ -170,6 +170,13 @@ func (s *Server) truncateReplicas(ctx context.Context, rdName string, replicas [
 		return nil, err
 	}
 
+	// docs/shared-lun.md D12: truncate is an explicit delete of every
+	// replica, and takes the shared volumes with it.
+	err = store.DeleteSharedVolumes(ctx, s.Store, rdName, -1)
+	if err != nil {
+		return nil, err //nolint:wrapcheck // names what failed
+	}
+
 	for i := range ordered {
 		s.waitForResourceDeletionVisible(ctx, rdName, ordered[i].NodeName)
 	}

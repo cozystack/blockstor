@@ -2964,12 +2964,7 @@ func (s *Server) handleResourceDelete(w http.ResponseWriter, r *http.Request) {
 			// Bug 56 idempotent envelope, Bug 67 no-bump on no-op,
 			// Bug 124 informer-cache drain — unchanged semantics
 			// from the pre-Bug-342 single-Delete-call path.
-			s.waitForResourceDeletionVisible(r.Context(), rdName, node)
-
-			writeJSON(w, http.StatusOK, []apiv1.APICallRc{{
-				RetCode: warnRscNotFound,
-				Message: "resource already absent: " + rdName + " on " + node,
-			}})
+			s.writeResourceAlreadyAbsent(r.Context(), w, rdName, node)
 
 			return
 		}
@@ -3027,12 +3022,7 @@ func (s *Server) handleResourceDelete(w http.ResponseWriter, r *http.Request) {
 			// Race between Get above and Delete here (concurrent
 			// finalizer-strip or cascade); fold to the same
 			// idempotent envelope as the initial NotFound branch.
-			s.waitForResourceDeletionVisible(r.Context(), rdName, node)
-
-			writeJSON(w, http.StatusOK, []apiv1.APICallRc{{
-				RetCode: warnRscNotFound,
-				Message: "resource already absent: " + rdName + " on " + node,
-			}})
+			s.writeResourceAlreadyAbsent(r.Context(), w, rdName, node)
 
 			return
 		}
@@ -3048,6 +3038,10 @@ func (s *Server) handleResourceDelete(w http.ResponseWriter, r *http.Request) {
 	// pkg/rest/cache_invalidation.go.
 	converged := s.waitForResourceDeletionVisible(r.Context(), rdName, node)
 
+	if !s.deleteSharedVolumesWithLastReplica(r.Context(), w, rdName) {
+		return
+	}
+
 	// Drop a witness the delete left without a tie to break before
 	// replying, as upstream does for the shapes where its helper no
 	// longer wants one, so the caller's next listing shows it as going.
@@ -3061,6 +3055,17 @@ func (s *Server) handleResourceDelete(w http.ResponseWriter, r *http.Request) {
 	s.bumpPeerChangedOnSiblings(r.Context(), rdName, node)
 
 	writeJSON(w, http.StatusOK, resourceDeletedAnswer(rdName, node, converged))
+}
+
+// writeResourceAlreadyAbsent is the replica delete's answer for a replica
+// that is gone already, once the local cache agrees (Bug 56, Bug 124).
+func (s *Server) writeResourceAlreadyAbsent(ctx context.Context, w http.ResponseWriter, rdName, node string) {
+	s.waitForResourceDeletionVisible(ctx, rdName, node)
+
+	writeJSON(w, http.StatusOK, []apiv1.APICallRc{{
+		RetCode: warnRscNotFound,
+		Message: "resource already absent: " + rdName + " on " + node,
+	}})
 }
 
 // resourceDeletedAnswer is the replica delete's answer, with the in-progress
