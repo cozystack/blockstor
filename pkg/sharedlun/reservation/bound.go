@@ -29,9 +29,9 @@ import (
 	"time"
 )
 
-// errNoTransport: a path whose transport is neither iSCSI nor Fibre
-// Channel; how long it keeps a command is not known.
-var errNoTransport = errors.New("the path's transport is neither iSCSI nor Fibre Channel")
+// errNoTransport: a path whose transport is not iSCSI, Fibre Channel or
+// SRP; how long it keeps a command is not known.
+var errNoTransport = errors.New("the path's transport is not iSCSI, Fibre Channel or SRP")
 
 // libiscsi's task management timeouts when the session does not show
 // them (libiscsi.c, iscsi_session_setup): the abort, the LU reset and the
@@ -55,9 +55,9 @@ const (
 //     target reset, each waiting for the target's answer for the
 //     session's abort_tmo, lu_reset_tmo and tgt_reset_tmo (m3 of review
 //     r8);
-//   - Fibre Channel: the remote port's fast_io_fail_tmo, or its
+//   - Fibre Channel and SRP: the remote port's fast_io_fail_tmo, or its
 //     dev_loss_tmo when fast_io_fail_tmo is off, and the device's
-//     eh_timeout.
+//     eh_timeout (m2 of review r8 for SRP).
 //
 // sysBlock is /sys/block; the classes are read next to it.
 func PathCommandBound(sysBlock, name string) (time.Duration, error) {
@@ -88,8 +88,8 @@ func MapCommandBound(sysBlock string, paths []string) time.Duration {
 	return bound
 }
 
-// transportBound finds the iSCSI session or the FC remote port in the
-// sysfs path of the SCSI device, and reads its
+// transportBound finds the iSCSI session, the FC remote port or the SRP
+// remote port in the sysfs path of the SCSI device, and reads its
 // recovery time and the time its error handler may take.
 func transportBound(sys, device string) (time.Duration, time.Duration, error) {
 	resolved, err := filepath.EvalSymlinks(device)
@@ -103,6 +103,10 @@ func transportBound(sys, device string) (time.Duration, time.Duration, error) {
 			return iscsiBound(filepath.Join(sys, "class", "iscsi_session", part))
 		case strings.HasPrefix(part, "rport-"):
 			return portBound(filepath.Join(sys, "class", "fc_remote_ports", part), device)
+		case strings.HasPrefix(part, "port-"):
+			// SAS ports are named so too; they have no entry in the SRP
+			// class, so their bound reads as unknown.
+			return portBound(filepath.Join(sys, "class", "srp_remote_ports", part), device)
 		}
 	}
 
@@ -139,7 +143,7 @@ func iscsiBound(session string) (time.Duration, time.Duration, error) {
 	return recovery, handler, nil
 }
 
-// portBound reads an FC remote port's fast_io_fail_tmo, or its
+// portBound reads an FC or SRP remote port's fast_io_fail_tmo, or its
 // dev_loss_tmo when that is off, and the device's eh_timeout.
 func portBound(port, device string) (time.Duration, time.Duration, error) {
 	handler, err := readSeconds(filepath.Join(device, "eh_timeout"))

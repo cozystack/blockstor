@@ -73,8 +73,8 @@ type Timings struct {
 const DefaultSettleAfter = 45 * time.Second
 
 // DefaultSettleUnknown is the settle of a fence of a node whose command
-// bound is not known (no report, or a path whose transport is neither
-// iSCSI nor FC): iSCSI's default recovery_tmo of 120 s, the register's
+// bound is not known (no report, or a path whose transport is not
+// iSCSI, FC or SRP): iSCSI's default recovery_tmo of 120 s, the register's
 // 5 s, libiscsi's default task management timeouts (10, 15 and 30 s) and
 // SettleMargin, rounded up (m3 of review r8).
 const DefaultSettleUnknown = 200 * time.Second
