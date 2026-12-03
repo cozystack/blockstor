@@ -29,7 +29,7 @@ import (
 	"github.com/cozystack/blockstor/pkg/store"
 )
 
-// seedSharedDefinition seeds nodes n1..n3, a SHARED_LVM_THIN pool "san" of
+// seedSharedDefinition seeds nodes n1..n3, a SHARED_LVM pool "san" of
 // space san-a on n1 and n2, an LVM_THIN pool "thin" on every node, the
 // definition pvc-s (STORAGE only) with replicas on n1 and n2 in "san",
 // and the definition pvc-l with a replica on n1 in "thin".
@@ -61,7 +61,7 @@ func seedSharedDefinition(t *testing.T) store.Store {
 
 	for _, n := range []string{"n1", "n2"} {
 		err := st.StoragePools().Create(ctx, &apiv1.StoragePool{
-			StoragePoolName: "san", NodeName: n, ProviderKind: apiv1.StoragePoolKindSharedLVMThin,
+			StoragePoolName: "san", NodeName: n, ProviderKind: apiv1.StoragePoolKindSharedLVM,
 			SharedSpaceID: "san-a", FreeCapacity: 1 << 30, TotalCapacity: 1 << 30,
 		})
 		if err != nil {
@@ -71,7 +71,7 @@ func seedSharedDefinition(t *testing.T) store.Store {
 
 	// A pool of space san-a on n3, which lacks the space's node property.
 	err := st.StoragePools().Create(ctx, &apiv1.StoragePool{
-		StoragePoolName: "san-out", NodeName: "n3", ProviderKind: apiv1.StoragePoolKindSharedLVMThin,
+		StoragePoolName: "san-out", NodeName: "n3", ProviderKind: apiv1.StoragePoolKindSharedLVM,
 		SharedSpaceID: "san-a", FreeCapacity: 1 << 30, TotalCapacity: 1 << 30,
 	})
 	if err != nil {
@@ -336,7 +336,7 @@ func TestSharedAutoplaceGate(t *testing.T) {
 		},
 		"shared kind by provider list": {
 			[]string{apiv1.LayerKindStorage},
-			apiv1.AutoSelectFilter{PlaceCount: 2, ProviderList: []string{apiv1.StoragePoolKindSharedLVMThin}},
+			apiv1.AutoSelectFilter{PlaceCount: 2, ProviderList: []string{apiv1.StoragePoolKindSharedLVM}},
 			true, "",
 		},
 		"shared pool with DRBD": {

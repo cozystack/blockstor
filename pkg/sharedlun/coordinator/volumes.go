@@ -33,6 +33,7 @@ import (
 
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	"github.com/cozystack/blockstor/pkg/sharedlun/vg"
+	"github.com/cozystack/blockstor/pkg/validate"
 )
 
 // SharedVolumeConditionRemoved is True once the coordinator removed the
@@ -113,7 +114,7 @@ func (c *Coordinator) createVolume(ctx context.Context, space *crdv1alpha1.Share
 			status.Phase = crdv1alpha1.SharedVolumePhaseCreating
 			meta.SetStatusCondition(&status.Conditions, metav1.Condition{
 				Type: crdv1alpha1.SharedVolumeConditionCreated, Status: metav1.ConditionFalse, Reason: "NotServed",
-				Message: "qcow2 volumes of SHARED_LVM_THIN pools are not served until thin volumes are (stage 5)",
+				Message: validate.ErrSharedQcow2NotServed.Error(),
 			})
 		})
 	}

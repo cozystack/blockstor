@@ -47,6 +47,7 @@ import (
 	"github.com/cozystack/blockstor/pkg/sharedlun/coordinator"
 	"github.com/cozystack/blockstor/pkg/sharedlun/vg"
 	"github.com/cozystack/blockstor/pkg/store"
+	"github.com/cozystack/blockstor/pkg/validate"
 )
 
 // Poll is how often a replica in a shared pool is looked at again: the
@@ -324,6 +325,14 @@ func (a *Attacher) activate(ctx context.Context, res *crdv1alpha1.Resource, sp s
 
 	epoch := vol.Spec.Attach.Epoch
 	prev := sharedOf(res, vn)
+
+	// A qcow2 volume is not served: mapping its LV raw would hand the
+	// consumer the image's metadata as data.
+	if vol.Spec.Format == crdv1alpha1.SharedVolumeFormatQcow2 {
+		a.Log.Info("not mapping", "resource", rdName, "volume", vn, "reason", validate.ErrSharedQcow2NotServed.Error())
+
+		return a.report(ctx, res, vn, inactive(epoch, prev.ReleasedEpoch), nil)
+	}
 
 	intent := crdv1alpha1.ResourceSharedStatus{
 		VolumeNumber: vn, ObservedEpoch: epoch, State: crdv1alpha1.ResourceSharedStateActivating,

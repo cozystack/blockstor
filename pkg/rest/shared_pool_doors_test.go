@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"net/http"
 	"regexp"
+	"strings"
 	"testing"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -234,20 +235,15 @@ func TestSharedStoragePoolDeleteDropsTheNodeProperty(t *testing.T) {
 	base, stop := startServerWithStore(t, st)
 	defer stop()
 
-	for _, pool := range []string{"san", "san-thin"} {
-		kind := apiv1.StoragePoolKindSharedLVM
-		if pool == "san-thin" {
-			kind = apiv1.StoragePoolKindSharedLVMThin
-		}
-
+	for _, pool := range []string{"san", "san-2"} {
 		code, got := sharedCall(t, http.MethodPost, base+"/v1/nodes/node-a/storage-pools",
-			`{"storage_pool_name":"`+pool+`","provider_kind":"`+kind+`","shared_space":"san-a","props":{"StorDriver/LvmVg":"san_a"}}`)
+			`{"storage_pool_name":"`+pool+`","provider_kind":"SHARED_LVM","shared_space":"san-a","props":{"StorDriver/LvmVg":"san_a"}}`)
 		if code != http.StatusCreated {
 			t.Fatalf("create %s: %d %s", pool, code, got)
 		}
 	}
 
-	for i, pool := range []string{"san", "san-thin"} {
+	for i, pool := range []string{"san", "san-2"} {
 		resp := httpDelete(t, base+"/v1/nodes/node-a/storage-pools/"+pool)
 		_ = resp.Body.Close()
 
@@ -258,6 +254,25 @@ func TestSharedStoragePoolDeleteDropsTheNodeProperty(t *testing.T) {
 		if left := i == 0; nodeProp(t, st, "node-a", "san-a") != left {
 			t.Fatalf("after deleting %s the property is %v", pool, !left)
 		}
+	}
+}
+
+// qcow2 over a shared LUN is not served yet: `ps cdp lvmthin` with a
+// shared space is refused before it claims anything.
+func TestSharedDevicePoolRefusesQcow2(t *testing.T) {
+	st := doorStore(t)
+
+	base, stop := startServerWithStore(t, st)
+	defer stop()
+
+	code, got := sharedCall(t, http.MethodPost, base+"/v1/physical-storage/node-a",
+		`{"provider_kind":"LVM_THIN","device_paths":["/dev/sdb"],"pool_name":"san_a","with_storage_pool":{"name":"san","shared_space":"san-a"}}`)
+	if code != http.StatusBadRequest || !strings.Contains(got, "not served") {
+		t.Fatalf("got %d %s", code, got)
+	}
+
+	if _, ok := space(t, st, "san-a"); ok {
+		t.Fatal("the space was claimed")
 	}
 }
 

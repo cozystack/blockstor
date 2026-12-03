@@ -117,8 +117,12 @@ func TestSPCreateSharedRefusals(t *testing.T) {
 		want string
 	}{
 		"shared kind without a space": {
-			`{"storage_pool_name":"san","provider_kind":"SHARED_LVM_THIN","props":{"StorDriver/LvmVg":"san_a"}}`,
+			`{"storage_pool_name":"san","provider_kind":"SHARED_LVM","props":{"StorDriver/LvmVg":"san_a"}}`,
 			"requires a shared space",
+		},
+		"the qcow2 kind": {
+			`{"storage_pool_name":"san","provider_kind":"SHARED_LVM_THIN","shared_space":"san-a","props":{"StorDriver/LvmVg":"san_a"}}`,
+			"is not served yet",
 		},
 		"shared kind with a space that cannot name an object": {
 			`{"storage_pool_name":"san","provider_kind":"SHARED_LVM","shared_space":"San_A","props":{"StorDriver/LvmVg":"san_a"}}`,

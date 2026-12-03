@@ -414,3 +414,38 @@ func TestSyncSecondConsumerRaw(t *testing.T) {
 		t.Fatalf("the second consumer did not map: %v %v", err, e.lvm.Commands())
 	}
 }
+
+// qcow2 over a shared LUN is not served yet: a node never maps a qcow2
+// volume's LV, which raw would hand the consumer the image's metadata.
+func TestSyncNeverMapsQcow2(t *testing.T) {
+	t.Parallel()
+
+	e := newEnv(t, crdv1alpha1.SharedVolumeAttach{Epoch: 3, Nodes: []string{self}, WriterNode: self}, nil)
+
+	var vol crdv1alpha1.SharedVolume
+
+	err := e.cli.Get(t.Context(), client.ObjectKey{Name: volKey}, &vol)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	vol.Spec.Format = crdv1alpha1.SharedVolumeFormatQcow2
+
+	err = e.cli.Update(t.Context(), &vol)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = e.sync(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if called(e.lvm, "lvchange -ay") {
+		t.Fatal("mapped a qcow2 LV")
+	}
+
+	if got := sharedOf(e.replica(t, self)); got.State != crdv1alpha1.ResourceSharedStateInactive {
+		t.Fatalf("report %+v", got)
+	}
+}

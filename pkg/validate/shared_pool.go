@@ -33,6 +33,22 @@ import (
 var ErrExternalLocking = errors.New(
 	"external_locking is not supported: blockstor arbitrates shared storage itself and has no external lock manager mode")
 
+// ErrSharedQcow2NotServed refuses the qcow2 kind of a shared pool: this
+// release serves thick volumes on a shared LUN only; qcow2 over a shared
+// LUN comes with its own design.
+var ErrSharedQcow2NotServed = errors.New("provider kind " + apiv1.StoragePoolKindSharedLVMThin +
+	" (qcow2 volumes on a shared LUN) is not served yet; use " + apiv1.StoragePoolKindSharedLVM + " for thick volumes")
+
+// SharedPoolKindServed refuses the shared pool kinds this release does
+// not serve.
+func SharedPoolKindServed(kind string) error {
+	if kind == apiv1.StoragePoolKindSharedLVMThin {
+		return ErrSharedQcow2NotServed
+	}
+
+	return nil
+}
+
 // ErrSharedSpaceID refuses a shared pool kind without a usable space id.
 var ErrSharedSpaceID = errors.New("invalid shared space id")
 
@@ -50,6 +66,7 @@ var sharedSpaceIDPattern = regexp.MustCompile(`^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$`
 // CLI); the StoragePool CRD carries the same rules for kubectl.
 //
 //   - external_locking is refused on every kind;
+//   - the qcow2 kind is not served (SharedPoolKindServed);
 //   - the shared kinds require a shared space id that can name a
 //     SharedSpace.
 //
@@ -62,6 +79,11 @@ func StoragePoolCreate(kind, sharedSpaceID string, externalLocking bool) error {
 
 	if !apiv1.IsSharedPoolKind(kind) {
 		return nil
+	}
+
+	err := SharedPoolKindServed(kind)
+	if err != nil {
+		return err
 	}
 
 	if sharedSpaceID == "" {

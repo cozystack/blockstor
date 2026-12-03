@@ -26,6 +26,7 @@ import (
 
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/store"
+	"github.com/cozystack/blockstor/pkg/validate"
 )
 
 // The doors create SharedSpaces and record the PV UUID in their status;
@@ -90,6 +91,21 @@ var sharedDevicePoolKinds = map[string]string{
 	apiv1.StoragePoolKindLVMThin: apiv1.StoragePoolKindSharedLVMThin,
 }
 
+// sharedDevicePoolRefusal refuses a shared kind this release does not
+// serve (400) and one the node's satellite does not serve (409).
+func sharedDevicePoolRefusal(node *apiv1.Node, kind string) (int, error) {
+	err := validate.SharedPoolKindServed(kind)
+	if err != nil {
+		return http.StatusBadRequest, err //nolint:wrapcheck // the refusal is the answer
+	}
+
+	if !node.SatelliteServes(kind) {
+		return http.StatusConflict, store.ErrSharedKindNotServed
+	}
+
+	return 0, nil
+}
+
 // createSharedDevicePool is `ps cdp` with a shared space, the one door that
 // writes to the LUN (4.3). It does not stamp the device for the local
 // attach path, which would wipe it: it creates the SharedSpace with this
@@ -108,8 +124,9 @@ func (s *Server) createSharedDevicePool(w http.ResponseWriter, r *http.Request, 
 
 	pool := sharedDevicePool(node, req)
 
-	if !nodeObj.SatelliteServes(pool.ProviderKind) {
-		writeError(w, http.StatusConflict, store.ErrSharedKindNotServed.Error())
+	code, err := sharedDevicePoolRefusal(&nodeObj, pool.ProviderKind)
+	if err != nil {
+		writeError(w, code, err.Error())
 
 		return
 	}

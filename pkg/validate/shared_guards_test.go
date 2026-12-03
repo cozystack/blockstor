@@ -112,7 +112,10 @@ func TestSharedReplicaCreate(t *testing.T) {
 			replica("n3", "san"), pool("n3", "san"), storage, []apiv1.Resource{replica("n1", "san")}, validate.ErrSharedPoolMix,
 		},
 		"another shared kind": {
-			replica("n1", "san-thin"), pool("n1", "san-thin"), storage, []apiv1.Resource{replica("n2", "san")}, validate.ErrSharedPoolMix,
+			replica("n2", "san"), pool("n2", "san"), storage, []apiv1.Resource{replica("n1", "san-thin")}, validate.ErrSharedPoolMix,
+		},
+		"the qcow2 kind": {
+			replica("n1", "san-thin"), pool("n1", "san-thin"), storage, nil, validate.ErrSharedQcow2NotServed,
 		},
 		"a local sibling": {
 			replica("n2", "san"), pool("n2", "san"), storage, []apiv1.Resource{replica("n1", "thin")}, validate.ErrSharedPoolMix,
@@ -155,8 +158,11 @@ func TestAutoplaceShared(t *testing.T) {
 		"a local pool":            {apiv1.AutoSelectFilter{StoragePool: "thin"}, false, nil},
 		"a shared pool":           {apiv1.AutoSelectFilter{StoragePool: "san"}, true, nil},
 		"a shared pool in a list": {apiv1.AutoSelectFilter{StoragePoolList: []string{"san"}}, true, nil},
-		"a shared kind":           {apiv1.AutoSelectFilter{ProviderList: []string{apiv1.StoragePoolKindSharedLVMThin}}, true, nil},
-		"a local kind":            {apiv1.AutoSelectFilter{ProviderList: []string{apiv1.StoragePoolKindLVMThin}}, false, nil},
+		"a shared kind":           {apiv1.AutoSelectFilter{ProviderList: []string{apiv1.StoragePoolKindSharedLVM}}, true, nil},
+		"the qcow2 kind": {
+			apiv1.AutoSelectFilter{ProviderList: []string{apiv1.StoragePoolKindSharedLVMThin}}, false, validate.ErrSharedQcow2NotServed,
+		},
+		"a local kind": {apiv1.AutoSelectFilter{ProviderList: []string{apiv1.StoragePoolKindLVMThin}}, false, nil},
 		"shared and local pools": {
 			apiv1.AutoSelectFilter{StoragePoolList: []string{"san", "thin"}}, false, validate.ErrSharedPoolMix,
 		},

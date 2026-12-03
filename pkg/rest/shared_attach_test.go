@@ -312,21 +312,18 @@ func TestSharedSecondConsumerRaw(t *testing.T) {
 	}
 }
 
-// 8.4: a qcow2 volume has one image writer, so its second consumer is
-// refused with FAIL_INVLD_LAYER_STACK until forwarding is served.
-func TestSharedSecondConsumerQcow2Refused(t *testing.T) {
+// qcow2 over a shared LUN is not served yet: a qcow2 volume left by
+// an earlier object is never attached, and the refusal writes nothing.
+func TestSharedQcow2AttachRefused(t *testing.T) {
 	st := seedSharedVolume(t, crdv1alpha1.SharedVolumeFormatQcow2)
 	base := startSharedServer(t, st)
 
-	makeAvailable(t, base, "n1", "")
-	reportAs(t, st, "n1", crdv1alpha1.ResourceSharedStateActive, 1, true)
-
-	code, body := makeAvailable(t, base, "n2", `{"auto_manage_dual_primary":true}`)
-	if code != http.StatusBadRequest || !strings.Contains(body, "second consumer") {
+	code, body := makeAvailable(t, base, "n1", "")
+	if code != http.StatusBadRequest || !strings.Contains(body, "not served") {
 		t.Fatalf("got %d %s", code, body)
 	}
 
-	if cur := attachOf(t, st); cur.Epoch != 1 || !slices.Equal(cur.Nodes, []string{"n1"}) {
+	if cur := attachOf(t, st); cur.Epoch != 0 || len(cur.Nodes) != 0 {
 		t.Fatalf("a refusal wrote %+v", cur)
 	}
 }

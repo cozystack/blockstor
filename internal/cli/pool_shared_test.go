@@ -37,8 +37,7 @@ func TestStoragePoolCreateSharedKinds(t *testing.T) {
 	t.Parallel()
 
 	for token, kind := range map[string]string{
-		"shared-lvm":      apiv1.StoragePoolKindSharedLVM,
-		"shared-lvm-thin": apiv1.StoragePoolKindSharedLVMThin,
+		"shared-lvm": apiv1.StoragePoolKindSharedLVM,
 	} {
 		t.Run(token, func(t *testing.T) {
 			t.Parallel()
@@ -82,6 +81,39 @@ func TestStoragePoolCreateSharedNeedsSpace(t *testing.T) {
 	_, err := appStore(t, app).StoragePools().Get(t.Context(), "node-1", "san")
 	if err == nil {
 		t.Fatal("the refused pool is in the store")
+	}
+}
+
+// qcow2 over a shared LUN is not served yet: the native door refuses
+// its pool kind, by `sp c shared-lvm-thin` and by `ps cdp lvmthin
+// --shared-space`, and creates nothing.
+func TestSharedQcow2PoolIsRefusedNativeDoor(t *testing.T) {
+	t.Parallel()
+
+	for name, argv := range map[string][]string{
+		"sp create": {"sp", "c", "shared-lvm-thin", "node-1", "san", "san_a", "--shared-space", "san-a"},
+		"ps cdp":    {"ps", "cdp", "lvmthin", "node-1", "/dev/sdb", "--pool-name", "san_a", "--storage-pool", "san", "--shared-space", "san-a"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			app, _, errBuf := newApp(t, func(ctx context.Context, backend store.Store) {
+				_ = backend.Nodes().Create(ctx, &apiv1.Node{
+					Name: "node-1", ServedProviders: []string{apiv1.StoragePoolKindSharedLVM, apiv1.StoragePoolKindSharedLVMThin},
+				})
+				_ = backend.PhysicalDevices().Create(ctx, &apiv1.PhysicalDevice{
+					Name: "node-1.sdb", NodeName: "node-1", StableID: "sdb", DevicePath: "/dev/sdb", Phase: "Available",
+				})
+			})
+
+			if got := app.Run(t.Context(), argv); got == 0 || !strings.Contains(errBuf.String(), "not served") {
+				t.Fatalf("exit %d, stderr %q; want the qcow2 kind refused", got, errBuf.String())
+			}
+
+			if pools, _ := appStore(t, app).StoragePools().List(t.Context()); len(pools) != 0 {
+				t.Fatalf("pools %+v", pools)
+			}
+		})
 	}
 }
 
@@ -180,7 +212,7 @@ func TestSharedVolumeLifetimeNativeCLI(t *testing.T) {
 				_ = shared.SharedVolumes().Create(ctx, &crdv1alpha1.SharedVolume{
 					ObjectMeta: metav1.ObjectMeta{Name: store.SharedVolumeName("pvc-s", 0)},
 					Spec: crdv1alpha1.SharedVolumeSpec{
-						SharedSpaceID: "san-a", ResourceDefinition: "pvc-s", Format: crdv1alpha1.SharedVolumeFormatQcow2,
+						SharedSpaceID: "san-a", ResourceDefinition: "pvc-s", Format: crdv1alpha1.SharedVolumeFormatRaw,
 						VirtualSizeKib: 1024, PhysicalSizeKib: 1024,
 					},
 				})

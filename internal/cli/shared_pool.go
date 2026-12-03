@@ -73,6 +73,11 @@ func createSharedDevicePool(ctx context.Context, run *runContext, provider stora
 		return fmt.Errorf("%w: %w", command.ErrUsage, validate.ErrSharedDevicePool)
 	}
 
+	err := validate.SharedPoolKindServed(kind)
+	if err != nil {
+		return fmt.Errorf("%w: %w", command.ErrUsage, err)
+	}
+
 	nodeObj, err := run.Store.Nodes().Get(ctx, node)
 	if err != nil {
 		return fmt.Errorf("get node %s: %w", node, err)

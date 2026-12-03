@@ -39,12 +39,13 @@ func TestStoragePoolCreateShared(t *testing.T) {
 		accepted bool
 	}{
 		{name: "shared thick", kind: apiv1.StoragePoolKindSharedLVM, space: "san-a", accepted: true},
-		{name: "shared thin", kind: apiv1.StoragePoolKindSharedLVMThin, space: "san.a-1", accepted: true},
+		{name: "shared dotted", kind: apiv1.StoragePoolKindSharedLVM, space: "san.a-1", accepted: true},
+		{name: "shared qcow2 is not served", kind: apiv1.StoragePoolKindSharedLVMThin, space: "san-a", wantErr: validate.ErrSharedQcow2NotServed},
 		{name: "old kind with a free label", kind: apiv1.StoragePoolKindLVM, space: "Any_Label", accepted: true},
 		{name: "old kind without a space", kind: apiv1.StoragePoolKindZFS, accepted: true},
 		{name: "shared without a space", kind: apiv1.StoragePoolKindSharedLVM, wantErr: validate.ErrSharedSpaceID},
 		{name: "shared with uppercase", kind: apiv1.StoragePoolKindSharedLVM, space: "San-A", wantErr: validate.ErrSharedSpaceID},
-		{name: "shared too long", kind: apiv1.StoragePoolKindSharedLVMThin, space: strings.Repeat("a", 64), wantErr: validate.ErrSharedSpaceID},
+		{name: "shared too long", kind: apiv1.StoragePoolKindSharedLVM, space: strings.Repeat("a", 64), wantErr: validate.ErrSharedSpaceID},
 		{name: "external locking on LVM", kind: apiv1.StoragePoolKindLVM, space: "x", locking: true, wantErr: validate.ErrExternalLocking},
 		{name: "external locking on shared", kind: apiv1.StoragePoolKindSharedLVM, space: "san-a", locking: true, wantErr: validate.ErrExternalLocking},
 	}

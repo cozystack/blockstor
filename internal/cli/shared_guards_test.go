@@ -31,7 +31,7 @@ import (
 	"github.com/cozystack/blockstor/pkg/store"
 )
 
-// seedSharedCluster mirrors the REST door's fixture: a SHARED_LVM_THIN
+// seedSharedCluster mirrors the REST door's fixture: a SHARED_LVM
 // pool "san" of space san-a on n1 and n2, an LVM_THIN pool "thin" on
 // n1..n3, the STORAGE-only definition pvc-s with replicas on n1 and n2 in
 // "san", and pvc-l with a replica on n1 in "thin".
@@ -51,14 +51,14 @@ func seedSharedCluster(ctx context.Context, backend store.Store) {
 
 	for _, n := range []string{"n1", "n2"} {
 		_ = backend.StoragePools().Create(ctx, &apiv1.StoragePool{
-			StoragePoolName: "san", NodeName: n, ProviderKind: apiv1.StoragePoolKindSharedLVMThin,
+			StoragePoolName: "san", NodeName: n, ProviderKind: apiv1.StoragePoolKindSharedLVM,
 			SharedSpaceID: "san-a", FreeCapacity: 1 << 30, TotalCapacity: 1 << 30,
 		})
 	}
 
 	// A pool of space san-a on n3, which lacks the space's node property.
 	_ = backend.StoragePools().Create(ctx, &apiv1.StoragePool{
-		StoragePoolName: "san-out", NodeName: "n3", ProviderKind: apiv1.StoragePoolKindSharedLVMThin,
+		StoragePoolName: "san-out", NodeName: "n3", ProviderKind: apiv1.StoragePoolKindSharedLVM,
 		SharedSpaceID: "san-a", FreeCapacity: 1 << 30, TotalCapacity: 1 << 30,
 	})
 
@@ -257,7 +257,7 @@ func TestSharedActivateNativeDoor(t *testing.T) {
 		_ = shared.SharedVolumes().Create(ctx, &crdv1alpha1.SharedVolume{
 			ObjectMeta: metav1.ObjectMeta{Name: store.SharedVolumeName("pvc-s", 0)},
 			Spec: crdv1alpha1.SharedVolumeSpec{
-				SharedSpaceID: "san-a", ResourceDefinition: "pvc-s", Format: crdv1alpha1.SharedVolumeFormatQcow2,
+				SharedSpaceID: "san-a", ResourceDefinition: "pvc-s", Format: crdv1alpha1.SharedVolumeFormatRaw,
 				VirtualSizeKib: 4096, PhysicalSizeKib: 4096,
 			},
 			Status: crdv1alpha1.SharedVolumeStatus{Phase: crdv1alpha1.SharedVolumePhaseReady},
@@ -273,7 +273,7 @@ func TestSharedActivateNativeDoor(t *testing.T) {
 	}
 
 	vol, err := shared.SharedVolumes().Get(t.Context(), store.SharedVolumeName("pvc-s", 0))
-	if err != nil || !slices.Equal(vol.Spec.Attach.Nodes, []string{"n1"}) || vol.Spec.Attach.WriterNode != "n1" {
+	if err != nil || !slices.Equal(vol.Spec.Attach.Nodes, []string{"n1"}) || vol.Spec.Attach.WriterNode != "" {
 		t.Fatalf("attach %+v (%v)", vol.Spec.Attach, err)
 	}
 

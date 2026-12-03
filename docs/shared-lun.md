@@ -367,6 +367,8 @@ A `Resource` is created with its node outside `nodes`: inactive. Only `make-avai
 
 **Decision (D13): attachments are symmetric replicas with the pool set, not one owner plus diskless clients.** With an owner, deleting or losing the owner's node is a data event and something has to re-home ownership. With diskless clients, linstor-csi's topology excludes exactly the nodes that can reach the data, and three existing paths (diskless toggle, auto-diskful, the diskless delete) treat such a replica as having nothing to lose. An `unmake-available` leaves the `Resource` in place: it costs one small CR per node and definition and avoids deciding which attachment is the last.
 
+**Decision (D38): a shared replica reports its volume as a local STORAGE-only one does.** The volume status carries the device and the applied size and no DRBD disk state, so `linstor r l` shows `Created`, like any STORAGE-only resource, and `Unused` or `InUse` from the LV's open count. Reporting `UpToDate` would claim a replication state there is none of, and tooling that reads it (the `linstor` client, monitoring, linstor-csi's checks) would take an attachment for a DRBD replica. The open count is the one thing kept beyond what a local volume shows, because it is the observed state the gate (6.1) and the user act on.
+
 ### 6.2 Thick volumes
 
 The LV is raw and the device is `/dev/<vg>/<definition>_<number>`, the path a local LVM pool reports. Nothing runs between the consumer and the LV. Attach is the intent write of 6.1 followed by `lvchange -ay`; detach is `lvchange -an` once the open count is zero, followed by the release report.
@@ -751,6 +753,8 @@ Follow-ups, each its own pull request:
 | Multipath devices (D8) | filter and path handling |
 | Clone of a thick volume | a full copy from a quiesced source |
 
+**Decision (D37): phase 1 is thick only, and the qcow2 kind is refused.** The work ships in two phases. Phase 1 is stages 1 to 4 and the documentation of stage 7: shared thick LVM. Stages 5 and 6 are phase 2. Until phase 2, `SHARED_LVM_THIN` is refused at every door with one error ("provider kind SHARED_LVM_THIN (qcow2 volumes on a shared LUN) is not served yet; use SHARED_LVM for thick volumes"): `sp c` with the kind (400), `ps cdp lvmthin --shared-space` (400, before the space is claimed), resource create into such a pool and autoplace that names it (400), and `make-available` or `resource activate` of a definition that already has a qcow2 volume (400, before anything is written). The satellite never maps the LV of a qcow2 volume: mapped raw it would hand the consumer the image's metadata as data, so the attacher reports the replica inactive instead. Satellites still advertise the kind, so the refusal does not depend on a satellite being up to date.
+
 **Decision (D28): thick before thin, and no QEMU before stage 5.** Stages 1 to 3 contain every decision about ownership, coordination and fencing, which is where a mistake loses data, and none of the new runtime. Stage 1 is separate because it only removes hazards and can be reviewed without a LUN. Stage 4 is separate from 3 so that single attach is validated on the stand before a second node is allowed in.
 
 ## 13. What is not verified
@@ -878,6 +882,8 @@ The pull request's Testing section names which of these ran and on which pre-rel
 | D34 | What two consumers may do | Their contract, as ReadWriteMany block means; two nodes at most |
 | D35 | A call the gate cannot answer at once | Wait out "not created yet" and "still letting go" inside the 10 s bound; an unconfirmed report of another node counts as in use; refusals write nothing |
 | D36 | A deleted replica | Released by the controller like an unmake; the satellite keeps the finalizer until unmapped and out of `nodes`; 5 s poll, 30 s orphan sweep, `fenced` trimmed oldest first at 64 |
+| D37 | Phase 1 | Thick only; `SHARED_LVM_THIN` refused at pool create, resource create, autoplace and attach; the satellite never maps a qcow2 LV |
+| D38 | Status of a shared replica | As a local STORAGE-only volume: device and size, no DRBD disk state; `linstor r l` shows Created, InUse while the LV is open |
 
 **Needs owner**
 
