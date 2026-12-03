@@ -91,7 +91,7 @@ func TestSharedPoolReservationWarnings(t *testing.T) {
 		"a node that cannot register": {
 			mutate: func(s *crdv1alpha1.SharedSpace) {
 				s.Status.Reservations.Nodes[1].State = crdv1alpha1.SharedSpaceNodeUnregistered
-				s.Status.Reservations.Nodes[1].Reason = "DeviceMapper: multipath"
+				s.Status.Reservations.Nodes[1].Reason = "KeyCollision: n1"
 			},
 			want: map[string]string{"n1": "", "n2": "node n2 cannot register its reservation key"},
 		},

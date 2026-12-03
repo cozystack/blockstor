@@ -132,13 +132,6 @@ func (c *Coordinator) reservations(ctx context.Context, space *crdv1alpha1.Share
 		return nil
 	}
 
-	if reservation.DeviceMapper(devs[0]) {
-		c.setReservations(ctx, crdv1alpha1.SharedSpaceReservationsUnsupported, false,
-			"the LUN is reached through device-mapper (multipath?); reservations are served on a single path only")
-
-		return nil
-	}
-
 	dev, err := c.cfg.Reservations.Open(devs[0])
 	if err != nil {
 		return fmt.Errorf("open %s: %w", devs[0], err)

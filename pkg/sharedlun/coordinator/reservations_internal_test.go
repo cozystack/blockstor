@@ -268,7 +268,6 @@ func TestProbeReportsAnUnsupportedLUN(t *testing.T) {
 		"refused":     {setup: func(f *reservation.FakeTarget) { f.Unsupported = true }, reason: "cannot be read"},
 		"type-mask":   {setup: func(f *reservation.FakeTarget) { f.Caps.WriteExclusiveAllRegistrants = false }, reason: "Write Exclusive"},
 		"no PTPL_C":   {setup: func(f *reservation.FakeTarget) { f.Caps.PTPLCapable = false }, reason: ReasonNoPersistence},
-		"multipath":   {setup: func(*reservation.FakeTarget) {}, devs: []string{"/dev/mapper/mpatha"}, reason: "device-mapper"},
 		"two devices": {setup: func(*reservation.FakeTarget) {}, devs: []string{"/dev/sdb", "/dev/sdc"}, reason: "2 devices"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -306,6 +305,23 @@ func TestProbeReportsAnUnsupportedLUN(t *testing.T) {
 				t.Fatal("Unsupported must change only through Disabled and back")
 			}
 		})
+	}
+}
+
+// The device is opaque: a dm-multipath map is probed like any device.
+func TestProbeTakesAMultipathMapAsItIs(t *testing.T) {
+	t.Parallel()
+
+	w := newPRWorld(t, nil)
+	space := getSpace(t, w.cli)
+
+	err := w.coord.reservations(t.Context(), &space, []string{"/dev/mapper/mpatha"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if w.state(t) != crdv1alpha1.SharedSpaceReservationsEnabling {
+		t.Fatalf("want Enabling on a multipath map, got %q", w.state(t))
 	}
 }
 

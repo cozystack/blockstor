@@ -421,9 +421,10 @@ func TestARefusedRegisterSaysNoPersistence(t *testing.T) {
 	}
 }
 
-// M9 of review r1: a node that reaches the LUN through device-mapper does
-// not register.
-func TestADeviceMapperPathDoesNotRegister(t *testing.T) {
+// The device is opaque: a node given a dm-multipath map registers
+// through it like through any device; the map forwards the command to its
+// paths.
+func TestADeviceMapperPathRegisters(t *testing.T) {
 	t.Parallel()
 
 	w := newRegWorld(t, 1, nil)
@@ -435,8 +436,8 @@ func TestADeviceMapperPathDoesNotRegister(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if isRegistered(w.target) || w.entry(t).Reason != ReasonDeviceMapper {
-		t.Fatalf("want no registration through device-mapper, entry %+v", w.entry(t))
+	if !isRegistered(w.target) || w.entry(t).State != crdv1alpha1.SharedSpaceNodeRegistered {
+		t.Fatalf("want a registration through the multipath map, entry %+v", w.entry(t))
 	}
 }
 

@@ -40,9 +40,6 @@ const (
 	// ReasonKeyCollision: the hash of this node's name equals another
 	// member's, so the keys could not tell them apart.
 	ReasonKeyCollision = "KeyCollision: the key of this node would equal the key of node "
-	// ReasonDeviceMapper: the LUN is reached through device-mapper here.
-	ReasonDeviceMapper = "DeviceMapper: the LUN is reached through device-mapper (multipath?) on this node; " +
-		"reservations are served on a single path only"
 )
 
 // errNoEntry: the space runs without reservations, or this node is no
@@ -108,10 +105,6 @@ func (r *Runner) register(ctx context.Context, spaceID string) error {
 	devs, err := r.Devices.Resolve(ctx, space.Status.PVUUIDs)
 	if err != nil || len(devs) != 1 {
 		return fmt.Errorf("resolve the PV of %s: %w", spaceID, err)
-	}
-
-	if reservation.DeviceMapper(devs[0]) {
-		return r.writeEntry(ctx, spaceID, member, crdv1alpha1.SharedSpaceNodeUnregistered, ReasonDeviceMapper)
 	}
 
 	dev, err := r.Reservations.Open(devs[0])
