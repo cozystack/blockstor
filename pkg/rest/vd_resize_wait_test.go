@@ -582,3 +582,47 @@ func TestVDGrowSkipsReplicaCutOffFromDiskfulPeer(t *testing.T) {
 		t.Fatalf("vd size %d while the cut-off replicas wait for their peer, want %d", vd.SizeKib, growNewKib)
 	}
 }
+
+// TestVDGrowWaitsForBothActiveSharedReplicas pins the resize of a thick
+// shared volume during a migration window (docs/shared-lun.md 6.2, 8.3):
+// two replicas are active over one LV, each maps it on its node, and
+// each reports the size it refreshed its mapping to. They are
+// STORAGE-only, with no DRBD connections, so neither is taken for one
+// cut off from a peer: the resize waits for both mappings to grow and is
+// answered without a not-connected warning. The replica whose node is in
+// no volume's attach.nodes is INACTIVE and is not waited for.
+func TestVDGrowWaitsForBothActiveSharedReplicas(t *testing.T) {
+	st := seedGrow(t, map[string]int64{"a": growOldKib, "b": growOldKib})
+
+	err := st.Resources().Create(t.Context(), &apiv1.Resource{
+		Name: growRD, NodeName: "idle", Flags: []string{apiv1.ResourceFlagInactive},
+		Volumes: []apiv1.Volume{{VolumeNumber: 0, AppliedSizeKib: growOldKib}},
+	})
+	if err != nil {
+		t.Fatalf("seed inactive replica: %v", err)
+	}
+
+	err = st.Nodes().Create(t.Context(), &apiv1.Node{Name: "idle", Type: "SATELLITE", ConnectionStatus: apiv1.NodeTypeOnline})
+	if err != nil {
+		t.Fatalf("seed node idle: %v", err)
+	}
+
+	base, stop := startServerWithStore(t, st)
+	defer stop()
+
+	done := putGrow(t, base, growNewKib)
+
+	expectPending(t, done, "no active replica had refreshed its mapping")
+
+	setApplied(t, st, "a", growNewKib)
+
+	expectPending(t, done, "the second active replica still mapped the old size")
+
+	setApplied(t, st, "b", growNewKib)
+
+	for _, rc := range expectAnswered(t, done) {
+		if rc.RetCode == warnNotConnected {
+			t.Fatalf("a shared replica was taken for one cut off from a peer: %+v", rc)
+		}
+	}
+}

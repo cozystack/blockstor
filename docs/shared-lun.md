@@ -375,6 +375,8 @@ The LV is raw and the device is `/dev/<vg>/<definition>_<number>`, the path a lo
 
 Resize: the controller raises `spec.physicalSizeKib`, the coordinator extends, and every node with the LV active runs `lvchange --refresh` and reports `refreshedSizeKib`. The resize is complete when all active nodes report the new size.
 
+The resize request (`vd set-size`, linstor-csi's ControllerExpandVolume) waits for this the same way it waits for the replicas of a local volume (`pkg/rest/vd_resize_wait.go`): every replica that is not `INACTIVE` and has reported an applied size is awaited until its applied size reaches the target, and a replica reports as applied the size it refreshed its mapping to. In the migration window two replicas are active and both are awaited. A shared replica is STORAGE-only and carries no DRBD connections, so the "cut off from a diskful peer" skip of the DRBD path, which answers early with `WARN_NOT_CONNECTED`, never applies to it. A replica whose node is in no volume's `attach.nodes` is `INACTIVE` and is not awaited; a node still letting go keeps its old mapping until it unmaps, and a node that maps the LV later maps it at its current size. A replica on a node whose satellite is not ONLINE is skipped with `WARN_NOT_CONNECTED` and refreshes when it reconnects, as for a local volume. Pinned by `TestVDGrowWaitsForBothActiveSharedReplicas`.
+
 ### 6.3 Thin volumes
 
 The LV holds a qcow2 image created with the defaults measured in section 2.3: 64 KiB clusters, `lazy_refcounts=off`, so the image is consistent after a crash apart from leaked clusters. The storage daemon opens the LV with `cache.direct=on`: nothing of the image lives in a host page cache.
