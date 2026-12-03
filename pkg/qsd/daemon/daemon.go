@@ -151,7 +151,13 @@ func (m *Manager) Attach(ctx context.Context, spec *Spec) (*Daemon, string, erro
 
 	disk, err := m.expose(ctx, spec.Name, onBus)
 	if err != nil {
-		if !onBus {
+		// A device this call put on the bus is taken off again. One that
+		// was there before keeps waiting for a daemon, as it did before
+		// the call: the daemon is killed, not left running unknown to
+		// the caller, where it would refuse the next start.
+		if onBus {
+			m.kill(daemon)
+		} else {
 			_ = m.Detach(context.WithoutCancel(ctx), daemon)
 		}
 
@@ -169,7 +175,7 @@ func (m *Manager) Attach(ctx context.Context, spec *Spec) (*Daemon, string, erro
 // before; that is the caller's (7.3). A daemon that does not exit in
 // time is killed.
 //
-// A daemon that died is started again first, under the same name, and
+// A daemon that died is replaced by a drain daemon first (revive), under the same name, and
 // then torn down the same way. Removing the vDPA device of a dead
 // daemon hangs: the kernel waits for requests in flight to the device,
 // which only a daemon completes, and while `vdpa dev del` hangs the vdpa
@@ -320,15 +326,27 @@ func (m *Manager) connect(ctx context.Context, daemon *Daemon) error {
 	return errors.Wrapf(ErrNoExport, "%s: %+v", daemon.Spec.Name, exports)
 }
 
+// expose puts the device on the vDPA bus and waits for its disk. Before
+// anything can send the device a control message, its msg_timeout is
+// set to 0: with the kernel's default the device is broken for good
+// when a control message finds no daemon for 30 s, and a reattach is
+// refused (5.4). It is set on every attach, the reattach included,
+// because the device may have been created by a supervisor that did
+// not set it.
 func (m *Manager) expose(ctx context.Context, name string, onBus bool) (string, error) {
+	err := m.Bus.SetMsgTimeout(name, vdpa.NoMsgTimeout)
+	if err != nil {
+		return "", errors.WithStack(err)
+	}
+
 	if !onBus {
-		err := m.Bus.Add(ctx, name)
+		err = m.Bus.Add(ctx, name)
 		if err != nil {
 			return "", errors.WithStack(err)
 		}
 	}
 
-	err := m.Bus.BindVirtio(name)
+	err = m.Bus.BindVirtio(name)
 	if err != nil {
 		return "", errors.WithStack(err)
 	}
@@ -382,9 +400,15 @@ func (m *Manager) deleteExport(ctx context.Context, daemon *Daemon) error {
 	}
 }
 
-// revive starts a daemon in place of one that died, so that its kernel
-// device can be torn down. Without a VDUSE device there is nothing to
-// serve; the state files are removed and nil is returned.
+// revive starts a drain daemon in place of one that died, so that its
+// kernel device can be torn down: it answers the requests in flight with
+// an error and the control messages of the teardown, and never opens the
+// LV. A dead image daemon is never brought back on the image here. The
+// teardown is asked for by a satellite that has already removed the
+// volume's permit, or after a kill because the node lost the volume, and
+// in both cases the node may no longer open the image (Q15, Q18).
+// Without a VDUSE device there is nothing to serve; the state files are
+// removed and nil is returned.
 func (m *Manager) revive(ctx context.Context, dead *Daemon) (*Daemon, error) {
 	names, err := m.Bus.VDUSEDevices()
 	if err != nil {
@@ -395,7 +419,29 @@ func (m *Manager) revive(ctx context.Context, dead *Daemon) (*Daemon, error) {
 		return nil, m.forget(dead.Spec.Name)
 	}
 
-	return m.Start(ctx, &dead.Spec)
+	drain := dead.Spec.Drain()
+
+	if drain.Size == 0 {
+		drain.Size, err = m.diskBytes(dead.Spec.Name)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	return m.Start(ctx, &drain)
+}
+
+// diskBytes is the size of the host disk of the device name, which is
+// what the device's first daemon exported.
+func (m *Manager) diskBytes(name string) (int64, error) {
+	disk, err := m.Bus.BlockDevice(name)
+	if err != nil {
+		return 0, errors.Wrapf(err, "qsd: the size of %s for its drain daemon", name)
+	}
+
+	size, err := m.Bus.DiskBytes(disk)
+
+	return size, errors.WithStack(err)
 }
 
 // forget removes the files of a volume that is detached, so that the

@@ -102,3 +102,116 @@ func TestValidateRefuses(t *testing.T) {
 		t.Fatalf("longest name does not fit: %v", err)
 	}
 }
+
+func TestImageGraphPinsItsSafety(t *testing.T) {
+	spec := daemon.Spec{Name: "bsq-v", Image: "/dev/vg/lv"}
+
+	args, err := spec.Args(daemon.Layout{Root: "/run/blockstor/qsd"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var proto, format map[string]any
+
+	mustJSON(t, args[1], &proto)
+	mustJSON(t, args[3], &format)
+
+	// The format is never probed and no backing file is ever opened
+	// from a header (Q2); discards are passed down (X10).
+	if v, ok := format["backing"]; !ok || v != nil {
+		t.Errorf("backing = %v, %v; want an explicit null", v, ok)
+	}
+
+	if format["discard"] != "unmap" || proto["discard"] != "unmap" {
+		t.Errorf("discard: proto %v, format %v", proto["discard"], format["discard"])
+	}
+}
+
+func TestDrainGraph(t *testing.T) {
+	image := daemon.Spec{Name: "bsq-v", Image: "/dev/vg/lv", Size: 1 << 30, Queues: 2, QueueSize: 128}
+	drain := image.Drain()
+
+	if drain.Kind != daemon.KindDrain || drain.Image != "" {
+		t.Fatalf("drain = %+v", drain)
+	}
+
+	layout := daemon.Layout{Root: "/run/blockstor/qsd"}
+
+	imageArgs, err := image.Args(layout)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	args, err := drain.Args(layout)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if strings.Contains(strings.Join(args, " "), "/dev/vg/lv") {
+		t.Fatalf("a drain daemon names the LV: %v", args)
+	}
+
+	var null, dbg, raw map[string]any
+
+	mustJSON(t, args[1], &null)
+	mustJSON(t, args[3], &dbg)
+	mustJSON(t, args[5], &raw)
+
+	if null["driver"] != "null-co" || null["size"] != float64(1<<30) {
+		t.Errorf("null node = %v", null)
+	}
+
+	rules, _ := dbg["inject-error"].([]any)
+	if dbg["driver"] != "blkdebug" || dbg["image"] != null["node-name"] || len(rules) != 3 {
+		t.Errorf("blkdebug node = %v", dbg)
+	}
+
+	for _, r := range rules {
+		rule, _ := r.(map[string]any)
+		if rule["errno"] != 5.0 || rule["once"] != false {
+			t.Errorf("rule = %v", rule)
+		}
+	}
+
+	if raw["driver"] != "raw" || raw["file"] != dbg["node-name"] || raw["node-name"] != daemon.NodeFormat {
+		t.Errorf("raw node = %v", raw)
+	}
+
+	// The export is the image daemon's, parameter for parameter (Q15).
+	if exportOf(t, args) != exportOf(t, imageArgs) {
+		t.Errorf("exports differ:\n%s\n%s", exportOf(t, args), exportOf(t, imageArgs))
+	}
+
+	if bad := (daemon.Spec{Name: "bsq-v", Kind: daemon.KindDrain}); bad.Validate(layout) == nil {
+		t.Error("a drain daemon without a size validated")
+	}
+
+	if bad := (daemon.Spec{Name: "bsq-v", Kind: "standby", Image: "/x"}); bad.Validate(layout) == nil {
+		t.Error("an unknown kind validated")
+	}
+
+	if bad := (daemon.Spec{Name: "bsq-v", Image: "/x", Size: 1000}); bad.Validate(layout) == nil {
+		t.Error("a size that is not a multiple of a sector validated")
+	}
+}
+
+func exportOf(t *testing.T, args []string) string {
+	t.Helper()
+
+	for i, arg := range args {
+		if arg == "--export" {
+			return args[i+1]
+		}
+	}
+
+	t.Fatal("no export")
+
+	return ""
+}
+
+func TestInflightBound(t *testing.T) {
+	spec := daemon.Spec{Name: "bsq-v", Image: "/x"}
+	if got := spec.InflightBound(1280 << 10); got != 4*256*(1280<<10) {
+		t.Fatalf("bound = %d", got)
+	}
+}

@@ -99,6 +99,17 @@ func (b *Bus) Inflight(disk string) (int64, error) {
 	return total, nil
 }
 
+// sectorBytes is the unit of /sys/block/<disk>/size, whatever the
+// disk's logical block size.
+const sectorBytes = 512
+
+// DiskBytes reads the size of disk (a /dev path) in bytes.
+func (b *Bus) DiskBytes(disk string) (int64, error) {
+	sectors, err := b.readInt("block", filepath.Base(disk), "size")
+
+	return sectors * sectorBytes, err
+}
+
 // MaxSectorsKiB reads the largest request the block layer builds for
 // disk, in KiB.
 func (b *Bus) MaxSectorsKiB(disk string) (int64, error) {

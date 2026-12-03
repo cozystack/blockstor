@@ -82,6 +82,7 @@ func (p *fakeProcess) finish(err error) {
 
 type fakeLauncher struct {
 	t        *testing.T
+	sys      string // the fake sysfs root, where the daemon's VDUSE device appears
 	behave   behaviour
 	mu       sync.Mutex
 	commands []daemon.Command
@@ -117,6 +118,8 @@ func (l *fakeLauncher) Launch(cmd *daemon.Command) (daemon.Process, error) {
 		}
 	}
 
+	l.createVDUSE(cmd.Args)
+
 	srv, err := qmptest.Listen(context.Background(), sock)
 	if err != nil {
 		l.t.Fatal(err)
@@ -147,6 +150,63 @@ func (l *fakeLauncher) Launch(cmd *daemon.Command) (daemon.Process, error) {
 	}
 
 	return proc, nil
+}
+
+// createVDUSE plays the kernel's side of a vduse-blk export: the device
+// appears in the vduse class with the default msg_timeout, unless it is
+// already there from an earlier daemon.
+func (l *fakeLauncher) createVDUSE(args []string) {
+	for i, arg := range args {
+		if arg != "--export" {
+			continue
+		}
+
+		var export struct {
+			Name string `json:"name"`
+		}
+
+		if err := json.Unmarshal([]byte(args[i+1]), &export); err != nil {
+			l.t.Fatal(err)
+		}
+
+		dir := filepath.Join(l.sys, "class", "vduse", export.Name)
+		if _, err := os.Stat(dir); err == nil {
+			return
+		}
+
+		_ = os.MkdirAll(dir, 0o755)
+		_ = os.WriteFile(filepath.Join(dir, "msg_timeout"), []byte("30\n"), 0o644)
+	}
+}
+
+// graph is the drivers of the --blockdev options of a command.
+func graph(t *testing.T, cmd *daemon.Command) []string {
+	t.Helper()
+
+	var out []string
+
+	for i, arg := range cmd.Args {
+		if arg != "--blockdev" {
+			continue
+		}
+
+		var node struct {
+			Driver   string `json:"driver"`
+			Filename string `json:"filename"`
+		}
+
+		mustJSON(t, cmd.Args[i+1], &node)
+		out = append(out, node.Driver+node.Filename)
+	}
+
+	return out
+}
+
+func (l *fakeLauncher) lastCommand() daemon.Command {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	return l.commands[len(l.commands)-1]
 }
 
 func (l *fakeLauncher) lastServer() *qmptest.Server {
@@ -223,7 +283,7 @@ func newHarness(t *testing.T, behave behaviour) *harness {
 	_ = os.MkdirAll(filepath.Join(h.sys, "bus", "vdpa", "devices"), 0o755)
 
 	h.exec = &busExec{sys: h.sys, disk: true}
-	h.launcher = &fakeLauncher{t: t, behave: behave}
+	h.launcher = &fakeLauncher{t: t, sys: h.sys, behave: behave}
 	h.mgr = &daemon.Manager{
 		Layout:       daemon.Layout{Root: filepath.Join(root, "s")},
 		Launcher:     h.launcher,
@@ -231,7 +291,7 @@ func newHarness(t *testing.T, behave behaviour) *harness {
 		StartTimeout: 2 * time.Second,
 		StopTimeout:  200 * time.Millisecond,
 	}
-	h.spec = daemon.Spec{Name: "bsq-v", Image: "/dev/vg/lv"}
+	h.spec = daemon.Spec{Name: "bsq-v", Image: "/dev/vg/lv", Size: 1 << 30}
 
 	return h
 }
@@ -356,7 +416,13 @@ func TestDetachOfDeadDaemonRevivesIt(t *testing.T) {
 		t.Fatal("talked to a dead daemon")
 	}
 
-	// A new daemon was started and torn down in order.
+	// A drain daemon was started in its place, never on the image, and
+	// torn down in order.
+	if got := graph(t, &h.launcher.commands[len(h.launcher.commands)-1]); strings.Join(got, ",") !=
+		"null-co,blkdebug,raw" {
+		t.Fatalf("revived graph = %v", got)
+	}
+
 	if got := h.launcher.lastServer().Commands(); strings.Join(got, ",") !=
 		"qmp_capabilities,query-block-exports,block-export-del,quit" {
 		t.Fatalf("revived daemon got %v", got)
@@ -364,6 +430,79 @@ func TestDetachOfDeadDaemonRevivesIt(t *testing.T) {
 
 	if exists, _ := h.mgr.Bus.Exists("bsq-v"); exists {
 		t.Fatal("device left on the bus")
+	}
+}
+
+func TestDrainTakesTheSizeOfTheDisk(t *testing.T) {
+	h := newHarness(t, behaviour{})
+	h.spec.Size = 0
+	ctx := context.Background()
+
+	d, _, err := h.mgr.Attach(ctx, &h.spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_ = os.MkdirAll(filepath.Join(h.dev, "vduse"), 0o755)
+	_ = os.WriteFile(filepath.Join(h.dev, "vduse", "bsq-v"), nil, 0o600)
+	_ = os.MkdirAll(filepath.Join(h.sys, "block", "vdz"), 0o755)
+	_ = os.WriteFile(filepath.Join(h.sys, "block", "vdz", "size"), []byte("4096\n"), 0o644)
+
+	h.mgr.Kill(d)
+
+	if err := h.mgr.Detach(ctx, d); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := h.launcher.lastCommand()
+	if !strings.Contains(strings.Join(cmd.Args, " "), `"size":2097152`) {
+		t.Fatalf("drain args = %v", cmd.Args)
+	}
+}
+
+func TestAttachSetsMsgTimeout(t *testing.T) {
+	h := newHarness(t, behaviour{})
+	ctx := context.Background()
+
+	d, _, err := h.mgr.Attach(ctx, &h.spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if got, err := h.mgr.Bus.MsgTimeout("bsq-v"); err != nil || got != 0 {
+		t.Fatalf("msg_timeout = %d, %v", got, err)
+	}
+
+	// A reattach sets it again: the device may come from a supervisor
+	// that did not.
+	h.mgr.Kill(d)
+	_ = os.WriteFile(filepath.Join(h.sys, "class", "vduse", "bsq-v", "msg_timeout"), []byte("30\n"), 0o644)
+
+	d, _, err = h.mgr.Attach(ctx, &h.spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer h.mgr.Kill(d)
+
+	if got, err := h.mgr.Bus.MsgTimeout("bsq-v"); err != nil || got != 0 {
+		t.Fatalf("msg_timeout after reattach = %d, %v", got, err)
+	}
+}
+
+func TestAttachWithoutMsgTimeoutRollsBack(t *testing.T) {
+	h := newHarness(t, behaviour{})
+	// A device without the attribute: a kernel this cannot be made safe
+	// on. Nothing may be put on the bus.
+	_ = os.MkdirAll(filepath.Join(h.sys, "class", "vduse"), 0o755)
+	_ = os.WriteFile(filepath.Join(h.sys, "class", "vduse", "bsq-v"), nil, 0o644)
+
+	if _, _, err := h.mgr.Attach(context.Background(), &h.spec); err == nil {
+		t.Fatal("attach without msg_timeout succeeded")
+	}
+
+	if got := h.busCalls(); slices.ContainsFunc(got, func(c string) bool { return strings.Contains(c, "dev add") }) {
+		t.Fatalf("bus calls = %q", got)
 	}
 }
 
