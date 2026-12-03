@@ -1,0 +1,380 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/*
+Copyright 2026 Cozystack contributors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+// Package member is a satellite's part in the shared spaces its node has
+// pools in (docs/shared-lun.md 4.3, 5.1): it checks that the node sees the
+// space's volume group, adopts a volume group made by hand when the space
+// names it to, and stands as a candidate for the space's coordinator.
+package member
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/go-logr/logr"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	coordinationv1client "k8s.io/client-go/kubernetes/typed/coordination/v1"
+	"k8s.io/client-go/util/retry"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
+	"github.com/cozystack/blockstor/pkg/naming"
+	"github.com/cozystack/blockstor/pkg/sharedlun/coordinator"
+	"github.com/cozystack/blockstor/pkg/sharedlun/vg"
+)
+
+// Reasons a node's pool of a space is not usable.
+const (
+	ReasonNoSharedSpace         = "NoSharedSpace"
+	ReasonNotInitialized        = "NotInitialized"
+	ReasonDevicesNotFound       = "DevicesNotFound"
+	ReasonVGNotFound            = "VGNotFound"
+	ReasonVGMismatch            = "VGMismatch"
+	ReasonAutoactivationEnabled = "AutoactivationEnabled"
+)
+
+// errAutoactivation refuses to adopt a volume group whose LVs every host
+// would activate at boot (D7).
+var errAutoactivation = errors.New("the volume group has autoactivation enabled; run vgchange --setautoactivation n first")
+
+// Devices is the device resolution of D8, with the scan adoption needs.
+type Devices interface {
+	coordinator.DeviceResolver
+	Scan(ctx context.Context) (map[string][]string, error)
+}
+
+// Client is what a member reads and writes the shared objects with.
+type Client = client.Client
+
+// Member is one satellite's view of the shared spaces.
+type Member struct {
+	Node    string
+	Client  Client
+	LVM     vg.LVM
+	Devices Devices
+	Log     logr.Logger
+}
+
+// PoolState is what a node's pool of a space reports.
+type PoolState struct {
+	// Reason is empty when the node sees the space's volume group.
+	Reason   string
+	Message  string
+	TotalKib int64
+	FreeKib  int64
+}
+
+// CheckPool reports whether this node sees the volume group of space id
+// with the recorded UUID (4.3), adopting a hand-made volume group first
+// when the space names this node to adopt from.
+func (m *Member) CheckPool(ctx context.Context, spaceID string) PoolState {
+	var space crdv1alpha1.SharedSpace
+
+	err := m.Client.Get(ctx, client.ObjectKey{Name: spaceID}, &space)
+	if err != nil {
+		return PoolState{Reason: ReasonNoSharedSpace, Message: err.Error()}
+	}
+
+	if space.Status.VGUUID == "" {
+		if !strings.EqualFold(space.Annotations[crdv1alpha1.SharedSpaceAdoptNodeAnnotation], m.Node) {
+			return PoolState{Reason: ReasonNotInitialized, Message: "shared space " + spaceID + " has no volume group yet"}
+		}
+
+		state := m.adopt(ctx, &space)
+		if state.Reason != "" {
+			return state
+		}
+	}
+
+	devs, err := m.Devices.Resolve(ctx, space.Status.PVUUIDs)
+	if err != nil {
+		return PoolState{Reason: ReasonDevicesNotFound, Message: err.Error()}
+	}
+
+	info, err := m.LVM.ReadVG(ctx, space.Spec.VGName, devs)
+	if err != nil {
+		return PoolState{Reason: ReasonVGNotFound, Message: err.Error()}
+	}
+
+	if info.UUID != space.Status.VGUUID {
+		return PoolState{Reason: ReasonVGMismatch, Message: fmt.Sprintf(
+			"volume group %s on %v has UUID %s, shared space %s records %s",
+			space.Spec.VGName, devs, info.UUID, spaceID, space.Status.VGUUID)}
+	}
+
+	return PoolState{TotalKib: info.SizeKib, FreeKib: info.FreeKib}
+}
+
+// adopt fills an uninitialised space from the volume group this node sees
+// under its name (4.3), refusing one with autoactivation on. It writes
+// nothing to the LUN.
+func (m *Member) adopt(ctx context.Context, space *crdv1alpha1.SharedSpace) PoolState {
+	devs, uuids, state := m.pvsOf(ctx, space.Spec.VGName)
+	if state.Reason != "" {
+		return state
+	}
+
+	info, err := m.LVM.ReadVG(ctx, space.Spec.VGName, devs)
+	if err != nil {
+		return PoolState{Reason: ReasonVGNotFound, Message: err.Error()}
+	}
+
+	if info.AutoActivation {
+		m.setInitialized(ctx, space.Name, metav1.ConditionFalse, ReasonAutoactivationEnabled, errAutoactivation.Error())
+
+		return PoolState{Reason: ReasonAutoactivationEnabled, Message: errAutoactivation.Error()}
+	}
+
+	err = m.updateSpace(ctx, space.Name, func(status *crdv1alpha1.SharedSpaceStatus) {
+		if status.VGUUID != "" {
+			return
+		}
+
+		status.VGUUID = info.UUID
+		status.PVUUIDs = uuids
+		status.ExtentSizeKib = info.ExtentSizeKib
+		status.TotalCapacity = info.SizeKib
+		status.FreeCapacity = info.FreeKib
+		meta.SetStatusCondition(&status.Conditions, metav1.Condition{
+			Type: crdv1alpha1.SharedSpaceConditionInitialized, Status: metav1.ConditionTrue,
+			Reason: "Adopted", Message: "adopted from what " + m.Node + " sees",
+		})
+	})
+	if err != nil {
+		return PoolState{Reason: ReasonNotInitialized, Message: err.Error()}
+	}
+
+	space.Status.VGUUID = info.UUID
+	space.Status.PVUUIDs = uuids
+
+	return PoolState{}
+}
+
+// pvsOf finds the devices and PV UUIDs of the volume group vgName among
+// the PVs this node sees.
+func (m *Member) pvsOf(ctx context.Context, vgName string) ([]string, []string, PoolState) {
+	found, err := m.Devices.Scan(ctx)
+	if err != nil {
+		return nil, nil, PoolState{Reason: ReasonDevicesNotFound, Message: err.Error()}
+	}
+
+	var all []string
+	for _, devs := range found {
+		all = append(all, devs...)
+	}
+
+	if len(all) == 0 {
+		return nil, nil, PoolState{Reason: ReasonVGNotFound, Message: "no PV on this node"}
+	}
+
+	pvs, err := m.LVM.PVs(ctx, all)
+	if err != nil {
+		return nil, nil, PoolState{Reason: ReasonVGNotFound, Message: err.Error()}
+	}
+
+	var devs, uuids []string
+
+	for _, pv := range pvs {
+		if pv.VGName == vgName {
+			devs = append(devs, pv.Device)
+			uuids = append(uuids, pv.UUID)
+		}
+	}
+
+	if len(devs) == 0 {
+		return nil, nil, PoolState{Reason: ReasonVGNotFound, Message: "no PV of volume group " + vgName + " on this node"}
+	}
+
+	return devs, uuids, PoolState{}
+}
+
+func (m *Member) setInitialized(ctx context.Context, spaceID string, status metav1.ConditionStatus, reason, message string) {
+	err := m.updateSpace(ctx, spaceID, func(s *crdv1alpha1.SharedSpaceStatus) {
+		meta.SetStatusCondition(&s.Conditions, metav1.Condition{
+			Type: crdv1alpha1.SharedSpaceConditionInitialized, Status: status, Reason: reason, Message: message,
+		})
+	})
+	if err != nil {
+		m.Log.Info("set Initialized", "space", spaceID, "err", err)
+	}
+}
+
+func (m *Member) updateSpace(ctx context.Context, spaceID string, mutate func(*crdv1alpha1.SharedSpaceStatus)) error {
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var space crdv1alpha1.SharedSpace
+
+		err := m.Client.Get(ctx, client.ObjectKey{Name: spaceID}, &space)
+		if err != nil {
+			return err //nolint:wrapcheck // wrapped below
+		}
+
+		mutate(&space.Status)
+
+		return m.Client.Status().Update(ctx, &space)
+	})
+	if err != nil {
+		return fmt.Errorf("update shared space %s: %w", spaceID, err)
+	}
+
+	return nil
+}
+
+// Runner stands this node as a candidate for the coordinator of every
+// space it has a pool of and sees (5.1), or that it is named to
+// initialise. Before it stands, it clears a coordinator.node or
+// creatingNode an earlier run of this node left, once no LVM command of
+// the space is alive on the host (D30); while one is, it does not stand.
+type Runner struct {
+	Member
+
+	Namespace string
+	Leases    coordinationv1client.LeasesGetter
+	Processes coordinator.Processes
+	Timings   coordinator.Timings
+	BackupDir string
+	// Interval is how often the pools are looked at.
+	Interval time.Duration
+
+	mu      sync.Mutex
+	running map[string]context.CancelFunc
+}
+
+// NeedLeaderElection implements manager.LeaderElectionRunnable: every
+// satellite runs it.
+func (*Runner) NeedLeaderElection() bool { return false }
+
+// Start implements manager.Runnable.
+func (r *Runner) Start(ctx context.Context) error {
+	ticker := time.NewTicker(r.Interval)
+	defer ticker.Stop()
+
+	for {
+		r.sync(ctx)
+
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+		}
+	}
+}
+
+// sync starts a candidate for each space of this node's shared pools that
+// qualifies, and stops the candidates of spaces it has no pool in.
+func (r *Runner) sync(ctx context.Context) {
+	spaces, err := r.spaces(ctx)
+	if err != nil {
+		r.Log.Info("list shared pools", "err", err)
+
+		return
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if r.running == nil {
+		r.running = map[string]context.CancelFunc{}
+	}
+
+	for spaceID, cancel := range r.running {
+		if !spaces[spaceID] {
+			cancel()
+			delete(r.running, spaceID)
+		}
+	}
+
+	for spaceID := range spaces {
+		if _, ok := r.running[spaceID]; ok || !r.candidate(ctx, spaceID) {
+			continue
+		}
+
+		cfg := r.config(spaceID)
+
+		err = coordinator.ReleaseStale(ctx, &cfg, r.Processes)
+		if err != nil {
+			r.Log.Info("not a candidate yet", "space", spaceID, "err", err)
+
+			continue
+		}
+
+		// The cancel is kept in running and called when the node leaves
+		// the space; ctx ending stops the candidate too.
+		termCtx, cancel := context.WithCancel(ctx) //nolint:gosec // G118: called from running
+		r.running[spaceID] = cancel
+		elector := &coordinator.Elector{Config: cfg, Namespace: r.Namespace, Leases: r.Leases}
+
+		go func() {
+			err := elector.Run(termCtx)
+			if err != nil {
+				r.Log.Info("coordinator candidate stopped", "space", spaceID, "err", err)
+			}
+		}()
+	}
+}
+
+// spaces lists the spaces this node has a shared pool of.
+func (r *Runner) spaces(ctx context.Context) (map[string]bool, error) {
+	var pools crdv1alpha1.StoragePoolList
+
+	err := r.Client.List(ctx, &pools)
+	if err != nil {
+		return nil, fmt.Errorf("list storage pools: %w", err)
+	}
+
+	out := map[string]bool{}
+
+	for i := range pools.Items {
+		pool := &pools.Items[i]
+		if naming.Same(pool.Spec.NodeName, r.Node) && apiv1.IsSharedPoolKind(pool.Spec.ProviderKind) &&
+			pool.Spec.SharedSpaceID != "" && pool.DeletionTimestamp.IsZero() {
+			out[pool.Spec.SharedSpaceID] = true
+		}
+	}
+
+	return out, nil
+}
+
+// candidate is 5.1's rule: a node that sees the volume group with the
+// recorded UUID, or, before there is one, the node the claim names.
+func (r *Runner) candidate(ctx context.Context, spaceID string) bool {
+	var space crdv1alpha1.SharedSpace
+
+	err := r.Client.Get(ctx, client.ObjectKey{Name: spaceID}, &space)
+	if err != nil {
+		return false
+	}
+
+	if space.Status.VGUUID == "" {
+		return strings.EqualFold(space.Annotations[crdv1alpha1.SharedSpaceInitNodeAnnotation], r.Node)
+	}
+
+	return r.CheckPool(ctx, spaceID).Reason == ""
+}
+
+func (r *Runner) config(spaceID string) coordinator.Config {
+	return coordinator.Config{
+		Node: r.Node, SpaceID: spaceID, Client: r.Client, LVM: r.LVM, Devices: r.Devices,
+		BackupDir: r.BackupDir, Timings: r.Timings, Log: r.Log.WithValues("space", spaceID),
+	}
+}

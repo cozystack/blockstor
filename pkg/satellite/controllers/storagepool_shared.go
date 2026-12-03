@@ -1,0 +1,123 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/*
+Copyright 2026 Cozystack contributors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controllers
+
+import (
+	"context"
+	"time"
+
+	"github.com/cockroachdb/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes"
+	"sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/manager"
+
+	blockstoriov1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	"github.com/cozystack/blockstor/pkg/sharedlun/coordinator"
+	"github.com/cozystack/blockstor/pkg/sharedlun/member"
+	"github.com/cozystack/blockstor/pkg/sharedlun/vg"
+)
+
+// StoragePoolConditionVolumeGroup is True on a shared pool whose node sees
+// the space's volume group with the recorded UUID (docs/shared-lun.md 4.3).
+const StoragePoolConditionVolumeGroup = "VolumeGroup"
+
+// sharedRunnerInterval is how often the satellite looks at its shared
+// pools to stand as a candidate for their spaces' coordinators.
+const sharedRunnerInterval = 10 * time.Second
+
+// wireSharedDefaults gives the shared-LUN fields their production values.
+func wireSharedDefaults(cfg *Config) {
+	if cfg.SharedLVM == nil {
+		cfg.SharedLVM = &vg.Commands{Exec: cfg.Exec}
+	}
+
+	if cfg.SharedDevices == nil {
+		cfg.SharedDevices = &vg.SysfsDevices{Exec: cfg.Exec}
+	}
+}
+
+// sharedMember is this satellite's view of the shared spaces.
+func sharedMember(cfg *Config, cli member.Client) member.Member {
+	return member.Member{
+		Node: cfg.NodeName, Client: cli, LVM: cfg.SharedLVM, Devices: cfg.SharedDevices,
+		Log: log.Log.WithName("shared-lun"),
+	}
+}
+
+// writeSharedCapacity is writeCapacity for a pool of a shared kind: the
+// node must see the space's volume group with the recorded UUID, or the
+// pool is Faulty with the reason in its VolumeGroup condition. The
+// capacity is the volume group's, as for a local LVM pool; it also proves
+// the node sees it (4.4).
+func (r *StoragePoolReconciler) writeSharedCapacity(ctx context.Context, pool *blockstoriov1alpha1.StoragePool) {
+	logger := log.FromContext(ctx).WithValues("storagepool", pool.Name)
+
+	m := sharedMember(&r.Config, r.Client)
+	state := m.CheckPool(ctx, pool.Spec.SharedSpaceID)
+
+	cond := metav1.Condition{
+		Type: StoragePoolConditionVolumeGroup, Status: metav1.ConditionTrue,
+		Reason: "Matches", Message: "this node sees the shared space's volume group",
+	}
+
+	if state.Reason != "" {
+		cond.Status, cond.Reason, cond.Message = metav1.ConditionFalse, state.Reason, state.Message
+	}
+
+	changed := meta.SetStatusCondition(&pool.Status.Conditions, cond)
+	missing := state.Reason != ""
+
+	if !changed && pool.Status.PoolMissing == missing &&
+		pool.Status.FreeCapacity == state.FreeKib && pool.Status.TotalCapacity == state.TotalKib {
+		return
+	}
+
+	pool.Status.PoolMissing = missing
+	pool.Status.FreeCapacity = state.FreeKib
+	pool.Status.TotalCapacity = state.TotalKib
+	pool.Status.SupportsSnapshots = false
+
+	err := r.Status().Update(ctx, pool)
+	if err != nil {
+		logger.Info("Status.Update for a shared pool", "err", err)
+	}
+}
+
+// addSharedRunner registers the runnable that stands this node as a
+// candidate for its shared spaces' coordinators.
+func addSharedRunner(mgr manager.Manager, cfg *Config) error {
+	clientset, err := kubernetes.NewForConfig(mgr.GetConfig())
+	if err != nil {
+		return errors.Wrap(err, "coordination client for shared spaces")
+	}
+
+	runner := &member.Runner{
+		Member:    sharedMember(cfg, mgr.GetClient()),
+		Namespace: cfg.Namespace,
+		Leases:    clientset.CoordinationV1(),
+		Processes: coordinator.HostProcesses{},
+		Timings:   coordinator.DefaultTimings(),
+		BackupDir: coordinator.DefaultBackupDir,
+		Interval:  sharedRunnerInterval,
+	}
+
+	return errors.Wrap(mgr.Add(runner), "add the shared-space runner")
+}

@@ -38,6 +38,7 @@ import (
 
 	blockstoriov1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	"github.com/cozystack/blockstor/pkg/naming"
+	"github.com/cozystack/blockstor/pkg/satellite"
 )
 
 // HeartbeatPeriod is the cadence at which the satellite stamps
@@ -326,6 +327,7 @@ func (h *HeartbeatRunnable) stamp(ctx context.Context, logger logr.Logger) error
 		Status: blockstoriov1alpha1.NodeStatus{
 			LastHeartbeatTime:    &now,
 			SatelliteIncarnation: h.Incarnation,
+			StorageProviders:     satellite.ServedProviderKinds(),
 			Conditions: []metav1.Condition{
 				{
 					Type:               blockstoriov1alpha1.NodeConditionReady,

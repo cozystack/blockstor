@@ -58,6 +58,18 @@ const (
 	propStorPoolName = "StorDriver/StorPoolName"
 )
 
+// ServedProviderKinds are the pool kinds NewProviderFromKind serves. The
+// heartbeat reports them on the Node, so a pool of a kind an older
+// satellite does not know is not created on its node (docs/shared-lun.md
+// 11).
+func ServedProviderKinds() []string {
+	return []string{
+		ProviderKindLVM, ProviderKindLVMThin, ProviderKindZFS, ProviderKindZFSThin,
+		ProviderKindFile, ProviderKindFileThin, ProviderKindSharedLVM, ProviderKindSharedLVMThin,
+		ProviderKindDiskless,
+	}
+}
+
 // NewProviderFromKind instantiates the matching `storage.Provider`
 // for the upstream-LINSTOR provider kind, reading kind-specific
 // configuration from the props bag. Phase 10.5: replaces the
