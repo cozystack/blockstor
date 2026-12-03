@@ -568,7 +568,7 @@ func (c *Coordinator) lostKey(ctx context.Context, dev reservation.Device, space
 		return nil
 	}
 
-	return c.observe(ctx, crdv1alpha1.SharedSpaceNodeReservation{
+	return c.observe(ctx, &crdv1alpha1.SharedSpaceNodeReservation{
 		Node: m.Node, State: crdv1alpha1.SharedSpaceNodeUnregistered, KeyEpoch: m.KeyEpoch,
 		Reason: reservation.ReasonRegistrationLost,
 	}, func(cur crdv1alpha1.SharedSpaceNodeReservation) bool {
@@ -621,7 +621,7 @@ func (c *Coordinator) fence(ctx context.Context, dev reservation.Device, own uin
 		return err
 	}
 
-	err = c.observe(ctx, crdv1alpha1.SharedSpaceNodeReservation{
+	err = c.observe(ctx, &crdv1alpha1.SharedSpaceNodeReservation{
 		Node: m.Node, State: crdv1alpha1.SharedSpaceNodeFenced, KeyEpoch: m.KeyEpoch, Preempted: true, Reason: m.Evidence,
 	}, nil)
 	if err != nil {
@@ -754,10 +754,12 @@ func (c *Coordinator) preemptStale(dev reservation.Device, own uint64, keys []ui
 
 // observe upserts one node's entry in status.reservations.nodes, when
 // match accepts the current entry (or there is none, or match is nil).
-func (c *Coordinator) observe(ctx context.Context, next crdv1alpha1.SharedSpaceNodeReservation,
+// The node's own report of its kernel log is kept.
+func (c *Coordinator) observe(ctx context.Context, entry *crdv1alpha1.SharedSpaceNodeReservation,
 	match func(crdv1alpha1.SharedSpaceNodeReservation) bool,
 ) error {
 	return c.updateSpace(ctx, func(space *crdv1alpha1.SharedSpace) bool {
+		next := *entry
 		nodes := space.Status.Reservations.Nodes
 
 		i := slices.IndexFunc(nodes, func(e crdv1alpha1.SharedSpaceNodeReservation) bool { return naming.Same(e.Node, next.Node) })
@@ -769,6 +771,7 @@ func (c *Coordinator) observe(ctx context.Context, next crdv1alpha1.SharedSpaceN
 			return true
 		}
 
+		next.ConflictsUnwatched = nodes[i].ConflictsUnwatched
 		if (match != nil && !match(nodes[i])) || nodes[i] == next {
 			return false
 		}

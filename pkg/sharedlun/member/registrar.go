@@ -434,7 +434,9 @@ func collision(space *crdv1alpha1.SharedSpace, node string, hash func(string) ui
 func (r *Runner) writeEntry(ctx context.Context, spaceID string, member crdv1alpha1.SharedSpaceMember,
 	state crdv1alpha1.SharedSpaceNodeReservationState, reason string,
 ) error {
-	next := crdv1alpha1.SharedSpaceNodeReservation{Node: r.Node, State: state, KeyEpoch: member.KeyEpoch, Reason: reason}
+	next := crdv1alpha1.SharedSpaceNodeReservation{
+		Node: r.Node, State: state, KeyEpoch: member.KeyEpoch, Reason: reason, ConflictsUnwatched: r.conflictsUnwatched(),
+	}
 
 	var space crdv1alpha1.SharedSpace
 
@@ -466,6 +468,14 @@ func (r *Runner) writeEntry(ctx context.Context, spaceID string, member crdv1alp
 		next.Node = nodes[i].Node
 		nodes[i] = next
 	})
+}
+
+func (r *Runner) conflictsUnwatched() string {
+	if reason := r.unwatched.Load(); reason != nil {
+		return *reason
+	}
+
+	return ""
 }
 
 func (r *Runner) reader() client.Reader {

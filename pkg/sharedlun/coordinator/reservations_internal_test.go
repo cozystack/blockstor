@@ -203,9 +203,28 @@ func (w *prWorld) setMember(t *testing.T, node string, change func(*crdv1alpha1.
 func (w *prWorld) setObserved(t *testing.T, e crdv1alpha1.SharedSpaceNodeReservation) {
 	t.Helper()
 
-	err := w.coord.observe(t.Context(), e, nil)
+	err := w.coord.observe(t.Context(), &e, nil)
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+// m4 of review r3: the coordinator's write of a node's entry keeps the
+// node's own report that its kernel log is not watched.
+func TestTheCoordinatorKeepsTheWatcherReport(t *testing.T) {
+	t.Parallel()
+
+	w := newPRWorld(t, nil)
+	w.setObserved(t, crdv1alpha1.SharedSpaceNodeReservation{
+		Node: peer, State: crdv1alpha1.SharedSpaceNodeRegistered, KeyEpoch: 1, ConflictsUnwatched: "permission denied",
+	})
+	w.setObserved(t, crdv1alpha1.SharedSpaceNodeReservation{
+		Node: peer, State: crdv1alpha1.SharedSpaceNodeFenced, KeyEpoch: 1,
+	})
+
+	seen, _ := attach.Observed(ptr(getSpace(t, w.cli)), peer)
+	if seen.State != crdv1alpha1.SharedSpaceNodeFenced || seen.ConflictsUnwatched != "permission denied" {
+		t.Fatalf("got %+v", seen)
 	}
 }
 

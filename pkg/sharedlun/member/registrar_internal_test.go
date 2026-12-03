@@ -520,6 +520,25 @@ func TestOnlyALiveCoordinatorIsWaitedFor(t *testing.T) {
 	}
 }
 
+// m4 of review r3: a node whose kernel log cannot be read says so in its
+// entry.
+func TestTheEntryTellsTheConflictsAreUnwatched(t *testing.T) {
+	t.Parallel()
+
+	w := newRegWorld(t, 1, nil)
+	w.runner.Swept.Mark("san-a")
+	w.runner.ConflictsUnwatched("open the kernel log: permission denied")
+
+	err := w.register(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if seen := w.entry(t); seen.ConflictsUnwatched != "open the kernel log: permission denied" {
+		t.Fatalf("want the reason in the entry, got %+v", seen)
+	}
+}
+
 // movingReader answers the space as stored, and after the first read
 // with node-b's member moved by change.
 type movingReader struct {

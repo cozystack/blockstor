@@ -28,6 +28,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -283,6 +284,14 @@ type Runner struct {
 
 	devMu   sync.Mutex
 	devices map[string][]string
+
+	unwatched atomic.Pointer[string]
+}
+
+// ConflictsUnwatched records why the kernel log cannot be watched for
+// reservation conflicts; the registrar reports it in this node's entry.
+func (r *Runner) ConflictsUnwatched(reason string) {
+	r.unwatched.Store(&reason)
 }
 
 // NeedLeaderElection implements manager.LeaderElectionRunnable: every

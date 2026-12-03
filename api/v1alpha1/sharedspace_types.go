@@ -275,6 +275,14 @@ type SharedSpaceNodeReservation struct {
 	// +kubebuilder:validation:MaxLength=1024
 	// +optional
 	Reason string `json:"reason,omitempty"`
+
+	// conflictsUnwatched says why the node's satellite cannot read the
+	// kernel log for reservation conflicts (dmesg_restrict, no
+	// CAP_SYSLOG); a lost registration is then found only by the
+	// periodic check. Empty while the log is watched.
+	// +kubebuilder:validation:MaxLength=1024
+	// +optional
+	ConflictsUnwatched string `json:"conflictsUnwatched,omitempty"`
 }
 
 // SharedSpaceReservations is the state of the space's persistent

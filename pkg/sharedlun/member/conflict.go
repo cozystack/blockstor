@@ -36,7 +36,7 @@ import (
 // with RESERVATION CONFLICT: "sd 7:0:0:0: reservation conflict" from the
 // SCSI disk driver, and "reservation conflict error, dev sdb, ..." from
 // the block layer.
-const conflictText = "reservation conflict"
+const conflictText = "reservation conflict" // matched without case: NVMe logs "Reservation Conflict"
 
 // ConflictWatcher wakes the runner as soon as the kernel logs a
 // reservation conflict on a device of a shared space (B1 of review r2),
@@ -51,6 +51,9 @@ type ConflictWatcher struct {
 	Wake chan<- struct{}
 	// Log tells when the kernel log cannot be read.
 	Log logr.Logger
+	// Unwatched is told why the kernel log cannot be read; nil tells
+	// nobody.
+	Unwatched func(reason string)
 }
 
 // NeedLeaderElection implements manager.LeaderElectionRunnable: every
@@ -63,6 +66,10 @@ func (w *ConflictWatcher) Start(ctx context.Context) error {
 	err := w.Run(ctx)
 	if err != nil {
 		w.Log.Info("reservation conflicts are not watched; the registration check runs on its period", "err", err)
+
+		if w.Unwatched != nil {
+			w.Unwatched(err.Error())
+		}
 	}
 
 	return nil
@@ -108,11 +115,13 @@ func (w *ConflictWatcher) scan(log io.Reader) {
 
 // conflictOn reports a reservation conflict logged for one of names.
 func conflictOn(line string, names []string) bool {
+	line = strings.ToLower(line)
 	if !strings.Contains(line, conflictText) {
 		return false
 	}
 
 	return slices.ContainsFunc(names, func(name string) bool {
+		name = strings.ToLower(name)
 		for _, form := range []string{" " + name + ":", " dev " + name + ",", " " + name + " "} {
 			if strings.Contains(line, form) {
 				return true

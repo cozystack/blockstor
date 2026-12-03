@@ -43,6 +43,7 @@ type sharedSpaceCollector struct {
 	st           store.SharedStore
 	reservations *prometheus.Desc
 	fenced       *prometheus.Desc
+	unwatched    *prometheus.Desc
 }
 
 func newSharedSpaceCollector(st store.SharedStore) *sharedSpaceCollector {
@@ -58,6 +59,12 @@ func newSharedSpaceCollector(st store.SharedStore) *sharedSpaceCollector {
 			"1 when the node is fenced on the shared space (its reservation key preempted), 0 otherwise.",
 			[]string{labelSpace, labelNode}, nil,
 		),
+		unwatched: prometheus.NewDesc(
+			"blockstor_shared_space_node_conflicts_unwatched",
+			"1 when the node's satellite cannot read the kernel log for reservation conflicts, "+
+				"so a lost registration is found only by the periodic check; 0 otherwise.",
+			[]string{labelSpace, labelNode}, nil,
+		),
 	}
 }
 
@@ -66,6 +73,8 @@ func (c *sharedSpaceCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- c.reservations
 
 	ch <- c.fenced
+
+	ch <- c.unwatched
 }
 
 // Collect implements prometheus.Collector.
@@ -98,6 +107,9 @@ func (c *sharedSpaceCollector) Collect(ch chan<- prometheus.Metric) {
 		for _, entry := range r.Nodes {
 			ch <- prometheus.MustNewConstMetric(c.fenced, prometheus.GaugeValue,
 				boolGauge(entry.State == crdv1alpha1.SharedSpaceNodeFenced), spaces[i].Name, entry.Node)
+
+			ch <- prometheus.MustNewConstMetric(c.unwatched, prometheus.GaugeValue,
+				boolGauge(entry.ConflictsUnwatched != ""), spaces[i].Name, entry.Node)
 		}
 	}
 }

@@ -149,6 +149,7 @@ func addSharedRunner(mgr manager.Manager, cfg *Config, swept *member.Swept) erro
 	// check at once; without the log the period is the bound.
 	watcher := &member.ConflictWatcher{
 		Open: member.OpenKmsg, Names: runner.ConflictNames, Wake: runner.Wake, Log: runner.Log,
+		Unwatched: runner.ConflictsUnwatched,
 	}
 
 	return errors.Wrap(mgr.Add(watcher), "add the reservation-conflict watcher")

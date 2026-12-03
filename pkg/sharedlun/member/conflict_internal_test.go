@@ -27,6 +27,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/go-logr/logr"
 )
 
 // B1 of review r2: the kernel's reservation-conflict lines for a shared
@@ -43,6 +45,8 @@ func TestConflictOn(t *testing.T) {
 		"3,1004,1237,-;reservation conflict error, dev sdc, sector 0 op 0x1:(WRITE) flags":    false,
 		"6,1005,1238,-;sd 7:0:0:0: [sda] Attached SCSI disk":                                  false,
 		"3,1006,1239,-;reservation conflict error, dev sda1, sector 0":                        false,
+		"3,1007,1240,-;Reservation Conflict error, dev sdb, sector 0":                         true,
+		"4,1008,1241,-;nvme0n1: I/O Cmd(0x1) @ LBA 0, 8 blocks, Reservation Conflict":         false,
 	} {
 		if got := conflictOn(line, names); got != want {
 			t.Errorf("conflictOn(%q) = %v, want %v", line, got, want)
@@ -107,5 +111,22 @@ func TestTheWatcherWakesOnAConflict(t *testing.T) {
 	err := <-done
 	if err != nil {
 		t.Fatal(err)
+	}
+
+	// m4 of review r3: a kernel log that cannot be opened is reported.
+	var reason string
+
+	unreadable := &ConflictWatcher{
+		Open:      func() (io.ReadCloser, error) { return nil, os.ErrPermission },
+		Names:     func() []string { return nil },
+		Wake:      wake,
+		Log:       logr.Discard(),
+		Unwatched: func(r string) { reason = r },
+	}
+
+	_ = unreadable.Start(t.Context())
+
+	if !strings.Contains(reason, "permission denied") {
+		t.Fatalf("want the reason reported, got %q", reason)
 	}
 }
