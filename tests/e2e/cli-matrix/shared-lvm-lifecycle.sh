@@ -8,14 +8,16 @@
 # that see one LUN, and checks every step on the nodes themselves, not
 # only in the REST answer:
 #
-#   1. Pools. `ps cdp lvm` with a shared space initialises the LUN from
-#      node 1 (REST: the python client has no flag for the shared space);
-#      nodes 2 and 3 register `SHARED_LVM` pools of the same space. All
-#      three rows show one free space manager name and one capacity.
-#      Skipped when the space already exists (a stand keeps its LUN).
-#   2. Refusals before anything is placed: the qcow2 kind
-#      (`SHARED_LVM_THIN`) on `sp c` and on `ps cdp lvmthin`, DRBD over the
-#      shared pool.
+#   1. Pools (D53). When the space is new and the LUN has no volume group
+#      yet, the operator step of docs/usage.md: pvcreate and vgcreate with
+#      autoactivation off, run once in node 1's satellite pod. Then `sp c`
+#      of `SHARED_LVM` on all three nodes (REST: the python client has no
+#      shared kind); the first adopts the volume group. All three rows
+#      show one free space manager name and one capacity.
+#   2. Refusals before anything is placed: `ps cdp` with a shared space
+#      (400, with the commands to use, nothing created), a plain `ps cdp`
+#      on the LUN (refused, the volume group untouched), the qcow2 kind
+#      (`SHARED_LVM_THIN`) on `sp c`, DRBD over the shared pool.
 #   3. rd c / vd c / r c node1: one row, INACTIVE (D32), a SharedVolume
 #      that becomes Ready; nothing is mapped anywhere.
 #   4. make-available node1: the LV is mapped on node1 only; the row shows
@@ -38,8 +40,10 @@
 #   SHARED_VG       VG name (default: e2e_san)
 #   SHARED_POOL     storage pool name (default: san)
 #
-# The pools and the SharedSpace are left in place: initialising a LUN is
-# not repeatable without wiping it, which this cell never does.
+# The pools, the SharedSpace and the volume group are left in place:
+# creating the volume group is not repeatable without wiping the LUN,
+# which this cell never does. A LUN that carries any other signature
+# fails the cell.
 
 set -euo pipefail
 
@@ -182,11 +186,15 @@ trap cleanup EXIT
 # ---- 1. pools -------------------------------------------------------------
 echo "== 1. shared pool ${POOL} of space ${SPACE} on ${N1} ${N2} ${N3}"
 
-if ! kubectl get "sharedspaces.blockstor.org/${SPACE}" >/dev/null 2>&1; then
-    expect_rest 202 "" POST "/v1/physical-storage/${N1}" \
-        "{\"provider_kind\":\"LVM\",\"device_paths\":[\"${SHARED_DEVICE}\"],\"pool_name\":\"${VG}\",\"with_storage_pool\":{\"name\":\"${POOL}\",\"shared_space\":\"${SPACE}\"}}"
-    wait_until 180 "space ${SPACE} initialised" bash -c \
-        "[[ -n \"\$(kubectl get sharedspaces.blockstor.org/${SPACE} -o jsonpath='{.status.vgUUID}')\" ]]"
+# The operator step: the volume group, once, from one node. blkid exits 2
+# when it finds no signature; anything else on the device is not ours.
+if ! on_node "$N1" vgs "$VG" >/dev/null 2>&1; then
+    rc=0
+    on_node "$N1" blkid -p "$SHARED_DEVICE" >/dev/null 2>&1 || rc=$?
+    [[ "$rc" == 2 ]] || die "${SHARED_DEVICE} on ${N1} carries a signature and no volume group ${VG}; refusing to touch it"
+    on_node "$N1" pvcreate --metadatasize 64m --pvmetadatacopies 2 "$SHARED_DEVICE"
+    on_node "$N1" vgcreate --setautoactivation n --physicalextentsize 4m "$VG" "$SHARED_DEVICE"
+    echo "  ok: volume group ${VG} created on ${SHARED_DEVICE}"
 fi
 
 for n in "$N1" "$N2" "$N3"; do
@@ -195,6 +203,10 @@ for n in "$N1" "$N2" "$N3"; do
             "{\"storage_pool_name\":\"${POOL}\",\"provider_kind\":\"SHARED_LVM\",\"shared_space\":\"${SPACE}\",\"props\":{\"StorDriver/LvmVg\":\"${VG}\"}}"
     fi
 done
+
+space_vg_uuid() { kubectl get "sharedspaces.blockstor.org/${SPACE}" -o jsonpath='{.status.vgUUID}' 2>/dev/null; }
+wait_until 180 "space ${SPACE} adopted the volume group" bash -c "[[ -n \"\$(kubectl get sharedspaces.blockstor.org/${SPACE} -o jsonpath='{.status.vgUUID}')\" ]]"
+VG_UUID=$(space_vg_uuid)
 
 pool_rows_agree() {
     linstor_sp_l_json "$POOL" | python3 -c 'import json,sys
@@ -214,11 +226,24 @@ echo "== 2. refusals"
 
 expect_rest 400 "not served" POST "/v1/nodes/${N2}/storage-pools" \
     "{\"storage_pool_name\":\"${POOL}-thin\",\"provider_kind\":\"SHARED_LVM_THIN\",\"shared_space\":\"${SPACE}\",\"props\":{\"StorDriver/LvmVg\":\"${VG}\"}}"
-expect_rest 400 "not served" POST "/v1/physical-storage/${N2}" \
-    "{\"provider_kind\":\"LVM_THIN\",\"device_paths\":[\"${SHARED_DEVICE}\"],\"pool_name\":\"${VG}\",\"with_storage_pool\":{\"name\":\"${POOL}-thin\",\"shared_space\":\"${SPACE}-thin\"}}"
-if kubectl get "sharedspaces.blockstor.org/${SPACE}-thin" >/dev/null 2>&1; then
-    die "the refused lvmthin device pool claimed a space"
+
+# D53: ps cdp never makes a shared pool; the answer names the commands.
+expect_rest 400 "storage-pool create shared-lvm" POST "/v1/physical-storage/${N2}" \
+    "{\"provider_kind\":\"LVM\",\"device_paths\":[\"${SHARED_DEVICE}\"],\"pool_name\":\"${VG}\",\"with_storage_pool\":{\"name\":\"${POOL}-cdp\",\"shared_space\":\"${SPACE}-cdp\"}}"
+if kubectl get "sharedspaces.blockstor.org/${SPACE}-cdp" >/dev/null 2>&1; then
+    die "the refused device pool created a space"
 fi
+
+# A plain ps cdp on the LUN: the device carries the volume group, so it is
+# refused before anything is stamped (409 busy, or 404 when discovery
+# does not list it), and the volume group stays the same.
+got=$(rest POST "/v1/physical-storage/${N2}" \
+    "{\"provider_kind\":\"LVM\",\"device_paths\":[\"${SHARED_DEVICE}\"],\"pool_name\":\"${VG}-local\",\"with_storage_pool\":{\"name\":\"${POOL}-local\"}}")
+[[ "${got%% *}" == 409 || "${got%% *}" == 404 ]] || die "a plain ps cdp on the LUN answered: $got"
+sleep 10
+[[ "$(space_vg_uuid)" == "$VG_UUID" ]] || die "the volume group changed after a plain ps cdp"
+on_node "$N2" vgs "$VG" >/dev/null 2>&1 || die "${N2} no longer sees ${VG} after a plain ps cdp"
+echo "  ok: a plain ps cdp on the LUN left it alone"
 
 "${LCTL[@]}" resource-definition create "$RD_DRBD" --layer-list drbd,storage
 "${LCTL[@]}" volume-definition create "$RD_DRBD" 64M
