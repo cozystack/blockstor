@@ -279,7 +279,7 @@ func TestE2ELifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := s.susp.Hold(ctx, s.dmName, dm.ReasonHandover); err != nil {
+	if err := s.susp.Hold(ctx, s.dmName, dm.Reason("other")); err != nil {
 		t.Fatal(err)
 	}
 
@@ -306,7 +306,7 @@ func TestE2ELifecycle(t *testing.T) {
 	case <-time.After(time.Second):
 	}
 
-	if err := s.susp.Release(ctx, s.dmName, dm.ReasonHandover); err != nil {
+	if err := s.susp.Release(ctx, s.dmName, dm.Reason("other")); err != nil {
 		t.Fatal(err)
 	}
 
@@ -416,7 +416,7 @@ func TestE2EQuitKeepsDevice(t *testing.T) {
 
 	p1 := s.writePattern("p1", 0, 16)
 
-	if err := s.susp.Hold(ctx, s.dmName, dm.ReasonHandover); err != nil {
+	if err := s.susp.Hold(ctx, s.dmName, dm.Reason("other")); err != nil {
 		t.Fatal(err)
 	}
 
@@ -433,7 +433,7 @@ func TestE2EQuitKeepsDevice(t *testing.T) {
 		t.Logf("disk changed from %s to %s", disk, disk2)
 	}
 
-	if err := s.susp.Release(ctx, s.dmName, dm.ReasonHandover); err != nil {
+	if err := s.susp.Release(ctx, s.dmName, dm.Reason("other")); err != nil {
 		t.Fatal(err)
 	}
 

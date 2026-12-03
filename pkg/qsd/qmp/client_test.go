@@ -121,12 +121,7 @@ func TestCommandArguments(t *testing.T) {
 		{func() error { return cli.BlockResize(ctx, "fmt", 2<<30) }, "block_resize", `{"node-name":"fmt","size":2147483648}`},
 		{func() error { return cli.SetWriteThreshold(ctx, "proto", 100) }, "block-set-write-threshold", `{"node-name":"proto","write-threshold":100}`},
 		{func() error { return cli.BlockExportDel(ctx, "exp", qmp.ExportModeHard) }, "block-export-del", `{"id":"exp","mode":"hard"}`},
-		{func() error { return cli.BlockdevDel(ctx, "nbd0") }, "blockdev-del", `{"node-name":"nbd0"}`},
-		{
-			func() error { return cli.NBDServerStart(ctx, "10.0.0.1:10809", "tls0") }, "nbd-server-start",
-			`{"addr":{"data":{"host":"10.0.0.1","port":"10809"},"type":"inet"},"tls-creds":"tls0"}`,
-		},
-		{func() error { return cli.NBDServerStop(ctx) }, "nbd-server-stop", ``},
+		{func() error { return cli.BlockdevDel(ctx, "fmt0") }, "blockdev-del", `{"node-name":"fmt0"}`},
 		{func() error {
 			return cli.BlockExportAdd(ctx, qmp.VDUSEExport{
 				Type: "vduse-blk", ID: "exp", NodeName: "fmt", Name: "v", Writable: true, Writethrough: true, NumQueues: 2,
@@ -145,19 +140,6 @@ func TestCommandArguments(t *testing.T) {
 		if last.Command != step.cmd || string(last.Args) != step.args {
 			t.Fatalf("sent %s %s, want %s %s", last.Command, last.Args, step.cmd, step.args)
 		}
-	}
-}
-
-func TestNBDServerStartRejectsBadAddress(t *testing.T) {
-	_, path := startServer(t)
-	cli := dial(t, path)
-
-	if err := cli.NBDServerStart(context.Background(), "no-port", ""); err == nil {
-		t.Fatal("address without port accepted")
-	}
-
-	if err := cli.NBDServerStart(context.Background(), "h:99999", ""); err == nil {
-		t.Fatal("port out of range accepted")
 	}
 }
 

@@ -27,45 +27,53 @@ import (
 // Reason is why a device is suspended.
 type Reason string
 
-// The two independent reasons of docs/shared-lun.md, 6.4.
-const (
-	// ReasonGrowth: the free space above the highest written offset is
-	// below suspendBelowMiB and no extension has arrived.
-	ReasonGrowth Reason = "growth"
-	// ReasonHandover: the image changes hands between two nodes (8.4).
-	ReasonHandover Reason = "handover"
-)
+// ReasonGrowth: the free space above the highest written offset is
+// below suspendBelowMiB and no extension has arrived
+// (docs/shared-lun-qcow2.md 7.4).
+const ReasonGrowth Reason = "growth"
 
 // Suspender keeps the set of suspend reasons per device. The device is
 // suspended while its set is non-empty and resumed only when it becomes
 // empty, so that the end of one reason does not resume a device another
 // reason still holds.
+//
+// Every device has its own lock. A suspend waits for the requests below
+// its device, and when that device's daemon is dead it waits until a
+// daemon is back; that must not delay the suspend of another device
+// (7.4).
 type Suspender struct {
 	DM *DM
 
 	mu      sync.Mutex
-	reasons map[string]map[Reason]struct{}
+	devices map[string]*device
+}
+
+// device is the reason set of one device and the lock of its changes.
+type device struct {
+	mu      sync.Mutex
+	reasons map[Reason]struct{}
 }
 
 // Hold adds reason to the set of name and suspends the device when the
 // set was empty. On a failed suspend the set is left as it was.
 func (s *Suspender) Hold(ctx context.Context, name string, reason Reason) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	dev := s.device(name)
 
-	set := s.set(name)
-	if _, held := set[reason]; held {
+	dev.mu.Lock()
+	defer dev.mu.Unlock()
+
+	if _, held := dev.reasons[reason]; held {
 		return nil
 	}
 
-	if len(set) == 0 {
+	if len(dev.reasons) == 0 {
 		err := s.DM.Suspend(ctx, name)
 		if err != nil {
 			return err
 		}
 	}
 
-	set[reason] = struct{}{}
+	dev.reasons[reason] = struct{}{}
 
 	return nil
 }
@@ -74,33 +82,36 @@ func (s *Suspender) Hold(ctx context.Context, name string, reason Reason) error 
 // when the set becomes empty. On a failed resume the reason stays, so a
 // retry resumes again.
 func (s *Suspender) Release(ctx context.Context, name string, reason Reason) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	dev := s.device(name)
 
-	set := s.set(name)
-	if _, held := set[reason]; !held {
+	dev.mu.Lock()
+	defer dev.mu.Unlock()
+
+	if _, held := dev.reasons[reason]; !held {
 		return nil
 	}
 
-	if len(set) == 1 {
+	if len(dev.reasons) == 1 {
 		err := s.DM.Resume(ctx, name)
 		if err != nil {
 			return err
 		}
 	}
 
-	delete(set, reason)
+	delete(dev.reasons, reason)
 
 	return nil
 }
 
 // Sync makes the set of name equal to reasons and the device's state
-// agree with it, whatever the device's state was. A restarted satellite
-// calls it with the reasons it recomputed: the in-memory set is lost on
-// a restart, the suspension is not.
+// agree with it, whatever the device's state was. A restarted
+// supervisor calls it with the reasons it recorded: the in-memory set
+// is lost on a restart, the suspension is not.
 func (s *Suspender) Sync(ctx context.Context, name string, reasons ...Reason) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	dev := s.device(name)
+
+	dev.mu.Lock()
+	defer dev.mu.Unlock()
 
 	info, err := s.DM.Info(ctx, name)
 	if err != nil {
@@ -118,24 +129,23 @@ func (s *Suspender) Sync(ctx context.Context, name string, reasons ...Reason) er
 		return err
 	}
 
-	set := map[Reason]struct{}{}
+	dev.reasons = map[Reason]struct{}{}
 	for _, r := range reasons {
-		set[r] = struct{}{}
+		dev.reasons[r] = struct{}{}
 	}
-
-	s.init()
-	s.reasons[name] = set
 
 	return nil
 }
 
 // Reasons returns the reasons name is held for, sorted.
 func (s *Suspender) Reasons(name string) []Reason {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	dev := s.device(name)
 
-	out := make([]Reason, 0, len(s.reasons[name]))
-	for r := range s.reasons[name] {
+	dev.mu.Lock()
+	defer dev.mu.Unlock()
+
+	out := make([]Reason, 0, len(dev.reasons))
+	for r := range dev.reasons {
 		out = append(out, r)
 	}
 
@@ -150,23 +160,23 @@ func (s *Suspender) Forget(name string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	delete(s.reasons, name)
+	delete(s.devices, name)
 }
 
-func (s *Suspender) init() {
-	if s.reasons == nil {
-		s.reasons = map[string]map[Reason]struct{}{}
-	}
-}
+// device returns the entry of name, creating it.
+func (s *Suspender) device(name string) *device {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
-func (s *Suspender) set(name string) map[Reason]struct{} {
-	s.init()
-
-	set := s.reasons[name]
-	if set == nil {
-		set = map[Reason]struct{}{}
-		s.reasons[name] = set
+	if s.devices == nil {
+		s.devices = map[string]*device{}
 	}
 
-	return set
+	dev := s.devices[name]
+	if dev == nil {
+		dev = &device{reasons: map[Reason]struct{}{}}
+		s.devices[name] = dev
+	}
+
+	return dev
 }

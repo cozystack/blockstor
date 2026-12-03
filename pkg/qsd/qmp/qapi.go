@@ -96,13 +96,3 @@ type VDUSEExport struct {
 	NumQueues    int    `json:"num-queues,omitempty"`
 	QueueSize    int    `json:"queue-size,omitempty"`
 }
-
-// NBDExport is block-export-add for an NBD export on a running server.
-type NBDExport struct {
-	Type         string `json:"type"`
-	ID           string `json:"id"`
-	NodeName     string `json:"node-name"`
-	Name         string `json:"name"`
-	Writable     bool   `json:"writable"`
-	Writethrough bool   `json:"writethrough"`
-}

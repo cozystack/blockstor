@@ -5,8 +5,10 @@ package dm_test
 import (
 	"context"
 	"errors"
+	"io"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/cozystack/blockstor/pkg/qsd/dm"
 	"github.com/cozystack/blockstor/pkg/storage"
@@ -178,11 +180,11 @@ func TestSuspenderOverlappingReasons(t *testing.T) {
 	ctx := context.Background()
 
 	steps := []func() error{
-		func() error { return s.Hold(ctx, "bs-v", dm.ReasonHandover) },
+		func() error { return s.Hold(ctx, "bs-v", dm.Reason("other")) },
 		func() error { return s.Hold(ctx, "bs-v", dm.ReasonGrowth) },
 		func() error { return s.Hold(ctx, "bs-v", dm.ReasonGrowth) },
-		func() error { return s.Release(ctx, "bs-v", dm.ReasonHandover) }, // growth still holds
-		func() error { return s.Release(ctx, "bs-v", dm.ReasonHandover) },
+		func() error { return s.Release(ctx, "bs-v", dm.Reason("other")) }, // growth still holds
+		func() error { return s.Release(ctx, "bs-v", dm.Reason("other")) },
 		func() error { return s.Release(ctx, "bs-v", dm.ReasonGrowth) },
 	}
 
@@ -248,14 +250,14 @@ func TestSuspenderSyncAfterRestart(t *testing.T) {
 	// Active device, one reason recomputed.
 	f.Responses[infoCmd] = storage.FakeResponse{Stdout: []byte("Active 1\n")}
 
-	if err := s.Sync(ctx, "bs-v", dm.ReasonHandover); err != nil {
+	if err := s.Sync(ctx, "bs-v", dm.Reason("other")); err != nil {
 		t.Fatal(err)
 	}
 
 	// Already suspended for a reason: nothing to run.
 	f.Responses[infoCmd] = storage.FakeResponse{Stdout: []byte("Suspended 1\n")}
 
-	if err := s.Sync(ctx, "bs-v", dm.ReasonHandover, dm.ReasonGrowth); err != nil {
+	if err := s.Sync(ctx, "bs-v", dm.Reason("other"), dm.ReasonGrowth); err != nil {
 		t.Fatal(err)
 	}
 
@@ -274,4 +276,51 @@ func TestSuspenderSyncAfterRestart(t *testing.T) {
 	if got := s.Reasons("bs-v"); len(got) != 0 {
 		t.Fatalf("reasons after Forget = %v", got)
 	}
+}
+
+// stuckExec blocks the suspend of one device, as a suspend blocks while
+// the device's daemon is dead.
+type stuckExec struct {
+	stuck   string
+	release chan struct{}
+}
+
+func (s *stuckExec) Run(ctx context.Context, _ string, args ...string) ([]byte, error) {
+	if len(args) > 0 && args[0] == "suspend" && args[len(args)-1] == s.stuck {
+		select {
+		case <-s.release:
+		case <-ctx.Done():
+		}
+	}
+
+	return nil, nil
+}
+
+func (s *stuckExec) RunWithStdin(ctx context.Context, _ io.Reader, name string, args ...string) ([]byte, error) {
+	return s.Run(ctx, name, args...)
+}
+
+func TestSuspendsDoNotWaitForEachOther(t *testing.T) {
+	exec := &stuckExec{stuck: "bs-a", release: make(chan struct{})}
+	s := &dm.Suspender{DM: &dm.DM{Exec: exec}}
+	ctx := context.Background()
+
+	go func() { _ = s.Hold(ctx, "bs-a", dm.ReasonGrowth) }()
+
+	time.Sleep(10 * time.Millisecond)
+
+	done := make(chan error, 1)
+
+	go func() { done <- s.Hold(ctx, "bs-b", dm.ReasonGrowth) }()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("the suspend of bs-b waited for bs-a")
+	}
+
+	close(exec.release)
 }

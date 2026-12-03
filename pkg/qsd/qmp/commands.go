@@ -21,8 +21,6 @@ package qmp
 import (
 	"context"
 	"encoding/json"
-	"net"
-	"strconv"
 
 	"github.com/cockroachdb/errors"
 )
@@ -87,37 +85,6 @@ func (c *Client) BlockdevAdd(ctx context.Context, opts any) error {
 // BlockdevDel removes a node nothing uses any more.
 func (c *Client) BlockdevDel(ctx context.Context, node string) error {
 	return c.Execute(ctx, "blockdev-del", map[string]any{keyNodeName: node}, nil)
-}
-
-// NBDServerStart starts the NBD server on host:port. tlsCreds names a
-// tls-creds object added at launch; empty means no TLS.
-func (c *Client) NBDServerStart(ctx context.Context, hostPort, tlsCreds string) error {
-	host, port, err := net.SplitHostPort(hostPort)
-	if err != nil {
-		return errors.Wrap(err, "qmp: nbd-server-start address")
-	}
-
-	_, err = strconv.ParseUint(port, 10, 16)
-	if err != nil {
-		return errors.Wrap(err, "qmp: nbd-server-start port")
-	}
-
-	args := map[string]any{
-		"addr": map[string]any{
-			"type": "inet",
-			"data": map[string]any{"host": host, "port": port},
-		},
-	}
-	if tlsCreds != "" {
-		args["tls-creds"] = tlsCreds
-	}
-
-	return c.Execute(ctx, "nbd-server-start", args, nil)
-}
-
-// NBDServerStop stops the NBD server.
-func (c *Client) NBDServerStop(ctx context.Context) error {
-	return c.Execute(ctx, "nbd-server-stop", nil, nil)
 }
 
 // Quit asks the daemon to exit. The daemon may close the connection
