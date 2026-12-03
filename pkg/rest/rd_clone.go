@@ -33,6 +33,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
+	"github.com/cozystack/blockstor/pkg/clonetransform"
 	"github.com/cozystack/blockstor/pkg/drbd"
 	"github.com/cozystack/blockstor/pkg/naming"
 	"github.com/cozystack/blockstor/pkg/propwhitelist"
@@ -121,6 +122,11 @@ type rdCloneRequest struct {
 	// number, 0 keeping the source size. Refused unless every entry is 0,
 	// see cloneRequestDropsNothing.
 	VolumeSizes []int64 `json:"volume_sizes,omitempty"`
+
+	// Transform is blockstor's extension: a copy that changes its
+	// encryption on the way (rd_clone_transform.go,
+	// docs/clone-transform.md). Absent, the clone is LINSTOR's.
+	Transform *cloneTransform `json:"transform,omitempty"`
 }
 
 // registerRDClone wires the /v1/resource-definitions/{rd}/clone endpoints.
@@ -504,6 +510,14 @@ func (s *Server) handleRDClone(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !cloneRequestIsAnswerable(w, srcName, &req) {
+		req.Transform.clear()
+
+		return
+	}
+
+	if req.Transform != nil {
+		s.cloneWithTransform(w, r, srcName, &req)
+
 		return
 	}
 
@@ -2345,6 +2359,12 @@ func (s *Server) handleRDCloneStatus(w http.ResponseWriter, r *http.Request) {
 	target, err := s.Store.ResourceDefinitions().Get(r.Context(), targetName)
 	if err != nil {
 		writeStoreError(w, err)
+
+		return
+	}
+
+	if spec, found, specErr := clonetransform.SpecOf(target.Props); found && specErr == nil {
+		s.answerTransformCloneStatus(r.Context(), w, srcName, &target, spec)
 
 		return
 	}

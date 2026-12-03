@@ -27,6 +27,7 @@ import (
 	"time"
 
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
+	"github.com/cozystack/blockstor/pkg/clonetransform"
 	"github.com/cozystack/blockstor/pkg/naming"
 	"github.com/cozystack/blockstor/pkg/passphrase"
 )
@@ -256,6 +257,9 @@ func TravellingProps(props map[string]string) map[string]string {
 	delete(out, SnapshotDeletingProp)
 	// A delete a client asked for of THIS definition.
 	delete(out, DeleteWhenEmptyProp)
+	// The record of a clone transform into THIS definition: a copy of it
+	// would name another definition's job and copying node.
+	delete(out, clonetransform.SpecProp)
 
 	// A copy of a volume caught mid live migration is not migrating: no
 	// VM runs on it, and nobody will unmake-available it to close the
@@ -311,6 +315,7 @@ var serverOwnedDefinitionProps = []string{ //nolint:gochecknoglobals // a fixed 
 	CloneSnapshotOwnerProp,
 	CloneSnapshotReapingProp,
 	DeleteWhenEmptyProp,
+	clonetransform.SpecProp,
 }
 
 // The steps a rollback gives up at before it touches anything: it found a

@@ -115,6 +115,14 @@ type Server struct {
 	// single-binary controller mount).
 	TLS *TLSOptions
 
+	// CloneTransformKeys delivers the keys of a clone transform to the
+	// copying satellite; nil refuses transforms (docs/clone-transform.md).
+	CloneTransformKeys CloneTransformKeyPusher
+
+	// TransformAuthenticated overrides how a transform request is judged
+	// to have come over mutual TLS; tests set it.
+	TransformAuthenticated func(r *http.Request) bool
+
 	// linstorRemotes is the in-memory registry for LINSTOR remotes —
 	// see pkg/rest/remotes.go. Lazy-initialised on the first call to
 	// registerRemotes so a zero-value Server keeps working in tests

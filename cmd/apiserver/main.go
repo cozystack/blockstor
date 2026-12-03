@@ -67,6 +67,7 @@ import (
 	"github.com/cozystack/blockstor/pkg/apihealth"
 	"github.com/cozystack/blockstor/pkg/passphrase"
 	"github.com/cozystack/blockstor/pkg/rest"
+	"github.com/cozystack/blockstor/pkg/satellite/stream"
 	"github.com/cozystack/blockstor/pkg/store"
 	storek8s "github.com/cozystack/blockstor/pkg/store/k8s"
 	"github.com/cozystack/blockstor/pkg/version"
@@ -84,6 +85,7 @@ type apiserverFlags struct {
 	metricsAddr         string
 	probeAddr           string
 	controllerNamespace string
+	streamTLS           stream.TLSFiles
 }
 
 func parseFlags() *apiserverFlags {
@@ -106,6 +108,13 @@ func parseFlags() *apiserverFlags {
 		"The address the probe endpoint binds to.")
 	flag.StringVar(&flags.controllerNamespace, "controller-namespace", "",
 		"Namespace for the apiserver's own Secrets/ConfigMaps (default $POD_NAMESPACE then blockstor-system).")
+	flag.StringVar(&flags.streamTLS.CertFile, "stream-tls-cert-file", "",
+		"PEM client certificate, issued for blockstor-apiserver by the satellites' stream CA, the apiserver presents "+
+			"when it delivers clone transform keys to a satellite (cert-manager tls.crt). Without the three stream "+
+			"flags a clone with transform is refused.")
+	flag.StringVar(&flags.streamTLS.KeyFile, "stream-tls-key-file", "", "PEM key for --stream-tls-cert-file.")
+	flag.StringVar(&flags.streamTLS.CAFile, "stream-tls-ca-file", "",
+		"PEM CA bundle the satellites' stream certificates are verified against.")
 
 	opts := zap.Options{Development: true}
 	opts.BindFlags(flag.CommandLine)
@@ -235,6 +244,7 @@ func registerProbesAndREST(mgr manager.Manager, st store.Store, flags *apiserver
 		OnReady:            ready.MarkBound,
 		ResourceReadyWait:  rest.DefaultResourceReadyWait,
 		ResourceDeployWait: rest.DefaultResourceDeployWait,
+		CloneTransformKeys: cloneTransformKeys(flags.streamTLS, st),
 	})
 	if err != nil {
 		return errors.Wrap(err, "add rest server")
@@ -284,6 +294,14 @@ func main() {
 	flags := parseFlags()
 	namespace := resolveNamespace(flags.controllerNamespace)
 
+	// Some of the stream files and not all would turn transforms off
+	// without a word.
+	err := flags.streamTLS.Validate()
+	if err != nil {
+		setupLog.Error(err, "invalid --stream-tls-* flags")
+		os.Exit(1)
+	}
+
 	mgr, st, err := buildManager(flags)
 	if err != nil {
 		setupLog.Error(err, "Failed to start manager")
@@ -318,4 +336,15 @@ func main() {
 		setupLog.Error(err, "apiserver failed")
 		os.Exit(1)
 	}
+}
+
+// cloneTransformKeys is the stream client clone transform keys are
+// delivered with, nil when the stream flags are not set, which refuses
+// transforms.
+func cloneTransformKeys(files stream.TLSFiles, st store.Store) rest.CloneTransformKeyPusher {
+	if !files.Configured() {
+		return nil
+	}
+
+	return &rest.StreamKeyPusher{Client: stream.NewClient(files), Store: st}
 }
