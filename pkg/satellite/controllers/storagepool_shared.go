@@ -30,6 +30,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 
 	blockstoriov1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/sharedlun/coordinator"
 	"github.com/cozystack/blockstor/pkg/sharedlun/member"
 	"github.com/cozystack/blockstor/pkg/sharedlun/reservation"
@@ -84,6 +85,13 @@ func (r *StoragePoolReconciler) writeSharedCapacity(ctx context.Context, pool *b
 	}
 
 	changed := meta.SetStatusCondition(&pool.Status.Conditions, cond)
+
+	if pool.Spec.ProviderKind == apiv1.StoragePoolKindSharedLVMQcow2 {
+		for _, signal := range r.qsdSignals(ctx) {
+			changed = meta.SetStatusCondition(&pool.Status.Conditions, signal) || changed
+		}
+	}
+
 	missing := state.Reason != ""
 
 	if !changed && pool.Status.PoolMissing == missing &&

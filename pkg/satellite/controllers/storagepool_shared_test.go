@@ -20,6 +20,7 @@ package controllers_test
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -31,6 +32,7 @@ import (
 
 	blockstoriov1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
+	"github.com/cozystack/blockstor/pkg/qsd/supervisor"
 	"github.com/cozystack/blockstor/pkg/satellite/controllers"
 	"github.com/cozystack/blockstor/pkg/sharedlun/vg"
 	"github.com/cozystack/blockstor/pkg/storage"
@@ -120,6 +122,84 @@ func TestSharedPoolChecksTheVolumeGroup(t *testing.T) {
 
 			if len(lvm.Writes()) != 0 {
 				t.Fatalf("the pool check wrote %v", lvm.Writes())
+			}
+		})
+	}
+}
+
+type fakeVisibility struct {
+	seen supervisor.Visibility
+	err  error
+}
+
+func (f fakeVisibility) Visibility(context.Context) (supervisor.Visibility, error) {
+	return f.seen, f.err
+}
+
+var errNoPod = errors.New("dial unix: no such file")
+
+// Implementation review r1, M2 and m7: a qcow2 pool says on its node
+// whether the qsd pod sees QEMU's locks and counts flushes.
+func TestQcow2PoolReportsTheQSDSignals(t *testing.T) {
+	t.Parallel()
+
+	visible := supervisor.LockHealth{Visible: true}
+	counted := supervisor.FlushHealth{Counted: true}
+
+	for name, tc := range map[string]struct {
+		pod            fakeVisibility
+		locks, flushes string
+	}{
+		"all seen":        {fakeVisibility{seen: supervisor.Visibility{Locks: visible, Flushes: counted}}, "Visible", "Counted"},
+		"no hostPID":      {fakeVisibility{seen: supervisor.Visibility{Locks: supervisor.LockHealth{Reason: "not the host's"}, Flushes: counted}}, "NotVisible", "Counted"},
+		"unreadable":      {fakeVisibility{seen: supervisor.Visibility{Locks: supervisor.LockHealth{Visible: true, Unknown: 2}, Flushes: counted}}, "Unreadable", "Counted"},
+		"no debugfs":      {fakeVisibility{seen: supervisor.Visibility{Locks: visible, Flushes: supervisor.FlushHealth{Reason: "debugfs"}}}, "Visible", "NoDebugfs"},
+		"pod unreachable": {fakeVisibility{err: errNoPod}, "QSDUnreachable", "QSDUnreachable"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			pool := &blockstoriov1alpha1.StoragePool{
+				ObjectMeta: metav1.ObjectMeta{Name: "thin.n1", Finalizers: []string{controllers.StoragePoolFinalizer}},
+				Spec: blockstoriov1alpha1.StoragePoolSpec{
+					NodeName: "n1", PoolName: "thin", ProviderKind: apiv1.StoragePoolKindSharedLVMQcow2, SharedSpaceID: "san-a",
+					Props: map[string]string{"StorDriver/LvmVg": "san_a"},
+				},
+			}
+			space := &blockstoriov1alpha1.SharedSpace{
+				ObjectMeta: metav1.ObjectMeta{Name: "san-a"},
+				Spec:       blockstoriov1alpha1.SharedSpaceSpec{VGName: "san_a"},
+				Status:     blockstoriov1alpha1.SharedSpaceStatus{VGUUID: "vg-uuid", PVUUIDs: []string{"pv-uuid"}},
+			}
+
+			cli := fake.NewClientBuilder().WithScheme(newStoragePoolScheme(t)).
+				WithStatusSubresource(&blockstoriov1alpha1.StoragePool{}).WithObjects(pool, space).Build()
+
+			lvm := vg.NewFake()
+			lvm.VGName, lvm.UUID, lvm.SizeKib = "san_a", "vg-uuid", 1<<20
+
+			reconciler := &controllers.StoragePoolReconciler{Client: cli, Config: controllers.Config{
+				NodeName: "n1", Apply: newSatelliteReconcilerForTests(), Exec: storage.NewFakeExec(),
+				SharedLVM: lvm, SharedDevices: lunDevices{"pv-uuid": "/dev/sdb"}, QSDVisibility: tc.pod,
+			}}
+
+			_, err := reconciler.Reconcile(t.Context(), ctrl.Request{NamespacedName: types.NamespacedName{Name: "thin.n1"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var got blockstoriov1alpha1.StoragePool
+			_ = cli.Get(t.Context(), client.ObjectKey{Name: "thin.n1"}, &got)
+
+			locks := meta.FindStatusCondition(got.Status.Conditions, controllers.StoragePoolConditionQEMULocks)
+			flushes := meta.FindStatusCondition(got.Status.Conditions, controllers.StoragePoolConditionFlushCounting)
+
+			if locks == nil || locks.Reason != tc.locks || flushes == nil || flushes.Reason != tc.flushes {
+				t.Fatalf("conditions %+v", got.Status.Conditions)
+			}
+
+			if (locks.Status == metav1.ConditionTrue) != (tc.locks == "Visible") {
+				t.Fatalf("locks %+v", locks)
 			}
 		})
 	}
