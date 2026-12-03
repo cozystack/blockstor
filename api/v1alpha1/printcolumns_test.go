@@ -46,7 +46,7 @@ func TestCRDsCarryPrinterColumns(t *testing.T) {
 		"blockstor.org_resources.yaml":           {"Definition", "Node", "Pool", "Node-ID", "Port", "State", "In-Use", "Age"},
 		"blockstor.org_snapshots.yaml":           {"Definition", "Snapshot", "Nodes", "Age"},
 		"blockstor.org_resourcegroups.yaml":      {"Place-Count", "Storage-Pool", "Layers", "Age"},
-		"blockstor.org_sharedspaces.yaml":        {"VG", "Coordinator", "Free-KiB", "Total-KiB", "Age"},
+		"blockstor.org_sharedspaces.yaml":        {"VG", "Coordinator", "Reservations", "Persistent", "Free-KiB", "Total-KiB", "Age"},
 		"blockstor.org_sharedvolumes.yaml":       {"Space", "Definition", "Format", "Epoch", "Phase", "Age"},
 	}
 
