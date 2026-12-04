@@ -49,8 +49,8 @@ const (
 	ReasonNotSupported = "NotSupported: this node's device does not take reservation commands: "
 )
 
-// errNoEntry: the space runs without reservations, or this node is no
-// member of it yet.
+// errNoEntry: the space runs without reservations, was declared lost,
+// or this node is no member of it yet.
 var errNoEntry = errors.New("no reservation member for this node yet")
 
 // errEpochMoved: the controller fenced this node or moved its epoch while
@@ -474,8 +474,10 @@ func (r *Runner) ownMember(ctx context.Context, spaceID string) (*crdv1alpha1.Sh
 		return nil, crdv1alpha1.SharedSpaceMember{}, fmt.Errorf("get shared space %s: %w", spaceID, err)
 	}
 
+	// docs/storage-pool-lost.md 4.2: no command goes to a lost space's
+	// LUN, a reservation command included.
 	state := space.Status.Reservations.State
-	if space.Spec.Reservations == crdv1alpha1.SharedSpaceReservationsDisabled || len(space.Status.PVUUIDs) != 1 ||
+	if !takesReservations(&space) ||
 		(state != crdv1alpha1.SharedSpaceReservationsEnabled && state != crdv1alpha1.SharedSpaceReservationsEnabling) {
 		return &space, crdv1alpha1.SharedSpaceMember{}, errNoEntry
 	}
@@ -544,14 +546,21 @@ func (r *Runner) check(ctx context.Context, spaceID string, dev reservation.Devi
 	return r.writeEntry(ctx, spaceID, member, crdv1alpha1.SharedSpaceNodeUnregistered, reservation.ReasonRegistrationLost)
 }
 
+// takesReservations says whether reservation commands may go to the
+// space's LUN at all: reservations are not disabled, the space has one
+// PV, and it was not declared lost (docs/storage-pool-lost.md 4.2).
+func takesReservations(space *crdv1alpha1.SharedSpace) bool {
+	return space != nil && space.Spec.Lost == nil &&
+		space.Spec.Reservations != crdv1alpha1.SharedSpaceReservationsDisabled && len(space.Status.PVUUIDs) == 1
+}
+
 // reportDevice tells, on a space that registers no keys now (not probed
 // yet, Unsupported), whether this node's device is one reservation
 // commands are not sent through, so the coordinator can tell its own
 // device from everyone's (M2 of review r4). A report that no longer holds
 // is removed.
 func (r *Runner) reportDevice(ctx context.Context, space *crdv1alpha1.SharedSpace) {
-	if space == nil || space.Spec.Reservations == crdv1alpha1.SharedSpaceReservationsDisabled ||
-		len(space.Status.PVUUIDs) != 1 {
+	if !takesReservations(space) {
 		return
 	}
 

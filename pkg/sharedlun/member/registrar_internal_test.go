@@ -905,3 +905,19 @@ func TestAFreshRegistrationKillsTheThinDataPathFirst(t *testing.T) {
 		t.Fatal("want both LVs deactivated before the registration")
 	}
 }
+
+// docs/storage-pool-lost.md 4.2: a member of a lost space sends no
+// reservation command to its LUN, not even to register.
+func TestAMemberOfALostSpaceDoesNotRegister(t *testing.T) {
+	t.Parallel()
+
+	w := newRegWorld(t, 1, func(s *crdv1alpha1.SharedSpace) {
+		s.Spec.Lost = &crdv1alpha1.StorageLost{At: metav1.Now(), Requester: "CN=ops", Pool: node + "/san"}
+	})
+	w.runner.Swept.Mark("san-a")
+
+	err := w.register(t)
+	if !errors.Is(err, errNoEntry) || isRegistered(w.target) {
+		t.Fatalf("a member of a lost space registered: %v", err)
+	}
+}

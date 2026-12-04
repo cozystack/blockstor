@@ -477,6 +477,16 @@ func (c *Coordinator) pass(ctx context.Context) error {
 		return nil
 	}
 
+	// docs/storage-pool-lost.md 4.2: nothing is read or written on a lost
+	// space's LUN, its metadata included; the controller releases its
+	// volumes once no node maps them.
+	if space.Spec.Lost != nil {
+		c.setCondition(ctx, crdv1alpha1.SharedSpaceConditionCoordinatorReady, metav1.ConditionFalse,
+			"StorageLost", "the space was declared lost; nothing is written to it")
+
+		return nil
+	}
+
 	devs, err := c.cfg.Devices.Resolve(ctx, space.Status.PVUUIDs)
 	if err != nil {
 		c.setCondition(ctx, crdv1alpha1.SharedSpaceConditionCoordinatorReady, metav1.ConditionFalse,
