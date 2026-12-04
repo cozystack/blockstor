@@ -1,6 +1,6 @@
 # Shared-LUN pools, phase 2: qcow2 volumes on a shared volume group
 
-Status: implemented through stage 5.5 of section 17 and validated in L1 and envtest; the stand run of the implementation is pending. Of the experiments of section 15, none has passed with the implementation yet: the stages were built ahead of their gates, and the stand run is to close them. What ran before is a hand-driven prototype of the takeover (X9, 9.2: one takeover per migration, no error, no data mismatch) and the data-path measurements of 2.3 on a file. Designed and not built yet: the pool health check against the qsd pod (5.3), and the volume conditions `ImageFull`, `Contended` and `ExtendFailed` with their Events and metrics (section 14 lists them). Phase 1 (`docs/shared-lun.md`: thick volumes on a shared LVM volume group) is its own pull request; this phase is a second pull request stacked on it, and carries the edits of the phase 1 document that it implies. This document replaces the thin-volume parts of the phase 1 document: sections 6.3, 6.4, 7.1 to 7.4 and 8.4, the qcow2 bullet of 6.6, the `SHARED_LVM_QCOW2` column of 4.2, the qcow2 row of the table in 8.1, stages 5 and 6 of section 12, and decisions D14 to D19, D21, D33 and D37. From phase 1 it uses the pool, the LV service and the volume lock, and nothing else; section 2.1 summarises them and section 2.5 says what the lock is in phase 1's code and how this document uses it, so that this document can be read alone. Section 19 says how to deploy it.
+Status: implemented through stage 5.5 of section 17 and validated in L1 and envtest; the stand run of the implementation is pending. Of the experiments of section 15, none has passed with the implementation yet: the stages were built ahead of their gates, and the stand run is to close them. What ran before is a hand-driven prototype of the takeover (X9, 9.2: one takeover per migration, no error, no data mismatch) and the data-path measurements of 2.3 on a file. Phase 1 (`docs/shared-lun.md`: thick volumes on a shared LVM volume group) is its own pull request; this phase is a second pull request stacked on it, and carries the edits of the phase 1 document that it implies. This document replaces the thin-volume parts of the phase 1 document: sections 6.3, 6.4, 7.1 to 7.4 and 8.4, the qcow2 bullet of 6.6, the `SHARED_LVM_QCOW2` column of 4.2, the qcow2 row of the table in 8.1, stages 5 and 6 of section 12, and decisions D14 to D19, D21, D33 and D37. From phase 1 it uses the pool, the LV service and the volume lock, and nothing else; section 2.1 summarises them and section 2.5 says what the lock is in phase 1's code and how this document uses it, so that this document can be read alone. Section 19 says how to deploy it.
 
 A qcow2 volume is a thin-provisioned volume of a shared-LUN pool: a qcow2 image written straight onto a logical volume of the shared, thick volume group. The LV starts small and is extended ahead of the writes. One `qemu-storage-daemon` (QSD) per attached volume opens the image and exports it to the node as a block device over VDUSE. The image has exactly one opener at any time; while a second node is attached, which a KubeVirt live migration needs for a while, that node has a device and nothing else, and the image moves to it when it has I/O.
 
@@ -239,7 +239,7 @@ status:
 
 The shared report keeps `allocatedKib` across releases, and a new attach on any node seeds its growth loop from the largest value any node reported (7.4, 9.2).
 
-The conditions are `ImageFull` and `Contended` on the `SharedVolume` (4.3, 9) and `GrowthStarved` on the `SharedSpace` (10).
+The conditions are `ImageFull`, `ExtendFailed` and `Contended` on the `SharedVolume` (4.3, 7.4, 9.5) and `GrowthStarved` on the `SharedSpace` (10).
 
 **Decision (QN1): the API surface is as above.** `Resource.status.shared[].allocatedKib` is the one new status field. `SharedSpace.spec.qcow2` replaces `spec.thin` with the six fields of section 7 and 10, each defaulted by the API server and checked by CEL: `suspendBelowMiB < extendBelowMiB`, `minExtendStepMiB <= maxExtendStepMiB`, `suspendBelowMiB >= 64`, `growthReservePercent` between 0 and 90. No object with `spec.thin` holds data (2.1). The satellite turns the fields into the supervisor's policy in one function (`pkg/sharedlun/thin/policy.go`), which the controller uses for the initial size as well.
 
@@ -319,7 +319,7 @@ The supervisor has no access to the Kubernetes API and no knowledge of the lock.
 
 | Call | Today | Change |
 |---|---|---|
-| `GET /v1/health` | absent | kernel modules present, QEMU version. The satellite reports a `SHARED_LVM_QCOW2` pool as `Ok` only when this answers and the modules are there; otherwise `Faulty` with a message naming the machine configuration, and placement and `make-available` skip the node |
+| `GET /v1/health` | absent | kernel modules present, QEMU version. The satellite reports a `SHARED_LVM_QCOW2` pool as `Ok` only when this answers and the modules are there; otherwise `Faulty`, with the pool's condition `QSD` False and the pod's answer as its message (`NoQSD` without the state directory, `QSDUnreachable`, `Unhealthy`), and the placer skips the node. `make-available` is not refused on it: the attach fails at the pod and is retried |
 | `PUT /v1/daemons/{name}[?standby=true]` | spec: name, image, driver, aio, queues | the spec also carries the device-mapper name, the virtual size, the growth policy and the cap. Without the query the image is served; with `standby=true` the device is a standby (9.2), and a node that serves the image gives it up. A drain daemon is never asked for: the supervisor starts one itself. Answers with the consumer's device path, not the raw disk. A repeat with a larger virtual size resizes |
 | `GET /v1/daemons` | name, running, restarts | adds device path, open count, LV size seen, highest offset, requested size, suspend reasons, the state of a standby device and whether I/O is waiting on it |
 | `DELETE /v1/daemons/{name}[?kill=true]` | orderly stop, or SIGKILL | the kill also swaps the consumer's device to the error target and tears down through a drain daemon (8.4) |
@@ -520,7 +520,7 @@ The daemon is told nothing: QEMU writes past the old end of a `host_device` once
 | the coordinator's node died | VG metadata is frozen until phase 1 lets another node take the LV service over; volumes pause as they reach the mark and resume afterwards |
 | the Kubernetes API is unreachable | the same, until it is back |
 | this node's satellite is down | the supervisor still suspends; the request leaves when the satellite is back |
-| the VG is full | `ExtendFailed` on the `SharedVolume` and an Event; paused until space appears |
+| the VG is full | `ExtendFailed` on the `SharedVolume`, a Warning Event `ExtendFailed` on it when the condition turns True or its cause changes, and `blockstor_shared_volume_extend_failures_total{volume}` on the coordinator's satellite; paused until space appears, when the condition turns False (`Extended`) |
 | the image reached the cap with leaked clusters | `ImageFull`; paused at the final mark until the cap grows or a repair (4.3) |
 
 In all of them the workload is paused, not corrupted, and not told about an error it would have to handle.
@@ -784,7 +784,7 @@ The stall is at most T, once, on the target, right after the switchover, or at t
 
 ### 9.5 What remains at risk
 
-- **Two consumers that both do I/O stall each other.** Each change of hands costs both sides T. It is correct and unusable. Two nodes on a qcow2 volume are for a live migration; a workload that needs two nodes on a block device at once belongs on the raw pool. A volume whose image changes hands more than a few times a minute is to carry a condition `Contended`, with a counter per volume; the condition is declared in the CRD and not set yet.
+- **Two consumers that both do I/O stall each other.** Each change of hands costs both sides T. It is correct and unusable. Two nodes on a qcow2 volume are for a live migration; a workload that needs two nodes on a block device at once belongs on the raw pool. A volume whose image changes hands four times or more within a minute carries the condition `Contended` (reason `ImageMoves`), set by the controller that moves the writer and cleared once the moves fall out of the minute; `blockstor_shared_volume_image_moves_total{volume}` counts the moves. The count lives in the controller's memory, so a restart of the controller clears the condition until the image moves again, and a volume that was never contended carries no condition.
 
 - **The arming rule is a rule about time**, because no event exists for when the target's QEMU has finished opening (9.2). Under QN8 it only decides whether the device queues; an early arming no longer costs a takeover, since a request on a device without the write lock asks for nothing. Arming after the switchover still pauses the VM, and the fallback has no such case.
 - **The lock decision trusts QEMU's locks.** A consumer that is not QEMU and takes OFD locks on byte 101 would be taken for a writer; a QEMU that keeps the write lock while it migrates out would never give the image up early, and the takeover would run after the switchover as before. Both are outside what X9 saw.
@@ -902,7 +902,7 @@ What LINSTOR itself answers for these on a shared `LVM_THIN` pool has not been c
 | satellite restarts | none on I/O; growth requests and attach changes wait | it reads `GET /v1/daemons` and continues; permits are files and are still there |
 | a storage daemon dies | that volume pauses; nothing acknowledged is lost | the supervisor restarts it at once if its permit exists; it reattaches (5.4) |
 | the supervisor crashes, or the QSD pod is replaced | every qcow2 volume of the node pauses | the new supervisor restarts every daemon that has a permit (5.5) |
-| the QSD pod is gone for good (image missing, modules missing) | the node's qcow2 volumes stay paused; the pool reports `Faulty`; nothing new is placed or attached there | fix the pod. The node keeps its locks, so nothing else takes the volumes over |
+| the QSD pod is gone for good (image missing, modules missing) | the node's qcow2 volumes stay paused; the pool reports `Faulty`; nothing new is placed there, and an attach there fails at the pod | fix the pod. The node keeps its locks, so nothing else takes the volumes over |
 | the LV runs short and the coordinator is slow, gone, or unreachable | the volume pauses at the second mark | resumes when the LV has grown (7.4) |
 | the VG is full | growing volumes pause one by one; creates are held back by the oversubscription ratios, or earlier with `growthReservePercent` (QN5) | free or add space |
 | the Kubernetes API is unreachable | no create, attach, detach or resize, and with a central LV service no extension; attached volumes run until their margin is used, then pause | everything resumes with the API |
@@ -974,10 +974,9 @@ Section 6.2. Decided on X11's numbers.
 | `pkg/qsd/dm` | used by tests only | used by the supervisor; request-size limit before create; `--noudevsync`; suspends that do not wait for each other |
 | new | | the `qsd` target of the repository's `Dockerfile` and its image in the release workflow, the DaemonSet manifest `stand/blockstor-qsd-daemonset.yaml` (section 19), the cap function; `pkg/qsd/owner` (the per-volume ownership lock) and `pkg/qsd/peers` (pod generations, sockets, retirement), with `POST /v1/handover/{name}` and `GET /v1/ready` on the socket and a `--probe=ready` mode for the readiness probe (5.6); `GET /v1/live` and `--probe=live` for the liveness probe (QN6); `pkg/qsd/hostdev`, the names of the devices of qcow2 volumes and the udev rules (R1) |
 
-Designed and not built yet:
-
-- The satellite does not ask the pod's `GET /v1/health`: a qcow2 pool is not reported `Faulty` when the qsd pod or the kernel modules are missing (5.3, 12). An attach on such a node fails at the pod instead and is retried.
-- The conditions `ImageFull` (4.3) and `Contended` (9.5) on the `SharedVolume` are declared in the CRD and not set; `ExtendFailed` and the Event of a failed extension (7.4) do not exist; the per-volume metrics of section 10 and the counter of image moves are not written. `GrowthStarved` on the space is set.
+| `pkg/satellite/controllers/storagepool_qsd.go` | a qcow2 pool showed whether the pod sees QEMU's locks and counts flushes | it also asks `GET /v1/health`: the condition `QSD`, and the pool `Faulty` while the pod is not configured, does not answer or reports missing modules (5.3) |
+| `pkg/sharedlun/coordinator` | a failed `lvextend` reached the log only | `ExtendFailed` on the volume, its Event and a counter per volume (7.4); `ImageFull` (4.3) and `GrowthStarved` (10) as before |
+| `internal/controller/shared_attach_controller.go` | moves the writer of a qcow2 volume (9.2) | also counts the moves per volume, sets and clears `Contended`, and exports the move counter (9.5) |
 
 ## 15. What is not verified
 
@@ -1070,7 +1069,7 @@ Stages 5.1 to 5.5 are the fixed scope (QN4). Stage 5.2 can start before phase 1 
 | Q16 | Second node | the second node holds no lock, has no active LV and does not open the image; its device refuses requests until QEMU has opened it, then holds them; a held request asks for the image while its holder has QEMU's write lock (QN8), and the image moves by a release on one node and an acquire on the other (2.5). Growth goes on throughout. NBD forwarding is rejected by the owner |
 | Q17 | A filling VG | replaced by QN5 |
 | Q18 | Who enforces rule 2 where images are opened | a permit file per volume, written by the satellite under the lock and checked by the supervisor before every start |
-| QN1 | API surface | `SharedSpace.spec.qcow2` with six fields in place of `spec.thin`, defaulted and checked by CEL; `Resource.status.shared[].allocatedKib`; the conditions `ImageFull`, `GrowthStarved` and `Contended` (4.1) |
+| QN1 | API surface | `SharedSpace.spec.qcow2` with six fields in place of `spec.thin`, defaulted and checked by CEL; `Resource.status.shared[].allocatedKib`; the conditions `ImageFull`, `GrowthStarved` and `Contended` (4.1), and `ExtendFailed` (7.4), a Go constant with no schema change |
 | QN2 | Default growth policy | oVirt's: a fixed 2560 MiB step asked for below 2048 MiB free (vdsm `volume_utilization_chunk_mb`, `volume_utilization_percent`, commit a90335c); `suspendBelowMiB` 1024; the rate is an opt-in by widening the step range (7.2) |
 | QN3 | Upgrading the QSD image | a surge rollout, `maxSurge: 1`, `maxUnavailable: 0`: the new pod takes the volumes over one at a time, the old one quits each daemon and leaves the devices; volumes move only to a newer pod generation; the new pod is ready when it holds them all (5.6) |
 | QN4 | Live migration of qcow2 volumes | in the scope of phase 2: stage 5.5 is part of the fixed scope; the arming rule first, the standby armed from the start as plan B (9.6) |
@@ -1089,10 +1088,10 @@ Phase 1's deployment (`docs/shared-lun.md`, 11.1) comes first: its CRDs, its sat
 
 | Setting | Why | Missing: what happens and how it shows |
 |---|---|---|
-| privileged, hostPath `/dev` | `/dev/vduse/control`, the LVs, device-mapper | the pod cannot create devices; attaches fail at the pod |
+| privileged, hostPath `/dev` | `/dev/vduse/control`, the LVs, device-mapper | the pod cannot create devices; attaches fail at the pod. No DaemonSet at all: the pool is `Faulty` (`QSDUnreachable`) |
 | `hostNetwork: true` | the `vdpa` netlink family is reachable only from the host network namespace (2.3) | `vdpa dev add` fails; attaches fail at the pod |
 | `hostPID: true` | QEMU's image locks are read from `/proc` of the host (QN8) | the pool's `QEMULocks` condition is False (`NotVisible`); takeovers fall back to the waiting requests (9.4) |
-| hostPath `/run/blockstor/qsd`, `DirectoryOrCreate` | the socket, the recorded volumes, the permits, the ownership locks and each daemon's `TMPDIR` (5.3, 5.5, 5.6) | the satellite cannot reach the pod's socket or write its permits; attaches fail |
+| hostPath `/run/blockstor/qsd`, `DirectoryOrCreate` | the socket, the recorded volumes, the permits, the ownership locks and each daemon's `TMPDIR` (5.3, 5.5, 5.6) | the satellite cannot reach the pod's socket or write its permits: the pool is `Faulty` (`QSDUnreachable`) and attaches fail |
 | hostPath `/var/lib/kubelet`, read-only, `HostToContainer` | the backing files of the kubelet's loop devices, which do not count as openers (9.2, R2) | the backing files of the loop devices cannot be read, and a count that cannot be read counts as a holder: a standby device that armed never refuses again (R4) |
 | hostPath `/run/udev/rules.d` | the pod installs `11-blockstor-qsd.rules` there (R1) | the rules are not installed, and host probes read the devices and take the image from running VMs (9.2) |
 | hostPath `/sys/kernel/debug`, read-only | flushes waiting on an armed device (R3) | the pool's `FlushCounting` condition is False (`NoDebugfs`); a flush alone waits for the next read or write |
@@ -1102,11 +1101,11 @@ Phase 1's deployment (`docs/shared-lun.md`, 11.1) comes first: its CRDs, its sat
 
 The pod takes `--state-dir=/run/blockstor/qsd`, and `--arm-at-start` only as the fallback of 9.2.
 
-**The satellite.** The same hostPath `/run/blockstor/qsd` mounted at the same path, and the flag `--qsd-state-dir=/run/blockstor/qsd`. Without the flag the satellite still reports the kind `SHARED_LVM_QCOW2`, so `sp create` of such a pool succeeds on the node, but nothing of a qcow2 volume is served there: a coordinator on the node leaves new qcow2 volumes `Creating` with `Created=False, reason NotServed`, and the node maps no qcow2 volume.
+**The satellite.** The same hostPath `/run/blockstor/qsd` mounted at the same path, and the flag `--qsd-state-dir=/run/blockstor/qsd`. Without the flag the satellite still reports the kind `SHARED_LVM_QCOW2`, so `sp create` of such a pool succeeds on the node, but the pool is `Faulty` (condition `QSD`, reason `NoQSD`) and nothing of a qcow2 volume is served there: a coordinator on the node leaves new qcow2 volumes `Creating` with `Created=False, reason NotServed`, and the node maps no qcow2 volume.
 
 **The node.**
 
-- The kernel modules `vdpa`, `vduse` and `virtio_vdpa` in `machine.kernel.modules` (5.7); a container cannot load them on Talos. Without them every attach on the node fails at the pod. The pool is not reported `Faulty` for it yet (section 14).
+- The kernel modules `vdpa`, `vduse` and `virtio_vdpa` in `machine.kernel.modules` (5.7); a container cannot load them on Talos. Without them the node's qcow2 pool is `Faulty` (condition `QSD`, reason `Unhealthy`, naming the missing modules), and an attach there fails at the pod.
 - The host LVM `global_filter` of phase 1 (7.5) also rejects `/dev/mapper/bs-*` and the VDUSE disks (6.1, R1); X12 is what checks Talos's own udev and LVM.
 - `debugfs` mounted at `/sys/kernel/debug`, as Talos has it.
 
