@@ -266,7 +266,7 @@ func (d *fakeDevice) Register(oldKey, newKey uint64) error {
 
 // RegisterNoRetry is Register logged as "register-once" (D52).
 func (d *fakeDevice) RegisterNoRetry(oldKey, newKey uint64) error {
-	return d.register("register-once", oldKey, newKey)
+	return d.register(registerOnce, oldKey, newKey)
 }
 
 func (d *fakeDevice) Reserve(key uint64) error {
@@ -362,6 +362,9 @@ func (d *fakeDevice) Capabilities() (Capabilities, error) {
 	return d.t.Caps, nil
 }
 
+// registerOnce is the log name of a register without retries.
+const registerOnce = "register-once"
+
 func (d *fakeDevice) register(command string, oldKey, newKey uint64) error {
 	if hook := d.t.BeforeRegister; hook != nil {
 		d.t.mu.Lock()
@@ -378,20 +381,9 @@ func (d *fakeDevice) register(command string, oldKey, newKey uint64) error {
 		return err
 	}
 
-	if d.t.RefuseRegister {
-		return fmt.Errorf("%w: fake target", ErrRefused)
-	}
-
-	if d.t.TransientRegister {
-		return fmt.Errorf("%w: fake target", ErrTransient)
-	}
-
-	if d.t.FailRegister != nil {
-		return d.t.FailRegister
-	}
-
-	if command == "register-once" && d.t.FailRegisterOnce != nil {
-		return d.t.FailRegisterOnce
+	err = d.t.registerRefusal(command)
+	if err != nil {
+		return err
 	}
 
 	cur, registered := d.t.regs[port]
@@ -411,7 +403,7 @@ func (d *fakeDevice) register(command string, oldKey, newKey uint64) error {
 		d.t.regs[port] = newKey
 	}
 
-	if command == "register-once" && d.t.LoseRegisterOnceAnswer != nil {
+	if command == registerOnce && d.t.LoseRegisterOnceAnswer != nil {
 		return d.t.LoseRegisterOnceAnswer
 	}
 
@@ -465,4 +457,21 @@ func (d *fakeDevice) holds(port string, key uint64) bool {
 	cur, ok := d.t.regs[port]
 
 	return ok && cur == key
+}
+
+// registerRefusal is what the target answers a register before running
+// it, nil when it runs it.
+func (t *FakeTarget) registerRefusal(command string) error {
+	switch {
+	case t.RefuseRegister:
+		return fmt.Errorf("%w: fake target", ErrRefused)
+	case t.TransientRegister:
+		return fmt.Errorf("%w: fake target", ErrTransient)
+	case t.FailRegister != nil:
+		return t.FailRegister
+	case command == registerOnce && t.FailRegisterOnce != nil:
+		return t.FailRegisterOnce
+	}
+
+	return nil
 }

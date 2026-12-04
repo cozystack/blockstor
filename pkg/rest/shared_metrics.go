@@ -114,7 +114,9 @@ func (c *sharedSpaceCollector) Collect(ch chan<- prometheus.Metric) {
 				boolGauge(r.State == state), spaces[i].Name, string(state))
 		}
 
-		for _, entry := range r.Nodes {
+		for j := range r.Nodes {
+			entry := &r.Nodes[j]
+
 			ch <- prometheus.MustNewConstMetric(c.fenced, prometheus.GaugeValue,
 				boolGauge(entry.State == crdv1alpha1.SharedSpaceNodeFenced), spaces[i].Name, entry.Node)
 
