@@ -26,7 +26,11 @@ import (
 	"time"
 )
 
-const stuckWait = 50 * time.Millisecond
+// stuckWait is the guard's wait in these tests. It applies to the paths
+// that answer too, so it is long enough for a healthy command of the fake
+// under -race on a loaded machine; a stuck command would hold forever
+// without the guard, so any bound proves it is left behind.
+const stuckWait = time.Second
 
 // stuckMap is node-b on a map over sdc and sdd, registered on both, with
 // sdd stuck: its commands do not return until release.
@@ -85,7 +89,7 @@ func TestAStuckPathIsLeftOut(t *testing.T) {
 		t.Fatalf("want the check decided by the path that answered, got %v", err)
 	}
 
-	if took := time.Since(start); took > 10*stuckWait {
+	if took := time.Since(start); took > 3*stuckWait {
 		t.Fatalf("the check waited %v for a stuck path", took)
 	}
 

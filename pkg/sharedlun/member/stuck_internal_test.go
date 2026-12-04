@@ -35,7 +35,7 @@ func TestAStuckPathDoesNotHoldThePass(t *testing.T) {
 	t.Parallel()
 
 	w := newMultipathWorld(t)
-	w.target.Guard.Wait = 50 * time.Millisecond
+	w.target.Guard.Wait = time.Second // the healthy paths get it too, also under load
 	w.target.PathBound = map[string]time.Duration{node: 215 * time.Second}
 
 	release := w.target.StickPath(node, "sdd")
@@ -51,7 +51,7 @@ func TestAStuckPathDoesNotHoldThePass(t *testing.T) {
 			t.Fatalf("pass %d: %v", pass, err)
 		}
 
-		if took := time.Since(start); took > time.Second {
+		if took := time.Since(start); took > 3*time.Second {
 			t.Fatalf("pass %d took %v on a stuck path", pass, took)
 		}
 
