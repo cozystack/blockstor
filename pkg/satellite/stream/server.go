@@ -135,9 +135,13 @@ func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 	// receiver consumes via io.Copy on the response body — context
 	// cancellation on either side propagates through the underlying
 	// process (RealExec passes its context to exec.CommandContext).
-	// A late io.Copy error after headers are already on the wire
-	// can't be reported; the receiver detects a short read.
-	_, _ = io.Copy(w, body)
+	// Once headers are on the wire a late copy error cannot be reported
+	// as an HTTP status. Abort the response so the receiver sees a
+	// broken stream, not a cleanly terminated chunked body that could
+	// be mistaken for a complete snapshot.
+	if _, err := io.Copy(w, body); err != nil {
+		panic(http.ErrAbortHandler)
+	}
 
 	// volNum is reserved for per-volume backends; today's providers
 	// key snapshots off (rd, snap) alone.
