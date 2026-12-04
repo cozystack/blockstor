@@ -992,12 +992,15 @@ func (r *Reconciler) FlushStorageDevices(ctx context.Context, resName string, vo
 // the node that has the device open for writing.
 const drbdRolePrimary = "Primary"
 
-// DeleteResource tears down a resource: drbdadm down (best-effort —
-// the kernel handles a missing one fine), DeleteVolume on every
-// requested volume_number through the named Provider, then remove
-// the .res file. Idempotent on a missing resource. Per-step errors
-// land in the response body so the controller can surface granular
-// status without aborting the rest of the cleanup.
+// DeleteResource tears down a resource: drbdadm down, with a drbdsetup
+// down fallback, then DeleteVolume on every requested volume_number
+// through the named Provider, then remove the .res file. Idempotent on
+// a missing resource. If both down attempts fail, a still-loaded kernel
+// slot keeps the delete pending so the finalizer and markers are not
+// released over a live kernel resource. A status timeout is also
+// fail-closed; other non-zero status exits are read as absent by
+// IsLoaded. Per-step errors land in the response body so the controller
+// can surface granular status.
 func (r *Reconciler) DeleteResource(ctx context.Context, req *intent.DeleteResourceRequest) (*intent.DeleteResourceResponse, error) {
 	defer r.inflight.enter(req.GetName())()
 
@@ -1050,6 +1053,29 @@ func (r *Reconciler) deleteResource(ctx context.Context, req *intent.DeleteResou
 			setupErr := r.cfg.Adm.SetupDown(ctx, req.GetName())
 			if setupErr != nil {
 				downMsg += "; drbdsetup down: " + setupErr.Error()
+
+				// Both teardown attempts failed. Do not release the
+				// finalizer / remove the .res and ownership markers over a
+				// kernel slot that may still be live: a leaked slot pins its
+				// minor/port and blocks the next replica that lands on them.
+				// Prove the slot is gone before cleanup proceeds. A status
+				// timeout is fail-closed; other non-zero status exits are
+				// read as absent by IsLoaded.
+				loaded, probeErr := r.cfg.Adm.IsLoaded(ctx, req.GetName())
+				if probeErr != nil {
+					//nolint:nilerr // surfaced as ok=false; error reserved for transport faults
+					return &intent.DeleteResourceResponse{
+						Ok:      false,
+						Message: downMsg + "; kernel probe: " + probeErr.Error(),
+					}, nil
+				}
+
+				if loaded {
+					return &intent.DeleteResourceResponse{
+						Ok:      false,
+						Message: downMsg + "; kernel slot still loaded after down",
+					}, nil
+				}
 			}
 		}
 	}
