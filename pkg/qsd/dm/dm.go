@@ -154,9 +154,13 @@ func (d *DM) Suspend(ctx context.Context, name string) error {
 	return nil
 }
 
-// Resume resumes name, swapping in a table loaded with Reload.
+// Resume resumes name, swapping in a table loaded with Reload. A device
+// that is not suspended is suspended first to swap the table; without
+// --nolockfs that suspend freezes a filesystem on the device, which
+// waits for its journal to commit through a daemon that may be gone:
+// the consumer's filesystem is never frozen from below.
 func (d *DM) Resume(ctx context.Context, name string) error {
-	_, err := d.Exec.Run(ctx, dmsetup, "resume", noUdevSync, name)
+	_, err := d.Exec.Run(ctx, dmsetup, "resume", noUdevSync, noLockFS, name)
 	if err != nil {
 		return errors.Wrapf(err, "dm: resume %s", name)
 	}

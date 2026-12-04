@@ -150,7 +150,7 @@ func TestSuspendUsesNoLockFS(t *testing.T) {
 	expectCalls(t, f,
 		"dmsetup suspend --nolockfs bs-v",
 		"dmsetup reload bs-v --table 0 4096 linear /dev/vdc 0",
-		"dmsetup resume --noudevsync bs-v",
+		"dmsetup resume --noudevsync --nolockfs bs-v",
 	)
 }
 
@@ -214,7 +214,7 @@ func TestSuspenderOverlappingReasons(t *testing.T) {
 		}
 	}
 
-	expectCalls(t, f, "dmsetup suspend --nolockfs bs-v", "dmsetup resume --noudevsync bs-v")
+	expectCalls(t, f, "dmsetup suspend --nolockfs bs-v", "dmsetup resume --noudevsync --nolockfs bs-v")
 
 	if got := s.Reasons("bs-v"); len(got) != 0 {
 		t.Fatalf("reasons = %v", got)
@@ -240,7 +240,7 @@ func TestSuspenderFailuresKeepState(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	f.ExpectSequence("dmsetup resume --noudevsync bs-v", storage.FakeResponse{Err: errBusy})
+	f.ExpectSequence("dmsetup resume --noudevsync --nolockfs bs-v", storage.FakeResponse{Err: errBusy})
 
 	if err := s.Release(ctx, "bs-v", dm.ReasonGrowth); err == nil {
 		t.Fatal("failed resume reported success")
@@ -282,7 +282,7 @@ func TestSuspenderSyncAfterRestart(t *testing.T) {
 	}
 
 	expectCalls(t, f,
-		infoCmd, "dmsetup resume --noudevsync bs-v",
+		infoCmd, "dmsetup resume --noudevsync --nolockfs bs-v",
 		infoCmd, "dmsetup suspend --nolockfs bs-v",
 		infoCmd,
 	)
