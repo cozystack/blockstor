@@ -32,8 +32,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strconv"
-	"strings"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -238,7 +236,7 @@ func (a *Attacher) Sweep(ctx context.Context, spaceID string) error {
 		if kill {
 			a.Log.Info("killing a mapping no object permits", "lv", lvs[i].Name)
 
-			if rdName, vn, ok := ownerOf(&lvs[i]); ok && a.Thin != nil && lvs[i].HasTag(vg.TagFormatPrefix+string(crdv1alpha1.SharedVolumeFormatQcow2)) {
+			if rdName, vn, ok := lvs[i].Owner(); ok && a.Thin != nil && lvs[i].HasTag(vg.TagQcow2) {
 				_, err = a.Thin.Kill(ctx, rdName, vn)
 				if err != nil {
 					errs = append(errs, fmt.Errorf("kill the thin export of %s: %w", lvs[i].Name, err))
@@ -260,7 +258,7 @@ func (a *Attacher) Sweep(ctx context.Context, spaceID string) error {
 // orphan reports whether an active LV is mapped here without permission
 // and without a Resource of this node to account for it.
 func (a *Attacher) orphan(ctx context.Context, logical *vg.LVInfo) (bool, error) {
-	rdName, vn, ok := ownerOf(logical)
+	rdName, vn, ok := logical.Owner()
 	if !ok {
 		return false, nil
 	}
@@ -292,33 +290,6 @@ func (a *Attacher) orphan(ctx context.Context, logical *vg.LVInfo) (bool, error)
 	return attach.Decide(vol, a.Node, attach.Local{Mapped: true, Open: logical.Open}) == attach.Kill, nil
 }
 
-// ownerOf reads the definition and volume number from an LV's tags.
-func ownerOf(logical *vg.LVInfo) (string, int32, bool) {
-	var (
-		rdName string
-		vn     int64 = -1
-	)
-
-	for _, tag := range logical.Tags {
-		if name, ok := strings.CutPrefix(tag, vg.TagDefinitionPrefix); ok {
-			rdName = name
-		}
-
-		if num, ok := strings.CutPrefix(tag, vg.TagVolumePrefix); ok {
-			parsed, err := strconv.ParseInt(num, 10, 32)
-			if err == nil {
-				vn = parsed
-			}
-		}
-	}
-
-	if rdName == "" || vn < 0 {
-		return "", 0, false
-	}
-
-	return rdName, int32(vn), true
-}
-
 // syncVolume handles one volume.
 func (a *Attacher) syncVolume(ctx context.Context, res *crdv1alpha1.Resource, sp space, logical vg.LVInfo, vn int32,
 ) (volumeState, error) {
@@ -332,7 +303,7 @@ func (a *Attacher) syncVolume(ctx context.Context, res *crdv1alpha1.Resource, sp
 
 	isThin := thinVolume(vol, found, &logical)
 
-	have, err := a.local(ctx, rdName, vn, &logical, isThin)
+	have, killed, err := a.local(ctx, rdName, vn, &logical, isThin)
 	if err != nil {
 		return volumeState{}, err
 	}
@@ -353,7 +324,7 @@ func (a *Attacher) syncVolume(ctx context.Context, res *crdv1alpha1.Resource, sp
 		return state, nil
 	}
 
-	have, stop, err := a.settleThick(ctx, res, sp, &logical, vn, epoch, isThin, have)
+	have, stop, err := a.settleKilledMapping(ctx, res, sp, &logical, vn, epoch, isThin, killed, have)
 	if err != nil || stop {
 		return state, err
 	}
@@ -398,19 +369,17 @@ func (a *Attacher) syncNoVolume(ctx context.Context, res *crdv1alpha1.Resource, 
 	return state, a.report(ctx, res, vn, inactive(0, 0), nil)
 }
 
-// settleThick settles a killed mapping of a thick volume (B1 of review
-// r3): the error target is no attachment, whatever the node's
-// permission. While its device is open the node reports Deactivating
-// without a device and the sync stops (true); once closed the LV is
-// deactivated, and a permitted node maps it again through the
-// activation of 6.1, with its checks. It returns what is mapped here
-// after that. A thin volume is never killed with the error target: its
-// kill tears the data path down, so have is returned as it is.
-func (a *Attacher) settleThick(ctx context.Context, res *crdv1alpha1.Resource, sp space, logical *vg.LVInfo,
-	vn int32, epoch int64, isThin bool, have attach.Local,
+// settleKilledMapping settles a killed mapping (B1 of review r3): it is
+// no attachment, whatever the node's permission. While its device is
+// open the node reports Deactivating without a device and the sync
+// stops (true); once closed, a permitted node maps the volume again
+// through the activation of 6.1, with its checks. It returns what is
+// mapped here after that.
+func (a *Attacher) settleKilledMapping(ctx context.Context, res *crdv1alpha1.Resource, sp space, logical *vg.LVInfo,
+	vn int32, epoch int64, isThin, killed bool, have attach.Local,
 ) (attach.Local, bool, error) {
 	if isThin {
-		return have, false, nil
+		return a.settleKilledThin(ctx, res, sp, logical, vn, epoch, killed, have)
 	}
 
 	stop, err := a.settleKilled(ctx, res, sp, logical, vn, epoch)
@@ -419,6 +388,40 @@ func (a *Attacher) settleThick(ctx context.Context, res *crdv1alpha1.Resource, s
 	}
 
 	return attach.Local{Mapped: logical.Active, Open: logical.Open}, false, nil
+}
+
+// settleKilledThin settles a killed qcow2 mapping (8.4): the pod tears
+// the volume down behind a drain daemon (killed), or the LV's table was
+// wiped under a daemon that still runs, as the registrar's kill before
+// a fresh registration does. A daemon that still runs is killed, the
+// LV is deactivated, and the volume is reported Deactivating without a
+// device and with the image closed, until the consumer closes the
+// drain daemon's device and the pod forgets the volume. The next pass
+// has nothing mapped here, and a writer attaches again through 6.1,
+// never by keeping a report that says the image is open.
+func (a *Attacher) settleKilledThin(ctx context.Context, res *crdv1alpha1.Resource, sp space, logical *vg.LVInfo,
+	vn int32, epoch int64, killed bool, have attach.Local,
+) (attach.Local, bool, error) {
+	wiped := logical.Active && logical.Killed
+	if !killed && !wiped {
+		return have, false, nil
+	}
+
+	if !killed && a.Thin != nil {
+		_, err := a.Thin.Kill(ctx, res.Spec.ResourceDefinitionName, vn)
+		if err != nil {
+			return have, true, fmt.Errorf("kill the export of %s/%s: %w", sp.vgName, logical.Name, err)
+		}
+	}
+
+	if logical.Active {
+		err := a.LVM.LVKill(ctx, sp.vgName, sp.devs, logical.Name)
+		if err != nil && !errors.Is(err, vg.ErrKilledButActive) {
+			return have, true, fmt.Errorf("deactivate the killed %s/%s: %w", sp.vgName, logical.Name, err)
+		}
+	}
+
+	return have, true, a.reportKilled(ctx, res, vn, epoch)
 }
 
 // syncStandby is a member of a qcow2 volume that is not the writer: a
@@ -460,27 +463,25 @@ func thinVolume(vol *crdv1alpha1.SharedVolume, found bool, logical *vg.LVInfo) b
 		return vol.Spec.Format == crdv1alpha1.SharedVolumeFormatQcow2
 	}
 
-	return logical.HasTag(vg.TagFormatPrefix + string(crdv1alpha1.SharedVolumeFormatQcow2))
+	return logical.HasTag(vg.TagQcow2)
 }
 
 // local is what this node holds of a volume. A thin volume is mapped
 // while its LV is active or its consumer device exists, and open while
-// that device is: its LV is always open, by the daemon.
-func (a *Attacher) local(ctx context.Context, rdName string, vn int32, logical *vg.LVInfo, isThin bool) (attach.Local, error) {
-	if !isThin {
-		return attach.Local{Mapped: logical.Active, Open: logical.Open}, nil
-	}
-
-	if a.Thin == nil {
-		return attach.Local{Mapped: logical.Active, Open: logical.Open}, nil
+// that device is: its LV is always open, by the daemon. The second
+// result says that the pod tears the thin volume down after a kill.
+func (a *Attacher) local(ctx context.Context, rdName string, vn int32, logical *vg.LVInfo, isThin bool,
+) (attach.Local, bool, error) {
+	if !isThin || a.Thin == nil {
+		return attach.Local{Mapped: logical.Active, Open: logical.Open}, false, nil
 	}
 
 	dev, err := a.Thin.Device(ctx, rdName, vn)
 	if err != nil {
-		return attach.Local{}, fmt.Errorf("inspect the device of %s/%d: %w", rdName, vn, err)
+		return attach.Local{}, false, fmt.Errorf("inspect the device of %s/%d: %w", rdName, vn, err)
 	}
 
-	return attach.Local{Mapped: logical.Active || dev.Exists, Open: dev.Open}, nil
+	return attach.Local{Mapped: logical.Active || dev.Exists, Open: dev.Open}, dev.Killed, nil
 }
 
 // activate is the intent-before-action sequence of 6.1.

@@ -246,6 +246,22 @@ func TestObserveAndDevice(t *testing.T) {
 		t.Fatalf("device %+v %v", dev, err)
 	}
 
+	// M1 of the holistic review r1: a volume torn down after a kill says so.
+	if dev.Killed {
+		t.Fatal("a served volume reported killed")
+	}
+
+	torn := p.status[name]
+	torn.Kind = supervisor.KindTeardown
+	p.status[name] = torn
+
+	if dev, _ := exp.Device(t.Context(), "pvc-1", 0); !dev.Killed || !dev.Open {
+		t.Fatalf("device %+v, want killed and still open", dev)
+	}
+
+	torn.Kind = supervisor.KindImage
+	p.status[name] = torn
+
 	usage, err := exp.Observe(t.Context(), "pvc-1", 0)
 	if err != nil || usage.Requested != 6*gib || usage.Allocated != 3*gib {
 		t.Fatalf("usage %+v %v", usage, err)

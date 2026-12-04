@@ -21,6 +21,7 @@ package member
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -850,3 +851,57 @@ func TestTheNodeDoesNotOverwriteItsFence(t *testing.T) {
 // errUnknownStatus is a register answer that is neither a conflict nor
 // transient.
 var errUnknownStatus = errors.New("reservation command failed with status 0x40")
+
+// fakeThinKiller kills a qcow2 data path: the daemon, which held the LV
+// open, is gone afterwards.
+type fakeThinKiller struct {
+	lvm    *vg.Fake
+	killed []string
+}
+
+func (f *fakeThinKiller) Kill(_ context.Context, rdName string, vn int32) (bool, error) {
+	f.killed = append(f.killed, fmt.Sprintf("%s/%d", rdName, vn))
+
+	if lv, ok := f.lvm.LV(vg.LVName(rdName, vn)); ok {
+		lv.Open = false
+		f.lvm.SetLV(&lv)
+	}
+
+	return false, nil
+}
+
+// M1 of the holistic review r1: before a fresh registration, a qcow2 LV
+// loses its daemon and its permit first, as in the attacher's kill, and
+// is then deactivated; a raw LV is killed as before.
+func TestAFreshRegistrationKillsTheThinDataPathFirst(t *testing.T) {
+	t.Parallel()
+
+	w := newRegWorld(t, 2, nil)
+	w.runner.Swept.Mark("san-a")
+
+	thinKiller := &fakeThinKiller{lvm: w.lvm}
+	w.runner.Thin = thinKiller
+
+	qcow2 := vg.LVName("pvc-5", 0)
+	w.lvm.SetLV(&vg.LVInfo{
+		Name: qcow2, UUID: "lv-5", SizeKib: 1024, Active: true, Open: true,
+		Tags: []string{vg.TagDefinitionPrefix + "pvc-5", vg.TagVolumePrefix + "0", vg.TagQcow2},
+	})
+	w.lvm.SetLV(&vg.LVInfo{
+		Name: vg.LVName("pvc-6", 0), UUID: "lv-6", SizeKib: 1024, Active: true,
+		Tags: []string{vg.TagDefinitionPrefix + "pvc-6", vg.TagVolumePrefix + "0", vg.TagFormatPrefix + "raw"},
+	})
+
+	err := w.register(t)
+	if err != nil || !isRegistered(w.target) {
+		t.Fatalf("register: %v", err)
+	}
+
+	if !slices.Equal(thinKiller.killed, []string{"pvc-5/0"}) {
+		t.Fatalf("thin kills %v, want only the qcow2 volume", thinKiller.killed)
+	}
+
+	if w.active(t, qcow2) || w.active(t, vg.LVName("pvc-6", 0)) {
+		t.Fatal("want both LVs deactivated before the registration")
+	}
+}

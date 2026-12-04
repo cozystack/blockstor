@@ -94,6 +94,10 @@ type Volume struct {
 type Device struct {
 	Exists bool
 	Open   bool
+	// Killed: the daemon was killed and the pod tears the volume down
+	// behind a drain daemon, which fails every request and holds the
+	// device until its consumer closes it (8.4).
+	Killed bool
 }
 
 // Usage is what the growth loop reports of a volume, in bytes.
@@ -228,7 +232,7 @@ func (e *Exporter) Device(ctx context.Context, rdName string, vn int32) (Device,
 		return Device{}, err
 	}
 
-	return Device{Exists: true, Open: st.OpenCount > 0}, nil
+	return Device{Exists: true, Open: st.OpenCount > 0, Killed: st.Kind == supervisor.KindTeardown}, nil
 }
 
 // Detach is the orderly close of 8.3: the permit goes, then the pod

@@ -143,6 +143,9 @@ func (f *fakeThin) Kill(context.Context, string, int32) (bool, error) {
 
 	if !open {
 		f.dev = thin.Device{}
+	} else {
+		// A drain daemon holds the device until its consumer closes it.
+		f.dev.Killed = true
 	}
 
 	return open, nil
@@ -388,7 +391,8 @@ func TestSyncThinKillsWhenFenced(t *testing.T) {
 		t.Fatalf("report %+v while the device is held", got)
 	}
 
-	fake.dev.Open = false
+	// The consumer closed the device and the pod tore the volume down.
+	fake.dev = thin.Device{}
 
 	_, err = e.sync(t)
 	if err != nil {
@@ -414,5 +418,67 @@ func TestSyncThinNotServed(t *testing.T) {
 
 	if called(e.lvm, "lvchange -ay") {
 		t.Fatal("mapped a thin volume without a data path")
+	}
+}
+
+// M1 of the holistic review r1: a qcow2 LV whose table was wiped under a
+// running daemon (the registrar's kill before a fresh registration) is
+// settled like any kill: the daemon is killed, the LV deactivated and
+// the volume reported Deactivating without a device and with the image
+// closed while its consumer keeps the device. Once the pod forgot the
+// volume, the writer takes the image again through the intent of 6.1.
+func TestSyncThinSettlesAWipedTable(t *testing.T) {
+	t.Parallel()
+
+	e, fake := newThinEnv(t, crdv1alpha1.SharedVolumeAttach{Epoch: 3, Nodes: []string{self}, WriterNode: self})
+
+	_, err := e.sync(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fake.dev.Open = true
+
+	e.setLV(func(lv *vg.LVInfo) { lv.Open, lv.Killed = true, true })
+
+	fake.events = nil
+
+	for range 2 {
+		_, err = e.sync(t)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		res := e.replica(t, self)
+		got := sharedOf(res)
+
+		if got.State != crdv1alpha1.ResourceSharedStateDeactivating || got.ImageOpenEpoch != nil ||
+			len(res.Status.Volumes) != 0 && res.Status.Volumes[0].DevicePath != "" {
+			t.Fatalf("report %+v, volumes %+v; want Deactivating without a device or an open image", got, res.Status.Volumes)
+		}
+	}
+
+	if lv, _ := e.lvm.LV(lvName); lv.Active {
+		t.Fatal("the killed LV stayed active")
+	}
+
+	if kills := slices.Index(fake.events, "kill"); kills < 0 || slices.Contains(fake.events[kills+1:], "kill") ||
+		slices.Contains(fake.events, "attach") {
+		t.Fatalf("events %v, want one kill and no attach while the consumer holds the device", fake.events)
+	}
+
+	// The consumer closed the device and the pod forgot the volume.
+	fake.dev = thin.Device{}
+
+	_, err = e.sync(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got := sharedOf(e.replica(t, self))
+	if !slices.Contains(fake.events, "attach") || fake.imageOpen == nil || *fake.imageOpen != 3 ||
+		got.State != crdv1alpha1.ResourceSharedStateActive {
+		t.Fatalf("events %v, image open %v, report %+v; want the image taken again through the intent",
+			fake.events, fake.imageOpen, got)
 	}
 }

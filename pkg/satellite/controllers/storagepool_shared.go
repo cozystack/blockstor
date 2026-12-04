@@ -152,6 +152,10 @@ func addSharedRunner(mgr manager.Manager, cfg *Config, swept *member.Swept) erro
 		runner.Images = pod
 	}
 
+	if path := thinPath(cfg); path != nil {
+		runner.Thin = path
+	}
+
 	err = mgr.Add(runner)
 	if err != nil {
 		return errors.Wrap(err, "add the shared-space runner")

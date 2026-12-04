@@ -258,6 +258,10 @@ type Runner struct {
 	// Images formats the qcow2 image of a new thin volume; with nil, the
 	// coordinator of this node parks such volumes as NotServed.
 	Images coordinator.Images
+	// Thin kills the qcow2 data path of a volume on this node before its
+	// LV is killed (8.4 of the qcow2 design); nil: no qsd pod runs here,
+	// so no daemon has an image open.
+	Thin ThinKiller
 	// Interval is how often the pools are looked at.
 	Interval time.Duration
 	// Reservations opens the LUN for the persistent reservation of
