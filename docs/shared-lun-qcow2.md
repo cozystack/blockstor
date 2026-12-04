@@ -925,6 +925,7 @@ Section 6.2. Decided on X11's numbers.
 | Where | Today | Change |
 |---|---|---|
 | `pkg/api/v1/storage_pool.go:127-170`, `api/v1alpha1/storagepool_types.go:50-69`, `pkg/satellite/factory.go:45-98`, the oversubscription lists | `SHARED_LVM_THIN` | `SHARED_LVM_QCOW2` |
+| `pkg/validate/shared_pool.go`, `pkg/validate/shared_guards.go`, `pkg/sharedlun/door/door.go`, `pkg/rest/shared_pool_doors.go`, `pkg/rest/shared_attach.go`, `internal/cli/shared_pool.go` | the qcow2 kind is refused on every door (`ErrSharedQcow2NotServed`, D37) | served: `sp c`, `ps cdp lvmthin --shared-space`, replica create, autoplace and make-available accept it; the per-node check that the satellite reports the kind stays (docs/cli-parity-known-deltas.md row 123) |
 | `api/v1alpha1/sharedspace_types.go:71-120` | `spec.thin` with a fixed step | `spec.qcow2` as in 4.1 |
 | `api/v1alpha1/resource_types.go:429-478` | no allocated size; `forwardStoppedEpoch` and `forwardEndpoint` for NBD forwarding | `allocatedKib` and a mark that I/O is waiting on the node; the two forwarding fields removed, with their copies in `pkg/api/v1/resource.go:563-566`, `pkg/sharedlun/door/door.go:227-229` and `pkg/store/k8s/resources.go:1449-1450` |
 | `pkg/sharedlun/attach/attach.go:114-116, 197-205` | the second consumer of a qcow2 volume is refused behind `SecondConsumerQcow2` | the second node is admitted as a standby; `writerNode` moves to a member that reports waiting I/O. On whatever phase 1 turns this package into |
