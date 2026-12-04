@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/go-logr/logr"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -46,6 +47,10 @@ var (
 	ErrSharedVGInvalid = errors.New("a shared pool names a volume group, without a thin pool")
 	// ErrNoSharedStore: the store does not keep shared objects.
 	ErrNoSharedStore = errors.New("this store does not keep shared spaces")
+	// ErrSharedSpaceLost refuses a pool of a space whose storage was
+	// declared lost (docs/storage-pool-lost.md 4.2): a new LUN is a new
+	// space.
+	ErrSharedSpaceLost = errors.New("the shared space was declared lost; create the pool with a new shared_space id")
 )
 
 // propLvmVG is where a pool's volume group is named.
@@ -105,6 +110,10 @@ func RegisterSharedPool(ctx context.Context, st Store, node *apiv1.Node, pool *a
 func ensureSharedSpace(ctx context.Context, shared SharedStore, node, spaceID, vgName string, beforeAdopt func() error) error {
 	space, err := shared.SharedSpaces().Get(ctx, spaceID)
 	if err == nil {
+		if space.Spec.Lost != nil {
+			return fmt.Errorf("%w: %s, at %s", ErrSharedSpaceLost, spaceID, space.Spec.Lost.At.UTC().Format(time.RFC3339))
+		}
+
 		if space.Spec.VGName != vgName {
 			return fmt.Errorf("%w: %s holds %s, the pool names %s", ErrSharedVGName, spaceID, space.Spec.VGName, vgName)
 		}
