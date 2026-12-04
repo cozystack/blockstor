@@ -320,3 +320,31 @@ func (d *blockDevice) sgio(cdb, buf []byte, toDevice bool, timeout time.Duration
 
 	return hdr.Status, sense[:hdr.SbLenWr], int(hdr.Resid), nil
 }
+
+// processPathGuard guards the paths BlockOpener opens.
+var processPathGuard = &PathGuard{} //nolint:gochecknoglobals // a command outlives its device: one guard per process
+
+// The arguments of the kernel's read ioctls (include/uapi/linux/pr.h).
+type (
+	prReadKeys struct {
+		Generation uint32
+		NumKeys    uint32
+		KeysPtr    uint64
+	}
+	prReadReservation struct {
+		Key        uint64
+		Generation uint32
+		Type       uint32
+	}
+)
+
+// scsiType maps the kernel's enum pr_type (1 to 6) to the SCSI type
+// code (1, 3, 5, 6, 7, 8).
+func scsiType(kernel uint32) uint8 {
+	codes := [...]uint8{0, 1, 3, 5, 6, TypeWriteExclusiveAllRegistrants, 8}
+	if int(kernel) >= len(codes) {
+		return 0
+	}
+
+	return codes[kernel]
+}

@@ -169,6 +169,7 @@ spec:
 | Wire field | `SHARED_LVM` | `SHARED_LVM_QCOW2` |
 |---|---|---|
 | `provider_kind` | `LVM` | `LVM_THIN` |
+| `provider_kind` of a volume in the pool (resource view, replica, volume answers) | `LVM` | `LVM_THIN` |
 | `shared_space`, `free_space_mgr_name` | the id | the id |
 | `external_locking` | `false` | `false` |
 | `props` | `StorDriver/LvmVg`, `StorDriver/StorPoolName` = VG | the same |

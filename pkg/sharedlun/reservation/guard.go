@@ -58,9 +58,6 @@ type pathCall struct {
 	closers []func() error
 }
 
-// processPathGuard guards the paths BlockOpener opens.
-var processPathGuard = &PathGuard{} //nolint:gochecknoglobals // a command outlives its device: one guard per process
-
 // Stuck reports whether a command sent to path has not returned yet.
 func (g *PathGuard) Stuck(path string) bool {
 	g.mu.Lock()

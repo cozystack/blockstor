@@ -21,6 +21,7 @@ package controllers_test
 import (
 	"context"
 	"net"
+	"slices"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -38,10 +39,12 @@ import (
 	"github.com/cozystack/blockstor/pkg/satellite/controllers"
 )
 
-// heartbeatAttempts runs a heartbeat for run whose every stamp fails
-// with stampErr and returns how many stamps it sent and how many times
-// it dropped its connections.
-func heartbeatAttempts(t *testing.T, stampErr error, run time.Duration) (int64, int64) {
+// heartbeatSteps runs a heartbeat whose every stamp fails with stampErr
+// for the given number of stamps, on a clock the test steps: each wait
+// the loop asks for is recorded and then let through at once. It returns
+// how many stamps were sent, how many times the connections were dropped,
+// and the waits asked for after each stamp.
+func heartbeatSteps(t *testing.T, stampErr error, stamps int) (int64, int64, []time.Duration) {
 	t.Helper()
 
 	scheme := runtime.NewScheme()
@@ -72,15 +75,50 @@ func heartbeatAttempts(t *testing.T, stampErr error, run time.Duration) (int64, 
 		ResetConnections: func() { resets.Add(1) },
 	}
 
-	ctx, cancel := context.WithTimeout(t.Context(), run)
-	defer cancel()
+	type request struct {
+		wait time.Duration
+		fire chan time.Time
+	}
 
-	err := hb.Start(ctx)
+	requests := make(chan request)
+
+	controllers.SetHeartbeatAfterForTest(hb, func(d time.Duration) <-chan time.Time {
+		fire := make(chan time.Time, 1)
+		requests <- request{wait: d, fire: fire}
+
+		return fire
+	})
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+
+	go func() { done <- hb.Start(ctx) }()
+
+	var waits []time.Duration
+
+	for step := 0; step <= stamps; step++ {
+		select {
+		case req := <-requests:
+			if step > 0 {
+				waits = append(waits, req.wait)
+			}
+
+			if step < stamps {
+				req.fire <- time.Time{}
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("the heartbeat asked for no wait after stamp %d", step)
+		}
+	}
+
+	cancel()
+
+	err := <-done
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
 
-	return attempts.Load(), resets.Load()
+	return attempts.Load(), resets.Load(), waits
 }
 
 // TestHeartbeatBacksOffWhenTheAPIServerRefuses: an API server that
@@ -103,16 +141,21 @@ func TestHeartbeatBacksOffWhenTheAPIServerRefuses(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			// 10, 20, 40, 80, 160 ms: six stamps fit in 300 ms; a
-			// fixed 10 ms retry would send about thirty.
-			attempts, resets := heartbeatAttempts(t, refusal, 300*time.Millisecond)
+			// The wait doubles from the 10 ms retry up to the period.
+			attempts, resets, waits := heartbeatSteps(t, refusal, 9)
+
+			want := []time.Duration{
+				10 * time.Millisecond, 20 * time.Millisecond, 40 * time.Millisecond, 80 * time.Millisecond,
+				160 * time.Millisecond, 320 * time.Millisecond, 640 * time.Millisecond, time.Second, time.Second,
+			}
 
 			if resets != 0 {
 				t.Errorf("dropped the connections %d times on an answer from the API server", resets)
 			}
 
-			if attempts > 8 {
-				t.Errorf("%d stamps in 300 ms against an API server that refuses them; want a backoff", attempts)
+			if attempts != 9 || !slices.Equal(waits, want) {
+				t.Errorf("%d stamps with waits %v against an API server that refuses them; want a backoff %v",
+					attempts, waits, want)
 			}
 		})
 	}
@@ -132,13 +175,15 @@ func TestHeartbeatRedialsWhenTheAPIServerIsUnreachable(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			attempts, resets := heartbeatAttempts(t, failure, 300*time.Millisecond)
+			attempts, resets, waits := heartbeatSteps(t, failure, 10)
 
-			if attempts < 10 {
-				t.Errorf("%d stamps in 300 ms with a 10 ms retry; want quick retries", attempts)
+			for i, wait := range waits {
+				if wait != 10*time.Millisecond {
+					t.Errorf("wait %v after stamp %d; want the 10 ms retry every time", wait, i+1)
+				}
 			}
 
-			if resets != attempts {
+			if attempts != 10 || resets != attempts {
 				t.Errorf("dropped the connections %d times for %d failed stamps; want every time", resets, attempts)
 			}
 		})

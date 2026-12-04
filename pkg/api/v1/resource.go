@@ -238,6 +238,14 @@ type Volume struct {
 	UUID         string            `json:"uuid,omitempty"`
 	State        VolumeState       `json:"state,omitzero"`
 
+	// ProviderKind is the provider kind of the volume's storage pool as
+	// LINSTOR clients see it (WireProviderKind): DISKLESS on a diskless
+	// replica, LVM and LVM_THIN for the shared kinds. The store leaves
+	// it empty; the REST views fill it from the pool. linstor-csi reads
+	// it to decide whether a volume of a shared pool may be active on
+	// several nodes at once (SupportsConcurrentActivation).
+	ProviderKind string `json:"provider_kind,omitempty"`
+
 	// LayerDataList is the per-volume layer-stack the Python CLI's
 	// `volume_expects_disk_state` reads to decide whether the State
 	// column should trust the observed `state.disk_state`. Without
