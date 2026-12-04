@@ -287,12 +287,6 @@ func Activate(ctx context.Context, st store.Store, rdName, node string, opts att
 		return nil, false, err
 	}
 
-	for i := range def.Volumes {
-		if def.Volumes[i].Spec.Format == crdv1alpha1.SharedVolumeFormatQcow2 {
-			return nil, false, fmt.Errorf("shared volume %s: %w", def.Volumes[i].Name, validate.ErrSharedQcow2NotServed)
-		}
-	}
-
 	created, err := ensureReplica(ctx, st, &def, node)
 	if err != nil {
 		return nil, false, err
@@ -344,11 +338,6 @@ func ensureReplica(ctx context.Context, st store.Store, def *Definition, node st
 	pool, err := def.NodePool(ctx, st, node)
 	if err != nil {
 		return false, err
-	}
-
-	err = validate.SharedPoolKindServed(pool.ProviderKind)
-	if err != nil {
-		return false, fmt.Errorf("pool %s on %s: %w", pool.StoragePoolName, node, err)
 	}
 
 	res := apiv1.Resource{

@@ -224,8 +224,8 @@ wait_until 120 "three rows, one free space manager name, one capacity, kind LVM 
 # ---- 2. refusals before placement ----------------------------------------
 echo "== 2. refusals"
 
-expect_rest 400 "not served" POST "/v1/nodes/${N2}/storage-pools" \
-    "{\"storage_pool_name\":\"${POOL}-thin\",\"provider_kind\":\"SHARED_LVM_QCOW2\",\"shared_space\":\"${SPACE}\",\"props\":{\"StorDriver/LvmVg\":\"${VG}\"}}"
+expect_rest 400 "requires a shared space" POST "/v1/nodes/${N2}/storage-pools" \
+    "{\"storage_pool_name\":\"${POOL}-thin\",\"provider_kind\":\"SHARED_LVM_QCOW2\",\"props\":{\"StorDriver/LvmVg\":\"${VG}\"}}"
 
 # D55: ps cdp never makes a shared pool; the answer names the commands.
 expect_rest 400 "storage-pool create shared-lvm" POST "/v1/physical-storage/${N2}" \

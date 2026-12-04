@@ -84,9 +84,9 @@ func TestStoragePoolCreateSharedNeedsSpace(t *testing.T) {
 	}
 }
 
-// qcow2 over a shared LUN is not served yet: the native door refuses
-// its pool kind and creates nothing.
-func TestSharedQcow2PoolIsRefusedNativeDoor(t *testing.T) {
+// docs/shared-lun-qcow2.md 4: the native door creates a pool of the
+// qcow2 kind with `sp c shared-lvm-qcow2`.
+func TestSharedQcow2PoolNativeDoor(t *testing.T) {
 	t.Parallel()
 
 	for name, argv := range map[string][]string{
@@ -104,11 +104,12 @@ func TestSharedQcow2PoolIsRefusedNativeDoor(t *testing.T) {
 				})
 			})
 
-			if got := app.Run(t.Context(), argv); got == 0 || !strings.Contains(errBuf.String(), "not served") {
-				t.Fatalf("exit %d, stderr %q; want the qcow2 kind refused", got, errBuf.String())
+			if got := app.Run(t.Context(), argv); got != 0 {
+				t.Fatalf("exit %d, stderr %q", got, errBuf.String())
 			}
 
-			if pools, _ := appStore(t, app).StoragePools().List(t.Context()); len(pools) != 0 {
+			pools, _ := appStore(t, app).StoragePools().List(t.Context())
+			if len(pools) != 1 || pools[0].ProviderKind != apiv1.StoragePoolKindSharedLVMQcow2 || pools[0].SharedSpaceID != "san-a" {
 				t.Fatalf("pools %+v", pools)
 			}
 		})

@@ -316,19 +316,32 @@ func TestSharedSecondConsumerRaw(t *testing.T) {
 	}
 }
 
-// qcow2 over a shared LUN is not served yet: a qcow2 volume left by
-// an earlier object is never attached, and the refusal writes nothing.
-func TestSharedQcow2AttachRefused(t *testing.T) {
+// docs/shared-lun-qcow2.md 9: a qcow2 volume is made available on one
+// node, which becomes its writer, and then on a second one with
+// auto_manage_dual_primary, as linstor-csi does for a live migration
+// (row 124): both nodes are attached and the writer stays where it was.
+func TestSharedQcow2MakeAvailable(t *testing.T) {
 	st := seedSharedVolume(t, crdv1alpha1.SharedVolumeFormatQcow2)
 	base := startSharedServer(t, st)
 
 	code, body := makeAvailable(t, base, "n1", "")
-	if code != http.StatusBadRequest || !strings.Contains(body, "not served") {
-		t.Fatalf("got %d %s", code, body)
+	if code != http.StatusOK {
+		t.Fatalf("n1: %d %s", code, body)
 	}
 
-	if cur := attachOf(t, st); cur.Epoch != 0 || len(cur.Nodes) != 0 {
-		t.Fatalf("a refusal wrote %+v", cur)
+	if cur := attachOf(t, st); cur.Epoch == 0 || !slices.Equal(cur.Nodes, []string{"n1"}) || cur.WriterNode != "n1" {
+		t.Fatalf("after n1: %+v", cur)
+	}
+
+	reportAs(t, st, "n1", crdv1alpha1.ResourceSharedStateActive, attachOf(t, st).Epoch, true)
+
+	code, body = makeAvailable(t, base, "n2", `{"auto_manage_dual_primary":true}`)
+	if code != http.StatusOK {
+		t.Fatalf("n2: %d %s", code, body)
+	}
+
+	if cur := attachOf(t, st); len(cur.Nodes) != 2 || cur.WriterNode != "n1" || len(cur.Releasing) != 0 {
+		t.Fatalf("after n2: %+v", cur)
 	}
 }
 

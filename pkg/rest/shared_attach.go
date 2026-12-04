@@ -29,7 +29,6 @@ import (
 	"github.com/cozystack/blockstor/pkg/sharedlun/attach"
 	"github.com/cozystack/blockstor/pkg/sharedlun/door"
 	"github.com/cozystack/blockstor/pkg/store"
-	"github.com/cozystack/blockstor/pkg/validate"
 )
 
 // DefaultSharedAttachWait bounds how long a make-available on a shared
@@ -195,7 +194,7 @@ func writeSharedAttachError(w http.ResponseWriter, rdName, node string, err erro
 			Message: fmt.Sprintf("Resource '%s' cannot be attached on '%s' yet: %v", rdName, node, err),
 			ObjRefs: refs,
 		}})
-	case errors.Is(err, door.ErrNoPool), errors.Is(err, validate.ErrSharedQcow2NotServed):
+	case errors.Is(err, door.ErrNoPool):
 		writeJSON(w, http.StatusBadRequest, []apiv1.APICallRc{{
 			RetCode: apiCallRcError | apiCallRcFailInvldStorPoolName,
 			Message: fmt.Sprintf("Resource '%s' cannot be attached on '%s': %v", rdName, node, err),

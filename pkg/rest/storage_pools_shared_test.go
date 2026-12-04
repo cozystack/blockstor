@@ -86,8 +86,45 @@ func TestSPCreateSharedKindWireMapping(t *testing.T) {
 
 // LVM and LVM_THIN with shared_space keep today's meaning, an
 // anti-affinity label, as upstream: `linstor sp c lvmthin ... --shared-space`
-// is accepted while the qcow2 kind is not served (D37), and the create
-// call is not mapped to a shared kind while N1 is open.
+// is accepted (D37), and the create call is not mapped to a shared kind
+// while N1 is open.
+// docs/shared-lun-qcow2.md 4: a pool of the qcow2 kind is created with its
+// space and reads on the wire as LVM_THIN with the space, while the store
+// keeps the real kind.
+func TestSPCreateSharedQcow2WireMapping(t *testing.T) {
+	st := doorStore(t)
+
+	base, stop := startServerWithStore(t, st)
+	defer stop()
+
+	resp := httpPost(t, base+"/v1/nodes/node-a/storage-pools", []byte(
+		`{"storage_pool_name":"san","provider_kind":"SHARED_LVM_QCOW2","shared_space":"san-a","props":{"StorDriver/LvmVg":"san_a"}}`))
+	defer func() { _ = resp.Body.Close() }()
+
+	if body := readSharedBody(t, resp); resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create: %d %s", resp.StatusCode, body)
+	}
+
+	stored, err := st.StoragePools().Get(t.Context(), "node-a", "san")
+	if err != nil || stored.ProviderKind != apiv1.StoragePoolKindSharedLVMQcow2 {
+		t.Fatalf("stored %+v %v; want SHARED_LVM_QCOW2", stored, err)
+	}
+
+	var wire map[string]any
+
+	got := httpGet(t, base+"/v1/nodes/node-a/storage-pools/san")
+	defer func() { _ = got.Body.Close() }()
+
+	err = json.Unmarshal([]byte(readSharedBody(t, got)), &wire)
+	if err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+
+	if wire["provider_kind"] != apiv1.StoragePoolKindLVMThin || wire["shared_space"] != "san-a" {
+		t.Fatalf("wire row %v; want provider_kind LVM_THIN and shared_space san-a", wire)
+	}
+}
+
 func TestSPCreateLVMWithSharedSpaceStaysLVM(t *testing.T) {
 	for _, kind := range []string{apiv1.StoragePoolKindLVM, apiv1.StoragePoolKindLVMThin} {
 		t.Run(kind, func(t *testing.T) {
@@ -126,9 +163,9 @@ func TestSPCreateSharedRefusals(t *testing.T) {
 			`{"storage_pool_name":"san","provider_kind":"SHARED_LVM","props":{"StorDriver/LvmVg":"san_a"}}`,
 			"requires a shared space",
 		},
-		"the qcow2 kind": {
-			`{"storage_pool_name":"san","provider_kind":"SHARED_LVM_QCOW2","shared_space":"san-a","props":{"StorDriver/LvmVg":"san_a"}}`,
-			"is not served yet",
+		"the qcow2 kind without a space": {
+			`{"storage_pool_name":"san","provider_kind":"SHARED_LVM_QCOW2","props":{"StorDriver/LvmVg":"san_a"}}`,
+			"requires a shared space",
 		},
 		"shared kind with a space that cannot name an object": {
 			`{"storage_pool_name":"san","provider_kind":"SHARED_LVM","shared_space":"San_A","props":{"StorDriver/LvmVg":"san_a"}}`,
