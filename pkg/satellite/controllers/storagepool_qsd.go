@@ -10,6 +10,8 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/metrics"
+
+	blockstoriov1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 )
 
 // Conditions of a SHARED_LVM_QCOW2 pool: whether the node's qsd pod can
@@ -18,7 +20,7 @@ import (
 // volume rests on (9.2): whether the pod sees QEMU's image locks, and
 // whether it counts flushes.
 const (
-	StoragePoolConditionQSD           = "QSD"
+	StoragePoolConditionQSD           = blockstoriov1alpha1.StoragePoolConditionQSD
 	StoragePoolConditionQEMULocks     = "QEMULocks"
 	StoragePoolConditionFlushCounting = "FlushCounting"
 )

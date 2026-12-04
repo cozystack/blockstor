@@ -36,6 +36,12 @@ import (
 // output again. Bug 91.
 const StoragePoolAnnotationAttachedKNames = "blockstor.org/attached-knames"
 
+// StoragePoolConditionQSD is, on a SHARED_LVM_QCOW2 pool, whether the
+// node's qsd pod can serve qcow2 volumes (docs/shared-lun-qcow2.md 5.3).
+// While it is False the pool is Faulty and no qcow2 volume is attached
+// on the node.
+const StoragePoolConditionQSD = "QSD"
+
 // StoragePoolSpec is the desired state of a LINSTOR storage pool.
 //
 // LINSTOR storage pools are keyed by (node_name, pool_name); a single CRD

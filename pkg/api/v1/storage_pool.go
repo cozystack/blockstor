@@ -75,6 +75,14 @@ type StoragePool struct {
 	// Such a pool no longer counts as the node's pool of a shared space
 	// (docs/shared-lun.md D26).
 	Deleting bool `json:"-"`
+
+	// QSDFault is an internal carrier, not on the wire: on a
+	// SHARED_LVM_QCOW2 pool whose node's qsd pod cannot serve qcow2
+	// volumes, the reason and message of the pool's QSD condition
+	// (docs/shared-lun-qcow2.md 5.3). Empty while the pod serves, and
+	// on every other kind. An attach of a qcow2 volume on the node is
+	// refused with it.
+	QSDFault string `json:"-"`
 }
 
 // APICallRc is the upstream `ApiCallRc` envelope. We define a minimal subset

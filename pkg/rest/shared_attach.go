@@ -194,6 +194,13 @@ func writeSharedAttachError(w http.ResponseWriter, rdName, node string, err erro
 			Message: fmt.Sprintf("Resource '%s' cannot be attached on '%s' yet: %v", rdName, node, err),
 			ObjRefs: refs,
 		}})
+	case errors.Is(err, door.ErrQSDFault):
+		writeJSON(w, http.StatusConflict, []apiv1.APICallRc{{
+			RetCode: apiCallRcError | apiv1.APICallRcFailStorPoolConfigurationError,
+			Message: fmt.Sprintf("Resource '%s' cannot be attached on '%s': %v", rdName, node, err),
+			Cause:   "The node's blockstor-qsd pod is missing, does not answer, or lacks the kernel modules vdpa, vduse and virtio_vdpa.",
+			ObjRefs: refs,
+		}})
 	case errors.Is(err, door.ErrNoPool):
 		writeJSON(w, http.StatusBadRequest, []apiv1.APICallRc{{
 			RetCode: apiCallRcError | apiCallRcFailInvldStorPoolName,

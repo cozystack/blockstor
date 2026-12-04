@@ -49,6 +49,10 @@ var (
 	ErrNoPool = errors.New("the node has no usable pool of the shared space")
 	// ErrNoSharedStore: the store keeps no shared objects.
 	ErrNoSharedStore = errors.New("the store keeps no shared-LUN objects")
+	// ErrQSDFault: the node's qcow2 pool is Faulty because its qsd pod
+	// cannot serve qcow2 volumes (docs/shared-lun-qcow2.md 5.3); the
+	// attach is refused before anything is written.
+	ErrQSDFault = errors.New("the node's qsd pod cannot serve qcow2 volumes")
 )
 
 // Definition is what a door reads about a definition in a shared pool.
@@ -153,6 +157,23 @@ func (d *Definition) Replica(node string) (apiv1.Resource, bool) {
 	}
 
 	return apiv1.Resource{}, false
+}
+
+// servable refuses an attach on a node whose pool of the definition's
+// space and kind reports that its qsd pod cannot serve qcow2 volumes.
+// Only a qcow2 pool carries that fault, so a raw definition, even on
+// the same space, is not concerned.
+func (d *Definition) servable(node string) error {
+	for i := range d.Pools {
+		pool := &d.Pools[i]
+		if naming.Same(pool.NodeName, node) && pool.SharedSpaceID == d.Pool.SharedSpaceID &&
+			pool.ProviderKind == d.Pool.ProviderKind && pool.QSDFault != "" {
+			return fmt.Errorf("%w: pool %s on node %s is Faulty, condition QSD %s", ErrQSDFault,
+				pool.StoragePoolName, node, pool.QSDFault)
+		}
+	}
+
+	return nil
 }
 
 // Reports builds the gate's reports for vol: every replica of the
@@ -284,6 +305,11 @@ type Granted map[int32]int64
 // stay written, each safe on its own (6.1).
 func Activate(ctx context.Context, st store.Store, rdName, node string, opts attach.Options) (Granted, bool, error) {
 	def, err := Load(ctx, st, rdName, node)
+	if err != nil {
+		return nil, false, err
+	}
+
+	err = def.servable(node)
 	if err != nil {
 		return nil, false, err
 	}
