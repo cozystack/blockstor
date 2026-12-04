@@ -191,21 +191,33 @@ func sharedExec(cfg *Config) attacher.Runner {
 // this node. A replica of a shared pool never goes through the DRBD and
 // local-storage apply chain: its mapping is the attacher's alone.
 func (r *ResourceReconciler) sharedPoolOf(ctx context.Context, res *blockstoriov1alpha1.Resource) (bool, error) {
-	if res.Spec.StoragePool == "" {
-		return false, nil
-	}
+	pool, found, err := r.poolOf(ctx, res)
 
+	return found && apiv1.IsSharedPoolKind(pool.Spec.ProviderKind), err
+}
+
+// poolOf is the replica's pool on this node; not found for a diskless
+// replica or a pool this node does not have.
+func (r *ResourceReconciler) poolOf(ctx context.Context, res *blockstoriov1alpha1.Resource) (*blockstoriov1alpha1.StoragePool, bool, error) {
 	var pools blockstoriov1alpha1.StoragePoolList
+
+	if res.Spec.StoragePool == "" {
+		return &blockstoriov1alpha1.StoragePool{}, false, nil
+	}
 
 	err := r.List(ctx, &pools)
 	if err != nil {
-		return false, errors.Wrap(err, "list storage pools")
+		return &blockstoriov1alpha1.StoragePool{}, false, errors.Wrap(err, "list storage pools")
 	}
 
-	return slices.ContainsFunc(pools.Items, func(p blockstoriov1alpha1.StoragePool) bool {
-		return naming.Same(p.Spec.NodeName, r.Config.NodeName) && naming.Same(p.Spec.PoolName, res.Spec.StoragePool) &&
-			apiv1.IsSharedPoolKind(p.Spec.ProviderKind)
-	}), nil
+	idx := slices.IndexFunc(pools.Items, func(p blockstoriov1alpha1.StoragePool) bool {
+		return naming.Same(p.Spec.NodeName, r.Config.NodeName) && naming.Same(p.Spec.PoolName, res.Spec.StoragePool)
+	})
+	if idx < 0 {
+		return &blockstoriov1alpha1.StoragePool{}, false, nil
+	}
+
+	return &pools.Items[idx], true, nil
 }
 
 // reconcileShared syncs a live replica of a shared pool and looks again
