@@ -28,9 +28,6 @@ import (
 	"sync"
 )
 
-// fakeSizeKib is the size of a fake VG created by VGCreate: 1 TiB.
-const fakeSizeKib = 1 << 30
-
 // ErrFake is what the fake returns for a refused command.
 var ErrFake = errors.New("fake LVM")
 
@@ -44,7 +41,8 @@ type Fake struct {
 	// Calls records the commands, as "name arg…".
 	Calls []string
 
-	// VGName and UUID describe the VG; empty until VGCreate.
+	// VGName and UUID describe the VG the operator created; empty for a
+	// LUN without one.
 	VGName string
 	UUID   string
 	// Seqno grows with every metadata write.

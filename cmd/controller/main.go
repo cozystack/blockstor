@@ -336,43 +336,7 @@ func main() {
 	}
 
 	if enableRestAPI {
-		exposed, err := checkPlainBindAddress(restAddr)
-		if err != nil {
-			setupLog.Error(err, "Invalid plain-HTTP listener address")
-			os.Exit(1)
-		}
-
-		if exposed {
-			setupLog.Info("WARNING: the plain-HTTP listener serves the whole API without a client "+
-				"certificate and is bound off loopback; any pod that can reach this address can use it",
-				"address", restAddr)
-		}
-
-		ready.ArmREST()
-
-		if err := mgr.Add(&rest.Server{
-			Addr:      restAddr,
-			Store:     st,
-			Client:    mgr.GetClient(),
-			Namespace: controllerNamespace,
-			// As in cmd/apiserver: the passphrase Secret is read past the cache.
-			SecretReader: mgr.GetAPIReader(),
-			// As in cmd/apiserver: a snapshot create answers once its take is over.
-			SnapshotTakeWait:   rest.SnapshotTakeWait,
-			StateReader:        encryptionWatches,
-			OnReady:            ready.MarkBound,
-			ResourceReadyWait:  rest.DefaultResourceReadyWait,
-			ResourceDeployWait: rest.DefaultResourceDeployWait,
-			SharedProbeWait:    rest.DefaultSharedProbeWait,
-		}); err != nil {
-			setupLog.Error(err, "Failed to register REST API server")
-			os.Exit(1)
-		}
-
-		if err := mgr.Add(&store.SharedSpaceNodePropSync{Store: st, Log: ctrl.Log.WithName("shared-space")}); err != nil {
-			setupLog.Error(err, "Failed to register the shared-space property sync")
-			os.Exit(1)
-		}
+		addRESTServer(mgr, st, ready, restAddr, controllerNamespace, encryptionWatches)
 	} else {
 		setupLog.Info("REST API mount disabled; run cmd/apiserver as a separate Deployment")
 	}
@@ -472,4 +436,48 @@ func mustLoadRESTConfig() *k8srest.Config {
 	}
 
 	return cfg
+}
+
+// addRESTServer mounts the REST API and the shared-space property sync on
+// the manager (the legacy single-binary path); it exits on a failure.
+func addRESTServer(mgr ctrl.Manager, st *storek8s.Store, ready *readyState, restAddr, controllerNamespace string,
+	encryptionWatches *passphrase.WatchedReader,
+) {
+	exposed, err := checkPlainBindAddress(restAddr)
+	if err != nil {
+		setupLog.Error(err, "Invalid plain-HTTP listener address")
+		os.Exit(1)
+	}
+
+	if exposed {
+		setupLog.Info("WARNING: the plain-HTTP listener serves the whole API without a client "+
+			"certificate and is bound off loopback; any pod that can reach this address can use it",
+			"address", restAddr)
+	}
+
+	ready.ArmREST()
+
+	if err := mgr.Add(&rest.Server{
+		Addr:      restAddr,
+		Store:     st,
+		Client:    mgr.GetClient(),
+		Namespace: controllerNamespace,
+		// As in cmd/apiserver: the passphrase Secret is read past the cache.
+		SecretReader: mgr.GetAPIReader(),
+		// As in cmd/apiserver: a snapshot create answers once its take is over.
+		SnapshotTakeWait:   rest.SnapshotTakeWait,
+		StateReader:        encryptionWatches,
+		OnReady:            ready.MarkBound,
+		ResourceReadyWait:  rest.DefaultResourceReadyWait,
+		ResourceDeployWait: rest.DefaultResourceDeployWait,
+		SharedProbeWait:    rest.DefaultSharedProbeWait,
+	}); err != nil {
+		setupLog.Error(err, "Failed to register REST API server")
+		os.Exit(1)
+	}
+
+	if err := mgr.Add(&store.SharedSpaceNodePropSync{Store: st, Log: ctrl.Log.WithName("shared-space")}); err != nil {
+		setupLog.Error(err, "Failed to register the shared-space property sync")
+		os.Exit(1)
+	}
 }
