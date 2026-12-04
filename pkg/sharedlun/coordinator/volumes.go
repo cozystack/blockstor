@@ -357,13 +357,9 @@ func (c *Coordinator) extendVolume(ctx context.Context, space *crdv1alpha1.Share
 	size := current.SizeKib
 
 	if size < target {
-		err := c.write(ctx, space, devs, func(ctx context.Context) error {
-			return c.cfg.LVM.LVExtend(ctx, space.Spec.VGName, devs, final, target)
-		})
+		lacking, err := c.growLV(ctx, space, devs, vol, final, target)
 		if err != nil {
-			err = fmt.Errorf("lvextend %s to %d KiB: %w", final, target, err)
-
-			return target - size, errors.Join(err, c.extendFailed(ctx, vol, err))
+			return min(lacking, target-size), err
 		}
 
 		lvs, err = c.lvs(ctx, space, devs)
@@ -375,6 +371,39 @@ func (c *Coordinator) extendVolume(ctx context.Context, space *crdv1alpha1.Share
 	}
 
 	return 0, c.settle(ctx, vol, size, image.allocatedKib)
+}
+
+// growLV extends final to target KiB. An lvextend that failed is 7.4's
+// ExtendFailed and leaves the whole growth lacking. One that succeeded
+// while only the record of the metadata failed (ErrNotRecorded, D58) is
+// no failed extension and lacks nothing: the pending note lets the next
+// write record it. A command that did not run (the deadline, the check
+// of the metadata) lacks the growth too.
+func (c *Coordinator) growLV(ctx context.Context, space *crdv1alpha1.SharedSpace, devs []string,
+	vol *crdv1alpha1.SharedVolume, final string, target int64,
+) (int64, error) {
+	var extendErr error
+
+	extended := false
+	err := c.write(ctx, space, devs, func(ctx context.Context) error {
+		extendErr = c.cfg.LVM.LVExtend(ctx, space.Spec.VGName, devs, final, target)
+		extended = extendErr == nil
+
+		return extendErr //nolint:wrapcheck // wrapped with the LV below
+	})
+
+	switch {
+	case extendErr != nil:
+		err = fmt.Errorf("lvextend %s to %d KiB: %w", final, target, err)
+
+		return target, errors.Join(err, c.extendFailed(ctx, vol, err))
+	case extended && err != nil:
+		return 0, fmt.Errorf("lvextend %s to %d KiB: %w", final, target, err)
+	case err != nil:
+		return target, fmt.Errorf("lvextend %s to %d KiB: %w", final, target, err)
+	}
+
+	return 0, nil
 }
 
 // settle records the LV's size and, for a qcow2 volume, whether its

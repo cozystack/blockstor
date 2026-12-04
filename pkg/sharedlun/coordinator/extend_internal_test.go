@@ -3,6 +3,7 @@
 package coordinator
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
@@ -169,5 +170,83 @@ func TestExtendFailedClearsWhenTheRequestGoes(t *testing.T) {
 
 	if !meta.IsStatusConditionFalse(getVolume(t, cli, name).Status.Conditions, crdv1alpha1.SharedVolumeConditionExtendFailed) {
 		t.Fatalf("still failed with nothing to extend: %+v", getVolume(t, cli, name).Status.Conditions)
+	}
+}
+
+// D58 for growth: an lvextend that succeeded while the record of the
+// metadata failed (ErrNotRecorded) is no failed extension. The volume
+// gets no ExtendFailed and nothing counts as lacking; the next pass
+// records the write from the pending note and settles the volume's size.
+func TestAnUnrecordedExtendIsNoFailedExtension(t *testing.T) {
+	t.Parallel()
+
+	const name = "pvc-extend-unrecorded"
+
+	lvm := vg.NewFake()
+	vol := volume(name, func(v *crdv1alpha1.SharedVolume) { v.Spec.PhysicalSizeKib = 4096 })
+	cli := newClient(t, initialised(lvm), vol, blockstorNode(self))
+	c := leading(t, cli, lvm)
+
+	err := c.pass(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The volume is to grow, and status.coordinator is lost before the
+	// extension is recorded, as on the stand (B7).
+	fresh := getVolume(t, cli, name)
+	fresh.Spec.PhysicalSizeKib = 8192
+
+	err = cli.Update(t.Context(), &fresh)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	clearCoordinator(t, cli)
+
+	space := getSpace(t, cli)
+
+	lvs, err := c.lvs(t.Context(), &space, []string{"/dev/sdb"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fresh = getVolume(t, cli, name)
+
+	lacking, err := c.extendVolume(t.Context(), &space, []string{"/dev/sdb"}, &fresh, lvs)
+	if !errors.Is(err, ErrNotRecorded) || lacking != 0 {
+		t.Fatalf("lacking %d, err %v; want 0 and ErrNotRecorded", lacking, err)
+	}
+
+	if lv, _ := lvm.LV(name + "_00000"); lv.SizeKib != 8192 {
+		t.Fatalf("lv %+v", lv)
+	}
+
+	if got := meta.FindStatusCondition(getVolume(t, cli, name).Status.Conditions,
+		crdv1alpha1.SharedVolumeConditionExtendFailed); got != nil {
+		t.Fatalf("ExtendFailed for an extension that happened: %+v", got)
+	}
+
+	// The next pass re-asserts the coordinator and settles the size; the
+	// next write, here the create of another volume, records the
+	// extension from the pending note before its own command, instead of
+	// stopping the space.
+	err = cli.Create(t.Context(), volume("pvc-after-extend"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for range 2 {
+		_ = c.pass(t.Context())
+	}
+
+	space = getSpace(t, cli)
+	if space.Status.VGSeqno != lvm.Seqno ||
+		meta.IsStatusConditionFalse(space.Status.Conditions, crdv1alpha1.SharedSpaceConditionMetadataConsistent) {
+		t.Fatalf("recorded seqno %d of %d, conditions %+v", space.Status.VGSeqno, lvm.Seqno, space.Status.Conditions)
+	}
+
+	if got := getVolume(t, cli, name).Status.PhysicalSizeKib; got != 8192 {
+		t.Fatalf("physicalSizeKib %d", got)
 	}
 }
