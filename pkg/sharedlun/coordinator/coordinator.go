@@ -55,6 +55,14 @@ var (
 	// ErrTermEnded: the term ended while a command ran; the rest of the
 	// operation is the next coordinator's.
 	ErrTermEnded = errors.New("the coordinator's term ended")
+	// ErrNotRecorded: the metadata a command produced could not be
+	// recorded in the space, because status.coordinator does not name
+	// this node. The space keeps the previous record; this node's own
+	// write is kept as pending and recorded once it can prove it (5.2).
+	ErrNotRecorded = errors.New("the metadata was not recorded: status.coordinator does not name this node")
+	// ErrCoordinatorTaken: status.coordinator names another node while
+	// this one holds the Lease; nothing is written.
+	ErrCoordinatorTaken = errors.New("status.coordinator names another node")
 )
 
 // DeviceResolver finds the devices of a space's PVs on this node (D8).
@@ -343,6 +351,62 @@ func (c *Coordinator) claim(ctx context.Context) (bool, string, error) {
 	return claimed && err == nil, previous, err
 }
 
+// reassert writes this node into coordinator.node again when the field is
+// empty while this node holds the Lease, as claim did at the start of the
+// term. A field that names another node stops the pass: two nodes think
+// they coordinate, and nothing may be written. The controller empties the
+// field on purpose when it fences this node (9.2), so a node fenced in
+// its member or with evidence against it never writes it back: it stops,
+// as a fenced coordinator does, with ErrFencedSelf.
+func (c *Coordinator) reassert(ctx context.Context, space *crdv1alpha1.SharedSpace) error {
+	if naming.Same(space.Status.Coordinator.Node, c.cfg.Node) {
+		return nil
+	}
+
+	if member, ok := attach.Member(space, c.cfg.Node); ok && member.Fenced {
+		return fmt.Errorf("%w: coordinator.node was cleared by its fence", ErrFencedSelf)
+	}
+
+	evidence, err := c.evidence(ctx, c.cfg.Node)
+	if err != nil {
+		return err
+	}
+
+	if evidence != "" {
+		return fmt.Errorf("%w: coordinator.node was cleared, and %s", ErrFencedSelf, evidence)
+	}
+
+	var other string
+
+	err = c.updateSpace(ctx, func(fresh *crdv1alpha1.SharedSpace) bool {
+		switch holder := fresh.Status.Coordinator.Node; {
+		case naming.Same(holder, c.cfg.Node):
+			return false
+		case holder != "":
+			other = holder
+
+			return false
+		}
+
+		now := metav1.Now()
+		fresh.Status.Coordinator = crdv1alpha1.SharedSpaceCoordinator{Node: c.cfg.Node, Since: &now}
+
+		return true
+	})
+	if err != nil {
+		return fmt.Errorf("re-assert coordinator.node: %w", err)
+	}
+
+	if other != "" {
+		return fmt.Errorf("%w: %s, while %s holds the Lease", ErrCoordinatorTaken, other, c.cfg.Node)
+	}
+
+	c.cfg.Log.Info("coordinator.node was empty while this node holds the Lease; written again", "space", c.cfg.SpaceID)
+	space.Status.Coordinator.Node = c.cfg.Node
+
+	return nil
+}
+
 // stepDown clears coordinator.node, the last act of a clean term. It runs
 // after the term's last command returned; the Lease is released after it.
 func (c *Coordinator) stepDown() {
@@ -388,6 +452,19 @@ func (c *Coordinator) pass(ctx context.Context) error {
 			"DevicesNotFound", err.Error())
 
 		return fmt.Errorf("resolve the devices of %s: %w", space.Name, err)
+	}
+
+	// The term's claim is re-asserted before anything is written: a status
+	// that lost coordinator.node (an older CRD schema applied mid-term
+	// prunes it) would otherwise refuse the record of the next write, and
+	// the pass after would take the coordinator's own write for a foreign
+	// one (B7).
+	err = c.reassert(ctx, &space)
+	if err != nil {
+		c.setCondition(ctx, crdv1alpha1.SharedSpaceConditionCoordinatorReady, metav1.ConditionFalse,
+			"CoordinatorField", err.Error())
+
+		return err
 	}
 
 	// The probe of D47 runs here, on the existing VG's device, the first

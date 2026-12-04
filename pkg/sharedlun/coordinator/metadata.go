@@ -61,7 +61,7 @@ func (c *Coordinator) write(ctx context.Context, space *crdv1alpha1.SharedSpace,
 		return fmt.Errorf("metadata of %s: %w", space.Spec.VGName, err)
 	}
 
-	if space.Status.VGMetadataSHA256 != "" && (sum != space.Status.VGMetadataSHA256 || seqno != space.Status.VGSeqno) {
+	if mismatch(space, seqno, sum) && !c.recordPending(ctx, space, seqno, sum) {
 		c.markInconsistent(ctx, space, seqno, sum)
 
 		return ErrMetadataInconsistent
@@ -102,7 +102,12 @@ func (c *Coordinator) readMetadata(ctx context.Context, space *crdv1alpha1.Share
 }
 
 // record stores the sequence number and hash of the on-disk metadata in
-// the space, and a copy of the text on this node.
+// the space, and a copy of the text on this node. The copy and a pending
+// note (the record before the command and the one after it) are written
+// first; the note is removed once the space holds the new record. A
+// record the space refuses is an error, and the caller's copy of the
+// space keeps the old record, so the next pass does not take its own
+// write for a foreign one unless the note proves it (recordPending).
 func (c *Coordinator) record(ctx context.Context, space *crdv1alpha1.SharedSpace, devs []string) error {
 	section, err := c.readMetadata(ctx, space, devs)
 	if err != nil {
@@ -114,16 +119,37 @@ func (c *Coordinator) record(ctx context.Context, space *crdv1alpha1.SharedSpace
 		return fmt.Errorf("metadata of %s: %w", space.Spec.VGName, err)
 	}
 
-	// Only the node in coordinator.node records. A term that lost the
-	// role while a command hung must not record the metadata its late
-	// write produced: that would make the check accept it.
-	err = c.updateSpace(ctx, func(fresh *crdv1alpha1.SharedSpace) bool {
+	err = c.backup(seqno, section)
+	if err != nil {
+		return err
+	}
+
+	err = c.writePending(pendingRecord{
+		BaseSeqno: space.Status.VGSeqno, BaseSum: space.Status.VGMetadataSHA256, Seqno: seqno, Sum: sum,
+	})
+	if err != nil {
+		return err
+	}
+
+	return c.persist(ctx, space, seqno, sum)
+}
+
+// persist writes seqno and sum into the space and the caller's copy, and
+// removes the pending note. Only the node in coordinator.node records: a
+// term that lost the role while a command hung must not record the
+// metadata its late write produced, since that would make the check
+// accept it; that is ErrNotRecorded, never a silent success.
+func (c *Coordinator) persist(ctx context.Context, space *crdv1alpha1.SharedSpace, seqno int64, sum string) error {
+	recorded := false
+
+	err := c.updateSpace(ctx, func(fresh *crdv1alpha1.SharedSpace) bool {
 		if !naming.Same(fresh.Status.Coordinator.Node, c.cfg.Node) {
 			return false
 		}
 
 		fresh.Status.VGSeqno = seqno
 		fresh.Status.VGMetadataSHA256 = sum
+		recorded = true
 
 		return true
 	})
@@ -131,10 +157,48 @@ func (c *Coordinator) record(ctx context.Context, space *crdv1alpha1.SharedSpace
 		return err
 	}
 
+	if !recorded {
+		c.cfg.Log.Info("the metadata of this node's write was not recorded; status.coordinator does not name this node",
+			"space", c.cfg.SpaceID, "seqno", seqno)
+
+		return fmt.Errorf("%w (seqno %d)", ErrNotRecorded, seqno)
+	}
+
 	space.Status.VGSeqno = seqno
 	space.Status.VGMetadataSHA256 = sum
 
-	return c.backup(seqno, section)
+	return c.removePending()
+}
+
+// mismatch: the space has a record, and the on-disk metadata is not it.
+func mismatch(space *crdv1alpha1.SharedSpace, seqno int64, sum string) bool {
+	return space.Status.VGMetadataSHA256 != "" && (sum != space.Status.VGMetadataSHA256 || seqno != space.Status.VGSeqno)
+}
+
+// recordPending ends a stop that this node's own write caused (B7): the
+// on-disk metadata is exactly what this node read right after one of its
+// commands, and the space still holds exactly the record that this node
+// checked the metadata against right before that command. Nothing else
+// can have written in between without changing the text, so the change
+// is the command's, and it is recorded now. It reports whether it was.
+func (c *Coordinator) recordPending(ctx context.Context, space *crdv1alpha1.SharedSpace, seqno int64, sum string) bool {
+	pending, ok := c.readPending()
+	if !ok || pending.Seqno != seqno || pending.Sum != sum ||
+		pending.BaseSeqno != space.Status.VGSeqno || pending.BaseSum != space.Status.VGMetadataSHA256 {
+		return false
+	}
+
+	err := c.persist(ctx, space, seqno, sum)
+	if err != nil {
+		c.cfg.Log.Info("record this node's pending write", "space", c.cfg.SpaceID, "seqno", seqno, "err", err)
+
+		return false
+	}
+
+	c.cfg.Log.Info("recorded this node's own write whose record had failed", "space", c.cfg.SpaceID,
+		"seqno", seqno, "recordedSeqno", pending.BaseSeqno)
+
+	return true
 }
 
 // consistent checks the metadata once per pass. While MetadataConsistent
@@ -158,7 +222,7 @@ func (c *Coordinator) consistent(ctx context.Context, space *crdv1alpha1.SharedS
 		return false, fmt.Errorf("metadata of %s: %w", space.Spec.VGName, err)
 	}
 
-	if space.Status.VGMetadataSHA256 != "" && (sum != space.Status.VGMetadataSHA256 || seqno != space.Status.VGSeqno) {
+	if mismatch(space, seqno, sum) && !c.recordPending(ctx, space, seqno, sum) {
 		if !stopped {
 			c.markInconsistent(ctx, space, seqno, sum)
 		}
@@ -198,6 +262,76 @@ func (c *Coordinator) markInconsistent(ctx context.Context, space *crdv1alpha1.S
 			seqno, sum, space.Status.VGSeqno, space.Status.VGMetadataSHA256, where))
 	c.cfg.Log.Info("shared space metadata changed behind the coordinator; writes stopped",
 		"space", c.cfg.SpaceID, "seqno", seqno, "recordedSeqno", space.Status.VGSeqno)
+}
+
+// pendingRecord is a record this node has not written into the space yet:
+// the record the metadata was checked against before its command, and
+// the metadata read after it.
+type pendingRecord struct {
+	BaseSeqno int64
+	BaseSum   string
+	Seqno     int64
+	Sum       string
+}
+
+// pendingPath is the pending note of the space on this node.
+func (c *Coordinator) pendingPath() string {
+	return filepath.Join(c.cfg.BackupDir, c.cfg.SpaceID, "pending")
+}
+
+func (c *Coordinator) writePending(note pendingRecord) error {
+	path := c.pendingPath()
+
+	err := os.MkdirAll(filepath.Dir(path), 0o700) //nolint:mnd // owner only
+	if err != nil {
+		return fmt.Errorf("pending record directory: %w", err)
+	}
+
+	text := fmt.Sprintf("%d %s %d %s\n", note.BaseSeqno, orDash(note.BaseSum), note.Seqno, note.Sum)
+
+	err = os.WriteFile(path, []byte(text), backupMode)
+	if err != nil {
+		return fmt.Errorf("pending record: %w", err)
+	}
+
+	return nil
+}
+
+func (c *Coordinator) readPending() (pendingRecord, bool) {
+	text, err := os.ReadFile(c.pendingPath())
+	if err != nil {
+		return pendingRecord{}, false
+	}
+
+	var note pendingRecord
+
+	_, err = fmt.Sscanf(string(text), "%d %s %d %s", &note.BaseSeqno, &note.BaseSum, &note.Seqno, &note.Sum)
+	if err != nil {
+		return pendingRecord{}, false
+	}
+
+	if note.BaseSum == "-" {
+		note.BaseSum = ""
+	}
+
+	return note, true
+}
+
+func (c *Coordinator) removePending() error {
+	err := os.Remove(c.pendingPath())
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove the pending record: %w", err)
+	}
+
+	return nil
+}
+
+func orDash(s string) string {
+	if s == "" {
+		return "-"
+	}
+
+	return s
 }
 
 // backupPath is the copy of seqno on this node.
