@@ -41,6 +41,8 @@ type rig struct {
 	clock *fakeClock
 	// dmTimeout is the supervisor's DMTimeout.
 	dmTimeout time.Duration
+	// handoverWait is the HandoverWait of the pods of bootPod.
+	handoverWait time.Duration
 }
 
 func newRig(t *testing.T) *rig {

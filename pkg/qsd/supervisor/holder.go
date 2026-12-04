@@ -649,14 +649,19 @@ func (s *Supervisor) noteFlushes(err error) {
 }
 
 // Visibility is what GET /v1/visibility answers: whether this pod sees
-// the signals the takeover rests on.
+// the signals the takeover rests on, and the volumes an older pod does
+// not hand over (5.6).
 type Visibility struct {
 	Locks   LockHealth  `json:"locks"`
 	Flushes FlushHealth `json:"flushes"`
+	// StuckHandovers are the volumes an older pod of the node has not
+	// handed over within HandoverWait. This pod waits for them, and
+	// only for them, until the older pod is gone.
+	StuckHandovers []StuckHandover `json:"stuckHandovers,omitempty"`
 }
 
 // Visibility reports whether this pod sees QEMU's locks and counts
-// flushes.
+// flushes, and which handovers are stuck.
 func (s *Supervisor) Visibility() Visibility {
 	s.flushes.mu.Lock()
 	flushes := FlushHealth{Counted: s.flushes.err == nil, Reason: ""}
@@ -667,5 +672,5 @@ func (s *Supervisor) Visibility() Visibility {
 
 	s.flushes.mu.Unlock()
 
-	return Visibility{Locks: s.LockHealth(), Flushes: flushes}
+	return Visibility{Locks: s.LockHealth(), Flushes: flushes, StuckHandovers: s.handing.stuck()}
 }

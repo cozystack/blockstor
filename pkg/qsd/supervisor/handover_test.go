@@ -138,6 +138,7 @@ func (r *rig) bootPod(gen int64, retired bool, peers supervisor.Peers) *pod {
 		Layout: daemon.Layout{Root: "/run/blockstor/qsd"},
 		Retry:  5 * time.Millisecond, Poll: time.Hour, FastPoll: time.Hour,
 		Owners: p, Peers: peers, Generation: gen, Retired: retired,
+		HandoverWait: r.handoverWait,
 	}
 
 	r.t.Cleanup(func() {

@@ -184,6 +184,8 @@ type Supervisor struct {
 	LogRepeat time.Duration
 	// DMTimeout overrides DefaultDMTimeout.
 	DMTimeout time.Duration
+	// HandoverWait overrides DefaultHandoverWait.
+	HandoverWait time.Duration
 
 	// repeats holds back log lines that repeat unchanged.
 	repeats repeats
@@ -197,9 +199,9 @@ type Supervisor struct {
 	health  lockHealth
 	flushes flushHealth
 
-	// handing makes the handovers this supervisor asks for one at a
-	// time, so that each volume pauses alone.
-	handing  sync.Mutex
+	// handing are the handovers this supervisor asked for: one at a
+	// time, so that each volume pauses alone, and bounded.
+	handing  handovers
 	mu       sync.Mutex
 	retired  bool
 	ctx      context.Context //nolint:containedctx // the life of the volumes' actors
@@ -497,23 +499,6 @@ func (s *Supervisor) retire() error {
 	s.retired = true
 
 	return nil
-}
-
-// pull asks the peers to hand name over, one volume at a time; false
-// when this supervisor asks none.
-func (s *Supervisor) pull(ctx context.Context, name string) (bool, error) {
-	s.mu.Lock()
-	may := s.Peers != nil && !s.retired
-	s.mu.Unlock()
-
-	if !may {
-		return false, nil
-	}
-
-	s.handing.Lock()
-	defer s.handing.Unlock()
-
-	return true, errors.Wrapf(s.Peers.HandOver(ctx, name), "qsd: hand %s over", name)
 }
 
 // stalled finds a watcher that has stopped observing.
@@ -1717,6 +1702,8 @@ func (v *volume) note(err error) error {
 		v.blocked = "WaitingForSpace"
 	case errors.Is(err, ErrInUse):
 		v.blocked = "InUse"
+	case errors.Is(err, ErrHandoverStuck):
+		v.blocked = "HandoverStuck"
 	case errors.Is(err, ErrHeldByPeer):
 		v.blocked = "HeldByPeer"
 	}
