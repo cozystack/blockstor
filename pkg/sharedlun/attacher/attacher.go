@@ -340,44 +340,25 @@ func (a *Attacher) syncVolume(ctx context.Context, res *crdv1alpha1.Resource, sp
 	state := volumeState{open: have.Open, thinMapped: isThin && have.Mapped}
 
 	if !found {
-		// No object permits a mapping: the direct read confirmed it.
-		if have.Mapped {
-			return state, a.kill(ctx, res, sp, lvName, vn, 0, isThin)
-		}
-
-		state.released = true
-
-		return state, a.report(ctx, res, vn, inactive(0, 0), nil)
+		return a.syncNoVolume(ctx, res, sp, lvName, vn, have, isThin, state)
 	}
 
 	epoch := vol.Spec.Attach.Epoch
 	member := attach.InNodes(&vol.Spec.Attach, a.Node)
+	state.released = !member
 
 	// The coordinator of the space maps an LV it creates; on its own
 	// node that mapping is its work, not an attachment (D23).
 	if logical.HasTag(vg.TagCreating) && naming.Same(vol.Status.CreatingNode, a.Node) {
-		state.released = !member
-
 		return state, nil
 	}
 
-	state.released = !member
-
-	// B1 of review r3: a killed mapping (the error target) is no
-	// attachment, whatever the node's permission. While its device is
-	// open the node reports Deactivating without a device; once closed
-	// the LV is deactivated, and a permitted node maps it again through
-	// the activation of 6.1, with its checks. A thin volume is never
-	// killed with the error target: its kill tears the data path down.
-	if !isThin {
-		stop, err := a.settleKilled(ctx, res, sp, &logical, vn, epoch)
-		if err != nil || stop {
-			return state, err
-		}
-
-		have = attach.Local{Mapped: logical.Active, Open: logical.Open}
-		state.open = have.Open
+	have, stop, err := a.settleThick(ctx, res, sp, &logical, vn, epoch, isThin, have)
+	if err != nil || stop {
+		return state, err
 	}
+
+	state.open = have.Open
 
 	switch attach.Decide(vol, a.Node, have) {
 	case attach.Activate:
@@ -401,6 +382,43 @@ func (a *Attacher) syncVolume(ctx context.Context, res *crdv1alpha1.Resource, sp
 	}
 
 	return state, a.reportIdle(ctx, res, vn, epoch, member)
+}
+
+// syncNoVolume handles a mapping no SharedVolume permits: the direct
+// read confirmed that the object is gone.
+func (a *Attacher) syncNoVolume(ctx context.Context, res *crdv1alpha1.Resource, sp space, lvName string, vn int32,
+	have attach.Local, isThin bool, state volumeState,
+) (volumeState, error) {
+	if have.Mapped {
+		return state, a.kill(ctx, res, sp, lvName, vn, 0, isThin)
+	}
+
+	state.released = true
+
+	return state, a.report(ctx, res, vn, inactive(0, 0), nil)
+}
+
+// settleThick settles a killed mapping of a thick volume (B1 of review
+// r3): the error target is no attachment, whatever the node's
+// permission. While its device is open the node reports Deactivating
+// without a device and the sync stops (true); once closed the LV is
+// deactivated, and a permitted node maps it again through the
+// activation of 6.1, with its checks. It returns what is mapped here
+// after that. A thin volume is never killed with the error target: its
+// kill tears the data path down, so have is returned as it is.
+func (a *Attacher) settleThick(ctx context.Context, res *crdv1alpha1.Resource, sp space, logical *vg.LVInfo,
+	vn int32, epoch int64, isThin bool, have attach.Local,
+) (attach.Local, bool, error) {
+	if isThin {
+		return have, false, nil
+	}
+
+	stop, err := a.settleKilled(ctx, res, sp, logical, vn, epoch)
+	if err != nil || stop {
+		return have, true, err
+	}
+
+	return attach.Local{Mapped: logical.Active, Open: logical.Open}, false, nil
 }
 
 // syncStandby is a member of a qcow2 volume that is not the writer: a
