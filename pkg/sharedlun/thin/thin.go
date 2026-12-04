@@ -301,6 +301,22 @@ func (e *Exporter) Purge(ctx context.Context, rdName string, vn int32) (bool, er
 	return found, nil
 }
 
+// Records names the volumes the pod has records of: their daemons and
+// VDUSE devices.
+func (e *Exporter) Records(ctx context.Context) ([]string, error) {
+	list, err := e.QSD.List(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list the volumes of the qsd pod: %w", err)
+	}
+
+	names := make([]string, 0, len(list))
+	for i := range list {
+		names = append(names, list[i].Name)
+	}
+
+	return names, nil
+}
+
 func (e *Exporter) status(ctx context.Context, rdName string, vn int32) (supervisor.Status, bool, error) {
 	list, err := e.QSD.List(ctx)
 	if err != nil {

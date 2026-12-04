@@ -325,6 +325,13 @@ func addSharedSweep(mgr manager.Manager, cfg *Config, swept *member.Swept) error
 			return
 		}
 
+		// docs/storage-pool-lost.md 4.2: what this node still has of a
+		// lost space, read from its own devices and records only.
+		err = att.ReportLostLeftovers(ctx)
+		if err != nil {
+			logger.Info("report the leftovers of lost spaces", "err", err.Error())
+		}
+
 		seen := map[string]bool{}
 
 		for i := range pools.Items {

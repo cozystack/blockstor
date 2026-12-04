@@ -112,6 +112,7 @@ type Thin interface {
 	Kill(ctx context.Context, rdName string, vn int32) (bool, error)
 	Refuse(ctx context.Context, rdName string, vn int32) error
 	Purge(ctx context.Context, rdName string, vn int32) (bool, error)
+	Records(ctx context.Context) ([]string, error)
 }
 
 // Result says what the caller does next.

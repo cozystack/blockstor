@@ -7,6 +7,7 @@ import (
 	"slices"
 	"testing"
 
+	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -268,5 +269,82 @@ func TestSweepSkipsALostSpace(t *testing.T) {
 
 	if cmds := e.lvm.Commands(); len(cmds) != 0 {
 		t.Fatalf("the sweep ran LVM on a lost space: %v", cmds)
+	}
+}
+
+// docs/storage-pool-lost.md 4.2: a node reports what it still has of a
+// lost space, by dm UUID and by the qsd records of the space's volumes,
+// and takes its entry away once it has nothing; a space that is not lost
+// gets no entry.
+func TestReportLostLeftovers(t *testing.T) {
+	t.Parallel()
+
+	mapper := newMapper(
+		dm.Device{Name: lvDevice, UUID: lvDMUUID},
+		dm.Device{Name: thin.DMName(rdName, 0), UUID: consumerDM},
+		dm.Device{Name: "other", UUID: "LVM-newvguuidx"},
+	)
+	e := lostEnv(t, mapper)
+	fake := &fakeThin{e: e, records: []string{thin.VDUSEName(rdName, 0), "blockstor-unrelated"}}
+	e.att.Thin = fake
+
+	report := func() []crdv1alpha1.SharedSpaceLeftover {
+		t.Helper()
+
+		if err := e.att.ReportLostLeftovers(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+
+		var space crdv1alpha1.SharedSpace
+		if err := e.cli.Get(t.Context(), client.ObjectKey{Name: "san-a"}, &space); err != nil {
+			t.Fatal(err)
+		}
+
+		return space.Status.LostLeftovers
+	}
+
+	if got := report(); len(got) != 0 {
+		t.Fatalf("a space that is not lost got leftovers: %+v", got)
+	}
+
+	markLost(t, e)
+
+	got := report()
+	want := crdv1alpha1.SharedSpaceLeftover{
+		Node: self, Devices: []string{consumerDM, lvDMUUID}, VDUSE: []string{thin.VDUSEName(rdName, 0)},
+	}
+
+	if len(got) != 1 || !equality.Semantic.DeepEqual(got[0], want) {
+		t.Fatalf("leftovers %+v, want %+v", got, want)
+	}
+
+	// The record went: the VDUSE device with it.
+	fake.records = []string{"blockstor-unrelated"}
+
+	if got := report(); len(got) != 1 || len(got[0].VDUSE) != 0 || len(got[0].Devices) != 2 {
+		t.Fatalf("leftovers without the record: %+v", got)
+	}
+
+	mapper.devices = map[string]*dm.Device{}
+	fake.records = nil
+
+	if got := report(); len(got) != 0 {
+		t.Fatalf("the entry stayed once nothing is left: %+v", got)
+	}
+}
+
+func markLost(t *testing.T, e *env) {
+	t.Helper()
+
+	var space crdv1alpha1.SharedSpace
+
+	if err := e.cli.Get(t.Context(), client.ObjectKey{Name: "san-a"}, &space); err != nil {
+		t.Fatal(err)
+	}
+
+	space.Spec.Lost = &crdv1alpha1.StorageLost{At: metav1.Now(), Requester: "CN=ops", Pool: self + "/san"}
+
+	if err := e.cli.Update(t.Context(), &space); err != nil {
+		t.Fatal(err)
 	}
 }

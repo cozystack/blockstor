@@ -65,6 +65,8 @@ type fakeThin struct {
 	standbyErr error
 	// recordPasses is how many Purge calls still find the record.
 	recordPasses int
+	// records are the names Records answers.
+	records []string
 }
 
 func (f *fakeThin) Refuse(context.Context, string, int32) error {
@@ -174,6 +176,9 @@ func (f *fakeThin) Purge(context.Context, string, int32) (bool, error) {
 
 	return false, nil
 }
+
+// Records lists the volume names the pod keeps records of.
+func (f *fakeThin) Records(context.Context) ([]string, error) { return f.records, nil }
 
 // newThinEnv is newEnv with the volume made qcow2 and a thin data path.
 func newThinEnv(t *testing.T, cur crdv1alpha1.SharedVolumeAttach) (*env, *fakeThin) {

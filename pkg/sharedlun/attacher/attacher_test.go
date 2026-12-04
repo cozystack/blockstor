@@ -103,7 +103,7 @@ func newEnv(t *testing.T, cur crdv1alpha1.SharedVolumeAttach, funcs *interceptor
 	}
 
 	builder := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).
-		WithStatusSubresource(&crdv1alpha1.Resource{}, &crdv1alpha1.SharedVolume{})
+		WithStatusSubresource(&crdv1alpha1.Resource{}, &crdv1alpha1.SharedVolume{}, &crdv1alpha1.SharedSpace{})
 	if funcs != nil {
 		builder = builder.WithInterceptorFuncs(*funcs)
 	}
