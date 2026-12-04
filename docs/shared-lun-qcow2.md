@@ -897,7 +897,7 @@ Rows for `docs/cli-parity-known-deltas.md`:
 | Command | Delta | Why |
 |---|---|---|
 | `sp l`, `sp lp` on a qcow2 pool | reads `LVM_THIN` with no `StorDriver/ThinPool` | there is no thin pool LV; the VG is the pool |
-| `sp c lvmthin <node> <pool> <vg> --shared-space <id>` | the driver pool is a bare VG name, not `vg/thinpool` | the same |
+| `blockstor sp c shared-lvm-qcow2 <node> <pool> <vg> --shared-space <id>`, or `SHARED_LVM_QCOW2` on `POST .../storage-pools` | the driver pool is a bare VG name, not `vg/thinpool`; `sp c lvmthin --shared-space` stays a local `LVM_THIN` pool with a label (D56) and `ps cdp` with a shared space is refused (D55) | the same |
 | `v l` allocated size | the LV's size, which moves in steps | LINSTOR shows the thin LV's used blocks |
 | `vd set-size` while two nodes are attached | `FAIL_IN_USE` | 8.5 |
 | `s c`, `rd clone`, snapshot restore on a qcow2 pool | refused | follow-up 13.1 |
@@ -965,7 +965,7 @@ Section 6.2. Decided on X11's numbers.
 | Where | Today | Change |
 |---|---|---|
 | `pkg/api/v1/storage_pool.go:127-170`, `api/v1alpha1/storagepool_types.go:50-69`, `pkg/satellite/factory.go:45-98`, the oversubscription lists | `SHARED_LVM_THIN` | `SHARED_LVM_QCOW2` |
-| `pkg/validate/shared_pool.go`, `pkg/validate/shared_guards.go`, `pkg/sharedlun/door/door.go`, `pkg/rest/shared_pool_doors.go`, `pkg/rest/shared_attach.go`, `internal/cli/shared_pool.go` | the qcow2 kind is refused on every door (`ErrSharedQcow2NotServed`, D37) | served: `sp c`, `ps cdp lvmthin --shared-space`, replica create, autoplace and make-available accept it; the per-node check that the satellite reports the kind stays (docs/cli-parity-known-deltas.md row 123) |
+| `pkg/validate/shared_pool.go`, `pkg/validate/shared_guards.go`, `pkg/sharedlun/door/door.go`, `pkg/rest/shared_pool_doors.go`, `pkg/rest/shared_attach.go`, `internal/cli/shared_pool.go` | the qcow2 kind is refused on every door (`ErrSharedQcow2NotServed`, D37) | served: `sp c`, replica create, autoplace and make-available accept it; the per-node check that the satellite reports the kind stays (docs/cli-parity-known-deltas.md row 123) |
 | `api/v1alpha1/sharedspace_types.go:71-120` | `spec.thin` with a fixed step | `spec.qcow2` as in 4.1 |
 | `api/v1alpha1/resource_types.go:429-478` | no allocated size; `forwardStoppedEpoch` and `forwardEndpoint` for NBD forwarding | `allocatedKib` and a mark that I/O is waiting on the node; the two forwarding fields removed, with their copies in `pkg/api/v1/resource.go:563-566`, `pkg/sharedlun/door/door.go:227-229` and `pkg/store/k8s/resources.go:1449-1450` |
 | `pkg/sharedlun/attach/attach.go:114-116, 197-205` | the second consumer of a qcow2 volume is refused behind `SecondConsumerQcow2` | the second node is admitted as a standby; `writerNode` moves to a member that reports waiting I/O. On whatever phase 1 turns this package into |
@@ -1037,7 +1037,7 @@ Also from knowledge and not re-read: that a container's processes all end with i
 - `shared-qcow2-qsd-upgrade.sh`: a surge rollout of the QSD DaemonSet under `fio --verify` on every volume of the node, then the same with the old and with the new pod killed mid-way, then a pod deleted without a surge; no error; the pause of each volume and of the node is recorded (X14, X1).
 - `shared-qcow2-lock.sh`: cut a node with an open volume off the API and delete its node object; attach elsewhere is refused for as long as it holds the lock; fence it the way the provider allows; the attach succeeds; on the old node every qcow2 volume of the space is cleaned up, also one that nobody took, and that one passes `qemu-img check` and attaches again; the node's key is not registered again by anything.
 - `shared-qcow2-migrate.sh` (stage 5, including a migration of a volume held at its second mark): the run of 9.6 as a script: a VM writing verified data into unallocated regions, migrated back and forth, then `qemu-img check` and a comparison of the data; the same with a cancelled migration and with the source killed at each step.
-- A replay file `tests/operator-harness/replay/shared-qcow2-lifecycle.yaml` with `vd_size_kib`, `resource_absent`, `rd_absent` and `no_orphans`, and a cli-matrix cell for `sp c lvmthin --shared-space`.
+- A replay file `tests/operator-harness/replay/shared-qcow2-lifecycle.yaml` with `vd_size_kib`, `resource_absent`, `rd_absent` and `no_orphans`, and a cli-matrix cell for `blockstor sp c shared-lvm-qcow2`.
 
 ## 17. Plan
 
