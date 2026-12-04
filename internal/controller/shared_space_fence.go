@@ -25,10 +25,12 @@ import (
 	"slices"
 	"sort"
 
+	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	blockstoriov1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
@@ -147,9 +149,15 @@ func (r *FenceReconciler) decide(ctx context.Context, spaceID string, pools []st
 			return nil
 		}
 
+		old := space.Spec.Members
 		space.Spec.Members, space.Spec.ReservationsEnforced = next, enforced
 
-		return r.Update(ctx, &space)
+		err = r.Update(ctx, &space)
+		if err == nil {
+			logMemberChanges(log.FromContext(ctx), spaceID, old, next)
+		}
+
+		return err
 	})
 	if err != nil && !apierrors.IsNotFound(err) {
 		return fmt.Errorf("update the members of shared space %s: %w", spaceID, err)
@@ -188,6 +196,34 @@ func (r *FenceReconciler) members(ctx context.Context, space *blockstoriov1alpha
 	sort.Slice(next, func(i, j int) bool { return next[i].Node < next[j].Node })
 
 	return next, nil
+}
+
+// logMemberChanges logs the fence decisions an update of spec.members
+// made: a fence decided, a verified preempt recorded, a lost
+// registration's next epoch, and a fenced node admitted again.
+func logMemberChanges(logger logr.Logger, spaceID string, old, next []blockstoriov1alpha1.SharedSpaceMember) {
+	for _, m := range next {
+		i := slices.IndexFunc(old, func(o blockstoriov1alpha1.SharedSpaceMember) bool { return naming.Same(o.Node, m.Node) })
+		if i < 0 {
+			continue
+		}
+
+		was := old[i]
+		memberLog := logger.WithValues("space", spaceID, "node", m.Node,
+			"keyPrefix", reservation.FormatPrefix(m.Node), "keyEpoch", m.KeyEpoch)
+
+		switch {
+		case !was.Fenced && m.Fenced:
+			memberLog.Info("shared space member fenced; the coordinator preempts its keys", "evidence", m.Evidence)
+		case was.Fenced && m.Fenced && !was.Preempted && m.Preempted:
+			memberLog.Info("shared space member's preempt verified and recorded; its volumes are released", "evidence", m.Evidence)
+		case was.Fenced && !m.Fenced:
+			memberLog.Info("fenced shared space member admitted again at a new epoch", "previousEpoch", was.KeyEpoch)
+		case !was.Fenced && !m.Fenced && m.KeyEpoch > was.KeyEpoch:
+			memberLog.Info("shared space member lost its registration; it registers again at a new epoch",
+				"previousEpoch", was.KeyEpoch)
+		}
+	}
 }
 
 // enforcedNext is spec.reservationsEnforced: set once the coordinator

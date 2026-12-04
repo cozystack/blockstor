@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"github.com/go-logr/logr/funcr"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -879,6 +880,49 @@ func TestASinglePathFenceWaitsForTheTargetDrain(t *testing.T) {
 				t.Fatalf("want the fence recorded after %v, no longer settling, with the device kept, got %+v", tc.want, e)
 			}
 		})
+	}
+}
+
+// The coordinator logs each step of a fence with the space, the node,
+// its key prefix, the key, its epoch and the device: the preempt sent,
+// its answer, the settle with the time the fence is recorded after, and
+// the record (E12a retest: the preempt's time was found only in the
+// settling reason).
+func TestAFenceIsLogged(t *testing.T) {
+	t.Parallel()
+
+	var out strings.Builder
+
+	w := enabled(t)
+	w.coord.cfg.Log = funcr.New(func(prefix, args string) {
+		out.WriteString(prefix + " " + args + "\n")
+	}, funcr.Options{})
+	w.setDevice(t, peer, crdv1alpha1.SharedSpaceNodeSinglePath)
+	w.fenceMember(t, peer)
+	mustPass(t, w)
+
+	w.now = w.now.Add(DefaultTargetDrain + time.Second)
+	mustPass(t, w)
+
+	if !w.observed(t, peer).Preempted {
+		t.Fatal("the fence must be recorded")
+	}
+
+	common := `"space"="` + spaceID + `" "node"="` + peer + `" "keyPrefix"="` + reservation.FormatPrefix(peer) +
+		`" "device"="/dev/sdb"`
+	key := `"key"="` + reservation.FormatKey(reservation.Key(peer, 1)) + `" "keyEpoch"=1`
+
+	for _, want := range []string{
+		`"msg"="sending PREEMPT AND ABORT of a fenced node's key" ` + common + " " + key,
+		`"msg"="PREEMPT AND ABORT answered GOOD" ` + common + " " + key,
+		`"msg"="preempt verified: no key of the node left; the fence settles before it is recorded (D52, D57)" ` +
+			common + ` "memberEpoch"=1 "wait"="30s" "recordAfter"=`,
+		`"msg"="fence recorded as preempted; the node's volumes may be given to other nodes" ` + common +
+			` "memberEpoch"=1`,
+	} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("log lacks %s:\n%s", want, out.String())
+		}
 	}
 }
 

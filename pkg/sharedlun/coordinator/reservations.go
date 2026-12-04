@@ -27,6 +27,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -157,6 +158,7 @@ func (c *Coordinator) reservations(ctx context.Context, space *crdv1alpha1.Share
 	// removed within the term no longer makes this node unfit (m3 of
 	// review r5).
 	c.unsupportedDevice = false
+	c.device = devs[0]
 
 	defer func() { _ = dev.Close() }()
 
@@ -732,6 +734,9 @@ func (c *Coordinator) fence(ctx context.Context, dev reservation.Device, own uin
 		return err
 	}
 
+	c.fenceLog(m.Node).Info("fence recorded as preempted; the node's volumes may be given to other nodes",
+		"memberEpoch", m.KeyEpoch, "evidence", m.Evidence)
+
 	c.event(ctx, EventNodeFenced, "Preempt", fmt.Sprintf("node %s fenced: its reservation keys were preempted (%s); "+
 		"its volumes of this space may now be attached on other nodes", m.Node, m.Evidence))
 
@@ -795,6 +800,9 @@ func (c *Coordinator) settled(ctx context.Context, dev reservation.Device, own u
 		return false, err
 	}
 
+	c.fenceLog(m.Node).Info("preempt verified: no key of the node left; the fence settles before it is recorded (D52, D57)",
+		"memberEpoch", m.KeyEpoch, "wait", wait.String(), "recordAfter", c.clock().Add(wait).UTC().Format(time.RFC3339))
+
 	if c.settling == nil {
 		c.settling = map[string]settle{}
 	}
@@ -802,6 +810,13 @@ func (c *Coordinator) settled(ctx context.Context, dev reservation.Device, own u
 	c.settling[key] = settle{at: c.clock(), epoch: m.KeyEpoch}
 
 	return false, nil
+}
+
+// fenceLog is the coordinator's log of a fence of node: the space, the
+// node, its key prefix and the device the commands go through.
+func (c *Coordinator) fenceLog(node string) logr.Logger {
+	return c.cfg.Log.WithValues("space", c.cfg.SpaceID, "node", node,
+		"keyPrefix", reservation.FormatPrefix(node), "device", c.device)
 }
 
 // settleFor is how long a fence of node settles (D52, D57). Every fence
@@ -843,8 +858,19 @@ func (c *Coordinator) preemptPrefix(dev reservation.Device, own uint64, node str
 	}
 
 	for _, victim := range prefixKeys(keys, node) {
+		keyLog := c.fenceLog(node).WithValues("key", reservation.FormatKey(victim), "keyEpoch", int64(victim&reservation.MaxEpoch))
+		keyLog.Info("sending PREEMPT AND ABORT of a fenced node's key")
+
 		err = dev.PreemptAbort(own, victim)
-		if err != nil && !errors.Is(err, reservation.ErrConflict) {
+
+		switch {
+		case err == nil:
+			keyLog.Info("PREEMPT AND ABORT answered GOOD")
+		case errors.Is(err, reservation.ErrConflict):
+			keyLog.Info("PREEMPT AND ABORT answered RESERVATION CONFLICT; the read after it decides")
+		default:
+			keyLog.Info("PREEMPT AND ABORT failed; the fence is repeated on the next pass", "err", err)
+
 			return fmt.Errorf("preempt %s of %s: %w", reservation.FormatKey(victim), node, err)
 		}
 	}

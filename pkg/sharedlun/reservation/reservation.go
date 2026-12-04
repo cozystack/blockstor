@@ -29,6 +29,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"math"
+	"math/bits"
 	"slices"
 
 	"github.com/cozystack/blockstor/pkg/naming"
@@ -174,4 +175,10 @@ func Listed(dev Device, key uint64) (bool, error) {
 // FormatKey prints a key the way sg_persist does, for messages.
 func FormatKey(key uint64) string {
 	return fmt.Sprintf("0x%x", key)
+}
+
+// FormatPrefix is the part of node's keys every epoch shares, blockstor's
+// marker and the node's hash, as logs show it.
+func FormatPrefix(node string) string {
+	return FormatKey(Key(node, 0) >> bits.Len64(MaxEpoch))
 }

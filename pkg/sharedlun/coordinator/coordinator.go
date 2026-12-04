@@ -121,6 +121,9 @@ type Coordinator struct {
 	// settling holds, per node, when its keys were last found preempted
 	// at which epoch, until the fence is recorded (D52).
 	settling map[string]settle
+	// device is the device the reservation commands of this pass go
+	// through, for the log.
+	device string
 	// now replaces time.Now in tests.
 	now func() time.Time
 }
