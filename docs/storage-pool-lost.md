@@ -1,6 +1,6 @@
 # Declaring a storage pool's storage lost (`sp lost`)
 
-Status: implemented for local pools and for marking a shared space. The teardown of a lost space's mappings on the satellites, the `BSQ-` device-mapper UUID of the consumer devices and the two adoption guards of 4.2 are not implemented yet. It follows the shared-LUN pools (`docs/shared-lun.md`, `docs/shared-lun-qcow2.md`).
+Status: implemented for local pools and for marking a shared space. The teardown of a lost space's mappings on the satellites and the two adoption guards of 4.2 are not implemented yet; the `BSQ-` device-mapper UUID of the consumer devices is. It follows the shared-LUN pools (`docs/shared-lun.md`, `docs/shared-lun-qcow2.md`).
 
 ## 1. The problem
 
