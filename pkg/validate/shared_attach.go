@@ -69,7 +69,7 @@ func SharedVolumeAttach(format v1alpha1.SharedVolumeFormat, attach *v1alpha1.Sha
 		return fmt.Errorf("%w: attach.writerNode is set only for qcow2 volumes", ErrSharedAttach)
 	}
 
-	if !slices.Contains(attach.Nodes, attach.WriterNode) {
+	if !hasNode(attach.Nodes, attach.WriterNode) {
 		return fmt.Errorf("%w: attach.writerNode %q is not a member of attach.nodes", ErrSharedAttach, attach.WriterNode)
 	}
 
@@ -84,12 +84,17 @@ func writerSwap(before, after *v1alpha1.SharedVolumeAttach) bool {
 	}
 
 	for _, node := range before.Nodes {
-		if !slices.Contains(after.Nodes, node) {
+		if !hasNode(after.Nodes, node) {
 			return false
 		}
 	}
 
-	return slices.Contains(after.Nodes, after.WriterNode)
+	return hasNode(after.Nodes, after.WriterNode)
+}
+
+// hasNode reports whether nodes names node, in any spelling.
+func hasNode(nodes []string, node string) bool {
+	return slices.ContainsFunc(nodes, func(n string) bool { return naming.Same(n, node) })
 }
 
 // SharedVolumeAttachChange checks a write that replaces before with after
@@ -119,14 +124,14 @@ func SharedVolumeAttachChange(format v1alpha1.SharedVolumeFormat, before, after 
 			after.Epoch, before.Epoch+1)
 	}
 
-	if before.WriterNode != "" && after.WriterNode != before.WriterNode &&
-		slices.Contains(after.Nodes, before.WriterNode) && !writerSwap(before, after) {
+	if before.WriterNode != "" && !naming.Same(after.WriterNode, before.WriterNode) &&
+		hasNode(after.Nodes, before.WriterNode) && !writerSwap(before, after) {
 		return fmt.Errorf("%w: attach.writerNode moves from %q, which stays in nodes; the writer changes only when the old one leaves, "+
 			"or to the other member of two unchanged nodes", ErrSharedAttach, before.WriterNode)
 	}
 
 	for _, node := range before.Nodes {
-		if slices.ContainsFunc(after.Nodes, func(n string) bool { return naming.Same(n, node) }) {
+		if hasNode(after.Nodes, node) {
 			continue
 		}
 
