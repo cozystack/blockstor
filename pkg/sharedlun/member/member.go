@@ -280,6 +280,11 @@ type Runner struct {
 	Wake chan struct{}
 	// SysBlock is /sys/class/block; tests point it elsewhere.
 	SysBlock string
+	// StepWait is how long a round waits for the passes of its spaces
+	// before the next round may start; zero is Interval. A pass still
+	// running then goes on alone, and its space gets no other pass
+	// until it returned.
+	StepWait time.Duration
 
 	// keyHash replaces reservation.NodeHash in tests, which cannot find
 	// a real collision of the hash in reasonable time.
@@ -287,6 +292,10 @@ type Runner struct {
 
 	mu      sync.Mutex
 	running map[string]context.CancelFunc
+	// stepping are the spaces whose pass runs; stopped is set once Start
+	// waits for the candidates, after which none is started.
+	stepping map[string]bool
+	stopped  bool
 
 	devMu   sync.Mutex
 	devices map[string][]string
@@ -338,6 +347,10 @@ func (r *Runner) Start(ctx context.Context) error {
 
 		select {
 		case <-ctx.Done():
+			r.mu.Lock()
+			r.stopped = true
+			r.mu.Unlock()
+
 			r.candidates.Wait()
 
 			return nil
@@ -380,7 +393,11 @@ func (r *Runner) noteDevices(spaceID string, devs []string) {
 }
 
 // sync starts a candidate for each space of this node's shared pools that
-// qualifies, and stops the candidates of spaces it has no pool in.
+// qualifies, and stops the candidates of spaces it has no pool in. Each
+// space's pass (its registration, then its candidacy) runs on its own: a
+// device of one space whose reads hang holds that space's pass only, and
+// that space gets no second pass while the first runs. sync waits for
+// the passes up to StepWait.
 func (r *Runner) sync(ctx context.Context) {
 	spaces, err := r.spaces(ctx)
 	if err != nil {
@@ -390,10 +407,10 @@ func (r *Runner) sync(ctx context.Context) {
 	}
 
 	r.mu.Lock()
-	defer r.mu.Unlock()
 
 	if r.running == nil {
 		r.running = map[string]context.CancelFunc{}
+		r.stepping = map[string]bool{}
 	}
 
 	for spaceID, cancel := range r.running {
@@ -403,38 +420,101 @@ func (r *Runner) sync(ctx context.Context) {
 		}
 	}
 
+	var passes sync.WaitGroup
+
 	for spaceID := range spaces {
-		err = r.register(ctx, spaceID)
-		if err != nil && !errors.Is(err, errNoEntry) {
-			r.Log.Info("persistent reservation of this node", "space", spaceID, "err", err)
-		}
-
-		if _, ok := r.running[spaceID]; ok || !r.candidate(ctx, spaceID) {
-			continue
-		}
-
-		cfg := r.config(spaceID)
-
-		err = coordinator.ReleaseStale(ctx, &cfg, r.Processes)
-		if err != nil {
-			r.Log.Info("not a candidate yet", "space", spaceID, "err", err)
+		if r.stepping[spaceID] {
+			r.Log.Info("the previous pass of this space has not returned; skipped", "space", spaceID)
 
 			continue
 		}
 
-		// The cancel is kept in running and called when the node leaves
-		// the space; ctx ending stops the candidate too.
-		termCtx, cancel := context.WithCancel(ctx) //nolint:gosec // G118: called from running
-		r.running[spaceID] = cancel
-		elector := &coordinator.Elector{Config: cfg, Namespace: r.Namespace, Leases: r.Leases}
+		r.stepping[spaceID] = true
 
-		r.candidates.Go(func() {
-			err := elector.Run(termCtx)
-			if err != nil {
-				r.Log.Info("coordinator candidate stopped", "space", spaceID, "err", err)
-			}
+		passes.Go(func() {
+			defer func() {
+				r.mu.Lock()
+				delete(r.stepping, spaceID)
+				r.mu.Unlock()
+			}()
+
+			r.step(ctx, spaceID)
 		})
 	}
+
+	r.mu.Unlock()
+
+	r.waitPasses(ctx, &passes)
+}
+
+// waitPasses waits for the round's passes, up to StepWait.
+func (r *Runner) waitPasses(ctx context.Context, passes *sync.WaitGroup) {
+	done := make(chan struct{})
+
+	go func() {
+		passes.Wait()
+		close(done)
+	}()
+
+	wait := r.StepWait
+	if wait <= 0 {
+		wait = r.Interval
+	}
+
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+
+	select {
+	case <-done:
+	case <-timer.C:
+	case <-ctx.Done():
+	}
+}
+
+// step is one space's pass: this node's registration, then its candidacy
+// for the coordinator.
+func (r *Runner) step(ctx context.Context, spaceID string) {
+	err := r.register(ctx, spaceID)
+	if err != nil && !errors.Is(err, errNoEntry) {
+		r.Log.Info("persistent reservation of this node", "space", spaceID, "err", err)
+	}
+
+	r.mu.Lock()
+	_, running := r.running[spaceID]
+	r.mu.Unlock()
+
+	if running || !r.candidate(ctx, spaceID) {
+		return
+	}
+
+	cfg := r.config(spaceID)
+
+	err = coordinator.ReleaseStale(ctx, &cfg, r.Processes)
+	if err != nil {
+		r.Log.Info("not a candidate yet", "space", spaceID, "err", err)
+
+		return
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if _, ok := r.running[spaceID]; ok || r.stopped || ctx.Err() != nil {
+		return
+	}
+
+	// The cancel is kept in running and called when the node leaves the
+	// space; ctx ending stops the candidate too.
+	termCtx, cancel := context.WithCancel(ctx) //nolint:gosec // G118: called from running
+	r.running[spaceID] = cancel
+	elector := &coordinator.Elector{Config: cfg, Namespace: r.Namespace, Leases: r.Leases}
+
+	r.candidates.Go(func() {
+		err := elector.Run(termCtx)
+		if err != nil {
+			r.Log.Info("coordinator candidate stopped", "space", spaceID, "err", err)
+		}
+	})
 }
 
 // spaces lists the spaces this node has a shared pool of.

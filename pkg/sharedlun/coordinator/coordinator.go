@@ -63,6 +63,10 @@ var (
 	// ErrCoordinatorTaken: status.coordinator names another node while
 	// this one holds the Lease; nothing is written.
 	ErrCoordinatorTaken = errors.New("status.coordinator names another node")
+	// ErrRecordPending: the on-disk metadata is this node's own write,
+	// proven by its pending note, and the space refused its record so
+	// far. Nothing else is written until it is recorded (D58).
+	ErrRecordPending = errors.New("this coordinator's own write is not recorded yet")
 )
 
 // DeviceResolver finds the devices of a space's PVs on this node (D8).
@@ -124,8 +128,6 @@ type Coordinator struct {
 	deadline *Deadline
 	// backedUp is set once the metadata was copied after taking over.
 	backedUp bool
-	// lastBackup is the path of the newest copy this term wrote.
-	lastBackup string
 	// unfitSince is when this term was first found unfit, zero while it
 	// is fit; steppedDown says the term ended for it.
 	unfitSince  time.Time
@@ -416,6 +418,26 @@ func (c *Coordinator) reassert(ctx context.Context, space *crdv1alpha1.SharedSpa
 	return nil
 }
 
+// writesHeld says in CoordinatorReady that this node coordinates and
+// holds metadata writes back, with MetadataConsistent's reason, so a stop
+// is not read as a takeover in progress.
+func (c *Coordinator) writesHeld(ctx context.Context) {
+	var space crdv1alpha1.SharedSpace
+
+	err := c.cfg.Client.Get(ctx, client.ObjectKey{Name: c.cfg.SpaceID}, &space)
+	if err != nil {
+		return
+	}
+
+	cond, held := heldBack(&space)
+	if !held {
+		return
+	}
+
+	c.setCondition(ctx, crdv1alpha1.SharedSpaceConditionCoordinatorReady, metav1.ConditionFalse, cond.Reason,
+		c.cfg.Node+" coordinates this space and holds metadata writes back: see MetadataConsistent")
+}
+
 // stepDown clears coordinator.node, the last act of a clean term. It runs
 // after the term's last command returned; the Lease is released after it.
 func (c *Coordinator) stepDown() {
@@ -496,6 +518,8 @@ func (c *Coordinator) pass(ctx context.Context) error {
 
 	ok, err := c.consistent(ctx, &space, devs)
 	if !ok || err != nil {
+		c.writesHeld(ctx)
+
 		return err
 	}
 

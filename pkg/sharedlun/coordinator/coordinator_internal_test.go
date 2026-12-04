@@ -27,16 +27,19 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/go-logr/logr"
+	"github.com/go-logr/logr/funcr"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	"github.com/cozystack/blockstor/pkg/sharedlun/reservation"
@@ -537,6 +540,20 @@ func TestMetadataCheckIsFailStop(t *testing.T) {
 		t.Fatalf("conditions %+v", space.Status.Conditions)
 	}
 
+	// The stop shows in CoordinatorReady with a reason of its own, not as
+	// a takeover in progress; the message names the recorded copy and
+	// both ways out, since restoring would undo an own write (D58).
+	ready := meta.FindStatusCondition(space.Status.Conditions, crdv1alpha1.SharedSpaceConditionCoordinatorReady)
+	if ready == nil || ready.Status != metav1.ConditionFalse || ready.Reason != ReasonMetadataChanged {
+		t.Fatalf("CoordinatorReady %+v", ready)
+	}
+
+	msg := meta.FindStatusCondition(space.Status.Conditions, crdv1alpha1.SharedSpaceConditionMetadataConsistent).Message
+	recorded := "vg-" + strconv.FormatInt(space.Status.VGSeqno, 10) + ".vg on node " + self
+	if !strings.Contains(msg, recorded) || !strings.Contains(msg, "recording the on-disk seqno and hash") {
+		t.Fatalf("message %q does not name %s and both ways out", msg, recorded)
+	}
+
 	if len(lvm.Writes()) != before {
 		t.Fatalf("wrote after the metadata changed: %v", lvm.Writes()[before:])
 	}
@@ -740,7 +757,7 @@ func TestRecordOnlyByTheCoordinator(t *testing.T) {
 	space.Status.VGMetadataSHA256 = "recorded-by-node-b"
 	cli := newClient(t, space)
 
-	err := leading(t, cli, lvm).record(t.Context(), space, []string{"/dev/sdb"})
+	_, err := leading(t, cli, lvm).record(t.Context(), space, []string{"/dev/sdb"})
 	if !errors.Is(err, ErrNotRecorded) {
 		t.Fatalf("record without the role: %v", err)
 	}
@@ -881,7 +898,7 @@ func unrecordedWrite(t *testing.T, cli client.Client, lvm *vg.Fake, c *Coordinat
 
 	space := getSpace(t, cli)
 
-	err := c.write(t.Context(), &space, []string{"/dev/sdb"}, func(ctx context.Context) error {
+	err := c.write(t.Context(), &space, []string{"/dev/sdb"}, "lvcreate pvc-own_00000", func(ctx context.Context) error {
 		return lvm.LVCreate(ctx, vgName, nil, "pvc-own_00000", 4096, nil)
 	})
 	if !errors.Is(err, ErrNotRecorded) {
@@ -945,6 +962,171 @@ func TestAnUnrecordedOwnWriteIsRecordedLater(t *testing.T) {
 				t.Fatalf("pending note left: %v", err)
 			}
 		})
+	}
+}
+
+// refusingClient refuses every status write that changes vgSeqno while
+// refuse is set, as the admission policy of the stand did (13.2).
+func refusingClient(t *testing.T, refuse *atomic.Bool, objs ...client.Object) client.Client {
+	t.Helper()
+
+	scheme := runtime.NewScheme()
+
+	for _, add := range []func(*runtime.Scheme) error{crdv1alpha1.AddToScheme, corev1.AddToScheme} {
+		err := add(scheme)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	return fake.NewClientBuilder().WithScheme(scheme).
+		WithStatusSubresource(&crdv1alpha1.SharedSpace{}, &crdv1alpha1.SharedVolume{}).
+		WithObjects(objs...).
+		WithInterceptorFuncs(interceptor.Funcs{
+			SubResourceUpdate: func(ctx context.Context, cli client.Client, sub string, obj client.Object,
+				opts ...client.SubResourceUpdateOption,
+			) error {
+				if space, ok := obj.(*crdv1alpha1.SharedSpace); ok && refuse.Load() {
+					var stored crdv1alpha1.SharedSpace
+
+					err := cli.Get(ctx, client.ObjectKeyFromObject(space), &stored)
+					if err == nil && stored.Status.VGSeqno != space.Status.VGSeqno {
+						return errRefused
+					}
+				}
+
+				return cli.SubResource(sub).Update(ctx, obj, opts...)
+			},
+		}).Build()
+}
+
+var errRefused = errors.New("admission webhook denied the request: vgSeqno is frozen")
+
+// D58, stand 13.2: while the space refuses the record of the
+// coordinator's own write, the space waits with MetadataConsistent
+// Unknown, reason RecordPending, never False "MetadataChanged", and
+// nothing else is written; once the record goes through, writes resume.
+// Every metadata command leaves a log line with its LV and seqnos.
+func TestARefusedRecordWaitsWithoutAStop(t *testing.T) {
+	t.Parallel()
+
+	var refuse atomic.Bool
+
+	lvm := vg.NewFake()
+	cli := refusingClient(t, &refuse, initialised(lvm), volume("pvc-1"), blockstorNode(self))
+	c := leading(t, cli, lvm)
+
+	var out strings.Builder
+
+	c.cfg.Log = funcr.New(func(prefix, args string) { out.WriteString(prefix + " " + args + "\n") }, funcr.Options{})
+
+	err := c.pass(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	refuse.Store(true)
+
+	// Two volumes: the second one's write in the same pass meets the
+	// first one's pending record.
+	for _, name := range []string{"pvc-2", "pvc-3"} {
+		err = cli.Create(t.Context(), volume(name))
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	_ = c.pass(t.Context())
+
+	writes := len(lvm.Writes())
+
+	_ = c.pass(t.Context())
+	_ = c.pass(t.Context())
+
+	space := getSpace(t, cli)
+	consistent := meta.FindStatusCondition(space.Status.Conditions, crdv1alpha1.SharedSpaceConditionMetadataConsistent)
+	ready := meta.FindStatusCondition(space.Status.Conditions, crdv1alpha1.SharedSpaceConditionCoordinatorReady)
+
+	if consistent == nil || consistent.Status != metav1.ConditionUnknown || consistent.Reason != ReasonRecordPending ||
+		!strings.Contains(consistent.Message, "do not restore") {
+		t.Fatalf("MetadataConsistent %+v", consistent)
+	}
+
+	if ready == nil || ready.Status != metav1.ConditionFalse || ready.Reason != ReasonRecordPending {
+		t.Fatalf("CoordinatorReady %+v", ready)
+	}
+
+	if len(lvm.Writes()) != writes {
+		t.Fatalf("wrote while the record was pending: %v", lvm.Writes()[writes:])
+	}
+
+	if strings.Contains(out.String(), "writes stopped") {
+		t.Fatalf("logged a foreign change:\n%s", out.String())
+	}
+
+	refuse.Store(false)
+
+	_ = c.pass(t.Context())
+	_ = c.pass(t.Context())
+
+	space = getSpace(t, cli)
+	if !meta.IsStatusConditionTrue(space.Status.Conditions, crdv1alpha1.SharedSpaceConditionMetadataConsistent) ||
+		space.Status.VGSeqno != lvm.Seqno || getVolume(t, cli, "pvc-2").Status.Phase != crdv1alpha1.SharedVolumePhaseReady {
+		t.Fatalf("not resumed: seqno %d of %d, %+v", space.Status.VGSeqno, lvm.Seqno, space.Status.Conditions)
+	}
+
+	for _, line := range []string{
+		`"msg"="metadata command" "space"="` + spaceID + `" "command"="lvcreate pvc-2_00000_new"`,
+		`"msg"="the record of this node's own write was refused; it stays pending"`,
+		`"msg"="recorded this node's own write whose record had failed"`,
+		`"command"="lvrename pvc-2_00000_new pvc-2_00000"`,
+	} {
+		if !strings.Contains(out.String(), line) {
+			t.Errorf("no log line %s in\n%s", line, out.String())
+		}
+	}
+}
+
+// A foreign write on top of an own write whose record is pending is a
+// stop like any other: the note no longer matches the disk.
+func TestAForeignWriteDuringARefusedRecordStops(t *testing.T) {
+	t.Parallel()
+
+	var refuse atomic.Bool
+
+	lvm := vg.NewFake()
+	cli := refusingClient(t, &refuse, initialised(lvm), volume("pvc-1"), blockstorNode(self))
+	c := leading(t, cli, lvm)
+
+	err := c.pass(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	refuse.Store(true)
+
+	err = cli.Create(t.Context(), volume("pvc-2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_ = c.pass(t.Context())
+
+	lvm.Extra = "\tsecond-writer = 1\n"
+
+	_ = c.pass(t.Context())
+
+	space := getSpace(t, cli)
+
+	cond := meta.FindStatusCondition(space.Status.Conditions, crdv1alpha1.SharedSpaceConditionMetadataConsistent)
+	if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != ReasonMetadataChanged {
+		t.Fatalf("MetadataConsistent %+v", cond)
+	}
+
+	// The copy to restore a foreign change from is the recorded one, not
+	// the newest, which holds this node's own unrecorded write.
+	if recorded := "vg-" + strconv.FormatInt(space.Status.VGSeqno, 10) + ".vg"; !strings.Contains(cond.Message, recorded) {
+		t.Fatalf("message %q does not name %s", cond.Message, recorded)
 	}
 }
 
@@ -1038,7 +1220,7 @@ func TestWriteStopsWhenTheTermEnds(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(t.Context())
 
-	err := c.write(ctx, space, []string{"/dev/sdb"}, func(cmdCtx context.Context) error {
+	err := c.write(ctx, space, []string{"/dev/sdb"}, "lvcreate late", func(cmdCtx context.Context) error {
 		cancel()
 
 		return lvm.LVCreate(context.WithoutCancel(cmdCtx), vgName, nil, "late", 1, nil)
