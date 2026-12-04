@@ -42,7 +42,7 @@ The native CLI reaches the endpoint in one of two ways:
 The call marks the pool lost, or for a shared pool the whole space (4.2), and does nothing else to replicas. A local pool and a shared space mean the same thing once marked:
 
 - the pool turns `Faulty` with a `StorageLost` condition; the placer skips it, and nothing is created, resized, attached or mapped on it again;
-- the satellite treats the volumes of a lost pool as absent: it runs no storage operation on them (no `lvs`, `lvcreate`, `lvextend`, `lvremove`, `zfs`, wipe, and no read of the backing), keeps the DRBD volume detached, and takes a delete of such a volume as done, as upstream does for an LV that is not there (section 2);
+- the satellite treats the volumes of a lost pool as absent: it runs no storage operation on them (no `lvs`, `lvcreate`, `lvextend`, `lvremove`, `zfs`, wipe, and no read of the backing), keeps the DRBD volume detached, and takes a delete of such a volume as done, as upstream does for an LV that is not there (section 2). A live replica of a lost pool is not applied at all: it carries the condition `StorageLost` and waits for its deletion, with no retry;
 - deletions then go through the normal path, `r d`, `rd d` or linstor-csi's DeleteVolume, and complete. A replica with volumes in a lost pool and in a working one deletes the working pool's volumes as usual;
 - a snapshot's deletion, `s d` or linstor-csi's DeleteSnapshot, completes the same way: the satellite takes the snapshot volumes of a lost pool as absent and deletes those in working pools. Without it the pool row would never empty (4.3);
 - a replica that is not being deleted is left as it is: the mark does not stop a consumer that runs over its DRBD peers. A later `r d` of a replica in use is refused by the normal in-use rule, as on any pool.
@@ -73,6 +73,8 @@ The old `SharedSpace` object stays, marked lost, as the record of what was lost;
 ### 4.3 The end state
 
 Once the last volume and the last snapshot volume of a lost pool are gone, the controller removes the pool row itself. This is the state upstream's `node lost` leaves for a pool (`CtrlNodeLostApiCallHandler.java:214-221` deletes the pools that no volume references), and the one `sp d` would reach. `sp d` of a lost pool with volumes left is refused as for any pool. A pool of the same name can then be created again on the node.
+
+The deletion of a replica wakes its pool's check at once. A snapshot object does not name the pool, so a pool whose last content was a snapshot volume is removed by the controller's periodic recheck, within 30 seconds.
 
 ### 4.4 When it is refused
 
