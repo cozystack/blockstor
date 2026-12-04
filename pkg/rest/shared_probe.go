@@ -26,17 +26,18 @@ import (
 	"github.com/cozystack/blockstor/pkg/store"
 )
 
-// DefaultSharedProbeWait is how long the binaries let a `ps cdp` with a
-// shared space wait for the probe of persistent reservations.
+// DefaultSharedProbeWait is how long the binaries let an `sp create` of a
+// shared pool wait for the probe of persistent reservations.
 const DefaultSharedProbeWait = 10 * time.Second
 
 // sharedProbePoll is how often the wait looks at the space.
 const sharedProbePoll = 200 * time.Millisecond
 
 // sharedProbeResult waits up to SharedProbeWait for the space's
-// reservation level and answers it as `ps cdp` reports it (D48): the same
-// warning `sp l` shows, or an Info that the probe has not finished. A
-// space whose reservation is held and persistent adds nothing.
+// reservation level and answers it as `sp create` of a shared pool
+// reports it (D48): the same warning `sp l` shows, or an Info that the
+// probe has not finished. A space whose reservation is held and
+// persistent adds nothing.
 func (s *Server) sharedProbeResult(ctx context.Context, spaceID string) []apiv1.APICallRc {
 	shared, ok := s.Store.(store.SharedStore)
 	if !ok || s.SharedProbeWait <= 0 {
