@@ -865,7 +865,7 @@ If X9 fails with the rule, it is repeated with the fallback, `--arm-at-start`. I
 | volume `allocated_size_kib` | the LV's size, `status.physicalSizeKib`: what the pool has given up, so the volumes' numbers add up to the pool's |
 | image fill, `kubectl get sharedvolume` | `allocatedKib` of the writer's report, as a column |
 
-The virtual sizes of a qcow2 pool may exceed the VG. The existing oversubscription ratio applies, with the kind classified as thin (`pkg/rest/oversubscription.go:56-66`); `query-size-info` and the autoplace gate use it as for `LVM_THIN`.
+The virtual sizes of a qcow2 pool may exceed the VG. The existing oversubscription ratio applies, with the kind classified as thin (`pkg/rest/oversubscription.go:56-66`); `query-size-info` and the autoplace gate use it as for `LVM_THIN`. A placement, by autoplace or on a named pool, needs free in the space only the volume's initial size (4.2), from the capacity the coordinator recorded; the virtual size is bounded by the ratios alone. A raw pool of the same VG still needs the whole size free.
 
 A full VG does not corrupt anything, and it does pause every growing volume at once. Two pools draw from one VG, and a large raw volume can take the space that existing qcow2 volumes were going to grow into.
 
