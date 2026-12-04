@@ -10,9 +10,11 @@ import (
 	"testing"
 	"time"
 
+	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	"github.com/cozystack/blockstor/pkg/qsd/daemon"
 	"github.com/cozystack/blockstor/pkg/qsd/qmp"
 	"github.com/cozystack/blockstor/pkg/qsd/supervisor"
+	"github.com/cozystack/blockstor/pkg/sharedlun/thin"
 )
 
 var errQMP = errors.New("qmp down")
@@ -355,15 +357,18 @@ func TestWatcherRunSurvivesErrors(t *testing.T) {
 // growthSteps runs a writer that allocates rate bytes a second against
 // a watcher with policy pol, polled every 250 ms, and an LV that grows
 // to the request latency after it is asked for; the writer stops while
-// the device is suspended. It returns the step of every request: the
-// size asked for beyond the first mark.
-func growthSteps(t *testing.T, pol supervisor.Policy, rate int64, latency, run time.Duration) []int64 {
+// the device is suspended. Every restart, when not zero, the loop starts
+// again from its recorded state, as when the satellite sends a new spec.
+// It returns the step of every request: the size asked for beyond the
+// first mark.
+func growthSteps(t *testing.T, pol supervisor.Policy, rate int64, latency, restart, run time.Duration) []int64 {
 	t.Helper()
 
 	mon := &fakeMonitor{}
+	rec := &recorder{}
 	lv := &lvSize{size: supervisor.InitialSize(&pol)}
 	clk := &clock{now: time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)}
-	w := newWatcher(mon, &recorder{}, lv, clk)
+	w := newWatcher(mon, rec, lv, clk)
 	w.Policy = pol
 	ctx := context.Background()
 
@@ -375,8 +380,18 @@ func growthSteps(t *testing.T, pol supervisor.Policy, rate int64, latency, run t
 		steps                       []int64
 	)
 
-	for range int(run / tick) {
+	for i := range int(run / tick) {
 		clk.advance(tick)
+
+		if restart > 0 && i > 0 && time.Duration(i)*tick%restart == 0 {
+			_, saves := rec.snapshot()
+			w = newWatcher(mon, rec, lv, clk)
+			w.Policy = pol
+
+			if len(saves) > 0 {
+				w.Seed(saves[len(saves)-1], highest)
+			}
+		}
 
 		if !w.State().Suspended {
 			highest = min(highest+rate*int64(tick)/int64(time.Second), lv.size)
@@ -418,7 +433,7 @@ func TestWatcherStepFollowsTheWriteRate(t *testing.T) {
 	widened.MinExtendStep, widened.MaxExtendStep = 256*mib, 4096*mib
 
 	for name, latency := range map[string]time.Duration{"fast extensions": 5 * time.Second, "pausing extensions": 90 * time.Second} {
-		steps := growthSteps(t, widened, rate, latency, 20*time.Minute)
+		steps := growthSteps(t, widened, rate, latency, 0, 20*time.Minute)
 		if len(steps) < 10 {
 			t.Fatalf("%s: %d requests", name, len(steps))
 		}
@@ -440,9 +455,51 @@ func TestWatcherStepFollowsTheWriteRate(t *testing.T) {
 		}
 	}
 
-	for _, step := range growthSteps(t, supervisor.DefaultPolicy(1000*gib, extent), rate, 5*time.Second, 20*time.Minute) {
+	for _, step := range growthSteps(t, supervisor.DefaultPolicy(1000*gib, extent), rate, 5*time.Second, 0, 20*time.Minute) {
 		if step < 2560*mib || step >= 2560*mib+extent {
 			t.Fatalf("default policy: step %d MiB, want 2560", step/mib)
+		}
+	}
+}
+
+// X3 on the stand: the space's spec.qcow2 had a step range of 256 to
+// 1024 MiB and marks 8 MiB apart, so a writer allocating 13 MiB/s was
+// suspended right after each request until the extension arrived. The
+// time it was held counted in the rate, and every request took the
+// minimum step. The policy goes the way the satellite sends it, through
+// thin.PolicyOf and the wire, the loop restarts as specs arrive, and
+// extensions take a minute: every request asks for about 780 MiB.
+func TestTheStandsPolicyFollowsTheWriteRateAcrossPauses(t *testing.T) {
+	pol := thin.PolicyOf(&crdv1alpha1.SharedSpaceQcow2{
+		ExtendBelowMiB: 72, SuspendBelowMiB: 64, MinExtendStepMiB: 256, MaxExtendStepMiB: 1024, ExtendHorizonSeconds: 60,
+	}, 1000*gib, extent)
+
+	raw, err := json.Marshal(supervisor.VolumeSpec{Policy: pol})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var sent supervisor.VolumeSpec
+
+	err = json.Unmarshal(raw, &sent)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if sent.Policy != pol || pol.Horizon != time.Minute || pol.MinExtendStep != 256*mib || pol.MaxExtendStep != 1024*mib {
+		t.Fatalf("policy sent %+v from %+v", sent.Policy, pol)
+	}
+
+	for _, restart := range []time.Duration{0, 10 * time.Second} {
+		steps := growthSteps(t, sent.Policy, 13*mib, time.Minute, restart, 20*time.Minute)
+		if len(steps) < 10 {
+			t.Fatalf("restart %v: %d requests", restart, len(steps))
+		}
+
+		for _, step := range steps {
+			if step < 770*mib || step > 790*mib {
+				t.Fatalf("restart %v: steps %v, want about 780 MiB each", restart, steps)
+			}
 		}
 	}
 }

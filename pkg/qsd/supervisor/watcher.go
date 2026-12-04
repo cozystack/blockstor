@@ -218,6 +218,13 @@ func (w *Watcher) Observe(ctx context.Context, seen int64) error {
 		}
 
 		w.state.Suspended = hold
+
+		// The rate is of writes: the time the device was held does not
+		// count, or every request after a pause would take the minimum
+		// step (X3). It is measured again from the release.
+		if !hold {
+			w.state.Last = now
+		}
 	}
 
 	return w.save(before, w.arm(ctx, now.Highest, size))
