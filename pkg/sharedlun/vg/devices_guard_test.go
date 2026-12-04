@@ -203,6 +203,36 @@ func TestARememberedDeviceIsNotRead(t *testing.T) {
 	}
 }
 
+// The remembered device is read through the same door as a scan: when
+// its device-mapper device stops being a multipath map (its number now
+// belongs to a qcow2 volume's bs-* device, with an empty UUID), it is not
+// read again, and the scan does not find it either.
+func TestARememberedDeviceThatIsNoCandidateIsNotRead(t *testing.T) {
+	t.Parallel()
+
+	fx := newHangingExec()
+	sys := multipathTree(t, fx)
+	devices := &vg.SysfsDevices{Exec: fx, SysBlock: sys, ProbeWait: 100 * time.Millisecond}
+
+	_, err := devices.Resolve(t.Context(), []string{"pv-a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = os.WriteFile(filepath.Join(sys, "dm-1", "dm", "uuid"), []byte("\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reads := fx.reads("dm-1")
+
+	_, _ = devices.Resolve(t.Context(), []string{"pv-a"})
+
+	if n := fx.reads("dm-1"); n != reads {
+		t.Fatalf("read the bs-* device %d times", n-reads)
+	}
+}
+
 // A path that answers is not the PV while the map above it does not: with
 // the map and one path hanging, the one path left is not taken.
 func TestALonePathUnderAHangingMapIsNotThePV(t *testing.T) {

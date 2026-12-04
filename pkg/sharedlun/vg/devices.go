@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -54,18 +55,18 @@ var (
 	// ProbeWait; it goes on in the background and is not started again
 	// while it runs.
 	ErrProbeStuck = errors.New("a read of the device does not return")
+	// ErrNotCandidate: the device is not one a shared LUN's PV can be,
+	// and is never read.
+	ErrNotCandidate = errors.New("not a candidate PV device")
 )
 
-// skippedPrefixes are block devices that are never a shared LUN's PV:
-// DRBD, ZFS volumes, NBD and RAM disks. A PV label inside one of them is a
-// guest's, or a copy, and must not be taken for the LUN's.
-//
-//nolint:gochecknoglobals // a fixed table
-var skippedPrefixes = []string{"drbd", "zd", "nbd", "ram", "zram", "sr", "fd"}
+// diskName is a whole disk or a partition of the kinds a LUN reaches a
+// node as: SCSI (sd), virtio (vd), Xen (xvd) and NVMe namespaces.
+var diskName = regexp.MustCompile(`^(sd[a-z]+|vd[a-z]+|xvd[a-z]+|nvme\d+n\d+)(p?\d+)?$`)
 
-// lvUUIDPrefix starts the device-mapper UUID of an LVM logical volume.
-// An active LV holds a consumer's data, so a label in it is a guest's.
-const lvUUIDPrefix = "LVM-"
+// multipathUUID is the device-mapper UUID of a multipath map, or of a
+// partition of one (kpartx names it partN-mpath-...).
+var multipathUUID = regexp.MustCompile(`^(part\d+-)?mpath-`)
 
 // SysfsDevices finds the devices of a space's PVs among this node's block
 // devices (D8): it reads PV labels with blkid and matches their UUIDs.
@@ -196,12 +197,8 @@ func (s *SysfsDevices) scan(ctx context.Context) (map[string][]string, []string,
 	var stuck []string
 
 	for _, entry := range entries {
-		name := entry.Name()
-		if skipped(sysBlock, name) {
-			continue
-		}
-
-		dev := filepath.Join(s.devDir(), name)
+		// probe reads only candidates.
+		dev := filepath.Join(s.devDir(), entry.Name())
 
 		kind, uuid, err := s.probe(ctx, dev)
 		if errors.Is(err, ErrProbeStuck) {
@@ -362,6 +359,12 @@ func (s *SysfsDevices) devDir() string {
 // ProbeWait after the read started, and a device whose read is still in
 // flight is not read again; a caller that finds one joins it.
 func (s *SysfsDevices) probe(ctx context.Context, dev string) (string, string, error) {
+	// The one door to blkid: a remembered device is checked again too,
+	// in case its name now belongs to another device.
+	if !candidate(s.sysBlock(), filepath.Base(dev)) {
+		return "", "", fmt.Errorf("%s: %w", dev, ErrNotCandidate)
+	}
+
 	s.mu.Lock()
 
 	if s.inflight == nil {
@@ -423,24 +426,42 @@ func (s *SysfsDevices) blkid(ctx context.Context, dev string) (string, string, e
 	return kind, uuid, nil
 }
 
-// skipped reports a device that is never probed: one of skippedPrefixes,
-// an LVM logical volume or a device-mapper device whose UUID cannot be
-// read, or a VDUSE export, whose sysfs path runs through the vdpa bus.
-func skipped(sysBlock, name string) bool {
-	if slices.ContainsFunc(skippedPrefixes, func(prefix string) bool { return strings.HasPrefix(name, prefix) }) {
+// candidate reports whether a device may be a shared LUN's PV and so
+// may be read; nothing else is. It is a list of what may, not of what may
+// not: every other device, an LV, the device-mapper device of a qcow2
+// volume (whose UUID is empty), a loop device, DRBD, a VDUSE export, is
+// never read, since a read of a consumer's device can block behind its
+// I/O and take a standby device's image from the VM that runs on it
+// (docs/shared-lun-qcow2.md 9.2, R1). Allowed are whole disks and
+// partitions of the kinds of diskName that are not virtual devices (a
+// VDUSE export is a vd disk on the vdpa bus), and multipath maps.
+func candidate(sysBlock, name string) bool {
+	if strings.HasPrefix(name, "dm-") {
+		uuid, err := os.ReadFile(filepath.Join(sysBlock, name, "dm", "uuid"))
+
+		return err == nil && multipathUUID.Match(uuid)
+	}
+
+	if !diskName.MatchString(name) {
+		return false
+	}
+
+	// In sysfs every entry is a link into /sys/devices; a test's tree may
+	// use plain entries. An entry that cannot be read is not read past.
+	entry := filepath.Join(sysBlock, name)
+
+	info, err := os.Lstat(entry)
+	if err != nil {
+		return false
+	}
+
+	if info.Mode()&os.ModeSymlink == 0 {
 		return true
 	}
 
-	if strings.HasPrefix(name, "dm-") {
-		uuid, err := os.ReadFile(filepath.Join(sysBlock, name, "dm", "uuid"))
-		if err != nil || strings.HasPrefix(string(uuid), lvUUIDPrefix) {
-			return true
-		}
-	}
+	target, err := os.Readlink(entry)
 
-	target, err := os.Readlink(filepath.Join(sysBlock, name))
-
-	return err == nil && (strings.Contains(target, "/vduse") || strings.Contains(target, "/vdpa"))
+	return err == nil && !strings.Contains(target, "/virtual/") && !strings.Contains(target, "/vdpa")
 }
 
 // lvmLabel is blkid's type of a PV label.
