@@ -89,6 +89,23 @@ func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if volNum < 0 {
+		http.Error(w, "vol must be non-negative", http.StatusBadRequest)
+
+		return
+	}
+
+	// Provider snapshot identities are currently volume-0 only
+	// (`<rd>_00000@<snap>` / `<rd>_<snap>_00000`). Serving a non-zero
+	// volume request from that identity would silently ship the wrong
+	// volume. Reject explicitly until multi-volume snapshot shipping is
+	// implemented end to end.
+	if volNum != 0 {
+		http.Error(w, "multi-volume snapshot shipping is not implemented", http.StatusNotImplemented)
+
+		return
+	}
+
 	provider, err := s.pools.ProviderForResource(rd)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusNotFound)
@@ -107,12 +124,9 @@ func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 	body, err := shipper.SendSnapshot(r.Context(), storage.Snapshot{
 		ResourceName: rd,
 		SnapshotName: snapName,
-		// VolumeNumber is encoded in the URL but Snapshot.VolumeNumber
-		// doesn't exist on the type — provider implementations key
-		// off ResourceName + SnapshotName + (volume from layout
-		// elsewhere). Passing volNum here is reserved for future
-		// per-volume backends; the parsed value is asserted to be a
-		// valid int above.
+		// Snapshot.VolumeNumber does not exist yet; provider snapshot
+		// identities are volume-0 only. Non-zero volume requests are
+		// rejected above until multi-volume shipping is implemented.
 	})
 	if err != nil {
 		if stderrors.Is(err, storage.ErrNotFound) {
@@ -142,10 +156,6 @@ func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 	if _, err := io.Copy(w, body); err != nil {
 		panic(http.ErrAbortHandler)
 	}
-
-	// volNum is reserved for per-volume backends; today's providers
-	// key snapshots off (rd, snap) alone.
-	_ = volNum
 }
 
 // closeQuietly closes c, swallowing the error. Used after a copy
