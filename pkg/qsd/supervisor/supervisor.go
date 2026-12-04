@@ -175,7 +175,11 @@ type Supervisor struct {
 	// Clock is the time of the arming rule, the holder watch and the
 	// drain of a log; nil is the wall clock.
 	Clock Clock
+	// LogRepeat overrides DefaultLogRepeat.
+	LogRepeat time.Duration
 
+	// repeats holds back log lines that repeat unchanged.
+	repeats repeats
 	// feed counts the changes the satellite waits for (Changes).
 	feed changes
 	// marks are the holder state and the waiting time of each volume.
@@ -611,10 +615,36 @@ func (s *Supervisor) retry() time.Duration {
 	return DefaultRetry
 }
 
-func (s *Supervisor) logf(msg string, args ...any) {
+// logChange logs a change of state, which the caller logs only when it
+// happens: never held back.
+func (s *Supervisor) logChange(msg string, args ...any) {
 	if s.Log != nil {
 		s.Log.Warn(msg, args...)
 	}
+}
+
+// logf logs a background problem; one that repeats unchanged is logged
+// once per LogRepeat, with the count of the times it was held back.
+func (s *Supervisor) logf(msg string, args ...any) {
+	if s.Log == nil {
+		return
+	}
+
+	window := s.LogRepeat
+	if window <= 0 {
+		window = DefaultLogRepeat
+	}
+
+	ok, held := s.repeats.admit(s.clock().Now(), window, msg, args)
+	if !ok {
+		return
+	}
+
+	if held > 0 {
+		args = append(slices.Clone(args), "repeatedSinceLast", held)
+	}
+
+	s.Log.Warn(msg, args...)
 }
 
 // Status is a volume as GET /v1/daemons shows it.

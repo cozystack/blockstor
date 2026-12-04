@@ -538,9 +538,9 @@ func (s *Supervisor) checkVisible() {
 
 	switch {
 	case err != nil && (!checked || was == nil):
-		s.logf("QEMU's locks are not visible: the takeover falls back to waiting requests (hostPID, CAP_SYS_PTRACE)", "err", err)
+		s.logChange("QEMU's locks are not visible: the takeover falls back to waiting requests (hostPID, CAP_SYS_PTRACE)", "err", err)
 	case err == nil && was != nil:
-		s.logf("QEMU's locks are visible again")
+		s.logChange("QEMU's locks are visible again")
 	}
 }
 
@@ -642,9 +642,9 @@ func (s *Supervisor) noteFlushes(err error) {
 
 	switch {
 	case err != nil && was == nil:
-		s.logf("flushes on standby devices are not counted: a flush alone waits on an armed device (R3)", "err", err)
+		s.logChange("flushes on standby devices are not counted: a flush alone waits on an armed device (R3)", "err", err)
 	case err == nil && was != nil:
-		s.logf("flushes on standby devices are counted again")
+		s.logChange("flushes on standby devices are counted again")
 	}
 }
 
