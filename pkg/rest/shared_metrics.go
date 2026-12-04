@@ -45,6 +45,7 @@ type sharedSpaceCollector struct {
 	fenced       *prometheus.Desc
 	unwatched    *prometheus.Desc
 	checkFailing *prometheus.Desc
+	settling     *prometheus.Desc
 }
 
 func newSharedSpaceCollector(st store.SharedStore) *sharedSpaceCollector {
@@ -73,6 +74,12 @@ func newSharedSpaceCollector(st store.SharedStore) *sharedSpaceCollector {
 				"on it; 0 otherwise.",
 			[]string{labelSpace, labelNode}, nil,
 		),
+		settling: prometheus.NewDesc(
+			"blockstor_shared_space_node_fence_settling",
+			"1 while the node's keys are preempted and the coordinator waits before it records the fence "+
+				"and the node's volumes are released (the target may still complete writes it accepted); 0 otherwise.",
+			[]string{labelSpace, labelNode}, nil,
+		),
 	}
 }
 
@@ -85,6 +92,8 @@ func (c *sharedSpaceCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- c.unwatched
 
 	ch <- c.checkFailing
+
+	ch <- c.settling
 }
 
 // Collect implements prometheus.Collector.
@@ -125,6 +134,9 @@ func (c *sharedSpaceCollector) Collect(ch chan<- prometheus.Metric) {
 
 			ch <- prometheus.MustNewConstMetric(c.checkFailing, prometheus.GaugeValue,
 				boolGauge(entry.CheckFailing != "")+boolGauge(entry.CheckStuck), spaces[i].Name, entry.Node)
+
+			ch <- prometheus.MustNewConstMetric(c.settling, prometheus.GaugeValue,
+				boolGauge(entry.Settling), spaces[i].Name, entry.Node)
 		}
 	}
 }

@@ -833,21 +833,77 @@ func (w *prWorld) setDevice(t *testing.T, node string, device crdv1alpha1.Shared
 	}
 }
 
-// D52: only a node on a multipath map adds paths behind its registration,
-// so a fence of a node reported SinglePath is recorded as soon as the
-// preempt is verified, and keeps the report; one reported Multipath, or
-// not reported at all (the other tests), settles.
-func TestASinglePathFenceIsRecordedAtOnce(t *testing.T) {
+// D57: a target may complete writes of the fenced node it accepted
+// before the preempt's GOOD (E12a on LIO), so even a fence of a node
+// reported SinglePath settles for the target drain, with its entry
+// Fenced and settling meanwhile, and keeps the report; the space's
+// targetDrainSeconds replaces the default. One reported Multipath, or
+// not reported at all (the other tests), settles longer.
+func TestASinglePathFenceWaitsForTheTargetDrain(t *testing.T) {
 	t.Parallel()
 
-	w := enabled(t)
-	w.setDevice(t, peer, crdv1alpha1.SharedSpaceNodeSinglePath)
-	w.fenceMember(t, peer)
-	mustPass(t, w)
+	for name, tc := range map[string]struct {
+		seconds int32
+		want    time.Duration
+	}{
+		"the default":     {0, DefaultTargetDrain},
+		"the space's own": {90, 90 * time.Second},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 
-	if e := w.observed(t, peer); !e.Preempted || e.Device != crdv1alpha1.SharedSpaceNodeSinglePath {
-		t.Fatalf("want the fence recorded in one pass with the device kept, got %+v", e)
+			w := enabled(t)
+			w.coord.cfg.Timings.TargetDrain = 0
+			w.setTargetDrain(t, tc.seconds)
+			w.setDevice(t, peer, crdv1alpha1.SharedSpaceNodeSinglePath)
+			w.fenceMember(t, peer)
+			mustPass(t, w)
+
+			e := w.observed(t, peer)
+			if w.target.CanWrite(peer) || e.Preempted || !e.Settling || e.State != crdv1alpha1.SharedSpaceNodeFenced {
+				t.Fatalf("want the keys preempted and the entry Fenced and settling, got %+v", e)
+			}
+
+			w.now = w.now.Add(tc.want - time.Second)
+			mustPass(t, w)
+
+			if w.observed(t, peer).Preempted {
+				t.Fatalf("recorded before the target drain of %v", tc.want)
+			}
+
+			w.now = w.now.Add(2 * time.Second)
+			mustPass(t, w)
+
+			e = w.observed(t, peer)
+			if !e.Preempted || e.Settling || e.Device != crdv1alpha1.SharedSpaceNodeSinglePath {
+				t.Fatalf("want the fence recorded after %v, no longer settling, with the device kept, got %+v", tc.want, e)
+			}
+		})
 	}
+}
+
+// setTargetDrain writes the space's spec.targetDrainSeconds.
+func (w *prWorld) setTargetDrain(t *testing.T, seconds int32) {
+	t.Helper()
+
+	var space crdv1alpha1.SharedSpace
+
+	err := w.cli.Get(t.Context(), client.ObjectKey{Name: spaceID}, &space)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	space.Spec.TargetDrainSeconds = seconds
+
+	err = w.cli.Update(t.Context(), &space)
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// D52: a fence of a node on a multipath map settles.
+func TestAMultipathFenceSettles(t *testing.T) {
+	t.Parallel()
 
 	mp := enabled(t)
 	mp.setDevice(t, peer, crdv1alpha1.SharedSpaceNodeMultipath)
@@ -921,25 +977,30 @@ func (w *prWorld) setBound(t *testing.T, node string, seconds int32) {
 
 // M1 of review r6: a node on a multipath map has its fence settle for
 // its reported command bound plus SettleMargin, never less than
-// SettleAfter; with no bound reported, or no report, for SettleUnknown.
+// SettleAfter; with no bound reported, or no report, for SettleUnknown;
+// and never less than the space's target drain (D57).
 func TestTheSettleFollowsTheReportedBound(t *testing.T) {
 	t.Parallel()
 
 	for name, tc := range map[string]struct {
 		device crdv1alpha1.SharedSpaceNodeDevice
 		bound  int32
+		drain  int32
 		want   time.Duration
 	}{
-		"a long bound":       {crdv1alpha1.SharedSpaceNodeMultipath, 100, 100*time.Second + SettleMargin},
-		"a short bound":      {crdv1alpha1.SharedSpaceNodeMultipath, 5, DefaultSettleAfter},
-		"no bound":           {crdv1alpha1.SharedSpaceNodeMultipath, 0, DefaultSettleUnknown},
-		"no device reported": {"", 0, DefaultSettleUnknown},
+		"a long bound":              {crdv1alpha1.SharedSpaceNodeMultipath, 100, 0, 100*time.Second + SettleMargin},
+		"a short bound":             {crdv1alpha1.SharedSpaceNodeMultipath, 5, 0, DefaultSettleAfter},
+		"no bound":                  {crdv1alpha1.SharedSpaceNodeMultipath, 0, 0, DefaultSettleUnknown},
+		"no device reported":        {"", 0, 0, DefaultSettleUnknown},
+		"a drain longer than bound": {crdv1alpha1.SharedSpaceNodeMultipath, 100, 400, 400 * time.Second},
+		"a drain longer than none":  {"", 0, 400, 400 * time.Second},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
 			w := enabled(t)
 			w.coord.cfg.Timings.SettleUnknown = 0
+			w.setTargetDrain(t, tc.drain)
 			w.setDevice(t, peer, tc.device)
 			w.setBound(t, peer, tc.bound)
 			w.fenceMember(t, peer)
