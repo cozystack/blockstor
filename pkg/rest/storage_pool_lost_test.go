@@ -19,6 +19,9 @@ limitations under the License.
 package rest
 
 import (
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -433,5 +436,28 @@ func TestSPLostKeepsTheFirstRecord(t *testing.T) {
 
 	if got := f.pool(t, "n1", "lvm").Lost; got == nil || got.Requester != "first" {
 		t.Fatalf("record %+v", got)
+	}
+}
+
+// docs/storage-pool-lost.md 4.6: without a client certificate the record
+// names the connection, and a client's hint only as client-supplied and
+// unverified, stripped and bounded; with a certificate the hint is ignored.
+func TestSPLostRecordsTheRequesterHintAsUnverified(t *testing.T) {
+	t.Parallel()
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodDelete, "/", nil)
+	req.RemoteAddr = "127.0.0.1:5000"
+	req.Header.Set(apiv1.HeaderRequesterHint, "kube port-forward, kubeconfig user \"alice\"\x1b[31m"+strings.Repeat("x", 300))
+
+	got := requester(req)
+
+	want := "unauthenticated client at 127.0.0.1:5000 (client-supplied, unverified: kube port-forward, kubeconfig user \"alice\"[31m"
+	if !strings.HasPrefix(got, want) || strings.ContainsRune(got, '\x1b') || len(got) > len(want)+maxRequesterHint {
+		t.Fatalf("requester %q", got)
+	}
+
+	req.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{{Subject: pkix.Name{CommonName: "ops"}}}}
+	if got := requester(req); got != "CN=ops" {
+		t.Fatalf("with a certificate: %q", got)
 	}
 }

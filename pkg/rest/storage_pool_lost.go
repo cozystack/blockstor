@@ -291,7 +291,34 @@ func requester(r *http.Request) string {
 		return "CN=" + r.TLS.PeerCertificates[0].Subject.CommonName
 	}
 
-	return "unauthenticated client at " + r.RemoteAddr
+	who := "unauthenticated client at " + r.RemoteAddr
+
+	hint := requesterHint(r.Header.Get(apiv1.HeaderRequesterHint))
+	if hint != "" {
+		who += " (client-supplied, unverified: " + hint + ")"
+	}
+
+	return who
+}
+
+// maxRequesterHint bounds the client's hint in the record.
+const maxRequesterHint = 128
+
+// requesterHint keeps the printable ASCII of a client's hint, bounded.
+func requesterHint(raw string) string {
+	var hint strings.Builder
+
+	for _, char := range raw {
+		if hint.Len() >= maxRequesterHint {
+			break
+		}
+
+		if char >= ' ' && char <= '~' {
+			hint.WriteRune(char)
+		}
+	}
+
+	return strings.TrimSpace(hint.String())
 }
 
 func (s *Server) lostRecord(r *http.Request, pool *apiv1.StoragePool) *apiv1.StorageLost {
