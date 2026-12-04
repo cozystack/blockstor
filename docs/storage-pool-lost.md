@@ -1,6 +1,6 @@
 # Declaring a storage pool's storage lost (`sp lost`)
 
-Status: design, not implemented. It follows the shared-LUN pools (`docs/shared-lun.md`, `docs/shared-lun-qcow2.md`) and lands as its own change after them.
+Status: implemented for local pools and for marking a shared space. The teardown of a lost space's mappings on the satellites, the `BSQ-` device-mapper UUID of the consumer devices and the two adoption guards of 4.2 are not implemented yet. It follows the shared-LUN pools (`docs/shared-lun.md`, `docs/shared-lun-qcow2.md`).
 
 ## 1. The problem
 
@@ -27,6 +27,11 @@ Read in linstor-server v1.33.2:
 The answer is LINSTOR's `ApiCallRc` list: a success entry naming the pool (or every pool of the space) and the replicas whose deletion it unblocks, or an error entry with the reason it was refused (section 4.4).
 
 **CLI.** The upstream `linstor` client has no such command and cannot send it. Operators use the native CLI, `blockstor storage-pool lost <node> <pool>` (`blockstor sp lost`), or curl against the REST endpoint. The native CLI otherwise talks to the Kubernetes API directly (`docs/cli-design.md`); this command calls the REST endpoint instead, because the checks of section 4.4 need fresh reports from satellites and belong in one place. `docs/cli-parity-known-deltas.md` row 127 records it.
+
+The native CLI reaches the endpoint in one of two ways:
+
+- **By default, a port-forward.** It uses the kubeconfig and `--context` of every other command. It forwards a local port to the plain-HTTP port 3370 of a ready `blockstor-apiserver` pod. That port is bound to the pod's loopback. The pod is found by the label `app=blockstor-apiserver` in the controller's namespace (`BLOCKSTOR_NAMESPACE`, default `blockstor-system`). The operator needs `pods/portforward` in that namespace and nothing else.
+- **With `--controllers` or `LS_CONTROLLERS`, the named apiserver, as the `linstor` client does.** With `--certfile`, `--keyfile` and `--cafile`, or `LS_USER_CERTIFICATE`, `LS_USER_KEY` and `LS_ROOT_CA`, it uses mutual TLS on port 3371.
 
 **Upstream mapping.** The call is a conservative subset of what an upstream `sp lost` would most likely do: it marks the storage lost and unblocks the deletions that waited for it, and the end state after the last deletion is the one upstream's `node lost` leaves for a pool, the pool row gone (4.3). It never deletes a replica itself. If upstream adds the call with in-call deletions, blockstor's answer stays a correct, slower path to the same end state.
 
@@ -85,6 +90,8 @@ A VG with the old name and a different UUID counts as absent for a shared space 
 - **Irreversible.** The mark has no undo; the pool row goes once it is empty and is created again. A storage that comes back after the call (a fabric that recovers) is not used: taking it back means adopting it as a new space or a new pool and restoring the data from it by hand.
 - **Idempotent.** A second call on a lost pool, or on another pool of a lost space, changes nothing and answers success with an info entry.
 - **Audited.** The call emits a Warning Event `StorageLost` on each affected pool, naming the requester and the probe reports it decided on, and the controller logs the same. The mark in spec keeps the time and the requester.
+  - Over mutual TLS the requester is the CN of the client certificate.
+  - Without a client certificate the requester is the connection's address. The CLI adds a hint, sent in the `X-Blockstor-Requester-Hint` header, naming the port-forward and the kubeconfig user. The apiserver records the hint marked "client-supplied, unverified". The authoritative identity of a port-forwarded call is the kube-apiserver audit log entry of the `pods/portforward` request.
 - **In use.** The mark does not touch a local replica in use; its later `r d` is refused by the normal in-use rule (4.1). A shared volume whose device is still open, as by a VM paused on its I/O errors, gets the error table at once and is removed when the consumer closes it; its replica's deletion waits for that, as an unmake does (`docs/shared-lun.md` D54). The consumer is not killed: a VM on a lost space has to be stopped.
 
 ### 4.6 The record
