@@ -24,11 +24,13 @@ import (
 	"testing"
 	"time"
 
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	blockstoriov1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	"github.com/cozystack/blockstor/pkg/sharedlun/attach"
 	"github.com/cozystack/blockstor/tests/integration/harness"
 )
 
@@ -81,18 +83,14 @@ func (e *attachEnv) takeoverAttach(t *testing.T) blockstoriov1alpha1.SharedVolum
 	return vol.Spec.Attach
 }
 
-// docs/shared-lun-qcow2.md 9.2, step 3, against the API server: the
-// controller moves the writer of a two-node qcow2 volume only once the
-// other member reports waiting I/O and the writer reports, at the current
-// epoch, that it gave the image up. A writer that still has the image
-// open, or whose report is older, keeps it; the image goes back the same
-// way. Every decision is read from stored state, so a restart of any
-// party between two steps finds the same answer.
-func TestSharedQcow2WriterMovesOnlyAfterTheGiveUp(t *testing.T) {
+// startTakeover is the attach environment with pvc-q, a Ready qcow2
+// volume attached to worker-1 (the writer) and worker-2 at epoch 2.
+func startTakeover(t *testing.T) *attachEnv {
+	t.Helper()
+
 	e := startAttachEnv(t)
 	w1, w2 := harness.NodeWorker1, harness.NodeWorker2
 	ctx := t.Context()
-	at := func(epoch int64) *int64 { return &epoch }
 
 	err := e.cli.Create(ctx, &blockstoriov1alpha1.ResourceDefinition{
 		ObjectMeta: metav1.ObjectMeta{Name: takeoverRD},
@@ -151,6 +149,21 @@ func TestSharedQcow2WriterMovesOnlyAfterTheGiveUp(t *testing.T) {
 	if err != nil {
 		t.Fatalf("attach both nodes: %v", err)
 	}
+
+	return e
+}
+
+// docs/shared-lun-qcow2.md 9.2, step 3, against the API server: the
+// controller moves the writer of a two-node qcow2 volume only once the
+// other member reports waiting I/O and the writer reports, at the current
+// epoch, that it gave the image up. A writer that still has the image
+// open, or whose report is older, keeps it; the image goes back the same
+// way. Every decision is read from stored state, so a restart of any
+// party between two steps finds the same answer.
+func TestSharedQcow2WriterMovesOnlyAfterTheGiveUp(t *testing.T) {
+	e := startTakeover(t)
+	w1, w2 := harness.NodeWorker1, harness.NodeWorker2
+	at := func(epoch int64) *int64 { return &epoch }
 
 	stays := func(what string, writer string, epoch int64) {
 		t.Helper()
@@ -213,5 +226,56 @@ func TestSharedQcow2WriterMovesOnlyAfterTheGiveUp(t *testing.T) {
 		cur := e.takeoverAttach(t)
 
 		return cur.WriterNode == w2 && cur.Epoch == 5
+	})
+}
+
+func (e *attachEnv) contended(t *testing.T) *metav1.Condition {
+	t.Helper()
+
+	var vol blockstoriov1alpha1.SharedVolume
+
+	err := e.cli.Get(t.Context(), client.ObjectKey{Name: takeoverVolume}, &vol)
+	if err != nil {
+		t.Fatalf("get shared volume: %v", err)
+	}
+
+	return meta.FindStatusCondition(vol.Status.Conditions, blockstoriov1alpha1.SharedVolumeConditionContended)
+}
+
+// docs/shared-lun-qcow2.md 9.5: a qcow2 volume whose image changes
+// hands a few times within a minute is Contended; one move, a live
+// migration, is not.
+func TestSharedQcow2ImageMovesMakeAVolumeContended(t *testing.T) {
+	e := startTakeover(t)
+	nodes := [2]string{harness.NodeWorker1, harness.NodeWorker2}
+
+	for move := range attach.ContentionMoves {
+		epoch := int64(2 + move)
+		writer, other := nodes[move%2], nodes[(move+1)%2]
+
+		// The other member waits and the writer gives the image up.
+		e.takeoverReport(t, other, takeoverReport{epoch: epoch, waiting: true})
+		e.takeoverReport(t, writer, takeoverReport{epoch: epoch})
+		attachEventually(t, attachWithin, "the image moves", func() bool {
+			cur := e.takeoverAttach(t)
+
+			return cur.WriterNode == other && cur.Epoch == epoch+1
+		})
+
+		if move == 0 {
+			// Give the controller its pass on the first move, then
+			// check that one move leaves the volume settled.
+			time.Sleep(time.Second)
+
+			if cond := e.contended(t); cond != nil && cond.Status != metav1.ConditionFalse {
+				t.Fatalf("one move made the volume contended: %+v", cond)
+			}
+		}
+	}
+
+	attachEventually(t, attachWithin, "Contended turns True", func() bool {
+		cond := e.contended(t)
+
+		return cond != nil && cond.Status == metav1.ConditionTrue && cond.Reason == "ImageMoves"
 	})
 }
