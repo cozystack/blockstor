@@ -48,6 +48,17 @@ type SharedSpaceStore interface {
 	Create(ctx context.Context, space *crdv1alpha1.SharedSpace) error
 	// PatchStatus applies mutate to the object's status.
 	PatchStatus(ctx context.Context, id string, mutate func(*crdv1alpha1.SharedSpaceStatus)) error
+	// MarkLost sets spec.lost (docs/storage-pool-lost.md 4.2). A space
+	// that is lost already keeps its record.
+	MarkLost(ctx context.Context, id string, lost *crdv1alpha1.StorageLost) error
+}
+
+// PoolProbes is implemented by the storage-pool stores that can ask a
+// pool's satellite for a fresh probe of its backing
+// (docs/storage-pool-lost.md 4.4).
+type PoolProbes interface {
+	// RequestPoolProbe sets the token of a probe request on the pool.
+	RequestPoolProbe(ctx context.Context, node, pool, token string) error
 }
 
 // SharedVolumeStore persists the SharedVolume objects (5.3).
@@ -325,6 +336,23 @@ func (s *inMemorySharedSpaces) Create(_ context.Context, space *crdv1alpha1.Shar
 	}
 
 	s.m[space.Name] = *space.DeepCopy()
+
+	return nil
+}
+
+func (s *inMemorySharedSpaces) MarkLost(_ context.Context, spaceID string, lost *crdv1alpha1.StorageLost) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	space, ok := s.m[spaceID]
+	if !ok {
+		return fmt.Errorf("%w: shared space %s", ErrNotFound, spaceID)
+	}
+
+	if space.Spec.Lost == nil {
+		space.Spec.Lost = lost.DeepCopy()
+		s.m[spaceID] = space
+	}
 
 	return nil
 }

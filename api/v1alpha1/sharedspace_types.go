@@ -224,6 +224,7 @@ type SharedSpaceMember struct {
 // volume group on a block device several nodes see at once.
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.members) || (has(self.members) && oldSelf.members.all(o, self.members.exists(n, n.node == o.node && n.keyEpoch >= o.keyEpoch && (!(has(o.fenced) && o.fenced) || (has(n.fenced) && n.fenced) || n.keyEpoch > o.keyEpoch) && (!(has(o.preempted) && o.preempted) || (has(n.preempted) && n.preempted) || n.keyEpoch > o.keyEpoch))))",message="a member cannot be removed, its keyEpoch cannot go down, and fenced or preempted is cleared only with a higher keyEpoch"
 // +kubebuilder:validation:XValidation:rule="!(has(oldSelf.reservationsEnforced) && oldSelf.reservationsEnforced) || (has(self.reservationsEnforced) && self.reservationsEnforced) || (has(self.reservations) && self.reservations == 'Disabled')",message="reservationsEnforced is cleared only when reservations is Disabled"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.lost) || (has(self.lost) && self.lost == oldSelf.lost)",message="lost is set once and never cleared or changed (docs/storage-pool-lost.md)"
 type SharedSpaceSpec struct {
 	// vgName is the volume group on the shared device. It names the VG
 	// on every node of the space and cannot change.
@@ -273,6 +274,13 @@ type SharedSpaceSpec struct {
 	// thick is the policy for thick volumes.
 	// +optional
 	Thick SharedSpaceThick `json:"thick,omitzero"`
+
+	// lost records that the space's storage was declared lost with
+	// `sp lost` on one of its pools (docs/storage-pool-lost.md 4.2).
+	// Only the REST handler of that call sets it; once set it never
+	// changes.
+	// +optional
+	Lost *StorageLost `json:"lost,omitempty"`
 
 	// qcow2 is the growth policy for qcow2 volumes.
 	// +kubebuilder:default={extendBelowMiB: 2048, suspendBelowMiB: 1024, minExtendStepMiB: 2560, maxExtendStepMiB: 2560, extendHorizonSeconds: 60, growthReservePercent: 0}
