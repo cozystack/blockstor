@@ -44,6 +44,21 @@ func PolicyOf(spec *crdv1alpha1.SharedSpaceQcow2, maxPhysical, extent int64) sup
 	return pol
 }
 
+// Sizes are the LV size a qcow2 volume of virtualKib starts with and
+// its cap, both in KiB, in a space with the given spec.qcow2 and extent
+// size (4.2, Q3). A thin volume takes only the first from the volume
+// group when it is created; the rest comes with its writes.
+func Sizes(spec *crdv1alpha1.SharedSpaceQcow2, extentKib, virtualKib int64) (int64, int64) {
+	extent := extentKib * kib
+	pol := PolicyOf(spec, 0, extent)
+	pol.MaxPhysical = Cap(virtualKib*kib, extent, pol.SuspendBelow)
+
+	return supervisor.InitialSize(&pol) / kib, pol.MaxPhysical / kib
+}
+
+// kib is a kibibyte in bytes.
+const kib = int64(1) << 10
+
 func setMiB(dst *int64, mib int64) {
 	if mib > 0 {
 		*dst = mib * supervisor.MiB

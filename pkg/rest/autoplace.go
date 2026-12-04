@@ -2456,8 +2456,17 @@ func (s *Server) rejectResourceCreateIfPoolFull(w http.ResponseWriter, r *http.R
 		return true
 	}
 
-	if pool.FreeCapacity >= requiredKib {
+	err = s.poolFits(r.Context(), rdName, &pool, requiredKib)
+
+	var shortfall *placer.CapacityShortfallError
+
+	switch {
+	case err == nil:
 		return true
+	case !errors.As(err, &shortfall):
+		writeStoreError(w, err)
+
+		return false
 	}
 
 	// Reuse the same RetCode + envelope shape as the /autoplace gate
@@ -2469,12 +2478,51 @@ func (s *Server) rejectResourceCreateIfPoolFull(w http.ResponseWriter, r *http.R
 		PlaceCount:   1,
 	}
 
-	writeAutoplaceShortfall(w, filter, "", &placer.CapacityShortfallError{
-		RequiredKib: requiredKib,
-		MaxFreeKib:  pool.FreeCapacity,
-	})
+	writeAutoplaceShortfall(w, filter, "", shortfall)
 
 	return false
+}
+
+// poolFits returns a CapacityShortfallError when a volume of
+// requiredKib does not fit the named pool. A pool needs the whole size free,
+// except a qcow2 pool (QN5): it takes from its volume group only the
+// volume's initial allocation, out of the capacity the space's
+// coordinator recorded, and its virtual size is bounded by the
+// over-subscription ratios alone, as the placer's gates have it.
+func (s *Server) poolFits(ctx context.Context, rdName string, pool *apiv1.StoragePool, requiredKib int64) error {
+	if pool.ProviderKind != apiv1.StoragePoolKindSharedLVMQcow2 {
+		if pool.FreeCapacity >= requiredKib {
+			return nil
+		}
+
+		return &placer.CapacityShortfallError{RequiredKib: requiredKib, MaxFreeKib: pool.FreeCapacity}
+	}
+
+	pools, err := placer.SharedSpaceCapacity(ctx, s.Store, []apiv1.StoragePool{*pool}, rdName)
+	if err != nil {
+		return fmt.Errorf("read the capacity of space %s: %w", pool.SharedSpaceID, err)
+	}
+
+	floor, err := placer.PhysicalFloor(ctx, s.Store, &pools[0], requiredKib)
+	if err != nil {
+		return fmt.Errorf("size the initial allocation in %s: %w", pool.SharedSpaceID, err)
+	}
+
+	if pools[0].FreeCapacity < floor {
+		return &placer.CapacityShortfallError{RequiredKib: floor, MaxFreeKib: pools[0].FreeCapacity}
+	}
+
+	ctrlProps, err := s.Store.ControllerProps().Get(ctx)
+	if err != nil {
+		return fmt.Errorf("get controller props: %w", err)
+	}
+
+	budget := poolMaxVolumeKib(&pools[0], ctrlProps)
+	if budget < requiredKib {
+		return &placer.CapacityShortfallError{RequiredKib: requiredKib, MaxFreeKib: budget}
+	}
+
+	return nil
 }
 
 // resolveGatePoolName returns the StoragePool name the Issue #45

@@ -37,7 +37,6 @@ import (
 	blockstoriov1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/naming"
-	"github.com/cozystack/blockstor/pkg/qsd/supervisor"
 	"github.com/cozystack/blockstor/pkg/sharedlun/coordinator"
 	"github.com/cozystack/blockstor/pkg/sharedlun/thin"
 	"github.com/cozystack/blockstor/pkg/store"
@@ -227,16 +226,10 @@ func (r *SharedVolumeReconciler) thinSizes(ctx context.Context, spaceID string, 
 		return 0, 0, fmt.Errorf("get shared space %s: %w", spaceID, err)
 	}
 
-	extent := space.Status.ExtentSizeKib << kibShift
+	initialKib, maxKib := thin.Sizes(&space.Spec.Qcow2, space.Status.ExtentSizeKib, virtualKib)
 
-	pol := thin.PolicyOf(&space.Spec.Qcow2, 0, extent)
-	pol.MaxPhysical = thin.Cap(virtualKib<<kibShift, extent, pol.SuspendBelow)
-	maxBytes := pol.MaxPhysical
-
-	return supervisor.InitialSize(&pol) >> kibShift, maxBytes >> kibShift, nil
+	return initialKib, maxKib, nil
 }
-
-const kibShift = 10
 
 // ReconcileSharedVolume drops the finalizer of a deleted SharedVolume once
 // the coordinator reports its LV removed.
