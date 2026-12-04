@@ -39,6 +39,8 @@ type rig struct {
 	// clock is the time of the arming rule and the holder watch; the
 	// waits of the test step it.
 	clock *fakeClock
+	// dmTimeout is the supervisor's DMTimeout.
+	dmTimeout time.Duration
 }
 
 func newRig(t *testing.T) *rig {
@@ -74,7 +76,7 @@ func (r *rig) boot() {
 		ArmAtStart: r.armAtStart,
 		Locks:      r.w, HolderPoll: 2 * time.Millisecond, HolderScan: r.holderScan,
 		LocklessAfter: 100 * time.Millisecond, HolderConfirm: 10 * time.Millisecond,
-		Clock: r.clock,
+		Clock: r.clock, DMTimeout: r.dmTimeout,
 	}
 	if sup.HolderScan == 0 {
 		sup.HolderScan = 10 * time.Millisecond

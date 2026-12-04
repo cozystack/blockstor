@@ -4,9 +4,12 @@ package supervisor_test
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/cozystack/blockstor/pkg/qsd/supervisor"
 )
@@ -120,4 +123,102 @@ func TestAnArmedDeviceKeepsItsTableUntilTheImageServesIt(t *testing.T) {
 	if !strings.Contains(calls, "attach image|block_resize 214748364800|dm reload 0 419430400 linear 252:0 0|dm resume") {
 		t.Fatalf("calls = %s", calls)
 	}
+}
+
+const (
+	name2   = "bsq-pvc-2_00000"
+	dmName2 = "bs-pvc-2_00000"
+	image2  = "/dev/san_a/pvc-2_00000"
+)
+
+// statusOf is the status of the volume n.
+func (r *rig) statusOf(n string) supervisor.Status {
+	r.t.Helper()
+
+	for _, st := range r.sup.Statuses(context.Background()) {
+		if st.Name == n {
+			return st
+		}
+	}
+
+	return supervisor.Status{Name: "<gone>"}
+}
+
+// Q5: a device-mapper call that does not return holds neither the
+// volume's actor nor any other volume. It is given up after its bound
+// and shown in the status; the device takes no other changing call
+// while it is pending, and the volume converges once it returns.
+func TestAStuckDeviceMapperCallHoldsNothingElse(t *testing.T) {
+	r := newRig(t)
+	r.dmTimeout = 20 * time.Millisecond
+	r.reboot()
+	r.grant()
+
+	if _, err := r.sup.Put(context.Background(), &r.spec); err != nil {
+		t.Fatal(err)
+	}
+
+	gate := make(chan struct{})
+	release := sync.OnceFunc(func() { close(gate) })
+	t.Cleanup(release)
+
+	r.w.mu.Lock()
+	r.w.dmGate[dmName] = gate
+	r.w.mu.Unlock()
+
+	bigger := r.spec
+	bigger.Size = 200 * gib
+	bigger.Policy.MaxPhysical = 202 * gib
+
+	if _, err := r.sup.Put(context.Background(), &bigger); !errors.Is(err, supervisor.ErrDMStuck) {
+		t.Fatalf("put: %v", err)
+	}
+
+	if st := r.status(); !strings.HasPrefix(st.Stuck, "reload since ") {
+		t.Fatalf("status = %+v", st)
+	}
+
+	// The next change does not queue behind the stuck one.
+	if _, err := r.sup.Put(context.Background(), &bigger); !errors.Is(err, supervisor.ErrDMStuck) {
+		t.Fatalf("second put: %v", err)
+	}
+
+	r.w.mu.Lock()
+	gated := r.w.gated
+	r.w.mu.Unlock()
+
+	if gated != 1 {
+		t.Fatalf("%d calls reached the stuck device", gated)
+	}
+
+	// Another volume is served meanwhile.
+	spec2 := r.spec
+	spec2.Name, spec2.Image, spec2.DMName = name2, image2, dmName2
+
+	r.w.mu.Lock()
+	r.w.lvBytes[image2] = 4 * gib
+	r.w.disks[name2] = "/dev/vdy"
+	r.w.diskBytes["/dev/vdy"] = vsize
+	r.w.maxKiB["/dev/vdy"] = 1280
+	r.w.mu.Unlock()
+
+	if err := r.perm.Grant(name2); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := r.sup.Put(context.Background(), &spec2); err != nil {
+		t.Fatal(err)
+	}
+
+	if st := r.statusOf(name2); !st.Running || st.Stuck != "" {
+		t.Fatalf("status of the other volume = %+v", st)
+	}
+
+	release()
+	eventually(t, "the stuck call returned", func() bool { return r.status().Stuck == "" })
+	eventually(t, "the larger table", func() bool {
+		d := r.w.dm(dmName)
+
+		return d.table == "0 419430400 linear 252:0 0" && !d.suspended
+	})
 }

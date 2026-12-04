@@ -44,7 +44,13 @@ type world struct {
 	dms            map[string]*fakeDM
 	// devnums are the device numbers of the disks; the kernel prints a
 	// table back with them in place of the paths it was given.
-	devnums  map[string]string
+	devnums map[string]string
+	// dmGate holds every changing call on a device-mapper device until
+	// it closes, ignoring the call's context: a suspend that waits for
+	// requests nothing answers.
+	dmGate map[string]chan struct{}
+	// gated counts the calls that waited at a gate.
+	gated    int
 	loops    map[string]int // device path -> loop devices on it
 	loopsErr error
 
@@ -82,6 +88,7 @@ func newWorld() *world {
 		lvBytes: map[string]int64{},
 		dms:     map[string]*fakeDM{}, loops: map[string]int{},
 		devnums: map[string]string{"/dev/vdz": "252:0", "/dev/vdy": "252:16"},
+		dmGate:  map[string]chan struct{}{},
 	}
 }
 
@@ -415,6 +422,7 @@ func (w *world) Table(_ context.Context, name string) (string, error) {
 }
 
 func (w *world) Reload(_ context.Context, name, table string) error {
+	w.gate(name)
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
@@ -425,6 +433,7 @@ func (w *world) Reload(_ context.Context, name, table string) error {
 }
 
 func (w *world) Suspend(_ context.Context, name string) error {
+	w.gate(name)
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
@@ -435,6 +444,7 @@ func (w *world) Suspend(_ context.Context, name string) error {
 }
 
 func (w *world) Resume(_ context.Context, name string) error {
+	w.gate(name)
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
@@ -617,4 +627,19 @@ func (w *world) kernelTable(table string) string {
 	}
 
 	return strings.Join(fields, " ")
+}
+
+// gate waits for the gate of the device-mapper device name, if it has
+// one; called without mu.
+func (w *world) gate(name string) {
+	w.mu.Lock()
+	gate := w.dmGate[name]
+	if gate != nil {
+		w.gated++
+	}
+	w.mu.Unlock()
+
+	if gate != nil {
+		<-gate
+	}
 }

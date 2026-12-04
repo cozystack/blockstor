@@ -182,9 +182,13 @@ type Supervisor struct {
 	Clock Clock
 	// LogRepeat overrides DefaultLogRepeat.
 	LogRepeat time.Duration
+	// DMTimeout overrides DefaultDMTimeout.
+	DMTimeout time.Duration
 
 	// repeats holds back log lines that repeat unchanged.
 	repeats repeats
+	// stuck are the device-mapper calls that did not return in time.
+	stuck stuckCalls
 	// feed counts the changes the satellite waits for (Changes).
 	feed changes
 	// marks are the holder state and the waiting time of each volume.
@@ -686,7 +690,11 @@ type Status struct {
 	Inflight int64 `json:"inflight"`
 	// Blocked says why no daemon runs although one is asked for.
 	Blocked string `json:"blocked,omitempty"`
-	Error   string `json:"error,omitempty"`
+	// Stuck is a device-mapper call on the consumer's device that has
+	// not returned within DMTimeout and its cancellation (Q5): the call
+	// and since when.
+	Stuck string `json:"stuck,omitempty"`
+	Error string `json:"error,omitempty"`
 }
 
 type op int
@@ -1164,12 +1172,12 @@ func (v *volume) mapConsumer(ctx context.Context, held bool) error {
 		return errors.Wrapf(ErrUnserved, "%s: %q to %q", spec.DMName, current, table)
 	}
 
-	err = v.sup.DM.Reload(ctx, spec.DMName, table)
+	err = v.sup.dm().Reload(ctx, spec.DMName, table)
 	if err != nil || held {
 		return errors.WithStack(err)
 	}
 
-	return errors.WithStack(v.sup.DM.Resume(ctx, spec.DMName))
+	return errors.WithStack(v.sup.dm().Resume(ctx, spec.DMName))
 }
 
 // placeConsumer creates the consumer's device over the disk if it does
@@ -1189,16 +1197,16 @@ func (v *volume) placeConsumer(ctx context.Context) (string, string, error) {
 
 	table := dm.LinearTable(devnum, spec.Size)
 
-	_, err = v.sup.DM.Info(ctx, spec.DMName)
+	_, err = v.sup.dm().Info(ctx, spec.DMName)
 	if errors.Is(err, dm.ErrNotFound) {
-		return table, "", errors.WithStack(v.sup.DM.Create(ctx, spec.DMName, table))
+		return table, "", errors.WithStack(v.sup.dm().Create(ctx, spec.DMName, table))
 	}
 
 	if err != nil {
 		return "", "", errors.WithStack(err)
 	}
 
-	current, err := v.sup.DM.Table(ctx, spec.DMName)
+	current, err := v.sup.dm().Table(ctx, spec.DMName)
 	if err != nil {
 		return "", "", errors.WithStack(err)
 	}
@@ -1230,16 +1238,16 @@ func running(handle Handle) bool {
 // survives the daemon and the supervisor in the kernel, and a device
 // that was recorded as held stays held (5.4).
 func (v *volume) syncSuspend(ctx context.Context, held bool) error {
-	info, err := v.sup.DM.Info(ctx, v.rec.Spec.DMName)
+	info, err := v.sup.dm().Info(ctx, v.rec.Spec.DMName)
 	if err != nil {
 		return errors.WithStack(err)
 	}
 
 	switch {
 	case held && !info.Suspended:
-		err = v.sup.DM.Suspend(ctx, v.rec.Spec.DMName)
+		err = v.sup.dm().Suspend(ctx, v.rec.Spec.DMName)
 	case !held && info.Suspended:
-		err = v.sup.DM.Resume(ctx, v.rec.Spec.DMName)
+		err = v.sup.dm().Resume(ctx, v.rec.Spec.DMName)
 	}
 
 	return errors.WithStack(err)
@@ -1299,10 +1307,10 @@ func (v *volume) suspendFunc(dmName string, h Handle) func(context.Context, bool
 				return errors.Wrapf(ErrUnserved, "%s: no hold", dmName)
 			}
 
-			return errors.WithStack(v.sup.DM.Suspend(ctx, dmName))
+			return errors.WithStack(v.sup.dm().Suspend(ctx, dmName))
 		}
 
-		return errors.WithStack(v.sup.DM.Resume(ctx, dmName))
+		return errors.WithStack(v.sup.dm().Resume(ctx, dmName))
 	}
 }
 
@@ -1347,7 +1355,7 @@ func (v *volume) stop(ctx context.Context) error {
 
 	spec := &v.rec.Spec
 
-	info, err := v.sup.DM.Info(ctx, spec.DMName)
+	info, err := v.sup.dm().Info(ctx, spec.DMName)
 	found := err == nil
 
 	if err != nil && !errors.Is(err, dm.ErrNotFound) {
@@ -1364,13 +1372,13 @@ func (v *volume) stop(ctx context.Context) error {
 		// Nothing has the device open, so nothing waits behind a
 		// growth suspend.
 		if info.Suspended {
-			err = v.sup.DM.Resume(ctx, spec.DMName)
+			err = v.sup.dm().Resume(ctx, spec.DMName)
 			if err != nil {
 				return errors.WithStack(err)
 			}
 		}
 
-		err = v.sup.DM.Remove(ctx, spec.DMName)
+		err = v.sup.dm().Remove(ctx, spec.DMName)
 		if err != nil {
 			return errors.WithStack(err)
 		}
@@ -1535,7 +1543,7 @@ func (v *volume) teardown(ctx context.Context) error {
 func (v *volume) failConsumer(ctx context.Context) error {
 	name := v.rec.Spec.DMName
 
-	info, err := v.sup.DM.Info(ctx, name)
+	info, err := v.sup.dm().Info(ctx, name)
 	if errors.Is(err, dm.ErrNotFound) {
 		return nil
 	}
@@ -1544,13 +1552,13 @@ func (v *volume) failConsumer(ctx context.Context) error {
 		return errors.WithStack(err)
 	}
 
-	table, err := v.sup.DM.Table(ctx, name)
+	table, err := v.sup.dm().Table(ctx, name)
 	if err != nil {
 		return errors.WithStack(err)
 	}
 
 	if !strings.HasSuffix(table, " error") {
-		err = v.sup.DM.ReplaceWithError(ctx, name)
+		err = v.sup.dm().ReplaceWithError(ctx, name)
 		if err != nil {
 			return errors.WithStack(err)
 		}
@@ -1560,7 +1568,7 @@ func (v *volume) failConsumer(ctx context.Context) error {
 		return errors.Wrapf(ErrInUse, "%s is open %d times", name, info.OpenCount)
 	}
 
-	return errors.WithStack(v.sup.DM.Remove(ctx, name))
+	return errors.WithStack(v.sup.dm().Remove(ctx, name))
 }
 
 // shutdown quits the running daemon and keeps its kernel device and the
@@ -1772,10 +1780,7 @@ func (v *volume) status(ctx context.Context) Status {
 	}
 
 	if spec.DMName != "" {
-		info, err := v.sup.DM.Info(ctx, spec.DMName)
-		if err == nil {
-			st.DevicePath, st.OpenCount = spec.DevicePath(), info.OpenCount
-		}
+		v.sup.deviceStatus(ctx, &spec, &st)
 	}
 
 	if disk == "" {
@@ -1790,6 +1795,19 @@ func (v *volume) status(ctx context.Context) Status {
 	v.sup.markStatus(&st)
 
 	return st
+}
+
+// deviceStatus adds the consumer's device of spec to st: its path and
+// open count once it exists, and a call on it that does not return.
+func (s *Supervisor) deviceStatus(ctx context.Context, spec *VolumeSpec, st *Status) {
+	info, err := s.dm().Info(ctx, spec.DMName)
+	if err == nil {
+		st.DevicePath, st.OpenCount = spec.DevicePath(), info.OpenCount
+	}
+
+	if call, ok := s.stuck.get(spec.DMName); ok {
+		st.Stuck = call.op + " since " + call.since.UTC().Format(time.RFC3339)
+	}
 }
 
 // markStatus adds the holder state and the waiting time to st.
