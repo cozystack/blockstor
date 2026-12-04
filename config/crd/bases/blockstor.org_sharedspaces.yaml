@@ -211,6 +211,18 @@ spec:
                   only when reservations is Disabled, so a lost status does not make
                   the space trust the API alone again (9.6).
                 type: boolean
+              targetDrainSeconds:
+                description: |-
+                  targetDrainSeconds is the least a fence of a node waits after its
+                  keys were preempted before its volumes are released (D57): the
+                  target may still complete writes of the node that it accepted
+                  before the preempt, as LIO does. Unset is 30 s, the initiator's
+                  default SCSI command timeout; raise it for a target whose backstore
+                  can hold a write longer.
+                format: int32
+                maximum: 3600
+                minimum: 1
+                type: integer
               thick:
                 description: thick is the policy for thick volumes.
                 properties:
@@ -383,8 +395,8 @@ spec:
                           description: |-
                             device is how the node reaches the LUN, as its satellite last
                             reported: SinglePath or Multipath. Unset until it reported; a
-                            fence of a node not reported SinglePath waits SettleAfter before
-                            it is recorded (D52).
+                            fence of a node not reported SinglePath waits longer than the
+                            target drain before it is recorded (D52, D57).
                           enum:
                           - SinglePath
                           - Multipath
@@ -427,6 +439,12 @@ spec:
                             when it is not.
                           maxLength: 1024
                           type: string
+                        settling:
+                          description: |-
+                            settling is set on a Fenced entry while the coordinator waits,
+                            after the node's keys were preempted, before it records the fence
+                            as preempted (D52, D57); reason says until when.
+                          type: boolean
                         state:
                           description: state is Registered, Fenced or Unregistered.
                           enum:

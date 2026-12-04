@@ -259,6 +259,17 @@ type SharedSpaceSpec struct {
 	// +optional
 	ReservationsEnforced bool `json:"reservationsEnforced,omitempty"`
 
+	// targetDrainSeconds is the least a fence of a node waits after its
+	// keys were preempted before its volumes are released (D57): the
+	// target may still complete writes of the node that it accepted
+	// before the preempt, as LIO does. Unset is 30 s, the initiator's
+	// default SCSI command timeout; raise it for a target whose backstore
+	// can hold a write longer.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=3600
+	// +optional
+	TargetDrainSeconds int32 `json:"targetDrainSeconds,omitempty"`
+
 	// thick is the policy for thick volumes.
 	// +optional
 	Thick SharedSpaceThick `json:"thick,omitzero"`
@@ -340,10 +351,16 @@ type SharedSpaceNodeReservation struct {
 	// +optional
 	ConflictsUnwatched string `json:"conflictsUnwatched,omitempty"`
 
+	// settling is set on a Fenced entry while the coordinator waits,
+	// after the node's keys were preempted, before it records the fence
+	// as preempted (D52, D57); reason says until when.
+	// +optional
+	Settling bool `json:"settling,omitempty"`
+
 	// device is how the node reaches the LUN, as its satellite last
 	// reported: SinglePath or Multipath. Unset until it reported; a
-	// fence of a node not reported SinglePath waits SettleAfter before
-	// it is recorded (D52).
+	// fence of a node not reported SinglePath waits longer than the
+	// target drain before it is recorded (D52, D57).
 	// +optional
 	Device SharedSpaceNodeDevice `json:"device,omitempty"`
 

@@ -723,7 +723,7 @@ func (c *Coordinator) fence(ctx context.Context, dev reservation.Device, own uin
 		return fmt.Errorf("read the shared space: %w", err)
 	}
 
-	settled, err := c.settled(dev, own, m, settleFor(&fresh, m.Node, &c.cfg.Timings))
+	settled, err := c.settled(ctx, dev, own, m, settleFor(&fresh, m.Node, &c.cfg.Timings))
 	if err != nil || !settled {
 		return err
 	}
@@ -742,13 +742,14 @@ func (c *Coordinator) fence(ctx context.Context, dev reservation.Device, own uin
 }
 
 // settled is the preempt of a fenced member's keys and the wait after it
-// (D52): a register the node sent before it read the fence, on a path
-// that came back, can land after the preempt. Once the keys were found
-// gone, the coordinator waits SettleAfter and reads them again; a key of
-// the node that came back is preempted again and the wait starts over.
-// Only then is the fence recorded and the node's volumes released. With
-// wait zero the fence is recorded once the preempt is verified.
-func (c *Coordinator) settled(dev reservation.Device, own uint64, m crdv1alpha1.SharedSpaceMember,
+// (D52, D57): the target may still complete writes it accepted before
+// the preempt, and a register the node sent before it read the fence, on
+// a path that came back, can land after it. Once the keys were found
+// gone, the entry says Fenced and settling, the coordinator waits and
+// reads them again; a key of the node that came back is preempted again
+// and the wait starts over. Only then is the fence recorded and the
+// node's volumes released.
+func (c *Coordinator) settled(ctx context.Context, dev reservation.Device, own uint64, m crdv1alpha1.SharedSpaceMember,
 	wait time.Duration,
 ) (bool, error) {
 	key := naming.Key(m.Node)
@@ -774,7 +775,7 @@ func (c *Coordinator) settled(dev reservation.Device, own uint64, m crdv1alpha1.
 		return false, err
 	}
 
-	if wait == 0 || (waiting && !back) {
+	if waiting && !back {
 		delete(c.settling, key)
 
 		return true, nil
@@ -783,6 +784,18 @@ func (c *Coordinator) settled(dev reservation.Device, own uint64, m crdv1alpha1.
 	if waiting {
 		c.cfg.Log.Info("a fenced node's key came back while the fence settled; preempted again",
 			"space", c.cfg.SpaceID, "node", m.Node)
+	}
+
+	// The entry says the fence is settling before the wait starts, so
+	// a wait the API does not show never runs.
+	err = c.observe(ctx, &crdv1alpha1.SharedSpaceNodeReservation{
+		Node: m.Node, State: crdv1alpha1.SharedSpaceNodeFenced, KeyEpoch: m.KeyEpoch, Settling: true,
+		Reason: fmt.Sprintf("%s; its keys are preempted, and the fence is recorded after %v without a key of "+
+			"the node coming back, by %s: the target may still complete writes it accepted before the preempt (D57)",
+			m.Evidence, wait, c.clock().Add(wait).UTC().Format(time.RFC3339)),
+	}, nil)
+	if err != nil {
+		return false, err
 	}
 
 	if c.settling == nil {
@@ -794,24 +807,31 @@ func (c *Coordinator) settled(dev reservation.Device, own uint64, m crdv1alpha1.
 	return false, nil
 }
 
-// settleFor is how long a fence of node settles (D52). Only a node on a
-// multipath map adds a path behind its registration while it has
-// mappings, so a node whose satellite reported a single path is
-// recorded at once. A node on a multipath map waits for its reported
-// command bound plus SettleMargin, and at least SettleAfter (M1 of
-// review r6); one with no bound reported, or no report at all, waits
-// SettleUnknown.
+// settleFor is how long a fence of node settles (D52, D57). Every fence
+// waits at least the target drain, for the writes the target accepted
+// before the preempt. Only a node on a multipath map adds a path behind
+// its registration while it has mappings, so a node whose satellite
+// reported a single path waits no longer. A node on a multipath map
+// waits for its reported command bound plus SettleMargin, and at least
+// SettleAfter (M1 of review r6); one with no bound reported, or no
+// report at all, waits SettleUnknown. The space's spec.targetDrainSeconds
+// replaces the drain of the timings.
 func settleFor(space *crdv1alpha1.SharedSpace, node string, timings *Timings) time.Duration {
+	drain := timings.targetDrain()
+	if space.Spec.TargetDrainSeconds > 0 {
+		drain = time.Duration(space.Spec.TargetDrainSeconds) * time.Second
+	}
+
 	seen, ok := attach.Observed(space, node)
 
 	switch {
 	case ok && seen.Device == crdv1alpha1.SharedSpaceNodeSinglePath:
-		return 0
+		return drain
 	case ok && seen.Device == crdv1alpha1.SharedSpaceNodeMultipath && seen.PathCommandBoundSeconds > 0:
-		return max(timings.settleAfter(), time.Duration(seen.PathCommandBoundSeconds)*time.Second+SettleMargin)
+		return max(drain, timings.settleAfter(), time.Duration(seen.PathCommandBoundSeconds)*time.Second+SettleMargin)
 	}
 
-	return timings.settleUnknown()
+	return max(drain, timings.settleUnknown())
 }
 
 // preemptPrefix removes every key of node's prefix. A preempt counts only

@@ -450,9 +450,9 @@ func TestASlowPathAddRegistersNothing(t *testing.T) {
 }
 
 // D52: the node reports how it reaches the LUN, and adds a path only on a
-// pass after its entry says Multipath, so the coordinator, which records
-// a fence of a node reported SinglePath at once, settles any fence that
-// could race with the add. A state change keeps the report.
+// pass after its entry says Multipath, so the coordinator, which waits
+// only the target drain for a node reported SinglePath, settles any
+// fence that could race with the add for the node's bound. A state change keeps the report.
 func TestAPathIsAddedOnlyOnceTheEntrySaysMultipath(t *testing.T) {
 	t.Parallel()
 

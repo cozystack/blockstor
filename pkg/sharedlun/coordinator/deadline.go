@@ -62,6 +62,11 @@ type Timings struct {
 	// SettleUnknown is the settle of a fence of a node whose command
 	// bound is not known. Zero is DefaultSettleUnknown.
 	SettleUnknown time.Duration
+	// TargetDrain is the least every fence settles, whatever the node's
+	// device (D57): a target may still complete writes of the fenced
+	// node that it accepted before the preempt. Zero is
+	// DefaultTargetDrain; a space's spec.targetDrainSeconds overrides it.
+	TargetDrain time.Duration
 }
 
 // DefaultSettleAfter is longer than the time a node may take from its
@@ -79,6 +84,16 @@ const DefaultSettleAfter = 45 * time.Second
 // SettleMargin, rounded up (m3 of review r8).
 const DefaultSettleUnknown = 200 * time.Second
 
+// DefaultTargetDrain is the wait of D57 after a verified preempt for the
+// writes the target accepted before it: the Linux initiator's default
+// SCSI command timeout (sd's 30 s), the longest an initiator itself waits
+// for a write before it takes the target for broken. LIO answers PREEMPT
+// AND ABORT GOOD without waiting for the preempted nexus's commands in
+// its backstore (E12a: 16 writes held by a 3 s backstore delay landed
+// 2.9 s after the GOOD); a target that holds an accepted write longer
+// than the drain is outside it.
+const DefaultTargetDrain = 30 * time.Second
+
 // SettleMargin is added to a node's reported command bound: the node's
 // member.PathAddDeadline (5 s) from its read of the member to the
 // register, and one 10-second satellite pass.
@@ -90,6 +105,14 @@ func (t *Timings) settleUnknown() time.Duration {
 	}
 
 	return DefaultSettleUnknown
+}
+
+func (t *Timings) targetDrain() time.Duration {
+	if t.TargetDrain > 0 {
+		return t.TargetDrain
+	}
+
+	return DefaultTargetDrain
 }
 
 func (t *Timings) settleAfter() time.Duration {
@@ -128,6 +151,7 @@ func DefaultTimings() Timings {
 		Resync:         10 * time.Second,
 		SettleAfter:    DefaultSettleAfter,
 		SettleUnknown:  DefaultSettleUnknown,
+		TargetDrain:    DefaultTargetDrain,
 	}
 }
 
