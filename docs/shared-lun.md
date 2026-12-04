@@ -225,7 +225,22 @@ Every node of a space needs, besides the satellite:
 - **For a multipathed LUN, dm-multipath on the host.** blockstor does not manage paths: it finds the PV label on the multipath map and works on it (D8), and sends reservation commands through the map's SCSI paths (D52). On Talos this is required:
   - the `siderolabs/multipath-tools` system extension in the node's image;
   - `/etc/multipath.conf` written with an `EtcFileConfig` document (Talos 1.14 and later), with no `reservation_key`, so that multipathd never registers keys of its own (D52);
+  - in that file, `find_multipaths no` with a blacklist that admits only the shared LUN's WWID. `find_multipaths strict` builds no map on Talos: it admits only WWIDs listed in multipathd's `wwids` file, which lives in the extension's read-only root filesystem and cannot be seeded;
   - the modules `dm_multipath` and `dm_round_robin` in `machine.kernel.modules`.
+
+  ```text
+  defaults {
+      find_multipaths no
+  }
+  blacklist {
+      wwid ".*"
+  }
+  blacklist_exceptions {
+      wwid "<WWID of the shared LUN>"
+  }
+  ```
+
+  multipathd 0.14.3 from the extension logs `Symbol not found: removexattrat` when it starts and carries on; the message is harmless.
 
   The satellite reads the host's `/etc` read-only to check the multipath configuration (D52), so a `reservation_key` set there keeps the node out of the space's reservation.
 
@@ -470,7 +485,7 @@ Both nodes map the LV. There is no cache between the consumer and the LUN on eit
 
 **Decision (D34): what two consumers do with the disk is their contract, and the limit of two nodes is the only guard.** blockstor cannot tell a live migration from any other second RWX block consumer: the call is the same. linstor-csi can for DRBD, by looking at KubeVirt's migration objects, and deliberately skips that check for `storage`-only stacks (`pkg/driver/driver.go:856-866`). So the "in use elsewhere" row is also reached by a VM restarted on B while its old virt-launcher on A is still terminating, and then two guests write one disk. In a real migration the target QEMU opens the disk and does not write until the source has stopped. This is what ReadWriteMany block means, and it is stated here so that nobody reads section 8 as a promise that blockstor recognises migrations.
 
-**Needs owner (N5): should blockstor check for a KubeVirt migration itself before admitting the second consumer.** It would need the PVC behind a definition and read access to `kubevirt.io` objects from the API server, and it would make blockstor's answer differ from LINSTOR's for the same call. Proposed: no.
+**Decision (N5): blockstor does not check for a KubeVirt migration itself before admitting the second consumer; the check belongs in the CSI driver.** Doing it in blockstor would need the PVC behind a definition and read access to `kubevirt.io` objects from the API server, and it would make blockstor's answer differ from LINSTOR's for the same call. linstor-csi already sees the pods and checks this for DRBD; a change to linstor-csi that applies its migration-only check to shared pools whose volumes cannot be active on two nodes at once is prepared as a follow-up.
 
 ### 8.4 Two consumers of a thin volume
 
@@ -944,12 +959,12 @@ The pull request's Testing section names which of these ran and on which pre-rel
 |---|---|---|
 | N2 | Is "no failover from an unreachable node until it is fenced" the default (section 9.2) | Yes (2026-12-03); with reservations the fence is a preempt on evidence; without them the evidence (the taint or `node lost`) is trusted as given (D39) |
 | N3 | The stand, and how a CSI driver reaches blockstor there (section 14) | An iSCSI LUN exported by istgt and LIO on the stand; blockstor is the stand's backend, so linstor-csi talks to it directly |
+| N5 | Should blockstor check for a KubeVirt migration before admitting a second RWX consumer (section 8.3) | No: the check belongs in the CSI driver; a change to linstor-csi that applies its migration-only check to shared pools is prepared as a follow-up |
 
 **Needs owner**
 
 | # | Question | Proposed |
 |---|---|---|
 | N4 | New API surface: the kinds `SharedSpace` and `SharedVolume`, the values `SHARED_LVM` and `SHARED_LVM_QCOW2` (the second refused in phase 1), `Resource.status.shared`, the node property `<namespace>/shared-space.blockstor.org/<id>` and the flag `--csi-topology-namespace` | As written in sections 4.1, 5.3, 6.1 and 10.4 |
-| N5 | Should blockstor check for a KubeVirt migration before admitting a second RWX consumer (section 8.3) | No; same contract as linstor-csi for these stacks |
 | N6 | Zeroing new thick volumes on a LUN shared by tenants (section 5.3) | An option per space, default off |
 | N7 | A timed coordinator takeover as an opt-in exception to rule 4 (section 5.2) | Not offered; metadata stays frozen until the old coordinator is fenced or back |
