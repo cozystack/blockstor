@@ -36,12 +36,15 @@ type rig struct {
 	// holderScan and holderPoll override the holder watch's periods,
 	// lockless its LocklessAfter.
 	holderScan, holderPoll, lockless time.Duration
+	// clock is the time of the arming rule and the holder watch; the
+	// waits of the test step it.
+	clock *fakeClock
 }
 
 func newRig(t *testing.T) *rig {
 	t.Helper()
 
-	r := &rig{t: t, w: newWorld(), root: t.TempDir()}
+	r := &rig{t: t, w: newWorld(), root: t.TempDir(), clock: newFakeClock(t)}
 	r.perm = permit.In(r.root)
 	r.w.lvBytes[image] = 4 * gib
 	r.spec = supervisor.VolumeSpec{
@@ -71,6 +74,7 @@ func (r *rig) boot() {
 		ArmAtStart: r.armAtStart,
 		Locks:      r.w, HolderPoll: 2 * time.Millisecond, HolderScan: r.holderScan,
 		LocklessAfter: 100 * time.Millisecond, HolderConfirm: 10 * time.Millisecond,
+		Clock: r.clock,
 	}
 	if sup.HolderScan == 0 {
 		sup.HolderScan = 10 * time.Millisecond
@@ -124,31 +128,44 @@ func (r *rig) status() supervisor.Status {
 	return supervisor.Status{Name: "<gone>"}
 }
 
-// eventually waits for cond.
+// eventually waits for cond, stepping the test's clock: the rules that
+// count time see it pass only here, one tick per check. The wall-clock
+// bound is for a test that is stuck, not slow.
 func eventually(t *testing.T, what string, cond func() bool) {
 	t.Helper()
 
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(30 * time.Second)
 	for !cond() {
 		if time.Now().After(deadline) {
 			t.Fatalf("timed out waiting for %s", what)
 		}
 
-		time.Sleep(2 * time.Millisecond)
+		step(t)
+		time.Sleep(time.Millisecond)
 	}
+}
+
+// advance moves the rig's clock by d, tick by tick, each handled.
+func (r *rig) advance(d time.Duration) {
+	r.t.Helper()
+	r.clock.advance(r.t, d)
 }
 
 // never checks that cond stays false for a while.
 func never(t *testing.T, what string, cond func() bool) {
 	t.Helper()
 
-	deadline := time.Now().Add(100 * time.Millisecond)
-	for time.Now().Before(deadline) {
+	for range 50 {
 		if cond() {
 			t.Fatalf("%s happened", what)
 		}
 
+		step(t)
 		time.Sleep(2 * time.Millisecond)
+	}
+
+	if cond() {
+		t.Fatalf("%s happened", what)
 	}
 }
 

@@ -68,12 +68,13 @@ func TestStandbyArmsOnAnOpenerThatStays(t *testing.T) {
 	r.w.setOpen(dmName, 1)
 	never(t, "arming on the loop device", func() bool { return r.status().Standby == supervisor.StandbyArmed })
 
-	// A probe opens and closes within the hold time, again and again.
+	// A probe opens and closes within the hold time, again and again:
+	// seen open on 13 polls, 24 ms of the 30.
 	for range 5 {
 		r.w.setOpen(dmName, 2)
-		time.Sleep(10 * time.Millisecond)
+		r.advance(26 * time.Millisecond)
 		r.w.setOpen(dmName, 1)
-		time.Sleep(5 * time.Millisecond)
+		r.advance(5 * time.Millisecond)
 	}
 
 	if r.status().Standby != supervisor.StandbyRefusing {

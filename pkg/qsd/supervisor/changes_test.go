@@ -14,15 +14,30 @@ import (
 func waitChange(t *testing.T, sup *supervisor.Supervisor, since uint64, within time.Duration) uint64 {
 	t.Helper()
 
-	ctx, cancel := context.WithTimeout(context.Background(), within)
-	defer cancel()
+	// within is the clock's: a tick at a time, then a last wait for
+	// what a tick started.
+	for moved := time.Duration(0); moved < within; moved += tick {
+		got := changesWithin(sup, since, time.Millisecond)
+		if got != since {
+			return got
+		}
 
-	got := sup.Changes(ctx, since)
+		step(t)
+	}
+
+	got := changesWithin(sup, since, time.Second)
 	if got == since {
 		t.Fatalf("no change after %d within %s", since, within)
 	}
 
 	return got
+}
+
+func changesWithin(sup *supervisor.Supervisor, since uint64, wall time.Duration) uint64 {
+	ctx, cancel := context.WithTimeout(context.Background(), wall)
+	defer cancel()
+
+	return sup.Changes(ctx, since)
 }
 
 // docs/shared-lun-qcow2.md 9.3: the satellite learns at once, not on a
@@ -65,13 +80,12 @@ func TestChangesWakeOnArmingAndWaiting(t *testing.T) {
 		seq = next
 	}
 
-	start := time.Now()
-
 	r.w.set(r.w.inflight, "/dev/vdz", 1)
 
-	seq = waitChange(t, r.sup, seq, time.Second)
-	if took := time.Since(start); took > 200*time.Millisecond || !r.status().Waiting {
-		t.Fatalf("the waiting mark took %s, waiting %v", took, r.status().Waiting)
+	// The mark comes with the next poll of the device, not later.
+	seq = waitChange(t, r.sup, seq, tick)
+	if !r.status().Waiting {
+		t.Fatal("not waiting after the change")
 	}
 
 	r.w.set(r.w.inflight, "/dev/vdz", 0)

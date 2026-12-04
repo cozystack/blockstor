@@ -7,7 +7,6 @@ import (
 	"errors"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -37,7 +36,7 @@ func lockedFD(num int, write bool) holders.FD {
 func TestNoWalkWithoutDevices(t *testing.T) {
 	r := newRig(t)
 
-	time.Sleep(60 * time.Millisecond)
+	r.advance(60 * time.Millisecond)
 
 	if n := r.w.scanCount(); n != 0 {
 		t.Fatalf("%d walks with no device", n)
@@ -74,30 +73,14 @@ func TestDescriptorSwapIsNoRelease(t *testing.T) {
 	eventually(t, "armed", func() bool { return r.status().Standby == supervisor.StandbyArmed })
 	eventually(t, "write locked", func() bool { return r.status().Holder == supervisor.HolderWriteLocked })
 
+	// Each step of the clock is one poll of the holders, read after it.
 	seen := map[supervisor.Holder]bool{}
-
-	var mu sync.Mutex
-
-	stop := make(chan struct{})
-	done := make(chan struct{})
-
-	go func() {
-		defer close(done)
-
-		for {
-			select {
-			case <-stop:
-				return
-			case <-time.After(time.Millisecond):
-			}
-
-			state := r.status().Holder
-
-			mu.Lock()
-			seen[state] = true
-			mu.Unlock()
+	poll := func(d time.Duration) {
+		for moved := time.Duration(0); moved < d; moved += tick {
+			r.advance(tick)
+			seen[r.status().Holder] = true
 		}
-	}()
+	}
 
 	steps := [][]holders.FD{
 		{lockedFD(18, true)},  // a new descriptor at once
@@ -110,15 +93,10 @@ func TestDescriptorSwapIsNoRelease(t *testing.T) {
 
 	for _, fds := range steps {
 		r.w.setHolders(fds...)
-		time.Sleep(3 * time.Millisecond)
+		poll(2 * tick)
 	}
 
-	time.Sleep(30 * time.Millisecond)
-	close(stop)
-	<-done
-
-	mu.Lock()
-	defer mu.Unlock()
+	poll(30 * time.Millisecond)
 
 	if len(seen) != 1 || !seen[supervisor.HolderWriteLocked] {
 		t.Fatalf("states published during the swaps: %v", seen)
@@ -134,8 +112,8 @@ func TestDescriptorSwapIsNoRelease(t *testing.T) {
 func TestUnlockedSwapIsNoClose(t *testing.T) {
 	r := newRig(t)
 	r.holderScan = time.Hour
-	// A slow run would otherwise hold the unlocked descriptor past
-	// LocklessAfter, and NoLocksSeen is then the right answer.
+	// The arming and the polls below hold the unlocked descriptor for
+	// about LocklessAfter, after which NoLocksSeen is the right answer.
 	r.lockless = time.Hour
 	r.reboot()
 	r.standby()
@@ -148,11 +126,11 @@ func TestUnlockedSwapIsNoClose(t *testing.T) {
 	r.w.setHolders(lockedFD(31, false))
 
 	for range 30 {
+		r.advance(tick)
+
 		if got := r.status().Holder; got != supervisor.HolderUnlocked {
 			t.Fatalf("after the swap: %s", got)
 		}
-
-		time.Sleep(time.Millisecond)
 	}
 }
 
@@ -215,7 +193,7 @@ func TestHolderPendingAndArmAtStart(t *testing.T) {
 	r.armAtStart = true
 	r.reboot()
 	r.w.setHolders(qemu(100, true))
-	time.Sleep(30 * time.Millisecond)
+	r.advance(30 * time.Millisecond)
 
 	if got := r.status().Holder; got != "" {
 		t.Fatalf("with ArmAtStart: %q", got)
@@ -302,7 +280,18 @@ func TestGiveUpAfterAKillDrainsTheLog(t *testing.T) {
 				r.w.set(r.w.inflight, "/dev/vdz", 0)
 			}
 
-			err := <-done
+			// The drain waits on the clock: step it until the answer.
+			var err error
+
+			eventually(t, "the answer", func() bool {
+				select {
+				case err = <-done:
+					return true
+				default:
+					return false
+				}
+			})
+
 			if drained != (err == nil) || (!drained && !errors.Is(err, supervisor.ErrLogNotDrained)) {
 				t.Fatalf("standby: %v", err)
 			}

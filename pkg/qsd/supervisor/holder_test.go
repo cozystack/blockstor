@@ -79,7 +79,7 @@ func TestHolderWithoutLocks(t *testing.T) {
 	r.w.setHolders(holders.FD{PID: 301, FD: 3, Comm: "qemu-kvm", Locks: []holders.Lock{
 		{Class: "OFDLCK", Type: "READ", Start: 100, End: 100},
 	}})
-	time.Sleep(200 * time.Millisecond)
+	r.advance(200 * time.Millisecond)
 
 	if got := r.status().Holder; got != supervisor.HolderUnlocked {
 		t.Fatalf("a holder with a read lock: %s", got)
@@ -98,19 +98,19 @@ func TestRefuseDrainsAndRearms(t *testing.T) {
 	eventually(t, "waiting", func() bool { return r.status().WaitingSince != nil })
 
 	st := r.status()
-	if st.WaitingSince == nil || time.Since(*st.WaitingSince) > time.Second {
+	if st.WaitingSince == nil || r.clock.Now().Sub(*st.WaitingSince) > time.Second {
 		t.Fatalf("waiting since %v", st.WaitingSince)
 	}
 
 	first := *st.WaitingSince
 
-	time.Sleep(20 * time.Millisecond)
+	r.advance(20 * time.Millisecond)
 
 	if again := r.status().WaitingSince; again == nil || !again.Equal(first) {
 		t.Fatalf("waiting since moved: %v, was %v", again, first)
 	}
 
-	refused := time.Now()
+	refused := r.clock.Now()
 
 	if err := r.sup.Refuse(t.Context(), name); err != nil {
 		t.Fatal(err)
