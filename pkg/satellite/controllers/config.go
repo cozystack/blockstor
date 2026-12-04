@@ -170,6 +170,15 @@ type Config struct {
 	// wires vg.SysfsDevices over Exec.
 	SharedDevices member.Devices
 
+	// ProbeHost lists what a probe of a pool's backing reads of the host
+	// (docs/storage-pool-lost.md 4.4); nil means dmsetup, losetup and
+	// /dev/zvol over Exec. Tests set it.
+	ProbeHost satellite.HostView
+
+	// KernelStatus reads the DRBD disk states a probe checks; nil means
+	// drbdsetup over Exec. Tests set it.
+	KernelStatus KernelStatusReader
+
 	// QSDStateDir is the state directory of the node's blockstor-qsd
 	// pod: its socket and the permit files (docs/shared-lun-qcow2.md
 	// 5.3). Empty means qcow2 volumes are neither created nor served on

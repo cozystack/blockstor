@@ -119,6 +119,12 @@ func (r *StoragePoolReconciler) ReconcilePass(ctx context.Context, req ctrl.Requ
 		return ctrl.Result{RequeueAfter: time.Second}, nil
 	}
 
+	if r.answerProbe(ctx, &pool) {
+		// The status write bumped the object; the next pass works on
+		// the fresh one.
+		return ctrl.Result{RequeueAfter: time.Second}, nil
+	}
+
 	provider, err := satellite.NewProviderFromKind(pool.Spec.ProviderKind, pool.Spec.Props, r.Config.Exec)
 	if err != nil {
 		// Per-pool failure: log and let the next reconcile
