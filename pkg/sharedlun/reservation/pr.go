@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync/atomic"
 	"syscall"
 )
 
@@ -137,6 +138,53 @@ func result(status uintptr, errno syscall.Errno) error {
 	default:
 		return nil
 	}
+}
+
+// How a device reads keys and the reservation (readRoute).
+const (
+	readUntried int32 = iota
+	readByIoctl
+	readBySGIO
+)
+
+// readRoute is how one device reads keys and the reservation: through the
+// kernel's read ioctls (6.19) or through SG_IO PERSISTENT RESERVE IN. The
+// first read decides, and the device keeps the answer: a kernel without
+// the read ioctls, or a driver without the read operations, answers the
+// first one with an errno (noReadIoctl), and every read goes through
+// SG_IO from then on. Once an ioctl read worked, the same errno is a real
+// refusal and is returned.
+type readRoute struct {
+	via atomic.Int32
+}
+
+// read runs a read through the route the device was found to take.
+func (r *readRoute) read(byIoctl, bySGIO func() error) error {
+	if r.via.Load() == readBySGIO {
+		return bySGIO()
+	}
+
+	err := byIoctl()
+
+	switch {
+	case err == nil:
+		r.via.Store(readByIoctl)
+	case r.via.Load() == readUntried && noReadIoctl(err):
+		r.via.Store(readBySGIO)
+
+		return bySGIO()
+	}
+
+	return err
+}
+
+// noReadIoctl: the kernel has no read ioctl or the driver no read
+// operation (B6 of the stand). Before 6.19 a kernel answers ENOTTY where
+// the block layer itself does not know the command, but an sd device
+// passes it to scsi_ioctl, which answers an unknown command EINVAL; a
+// driver without the operation answers EOPNOTSUPP (ErrNotSupported).
+func noReadIoctl(err error) bool {
+	return errors.Is(err, syscall.ENOTTY) || errors.Is(err, syscall.EINVAL) || errors.Is(err, ErrNotSupported)
 }
 
 // errNotGood: the target answered a status other than GOOD and
