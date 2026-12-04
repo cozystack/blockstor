@@ -3099,6 +3099,8 @@ func (o *ObserverRunnable) completeFromCache(ev *observation) {
 	ev.DrbdState = view.DrbdState
 	ev.Role = view.Role
 	ev.Suspended = view.Suspended
+	ev.PromotionScore = view.PromotionScore
+	ev.MayPromote = view.MayPromote
 }
 
 // cachedView is snapshotFor in a stable order, plus whether any cache
