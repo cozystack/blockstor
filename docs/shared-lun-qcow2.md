@@ -319,7 +319,7 @@ The supervisor has no access to the Kubernetes API and no knowledge of the lock.
 
 | Call | Today | Change |
 |---|---|---|
-| `GET /v1/health` | absent | kernel modules present, QEMU version. The satellite reports a `SHARED_LVM_QCOW2` pool as `Ok` only when this answers and the modules are there; otherwise `Faulty`, with the pool's condition `QSD` False and the pod's answer as its message (`NoQSD` without the state directory, `QSDUnreachable`, `Unhealthy`), and the placer skips the node. `make-available` is not refused on it: the attach fails at the pod and is retried |
+| `GET /v1/health` | absent | kernel modules present, QEMU version. The satellite reports a `SHARED_LVM_QCOW2` pool as `Ok` only when this answers and the modules are there; otherwise `Faulty`, with the pool's condition `QSD` False and the pod's answer as its message (`NoQSD` without the state directory, `QSDUnreachable`, `Unhealthy`), and the placer skips the node. `make-available` and `resource activate`, over REST and in the native CLI, refuse a qcow2 volume on that node before anything is written: 409 with `FAIL_STOR_POOL_CONFIGURATION_ERROR` and the condition's reason and message. Raw volumes of the same space are not concerned |
 | `PUT /v1/daemons/{name}[?standby=true]` | spec: name, image, driver, aio, queues | the spec also carries the device-mapper name, the virtual size, the growth policy and the cap. Without the query the image is served; with `standby=true` the device is a standby (9.2), and a node that serves the image gives it up. A drain daemon is never asked for: the supervisor starts one itself. Answers with the consumer's device path, not the raw disk. A repeat with a larger virtual size resizes |
 | `GET /v1/daemons` | name, running, restarts | adds device path, open count, LV size seen, highest offset, requested size, suspend reasons, the state of a standby device and whether I/O is waiting on it |
 | `DELETE /v1/daemons/{name}[?kill=true]` | orderly stop, or SIGKILL | the kill also swaps the consumer's device to the error target and tears down through a drain daemon (8.4) |
@@ -902,7 +902,7 @@ What LINSTOR itself answers for these on a shared `LVM_THIN` pool has not been c
 | satellite restarts | none on I/O; growth requests and attach changes wait | it reads `GET /v1/daemons` and continues; permits are files and are still there |
 | a storage daemon dies | that volume pauses; nothing acknowledged is lost | the supervisor restarts it at once if its permit exists; it reattaches (5.4) |
 | the supervisor crashes, or the QSD pod is replaced | every qcow2 volume of the node pauses | the new supervisor restarts every daemon that has a permit (5.5) |
-| the QSD pod is gone for good (image missing, modules missing) | the node's qcow2 volumes stay paused; the pool reports `Faulty`; nothing new is placed there, and an attach there fails at the pod | fix the pod. The node keeps its locks, so nothing else takes the volumes over |
+| the QSD pod is gone for good (image missing, modules missing) | the node's qcow2 volumes stay paused; the pool reports `Faulty`; nothing new is placed there, and an attach there is refused with the pool's condition `QSD` | fix the pod. The node keeps its locks, so nothing else takes the volumes over |
 | the LV runs short and the coordinator is slow, gone, or unreachable | the volume pauses at the second mark | resumes when the LV has grown (7.4) |
 | the VG is full | growing volumes pause one by one; creates are held back by the oversubscription ratios, or earlier with `growthReservePercent` (QN5) | free or add space |
 | the Kubernetes API is unreachable | no create, attach, detach or resize, and with a central LV service no extension; attached volumes run until their margin is used, then pause | everything resumes with the API |
@@ -974,7 +974,7 @@ Section 6.2. Decided on X11's numbers.
 | `pkg/qsd/dm` | used by tests only | used by the supervisor; request-size limit before create; `--noudevsync`; suspends that do not wait for each other |
 | new | | the `qsd` target of the repository's `Dockerfile` and its image in the release workflow, the DaemonSet manifest `stand/blockstor-qsd-daemonset.yaml` (section 19), the cap function; `pkg/qsd/owner` (the per-volume ownership lock) and `pkg/qsd/peers` (pod generations, sockets, retirement), with `POST /v1/handover/{name}` and `GET /v1/ready` on the socket and a `--probe=ready` mode for the readiness probe (5.6); `GET /v1/live` and `--probe=live` for the liveness probe (QN6); `pkg/qsd/hostdev`, the names of the devices of qcow2 volumes and the udev rules (R1) |
 
-| `pkg/satellite/controllers/storagepool_qsd.go` | a qcow2 pool showed whether the pod sees QEMU's locks and counts flushes | it also asks `GET /v1/health`: the condition `QSD`, and the pool `Faulty` while the pod is not configured, does not answer or reports missing modules (5.3) |
+| `pkg/satellite/controllers/storagepool_qsd.go` | a qcow2 pool showed whether the pod sees QEMU's locks and counts flushes | it also asks `GET /v1/health`: the condition `QSD`, and the pool `Faulty` while the pod is not configured, does not answer or reports missing modules (5.3). The attach doors (`pkg/sharedlun/door`) refuse a qcow2 volume on such a node |
 | `pkg/sharedlun/coordinator` | a failed `lvextend` reached the log only | `ExtendFailed` on the volume, its Event and a counter per volume (7.4); `ImageFull` (4.3) and `GrowthStarved` (10) as before |
 | `internal/controller/shared_attach_controller.go` | moves the writer of a qcow2 volume (9.2) | also counts the moves per volume, sets and clears `Contended`, and exports the move counter (9.5) |
 
@@ -1088,10 +1088,10 @@ Phase 1's deployment (`docs/shared-lun.md`, 11.1) comes first: its CRDs, its sat
 
 | Setting | Why | Missing: what happens and how it shows |
 |---|---|---|
-| privileged, hostPath `/dev` | `/dev/vduse/control`, the LVs, device-mapper | the pod cannot create devices; attaches fail at the pod. No DaemonSet at all: the pool is `Faulty` (`QSDUnreachable`) |
+| privileged, hostPath `/dev` | `/dev/vduse/control`, the LVs, device-mapper | the pod cannot create devices; attaches fail at the pod. No DaemonSet at all: the pool is `Faulty` (`QSDUnreachable`) and attaches are refused |
 | `hostNetwork: true` | the `vdpa` netlink family is reachable only from the host network namespace (2.3) | `vdpa dev add` fails; attaches fail at the pod |
 | `hostPID: true` | QEMU's image locks are read from `/proc` of the host (QN8) | the pool's `QEMULocks` condition is False (`NotVisible`); takeovers fall back to the waiting requests (9.4) |
-| hostPath `/run/blockstor/qsd`, `DirectoryOrCreate` | the socket, the recorded volumes, the permits, the ownership locks and each daemon's `TMPDIR` (5.3, 5.5, 5.6) | the satellite cannot reach the pod's socket or write its permits: the pool is `Faulty` (`QSDUnreachable`) and attaches fail |
+| hostPath `/run/blockstor/qsd`, `DirectoryOrCreate` | the socket, the recorded volumes, the permits, the ownership locks and each daemon's `TMPDIR` (5.3, 5.5, 5.6) | the satellite cannot reach the pod's socket or write its permits: the pool is `Faulty` (`QSDUnreachable`) and attaches are refused |
 | hostPath `/var/lib/kubelet`, read-only, `HostToContainer` | the backing files of the kubelet's loop devices, which do not count as openers (9.2, R2) | the backing files of the loop devices cannot be read, and a count that cannot be read counts as a holder: a standby device that armed never refuses again (R4) |
 | hostPath `/run/udev/rules.d` | the pod installs `11-blockstor-qsd.rules` there (R1) | the rules are not installed, and host probes read the devices and take the image from running VMs (9.2) |
 | hostPath `/sys/kernel/debug`, read-only | flushes waiting on an armed device (R3) | the pool's `FlushCounting` condition is False (`NoDebugfs`); a flush alone waits for the next read or write |
@@ -1105,7 +1105,7 @@ The pod takes `--state-dir=/run/blockstor/qsd`, and `--arm-at-start` only as the
 
 **The node.**
 
-- The kernel modules `vdpa`, `vduse` and `virtio_vdpa` in `machine.kernel.modules` (5.7); a container cannot load them on Talos. Without them the node's qcow2 pool is `Faulty` (condition `QSD`, reason `Unhealthy`, naming the missing modules), and an attach there fails at the pod.
+- The kernel modules `vdpa`, `vduse` and `virtio_vdpa` in `machine.kernel.modules` (5.7); a container cannot load them on Talos. Without them the node's qcow2 pool is `Faulty` (condition `QSD`, reason `Unhealthy`, naming the missing modules), and an attach there is refused.
 - The host LVM `global_filter` of phase 1 (7.5) also rejects `/dev/mapper/bs-*` and the VDUSE disks (6.1, R1); X12 is what checks Talos's own udev and LVM.
 - `debugfs` mounted at `/sys/kernel/debug`, as Talos has it.
 
