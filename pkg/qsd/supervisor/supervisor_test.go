@@ -33,8 +33,9 @@ type rig struct {
 	spec supervisor.VolumeSpec
 	// armAtStart is the fallback of 9.2 for the next boot.
 	armAtStart bool
-	// holderScan and holderPoll override the holder watch's periods.
-	holderScan, holderPoll time.Duration
+	// holderScan and holderPoll override the holder watch's periods,
+	// lockless its LocklessAfter.
+	holderScan, holderPoll, lockless time.Duration
 }
 
 func newRig(t *testing.T) *rig {
@@ -77,6 +78,10 @@ func (r *rig) boot() {
 
 	if r.holderPoll != 0 {
 		sup.HolderPoll = r.holderPoll
+	}
+
+	if r.lockless != 0 {
+		sup.LocklessAfter = r.lockless
 	}
 	r.sup = sup
 

@@ -134,6 +134,9 @@ func TestDescriptorSwapIsNoRelease(t *testing.T) {
 func TestUnlockedSwapIsNoClose(t *testing.T) {
 	r := newRig(t)
 	r.holderScan = time.Hour
+	// A slow run would otherwise hold the unlocked descriptor past
+	// LocklessAfter, and NoLocksSeen is then the right answer.
+	r.lockless = time.Hour
 	r.reboot()
 	r.standby()
 	r.w.setOpen(dmName, 1)
