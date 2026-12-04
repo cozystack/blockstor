@@ -86,13 +86,18 @@ func (r *StoragePoolReconciler) writeSharedCapacity(ctx context.Context, pool *b
 
 	changed := meta.SetStatusCondition(&pool.Status.Conditions, cond)
 
+	missing := state.Reason != ""
+
 	if pool.Spec.ProviderKind == apiv1.StoragePoolKindSharedLVMQcow2 {
-		for _, signal := range r.qsdSignals(ctx) {
+		signals, faulty := r.qsdSignals(ctx)
+		for _, signal := range signals {
 			changed = meta.SetStatusCondition(&pool.Status.Conditions, signal) || changed
 		}
-	}
 
-	missing := state.Reason != ""
+		// A node whose qsd pod cannot serve qcow2 volumes is no place
+		// for one: the pool is Faulty, and the placer passes it by.
+		missing = missing || faulty
+	}
 
 	if !changed && pool.Status.PoolMissing == missing &&
 		pool.Status.FreeCapacity == state.FreeKib && pool.Status.TotalCapacity == state.TotalKib {

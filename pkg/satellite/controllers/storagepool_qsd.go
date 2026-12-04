@@ -12,12 +12,21 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/metrics"
 )
 
-// Conditions of a SHARED_LVM_QCOW2 pool on the signals the takeover of a
-// qcow2 volume rests on (docs/shared-lun-qcow2.md 9.2): whether the
-// node's qsd pod sees QEMU's image locks, and whether it counts flushes.
+// Conditions of a SHARED_LVM_QCOW2 pool: whether the node's qsd pod can
+// serve qcow2 volumes at all (QSD; a pool without it is Faulty,
+// docs/shared-lun-qcow2.md 5.3), and the signals the takeover of a qcow2
+// volume rests on (9.2): whether the pod sees QEMU's image locks, and
+// whether it counts flushes.
 const (
+	StoragePoolConditionQSD           = "QSD"
 	StoragePoolConditionQEMULocks     = "QEMULocks"
 	StoragePoolConditionFlushCounting = "FlushCounting"
+)
+
+// Reasons that the QSD condition shares with the takeover conditions.
+const (
+	reasonNoQSD          = "NoQSD"
+	reasonQSDUnreachable = "QSDUnreachable"
 )
 
 // Metrics of the same signals, per node, in controller-runtime's
@@ -43,10 +52,13 @@ var (
 	})
 )
 
-// qsdSignals reads the qsd pod's visibility into the pool's conditions
-// and the metrics. A pod that does not answer leaves both conditions
-// Unknown.
-func (r *StoragePoolReconciler) qsdSignals(ctx context.Context) []metav1.Condition {
+// qsdSignals reads the qsd pod's health and visibility into the pool's
+// conditions and the metrics. faulty is true when the node cannot serve
+// qcow2 volumes: no pod configured, a pod that does not answer, or one
+// that reports missing kernel modules or a daemon that does not run. A
+// pod that does not answer leaves the takeover conditions Unknown.
+func (r *StoragePoolReconciler) qsdSignals(ctx context.Context) ([]metav1.Condition, bool) {
+	health := metav1.Condition{Type: StoragePoolConditionQSD, Status: metav1.ConditionUnknown}
 	locks := metav1.Condition{Type: StoragePoolConditionQEMULocks, Status: metav1.ConditionUnknown}
 	flushes := metav1.Condition{Type: StoragePoolConditionFlushCounting, Status: metav1.ConditionUnknown}
 
@@ -58,18 +70,23 @@ func (r *StoragePoolReconciler) qsdSignals(ctx context.Context) []metav1.Conditi
 	}
 
 	if pod == nil {
-		locks.Reason, locks.Message = "NoQSD", "this node runs no qsd pod"
+		health.Status, health.Reason = metav1.ConditionFalse, reasonNoQSD
+		health.Message = "the satellite was not given the qsd pod's state directory: qcow2 volumes are not served on this node"
+		locks.Reason, locks.Message = reasonNoQSD, "this node runs no qsd pod"
 		flushes.Reason, flushes.Message = locks.Reason, locks.Message
 
-		return []metav1.Condition{locks, flushes}
+		return []metav1.Condition{health, locks, flushes}, true
 	}
+
+	health = qsdHealth(ctx, pod)
+	faulty := health.Status != metav1.ConditionTrue
 
 	seen, err := pod.Visibility(ctx)
 	if err != nil {
-		locks.Reason, locks.Message = "QSDUnreachable", err.Error()
+		locks.Reason, locks.Message = reasonQSDUnreachable, err.Error()
 		flushes.Reason, flushes.Message = locks.Reason, locks.Message
 
-		return []metav1.Condition{locks, flushes}
+		return []metav1.Condition{health, locks, flushes}, faulty
 	}
 
 	qsdHoldersUnknown.Set(float64(seen.Locks.Unknown))
@@ -97,7 +114,26 @@ func (r *StoragePoolReconciler) qsdSignals(ctx context.Context) []metav1.Conditi
 		flushes.Message = "a flush alone on an armed device is not seen (debugfs): " + seen.Flushes.Reason
 	}
 
-	return []metav1.Condition{locks, flushes}
+	return []metav1.Condition{health, locks, flushes}, faulty
+}
+
+// qsdHealth is the QSD condition from the pod's GET /v1/health.
+func qsdHealth(ctx context.Context, pod QSDVisibility) metav1.Condition {
+	cond := metav1.Condition{Type: StoragePoolConditionQSD, Status: metav1.ConditionFalse}
+
+	got, err := pod.Health(ctx)
+
+	switch {
+	case got.Error != "":
+		cond.Reason, cond.Message = "Unhealthy", "the qsd pod cannot serve qcow2 volumes: "+got.Error
+	case err != nil:
+		cond.Reason, cond.Message = reasonQSDUnreachable, "the qsd pod does not answer: "+err.Error()
+	default:
+		cond.Status, cond.Reason = metav1.ConditionTrue, "Healthy"
+		cond.Message = "the qsd pod serves qcow2 volumes"
+	}
+
+	return cond
 }
 
 func boolGauge(b bool) float64 {
