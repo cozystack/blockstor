@@ -419,6 +419,56 @@ type SharedSpaceReservations struct {
 	// +listMapKey=node
 	// +optional
 	Nodes []SharedSpaceNodeReservation `json:"nodes,omitempty"`
+
+	// keyScan is the coordinator's read of the LU's keys before any
+	// member registered (docs/storage-pool-lost.md 4.2): satellites
+	// register only once it is done, and the controller sets each
+	// member's keyEpoch above the highest epoch found for its prefix.
+	// +optional
+	KeyScan SharedSpaceKeyScan `json:"keyScan,omitzero"`
+}
+
+// SharedSpaceKeyScan is the scan of the keys a LU carried before the
+// space registered any, as one re-initialised after a lost space still
+// does.
+type SharedSpaceKeyScan struct {
+	// done is true once the scan is recorded. A space whose members
+	// were registered before the scan existed records it done with
+	// nothing found.
+	// +optional
+	Done bool `json:"done,omitempty"`
+
+	// maxEpochByPrefix is the highest epoch of a blockstor-marked key
+	// found, by key prefix (marker and node hash, as
+	// reservation.FormatPrefix prints it).
+	// +kubebuilder:validation:MaxProperties=256
+	// +optional
+	MaxEpochByPrefix map[string]int64 `json:"maxEpochByPrefix,omitempty"`
+}
+
+// SharedSpaceLeftover is what a node still has of a lost space
+// (docs/storage-pool-lost.md 4.2).
+type SharedSpaceLeftover struct {
+	// node is the reporting node.
+	// +kubebuilder:validation:MaxLength=253
+	// +required
+	Node string `json:"node"`
+
+	// devices are the dm UUIDs of the node's device-mapper devices of
+	// the space: LV devices (LVM-) and qcow2 consumer devices (BSQ-).
+	// +kubebuilder:validation:MaxItems=4096
+	// +kubebuilder:validation:items:MaxLength=128
+	// +listType=atomic
+	// +optional
+	Devices []string `json:"devices,omitempty"`
+
+	// vduse are the names of the VDUSE devices the node's qsd records
+	// list for the space's volumes.
+	// +kubebuilder:validation:MaxItems=4096
+	// +kubebuilder:validation:items:MaxLength=253
+	// +listType=atomic
+	// +optional
+	VDUSE []string `json:"vduse,omitempty"`
 }
 
 // SharedSpaceStatus is the observed state of a shared space, written by
@@ -469,6 +519,16 @@ type SharedSpaceStatus struct {
 	// reservations is the state of the LUN's persistent reservation.
 	// +optional
 	Reservations SharedSpaceReservations `json:"reservations,omitzero"`
+
+	// lostLeftovers are, on a space declared lost, the nodes that still
+	// have devices of it; a node's entry goes once it has none, or with
+	// the node. A space with the same vgName is refused while any is
+	// listed.
+	// +kubebuilder:validation:MaxItems=256
+	// +listType=map
+	// +listMapKey=node
+	// +optional
+	LostLeftovers []SharedSpaceLeftover `json:"lostLeftovers,omitempty"`
 
 	// conditions: Initialized, CoordinatorReady, MetadataConsistent,
 	// Reservations.
