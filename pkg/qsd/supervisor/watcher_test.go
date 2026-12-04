@@ -351,3 +351,98 @@ func TestWatcherRunSurvivesErrors(t *testing.T) {
 		t.Fatalf("last error = %v", w.Err())
 	}
 }
+
+// growthSteps runs a writer that allocates rate bytes a second against
+// a watcher with policy pol, polled every 250 ms, and an LV that grows
+// to the request latency after it is asked for; the writer stops while
+// the device is suspended. It returns the step of every request: the
+// size asked for beyond the first mark.
+func growthSteps(t *testing.T, pol supervisor.Policy, rate int64, latency, run time.Duration) []int64 {
+	t.Helper()
+
+	mon := &fakeMonitor{}
+	lv := &lvSize{size: supervisor.InitialSize(&pol)}
+	clk := &clock{now: time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)}
+	w := newWatcher(mon, &recorder{}, lv, clk)
+	w.Policy = pol
+	ctx := context.Background()
+
+	const tick = 250 * time.Millisecond
+
+	var (
+		highest, pending, requested int64
+		due                         time.Time
+		steps                       []int64
+	)
+
+	for range int(run / tick) {
+		clk.advance(tick)
+
+		if !w.State().Suspended {
+			highest = min(highest+rate*int64(tick)/int64(time.Second), lv.size)
+			mon.set(highest)
+		}
+
+		if pending > 0 && !clk.Now().Before(due) {
+			lv.set(pending)
+			pending = 0
+		}
+
+		if err := w.Observe(ctx, 0); err != nil {
+			t.Fatal(err)
+		}
+
+		st := w.State()
+		if st.Requested != requested {
+			requested = st.Requested
+			steps = append(steps, st.Requested-st.Highest-pol.ExtendBelow)
+		}
+
+		if pending == 0 && st.Requested > lv.size {
+			pending, due = st.Requested, clk.Now().Add(latency)
+		}
+	}
+
+	return steps
+}
+
+// Q13, QN2: with the step range widened, a writer allocating 13 MiB/s
+// asks for 13 MiB/s times the 60 s horizon, about 780 MiB, beyond the
+// first mark, also when slow extensions pause it at the second mark;
+// with the default range, a fixed 2560 MiB, it asks for the minimum
+// whatever its rate, which is what vdsm does.
+func TestWatcherStepFollowsTheWriteRate(t *testing.T) {
+	const rate = 13 * mib
+
+	widened := supervisor.DefaultPolicy(1000*gib, extent)
+	widened.MinExtendStep, widened.MaxExtendStep = 256*mib, 4096*mib
+
+	for name, latency := range map[string]time.Duration{"fast extensions": 5 * time.Second, "pausing extensions": 90 * time.Second} {
+		steps := growthSteps(t, widened, rate, latency, 20*time.Minute)
+		if len(steps) < 10 {
+			t.Fatalf("%s: %d requests", name, len(steps))
+		}
+
+		var near int
+
+		for _, step := range steps {
+			if step < widened.MinExtendStep || step > widened.MaxExtendStep {
+				t.Fatalf("%s: step %d MiB out of range", name, step/mib)
+			}
+
+			if step >= 770*mib && step <= 790*mib {
+				near++
+			}
+		}
+
+		if near*10 < len(steps)*9 {
+			t.Errorf("%s: %d of %d steps near 780 MiB: %v", name, near, len(steps), steps)
+		}
+	}
+
+	for _, step := range growthSteps(t, supervisor.DefaultPolicy(1000*gib, extent), rate, 5*time.Second, 20*time.Minute) {
+		if step < 2560*mib || step >= 2560*mib+extent {
+			t.Fatalf("default policy: step %d MiB, want 2560", step/mib)
+		}
+	}
+}
