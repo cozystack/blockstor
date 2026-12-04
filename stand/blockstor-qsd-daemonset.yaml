@@ -30,9 +30,28 @@
 #     armed device, which /sys/block/<disk>/inflight leaves out (R3).
 #   - no memory limit: a limit on the pod lets the kernel kill any
 #     daemon in it.
+#   - its own priority class, high but below the system classes and
+#     with preemptionPolicy Never: the pod is the last to be evicted,
+#     yet the surge pod of an upgrade never preempts a tenant pod, a
+#     VM's virt-launcher included, to find room. On a full node it
+#     waits Pending while the old pod keeps serving (maxUnavailable 0).
+#     system-node-critical would let the scheduler preempt, and the
+#     kubelet's admission of critical pods evict, tenant pods for it.
+#   - no node affinity: in Cozystack the nodes that run VMs are often
+#     control-plane nodes too.
 #   - the node needs the modules vdpa, vduse and virtio_vdpa, loaded
 #     through the machine configuration (5.7); GET /v1/health on the
 #     socket says which are missing.
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: blockstor-qsd
+value: 1000000000
+preemptionPolicy: Never
+globalDefault: false
+description: >-
+  blockstor-qsd: evicted last, never preempts other pods.
+---
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -56,18 +75,12 @@ spec:
     spec:
       serviceAccountName: blockstor-qsd
       automountServiceAccountToken: false
-      priorityClassName: system-node-critical
+      priorityClassName: blockstor-qsd
       hostNetwork: true
       hostPID: true
       dnsPolicy: ClusterFirstWithHostNet
       tolerations:
         - operator: Exists
-      affinity:
-        nodeAffinity:
-          requiredDuringSchedulingIgnoredDuringExecution:
-            nodeSelectorTerms:
-              - matchExpressions:
-                  - {key: node-role.kubernetes.io/control-plane, operator: DoesNotExist}
       # SIGTERM quits every daemon in parallel within 45 s, so that
       # what was in flight is written and the images are closed.
       terminationGracePeriodSeconds: 60
@@ -111,7 +124,7 @@ spec:
             # /sys/block/<disk>/inflight does not count (9.2, R3).
             - {name: debugfs, mountPath: /sys/kernel/debug, readOnly: true}
           resources:
-            requests: {cpu: 50m, memory: 128Mi}
+            requests: {cpu: 10m, memory: 128Mi}
       volumes:
         - {name: dev, hostPath: {path: /dev, type: Directory}}
         - {name: state, hostPath: {path: /run/blockstor/qsd, type: DirectoryOrCreate}}
