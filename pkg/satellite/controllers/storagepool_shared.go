@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/cockroachdb/errors"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
@@ -91,6 +92,7 @@ func (r *StoragePoolReconciler) writeSharedCapacity(ctx context.Context, pool *b
 	if pool.Spec.ProviderKind == apiv1.StoragePoolKindSharedLVMQcow2 {
 		signals, faulty := r.qsdSignals(ctx)
 		for _, signal := range signals {
+			r.noteHandover(pool, &signal)
 			changed = meta.SetStatusCondition(&pool.Status.Conditions, signal) || changed
 		}
 
@@ -113,6 +115,22 @@ func (r *StoragePoolReconciler) writeSharedCapacity(ctx context.Context, pool *b
 	if err != nil {
 		logger.Info("Status.Update for a shared pool", "err", err)
 	}
+}
+
+// noteHandover emits a Warning on the pool when the QSDHandover
+// condition turns to stuck, or names other volumes, so that the stop of
+// the qsd rollout is seen where the operator looks.
+func (r *StoragePoolReconciler) noteHandover(pool *blockstoriov1alpha1.StoragePool, next *metav1.Condition) {
+	if next.Type != StoragePoolConditionQSDHandover || next.Reason != reasonHandoverStuck || r.Config.Recorder == nil {
+		return
+	}
+
+	prev := meta.FindStatusCondition(pool.Status.Conditions, next.Type)
+	if prev != nil && prev.Reason == next.Reason && prev.Message == next.Message {
+		return
+	}
+
+	r.Config.Recorder.Eventf(pool, nil, corev1.EventTypeWarning, reasonHandoverStuck, "QSDHandover", "%s", next.Message)
 }
 
 // addSharedRunnables registers the shared spaces' runner and orphan

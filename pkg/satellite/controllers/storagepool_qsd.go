@@ -5,6 +5,8 @@ package controllers
 import (
 	"context"
 	"fmt"
+	"strings"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
@@ -12,6 +14,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	blockstoriov1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	"github.com/cozystack/blockstor/pkg/qsd/supervisor"
 )
 
 // Conditions of a SHARED_LVM_QCOW2 pool: whether the node's qsd pod can
@@ -23,7 +26,16 @@ const (
 	StoragePoolConditionQSD           = blockstoriov1alpha1.StoragePoolConditionQSD
 	StoragePoolConditionQEMULocks     = "QEMULocks"
 	StoragePoolConditionFlushCounting = "FlushCounting"
+	// StoragePoolConditionQSDHandover is False while an older qsd pod of
+	// the node does not hand volumes over to the newer one (5.6): the
+	// newer pod waits for them, and the DaemonSet's rollout stops until
+	// the older pod is deleted.
+	StoragePoolConditionQSDHandover = "QSDHandover"
 )
+
+// reasonHandoverStuck is the reason of the QSDHandover condition and of
+// its Event while a handover is stuck.
+const reasonHandoverStuck = "QSDHandoverStuck"
 
 // Reasons that the QSD condition shares with the takeover conditions.
 const (
@@ -48,6 +60,10 @@ var (
 		Name: "blockstor_qsd_lock_read_errors",
 		Help: "Walks and reads of the holders' locks that failed since the qsd pod started.",
 	})
+	qsdHandoversStuck = promauto.With(metrics.Registry).NewGauge(prometheus.GaugeOpts{
+		Name: "blockstor_qsd_handover_stuck_volumes",
+		Help: "Volumes an older qsd pod of the node has not handed over to the newer one within the bound.",
+	})
 	qsdFlushesCounted = promauto.With(metrics.Registry).NewGauge(prometheus.GaugeOpts{
 		Name: "blockstor_qsd_flushes_counted",
 		Help: "1 when the node's qsd pod counts flushes on standby devices (debugfs).",
@@ -63,6 +79,7 @@ func (r *StoragePoolReconciler) qsdSignals(ctx context.Context) ([]metav1.Condit
 	health := metav1.Condition{Type: StoragePoolConditionQSD, Status: metav1.ConditionUnknown}
 	locks := metav1.Condition{Type: StoragePoolConditionQEMULocks, Status: metav1.ConditionUnknown}
 	flushes := metav1.Condition{Type: StoragePoolConditionFlushCounting, Status: metav1.ConditionUnknown}
+	handover := metav1.Condition{Type: StoragePoolConditionQSDHandover, Status: metav1.ConditionUnknown}
 
 	pod := r.Config.QSDVisibility
 	if pod == nil {
@@ -76,8 +93,9 @@ func (r *StoragePoolReconciler) qsdSignals(ctx context.Context) ([]metav1.Condit
 		health.Message = "the satellite was not given the qsd pod's state directory: qcow2 volumes are not served on this node"
 		locks.Reason, locks.Message = reasonNoQSD, "this node runs no qsd pod"
 		flushes.Reason, flushes.Message = locks.Reason, locks.Message
+		handover.Reason, handover.Message = locks.Reason, locks.Message
 
-		return []metav1.Condition{health, locks, flushes}, true
+		return []metav1.Condition{health, locks, flushes, handover}, true
 	}
 
 	health = qsdHealth(ctx, pod)
@@ -87,8 +105,9 @@ func (r *StoragePoolReconciler) qsdSignals(ctx context.Context) ([]metav1.Condit
 	if err != nil {
 		locks.Reason, locks.Message = reasonQSDUnreachable, err.Error()
 		flushes.Reason, flushes.Message = locks.Reason, locks.Message
+		handover.Reason, handover.Message = locks.Reason, locks.Message
 
-		return []metav1.Condition{health, locks, flushes}, faulty
+		return []metav1.Condition{health, locks, flushes, handover}, faulty
 	}
 
 	qsdHoldersUnknown.Set(float64(seen.Locks.Unknown))
@@ -116,7 +135,32 @@ func (r *StoragePoolReconciler) qsdSignals(ctx context.Context) ([]metav1.Condit
 		flushes.Message = "a flush alone on an armed device is not seen (debugfs): " + seen.Flushes.Reason
 	}
 
-	return []metav1.Condition{health, locks, flushes}, faulty
+	return []metav1.Condition{health, locks, flushes, qsdHandover(seen.StuckHandovers)}, faulty
+}
+
+// qsdHandover is the QSDHandover condition from the volumes the node's
+// newer qsd pod waits for, and the metric of their number.
+func qsdHandover(stuck []supervisor.StuckHandover) metav1.Condition {
+	qsdHandoversStuck.Set(float64(len(stuck)))
+
+	if len(stuck) == 0 {
+		return metav1.Condition{
+			Type: StoragePoolConditionQSDHandover, Status: metav1.ConditionTrue, Reason: "NoneStuck",
+			Message: "no volume waits for an older qsd pod",
+		}
+	}
+
+	names := make([]string, 0, len(stuck))
+	for _, h := range stuck {
+		names = append(names, h.Name+" (since "+h.Since.UTC().Format(time.RFC3339)+")")
+	}
+
+	return metav1.Condition{
+		Type: StoragePoolConditionQSDHandover, Status: metav1.ConditionFalse, Reason: reasonHandoverStuck,
+		Message: "an older qsd pod of the node does not hand over " + strings.Join(names, ", ") +
+			"; the newer pod serves every other volume and waits for these, and the rollout stops: " +
+			"delete the older pod to release them (docs/shared-lun-qcow2.md 5.6)",
+	}
 }
 
 // qsdHealth is the QSD condition from the pod's GET /v1/health.
