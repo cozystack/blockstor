@@ -21,7 +21,6 @@ limitations under the License.
 package reservation
 
 import (
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -155,6 +154,8 @@ func openBlock(path string) (*blockDevice, error) {
 
 type blockDevice struct {
 	f *os.File
+	// reads is how this device reads keys and the reservation.
+	reads readRoute
 }
 
 func (d *blockDevice) Close() error {
@@ -186,49 +187,59 @@ func (d *blockDevice) Clear(key uint64) error {
 }
 
 // ReadKeys uses the kernel's read ioctl, and SG_IO where the kernel has
-// none.
+// none (readRoute).
 func (d *blockDevice) ReadKeys() ([]uint64, error) {
-	keys := make([]uint64, readKeysMax)
-	arg := prReadKeys{NumKeys: readKeysMax, KeysPtr: uint64(uintptr(unsafe.Pointer(&keys[0])))}
+	var keys []uint64
 
-	err := d.ioctl(iocPRReadKeys, unsafe.Pointer(&arg))
+	err := d.reads.read(func() error {
+		buf := make([]uint64, readKeysMax)
+		arg := prReadKeys{NumKeys: readKeysMax, KeysPtr: uint64(uintptr(unsafe.Pointer(&buf[0])))}
 
-	runtime.KeepAlive(keys)
+		err := d.ioctl(iocPRReadKeys, unsafe.Pointer(&arg))
 
-	if noReadIoctl(err) {
-		return d.scsi().ReadKeys()
-	}
+		runtime.KeepAlive(buf)
 
+		keys = buf[:min(int(arg.NumKeys), readKeysMax)]
+
+		return err
+	}, func() error {
+		var err error
+
+		keys, err = d.scsi().ReadKeys()
+
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
 
-	return keys[:min(int(arg.NumKeys), readKeysMax)], nil
+	return keys, nil
 }
 
 func (d *blockDevice) ReadReservation() (Reservation, error) {
-	var arg prReadReservation
+	var res Reservation
 
-	err := d.ioctl(iocPRReadReservation, unsafe.Pointer(&arg))
-	if noReadIoctl(err) {
-		return d.scsi().ReadReservation()
-	}
+	err := d.reads.read(func() error {
+		var arg prReadReservation
 
+		err := d.ioctl(iocPRReadReservation, unsafe.Pointer(&arg))
+		if err == nil && arg.Type != 0 {
+			res = Reservation{Held: true, Key: arg.Key, Type: scsiType(arg.Type)}
+		}
+
+		return err
+	}, func() error {
+		var err error
+
+		res, err = d.scsi().ReadReservation()
+
+		return err
+	})
 	if err != nil {
 		return Reservation{}, err
 	}
 
-	if arg.Type == 0 {
-		return Reservation{}, nil
-	}
-
-	return Reservation{Held: true, Key: arg.Key, Type: scsiType(arg.Type)}, nil
-}
-
-// noReadIoctl: the kernel has no read ioctl (before 6.19 it answers
-// ENOTTY), or the driver has no read operation; SG_IO is tried then.
-func noReadIoctl(err error) bool {
-	return errors.Is(err, unix.ENOTTY) || errors.Is(err, ErrNotSupported)
+	return res, nil
 }
 
 // Capabilities exists only through SG_IO.

@@ -20,6 +20,7 @@ package reservation
 
 import (
 	"errors"
+	"fmt"
 	"syscall"
 	"testing"
 )
@@ -75,5 +76,65 @@ func TestOnlyZeroIsGood(t *testing.T) {
 		if (tc.want == nil) != (got == nil) || (tc.want != nil && !errors.Is(got, tc.want)) {
 			t.Errorf("result(0x%x, %v) = %v, want %v", tc.status, tc.errno, got, tc.want)
 		}
+	}
+}
+
+// B6 of the stand: the read ioctls' answers, as result maps them, that
+// mean the device reads through SG_IO instead, and those that are a
+// failure of the read.
+func TestTheReadsFallBackToSGIO(t *testing.T) {
+	t.Parallel()
+
+	sgioErr := fmt.Errorf("%w: SG_IO: %w", ErrNotSupported, syscall.EINVAL)
+
+	for _, tc := range []struct {
+		name  string
+		errno syscall.Errno
+		sgio  bool
+	}{
+		{"before 6.19, block layer", syscall.ENOTTY, true},
+		{"before 6.19, sd through scsi_ioctl", syscall.EINVAL, true},
+		{"driver without the operation", syscall.EOPNOTSUPP, true},
+		{"path failure", syscall.EIO, false},
+		{"busy", syscall.EBUSY, false},
+		{"no permission", syscall.EPERM, false},
+	} {
+		var route readRoute
+
+		ioctls, sgios := 0, 0
+		byIoctl := func() error { ioctls++; return result(0, tc.errno) }
+		bySGIO := func() error { sgios++; return nil }
+
+		err := route.read(byIoctl, bySGIO)
+		if tc.sgio != (err == nil && sgios == 1) {
+			t.Errorf("%s: SG_IO tried %d times, err %v; want fallback %v", tc.name, sgios, err, tc.sgio)
+		}
+
+		if !tc.sgio {
+			continue
+		}
+
+		// The device keeps the answer: the next reads skip the ioctl.
+		_ = route.read(byIoctl, bySGIO)
+		if ioctls != 1 || sgios != 2 {
+			t.Errorf("%s: ioctl %d, SG_IO %d times; want the route kept", tc.name, ioctls, sgios)
+		}
+
+		// SG_IO's own EINVAL is the read's failure, not another fallback.
+		err = route.read(byIoctl, func() error { return sgioErr })
+		if !errors.Is(err, syscall.EINVAL) || ioctls != 1 {
+			t.Errorf("%s: SG_IO's EINVAL must be returned, got %v", tc.name, err)
+		}
+	}
+
+	// Once an ioctl read worked, EINVAL is a refusal of the target.
+	var route readRoute
+
+	calls := 0
+	_ = route.read(func() error { return nil }, func() error { calls++; return nil })
+
+	err := route.read(func() error { return result(0, syscall.EINVAL) }, func() error { calls++; return nil })
+	if !errors.Is(err, ErrRefused) || calls != 0 {
+		t.Errorf("an ioctl that worked must not fall back: %v, SG_IO %d", err, calls)
 	}
 }
