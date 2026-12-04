@@ -50,6 +50,9 @@ const (
 	// EventReservationLost: the reservation was found gone from the LUN
 	// and taken again (M4 of review r1).
 	EventReservationLost = "ReservationLost"
+	// EventExtendFailed, on a SharedVolume: its LV could not be grown
+	// (docs/shared-lun-qcow2.md 7.4).
+	EventExtendFailed = "ExtendFailed"
 )
 
 // Reasons of the Reservations condition.

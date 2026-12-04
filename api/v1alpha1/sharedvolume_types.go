@@ -178,8 +178,14 @@ const (
 	SharedVolumeConditionImageFull = "ImageFull"
 	// SharedVolumeConditionContended is True while the image of a qcow2
 	// volume changes hands between nodes more than a few times a minute
-	// (docs/shared-lun-qcow2.md 9). Set from stage 5 on.
+	// (docs/shared-lun-qcow2.md 9.5). Absent on a volume that was never
+	// contended.
 	SharedVolumeConditionContended = "Contended"
+	// SharedVolumeConditionExtendFailed is True while the coordinator
+	// cannot grow the volume's LV to the size it needs, for example
+	// because the volume group is full (docs/shared-lun-qcow2.md 7.4).
+	// Absent on a volume whose extension never failed.
+	SharedVolumeConditionExtendFailed = "ExtendFailed"
 )
 
 // SharedVolumePhase is the lifecycle phase of a shared volume.

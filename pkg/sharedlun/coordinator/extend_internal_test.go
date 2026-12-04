@@ -1,0 +1,173 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package coordinator
+
+import (
+	"strings"
+	"testing"
+
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/tools/events"
+	"sigs.k8s.io/controller-runtime/pkg/metrics"
+
+	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	"github.com/cozystack/blockstor/pkg/sharedlun/vg"
+)
+
+// docs/shared-lun-qcow2.md 7.4: an extension that fails sets
+// ExtendFailed on the volume with one Warning Event and counts every
+// failure; the condition clears once a pass gets the space.
+func TestExtendFailedIsReportedAndCleared(t *testing.T) {
+	t.Parallel()
+
+	const name = "pvc-extend-failed"
+
+	lvm := vg.NewFake()
+	space := initialised(lvm)
+	lvm.SetLV(&vg.LVInfo{Name: name + "_00000", UUID: "u", SizeKib: 4096})
+	lvm.Fail = map[string]bool{"lvextend": true}
+
+	vol := volume(name, func(v *crdv1alpha1.SharedVolume) { v.Spec.PhysicalSizeKib = 8192 })
+	vol.Status.Phase = crdv1alpha1.SharedVolumePhaseReady
+
+	cli := newClient(t, space, vol)
+	recorder := events.NewFakeRecorder(4)
+	before := extendFailuresOf(t, name)
+
+	for range 2 {
+		c := leading(t, cli, lvm)
+		c.cfg.Events = recorder
+
+		_ = c.pass(t.Context())
+	}
+
+	got := meta.FindStatusCondition(getVolume(t, cli, name).Status.Conditions, crdv1alpha1.SharedVolumeConditionExtendFailed)
+	if got == nil || got.Status != metav1.ConditionTrue || got.Reason != "LVExtendFailed" || !strings.Contains(got.Message, "lvextend") {
+		t.Fatalf("ExtendFailed %+v", got)
+	}
+
+	if n := extendFailuresOf(t, name) - before; n != 2 {
+		t.Fatalf("counted %v failures, want 2", n)
+	}
+
+	if len(recorder.Events) != 1 {
+		t.Fatalf("%d events, want one for an unchanged failure", len(recorder.Events))
+	}
+
+	if ev := <-recorder.Events; !strings.Contains(ev, EventExtendFailed) || !strings.HasPrefix(ev, "Warning") {
+		t.Fatalf("event %q", ev)
+	}
+
+	// The operator adds a PV: the extension goes through.
+	lvm.Fail = nil
+
+	_ = leading(t, cli, lvm).pass(t.Context())
+
+	got = meta.FindStatusCondition(getVolume(t, cli, name).Status.Conditions, crdv1alpha1.SharedVolumeConditionExtendFailed)
+	if got == nil || got.Status != metav1.ConditionFalse || got.Reason != "Extended" {
+		t.Fatalf("ExtendFailed after the extension %+v", got)
+	}
+
+	if lv, _ := lvm.LV(name + "_00000"); lv.SizeKib != 8192 {
+		t.Fatalf("lv %+v", lv)
+	}
+}
+
+// A volume whose extension never failed carries no ExtendFailed.
+func TestExtendWithoutFailureAddsNoCondition(t *testing.T) {
+	t.Parallel()
+
+	const name = "pvc-extend-ok"
+
+	lvm := vg.NewFake()
+	space := initialised(lvm)
+	lvm.SetLV(&vg.LVInfo{Name: name + "_00000", UUID: "u", SizeKib: 4096})
+
+	vol := volume(name, func(v *crdv1alpha1.SharedVolume) { v.Spec.PhysicalSizeKib = 8192 })
+	vol.Status.Phase = crdv1alpha1.SharedVolumePhaseReady
+
+	cli := newClient(t, space, vol)
+
+	_ = leading(t, cli, lvm).pass(t.Context())
+
+	if got := meta.FindStatusCondition(getVolume(t, cli, name).Status.Conditions,
+		crdv1alpha1.SharedVolumeConditionExtendFailed); got != nil {
+		t.Fatalf("ExtendFailed %+v", got)
+	}
+}
+
+// extendFailuresOf reads blockstor_shared_volume_extend_failures_total
+// of volume from the registry the satellite serves.
+func extendFailuresOf(t *testing.T, volume string) float64 {
+	t.Helper()
+
+	families, err := metrics.Registry.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, family := range families {
+		if family.GetName() != "blockstor_shared_volume_extend_failures_total" {
+			continue
+		}
+
+		for _, metric := range family.GetMetric() {
+			for _, label := range metric.GetLabel() {
+				if label.GetName() == "volume" && label.GetValue() == volume {
+					return metric.GetCounter().GetValue()
+				}
+			}
+		}
+	}
+
+	return 0
+}
+
+// An ExtendFailed whose request went away, a writer that detached,
+// clears although the LV and its recorded size did not change.
+func TestExtendFailedClearsWhenTheRequestGoes(t *testing.T) {
+	t.Parallel()
+
+	const name = "pvc-extend-gone"
+
+	lvm := vg.NewFake()
+	space := initialised(lvm)
+	lvm.SetLV(&vg.LVInfo{Name: name + "_00000", UUID: "u", SizeKib: 4096})
+	lvm.Fail = map[string]bool{"lvextend": true}
+
+	vol := volume(name, func(v *crdv1alpha1.SharedVolume) { v.Spec.Format = crdv1alpha1.SharedVolumeFormatQcow2 })
+	vol.Status.Phase = crdv1alpha1.SharedVolumePhaseReady
+	vol.Status.PhysicalSizeKib = 4096
+	vol.Status.Conditions = []metav1.Condition{{
+		Type: crdv1alpha1.SharedVolumeConditionImageFull, Status: metav1.ConditionFalse, Reason: "Room",
+		LastTransitionTime: metav1.Now(),
+	}}
+
+	writer := &crdv1alpha1.Resource{
+		ObjectMeta: metav1.ObjectMeta{Name: name + ".n1"},
+		Spec:       crdv1alpha1.ResourceSpec{ResourceDefinitionName: name, NodeName: "n1"},
+		Status: crdv1alpha1.ResourceStatus{Shared: []crdv1alpha1.ResourceSharedStatus{
+			{VolumeNumber: 0, RequestedPhysicalSizeKib: 8192},
+		}},
+	}
+
+	cli := newClient(t, space, vol, writer)
+
+	_ = leading(t, cli, lvm).pass(t.Context())
+
+	if !meta.IsStatusConditionTrue(getVolume(t, cli, name).Status.Conditions, crdv1alpha1.SharedVolumeConditionExtendFailed) {
+		t.Fatalf("conditions %+v", getVolume(t, cli, name).Status.Conditions)
+	}
+
+	err := cli.Delete(t.Context(), writer)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_ = leading(t, cli, lvm).pass(t.Context())
+
+	if !meta.IsStatusConditionFalse(getVolume(t, cli, name).Status.Conditions, crdv1alpha1.SharedVolumeConditionExtendFailed) {
+		t.Fatalf("still failed with nothing to extend: %+v", getVolume(t, cli, name).Status.Conditions)
+	}
+}

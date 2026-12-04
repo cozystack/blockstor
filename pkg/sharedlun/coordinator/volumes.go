@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"strconv"
 
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -360,7 +361,9 @@ func (c *Coordinator) extendVolume(ctx context.Context, space *crdv1alpha1.Share
 			return c.cfg.LVM.LVExtend(ctx, space.Spec.VGName, devs, final, target)
 		})
 		if err != nil {
-			return target - size, fmt.Errorf("lvextend %s: %w", final, err)
+			err = fmt.Errorf("lvextend %s to %d KiB: %w", final, target, err)
+
+			return target - size, errors.Join(err, c.extendFailed(ctx, vol, err))
 		}
 
 		lvs, err = c.lvs(ctx, space, devs)
@@ -375,11 +378,13 @@ func (c *Coordinator) extendVolume(ctx context.Context, space *crdv1alpha1.Share
 }
 
 // settle records the LV's size and, for a qcow2 volume, whether its
-// image is full, writing only what changed.
+// image is full, writing only what changed. An ExtendFailed of an
+// earlier pass is cleared: the LV has the size it needs.
 func (c *Coordinator) settle(ctx context.Context, vol *crdv1alpha1.SharedVolume, sizeKib, allocatedKib int64) error {
 	full := imageFull(vol, sizeKib, allocatedKib)
+	failed := meta.IsStatusConditionTrue(vol.Status.Conditions, crdv1alpha1.SharedVolumeConditionExtendFailed)
 
-	if vol.Status.PhysicalSizeKib == sizeKib && (full == nil || conditionHolds(vol.Status.Conditions, full)) {
+	if vol.Status.PhysicalSizeKib == sizeKib && !failed && (full == nil || conditionHolds(vol.Status.Conditions, full)) {
 		return nil
 	}
 
@@ -388,6 +393,39 @@ func (c *Coordinator) settle(ctx context.Context, vol *crdv1alpha1.SharedVolume,
 		if full != nil {
 			meta.SetStatusCondition(&status.Conditions, *full)
 		}
+
+		if failed {
+			meta.SetStatusCondition(&status.Conditions, metav1.Condition{
+				Type: crdv1alpha1.SharedVolumeConditionExtendFailed, Status: metav1.ConditionFalse,
+				Reason: "Extended", Message: fmt.Sprintf("the LV has the %d KiB it needs", sizeKib),
+			})
+		}
+	})
+}
+
+// extendFailed is 7.4: an extension that failed sets ExtendFailed on
+// the volume, records a Warning Event on it when the condition turns
+// True or its cause changes, and counts the failure. The volume's
+// writer stays paused at its mark until a pass gets the space.
+func (c *Coordinator) extendFailed(ctx context.Context, vol *crdv1alpha1.SharedVolume, cause error) error {
+	extendFailures.WithLabelValues(vol.Name).Inc()
+
+	cond := metav1.Condition{
+		Type: crdv1alpha1.SharedVolumeConditionExtendFailed, Status: metav1.ConditionTrue,
+		Reason: "LVExtendFailed", Message: cause.Error(),
+	}
+
+	if cur := meta.FindStatusCondition(vol.Status.Conditions, cond.Type); cur != nil &&
+		cur.Status == cond.Status && cur.Reason == cond.Reason && cur.Message == cond.Message {
+		return nil
+	}
+
+	if c.cfg.Events != nil {
+		c.cfg.Events.Eventf(vol, nil, corev1.EventTypeWarning, EventExtendFailed, "Extend", "%s", cause.Error())
+	}
+
+	return c.setVolume(ctx, vol, func(status *crdv1alpha1.SharedVolumeStatus) {
+		meta.SetStatusCondition(&status.Conditions, cond)
 	})
 }
 
