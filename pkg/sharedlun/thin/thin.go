@@ -88,6 +88,9 @@ type Volume struct {
 	// Allocated is the allocation last reported, in bytes: the seed of
 	// the growth loop after a reboot.
 	Allocated int64
+	// DMUUID is the consumer device's dm UUID, naming the LV it serves
+	// (supervisor.ConsumerUUID).
+	DMUUID string
 }
 
 // Device is the state of a volume's consumer device on this node.
@@ -173,6 +176,7 @@ func spec(vol *Volume) *supervisor.VolumeSpec {
 			Size: vol.VirtualBytes,
 		},
 		DMName:    DMName(vol.Definition, vol.Number),
+		DMUUID:    vol.DMUUID,
 		Policy:    vol.Policy,
 		Allocated: vol.Allocated,
 	}

@@ -55,6 +55,8 @@ var (
 type Info struct {
 	Suspended bool
 	OpenCount int
+	// UUID is the device's dm UUID, empty when it has none.
+	UUID string
 }
 
 // DM runs dmsetup.
@@ -188,15 +190,24 @@ func (d *DM) Table(ctx context.Context, name string) (string, error) {
 	return strings.TrimSpace(string(out)), nil
 }
 
-// Info returns whether name is suspended and how often it is open.
+// Info returns whether name is suspended, how often it is open, and its
+// dm UUID. dmsetup prints an empty UUID as nothing after the separator.
 func (d *DM) Info(ctx context.Context, name string) (Info, error) {
 	out, err := d.Exec.Run(ctx, dmsetup, "info", "-c", "--noheadings", "--separator", " ",
-		"-o", "suspended,open", name)
+		"-o", "suspended,open,uuid", name)
 	if err != nil {
 		return Info{}, notFound(err, "info", name)
 	}
 
+	const withUUID = 3 // suspended, open, uuid
+
 	fields := strings.Fields(string(out))
+
+	var uuid string
+	if len(fields) == withUUID {
+		uuid, fields = fields[withUUID-1], fields[:withUUID-1]
+	}
+
 	if len(fields) != 2 {
 		return Info{}, errors.Wrapf(ErrBadInfo, "%s: %q", name, out)
 	}
@@ -206,7 +217,18 @@ func (d *DM) Info(ctx context.Context, name string) (Info, error) {
 		return Info{}, errors.Wrapf(ErrBadInfo, "%s: %q", name, out)
 	}
 
-	return Info{Suspended: fields[0] == "Suspended", OpenCount: open}, nil
+	return Info{Suspended: fields[0] == "Suspended", OpenCount: open, UUID: uuid}, nil
+}
+
+// SetUUID gives name, a device without a dm UUID, the UUID uuid. The
+// kernel sets a UUID only once.
+func (d *DM) SetUUID(ctx context.Context, name, uuid string) error {
+	_, err := d.Exec.Run(ctx, dmsetup, "rename", name, noUdevSync, "--setuuid", uuid)
+	if err != nil {
+		return errors.Wrapf(err, "dm: set the uuid of %s", name)
+	}
+
+	return nil
 }
 
 // Resize reloads a dm-linear with a new length over the same disk and

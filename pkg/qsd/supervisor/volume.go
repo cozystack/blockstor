@@ -41,6 +41,10 @@ const (
 	// maxDMName is the longest device-mapper name the kernel takes,
 	// without the terminating NUL.
 	maxDMName = 127
+	// ConsumerUUIDPrefix starts the dm UUID of a consumer's device. It
+	// matches nothing that reads dm UUIDs: LVM claims LVM-, the PV
+	// resolver reads mpath- and partN-mpath- (docs/shared-lun.md D8).
+	ConsumerUUIDPrefix = "BSQ-"
 	// minRequestKiB is the smallest request size limit: a page.
 	minRequestKiB = 4
 	kibShift      = 10
@@ -55,6 +59,10 @@ type VolumeSpec struct {
 
 	// DMName is the consumer's device, /dev/mapper/<DMName>.
 	DMName string `json:"dmName"`
+	// DMUUID is the consumer device's dm UUID, BSQ-<vguuid>-<lvuuid>
+	// (docs/storage-pool-lost.md 4.2): it names the LV the device
+	// serves. Empty from a satellite that predates it.
+	DMUUID string `json:"dmUuid,omitempty"`
 	// Policy is the growth policy, cap included.
 	Policy Policy `json:"policy"`
 	// Allocated is the volume's allocatedKib in bytes, as last reported:
@@ -65,6 +73,17 @@ type VolumeSpec struct {
 
 // DevicePath is the consumer's device.
 func (v *VolumeSpec) DevicePath() string { return MapperDir + v.DMName }
+
+// ConsumerUUID is the dm UUID of the consumer's device of the LV lvUUID
+// in the VG vgUUID, both without their dashes, as LVM writes them into
+// its own dm UUIDs. Empty when either is not known.
+func ConsumerUUID(vgUUID, lvUUID string) string {
+	if vgUUID == "" || lvUUID == "" {
+		return ""
+	}
+
+	return ConsumerUUIDPrefix + strings.ReplaceAll(vgUUID, "-", "") + "-" + strings.ReplaceAll(lvUUID, "-", "")
+}
 
 // Validate checks a spec the satellite sent. Only image volumes are
 // asked for; drain daemons are the supervisor's own.
@@ -83,6 +102,9 @@ func (v *VolumeSpec) Validate(layout daemon.Layout) error {
 		return errors.Wrap(daemon.ErrInvalidSpec, "no virtual size")
 	case v.DMName == "" || len(v.DMName) > maxDMName || strings.ContainsAny(v.DMName, "/\x00 \n"):
 		return errors.Wrapf(daemon.ErrInvalidSpec, "device-mapper name %q", v.DMName)
+	case v.DMUUID != "" && (!strings.HasPrefix(v.DMUUID, ConsumerUUIDPrefix) || len(v.DMUUID) > maxDMName ||
+		strings.ContainsAny(v.DMUUID, "/\x00 \n")):
+		return errors.Wrapf(daemon.ErrInvalidSpec, "device-mapper uuid %q", v.DMUUID)
 	}
 
 	err = v.Policy.Validate()

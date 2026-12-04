@@ -73,6 +73,11 @@ var (
 	ErrNotFound = errors.New("qsd: no such volume")
 	// ErrInUse: the consumer's device is open.
 	ErrInUse = errors.New("qsd: the device is in use")
+
+	// ErrForeignDevice: a consumer's device of the volume's name exists
+	// with the dm UUID of another LV, as one a lost space left behind.
+	// It is not taken over (docs/storage-pool-lost.md 4.2).
+	ErrForeignDevice = errors.New("qsd: the consumer's device of this name serves another LV")
 	// ErrNoPermit: the volume's permit does not exist, so no daemon is
 	// started on its image (Q18).
 	ErrNoPermit = errors.New("qsd: no permit to open the image")
@@ -1197,13 +1202,23 @@ func (v *volume) placeConsumer(ctx context.Context) (string, string, error) {
 
 	table := dm.LinearTable(devnum, spec.Size)
 
-	_, err = v.dm().Info(ctx, spec.DMName)
+	info, err := v.dm().Info(ctx, spec.DMName)
 	if errors.Is(err, dm.ErrNotFound) {
-		return table, "", errors.WithStack(v.dm().Create(ctx, spec.DMName, table))
+		err = v.dm().Create(ctx, spec.DMName, table)
+		if err != nil {
+			return "", "", errors.WithStack(err)
+		}
+
+		return table, "", v.claimConsumer(ctx, "")
 	}
 
 	if err != nil {
 		return "", "", errors.WithStack(err)
+	}
+
+	err = v.claimConsumer(ctx, info.UUID)
+	if err != nil {
+		return "", "", err
 	}
 
 	current, err := v.dm().Table(ctx, spec.DMName)
@@ -1212,6 +1227,22 @@ func (v *volume) placeConsumer(ctx context.Context) (string, string, error) {
 	}
 
 	return table, current, nil
+}
+
+// claimConsumer makes the consumer's device carry the volume's dm UUID.
+// A device without one gets it; one whose UUID names another LV is
+// refused, so a name that collides is never a shared device.
+func (v *volume) claimConsumer(ctx context.Context, current string) error {
+	spec := &v.rec.Spec
+
+	switch {
+	case spec.DMUUID == "" || current == spec.DMUUID:
+		return nil
+	case current != "":
+		return errors.Wrapf(ErrForeignDevice, "%s has uuid %s, want %s", spec.DMName, current, spec.DMUUID)
+	}
+
+	return errors.WithStack(v.dm().SetUUID(ctx, spec.DMName, spec.DMUUID))
 }
 
 // served reports whether a daemon runs behind the disk and answers what

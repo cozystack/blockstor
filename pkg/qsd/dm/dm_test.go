@@ -14,7 +14,7 @@ import (
 	"github.com/cozystack/blockstor/pkg/storage"
 )
 
-const infoCmd = "dmsetup info -c --noheadings --separator   -o suspended,open bs-v"
+const infoCmd = "dmsetup info -c --noheadings --separator   -o suspended,open,uuid bs-v"
 
 func calls(f *storage.FakeExec) []string {
 	out := make([]string, 0, len(f.Calls))
@@ -343,4 +343,35 @@ func TestSuspendsDoNotWaitForEachOther(t *testing.T) {
 	}
 
 	close(exec.release)
+}
+
+// docs/storage-pool-lost.md 4.2: Info reads the dm UUID, empty when the
+// device has none, and SetUUID gives one to a device without it.
+func TestInfoReadsTheUUIDAndSetUUIDSetsIt(t *testing.T) {
+	f := storage.NewFakeExec()
+	d := &dm.DM{Exec: f}
+	ctx := context.Background()
+
+	f.Responses[infoCmd] = storage.FakeResponse{Stdout: []byte("Active 1 BSQ-vg-lv\n")}
+
+	info, err := d.Info(ctx, "bs-v")
+	if err != nil || info.UUID != "BSQ-vg-lv" || info.OpenCount != 1 {
+		t.Fatalf("info = %+v, err = %v", info, err)
+	}
+
+	f.Responses[infoCmd] = storage.FakeResponse{Stdout: []byte("Active 0 \n")}
+
+	info, err = d.Info(ctx, "bs-v")
+	if err != nil || info.UUID != "" {
+		t.Fatalf("info without a uuid = %+v, err = %v", info, err)
+	}
+
+	f = storage.NewFakeExec()
+	d = &dm.DM{Exec: f}
+
+	if err := d.SetUUID(ctx, "bs-v", "BSQ-vg-lv"); err != nil {
+		t.Fatal(err)
+	}
+
+	expectCalls(t, f, "dmsetup rename bs-v --noudevsync --setuuid BSQ-vg-lv")
 }

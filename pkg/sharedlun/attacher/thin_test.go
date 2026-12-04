@@ -198,10 +198,16 @@ func TestSyncThinActivates(t *testing.T) {
 	t.Parallel()
 
 	e, fake := newThinEnv(t, crdv1alpha1.SharedVolumeAttach{Epoch: 3, Nodes: []string{self}, WriterNode: self})
+	e.setLV(func(lv *vg.LVInfo) { lv.UUID = "lv-uu-id" })
 
 	result, err := e.sync(t)
 	if err != nil {
 		t.Fatal(err)
+	}
+
+	// docs/storage-pool-lost.md 4.2: the consumer's device names the LV.
+	if fake.got == nil || fake.got.DMUUID != "BSQ-vguuid-lvuuid" {
+		t.Fatalf("consumer dm uuid %+v", fake.got)
 	}
 
 	if fake.imageOpen == nil || *fake.imageOpen != 3 {

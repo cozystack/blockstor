@@ -124,6 +124,7 @@ type Result struct {
 // space is what the commands need about the replica's shared space.
 type space struct {
 	vgName    string
+	vgUUID    string
 	devs      []string
 	qcow2     *crdv1alpha1.SharedSpaceQcow2
 	extentKib int64
@@ -729,6 +730,7 @@ func (a *Attacher) standby(ctx context.Context, res *crdv1alpha1.Resource, sp sp
 	path, err := a.Thin.Standby(ctx, &thin.Volume{
 		Definition: rdName, Number: vn, Image: "/dev/" + sp.vgName + "/" + logical.Name,
 		VirtualBytes: vol.Spec.VirtualSizeKib * kib, Policy: policy(sp, vol), Allocated: prev.AllocatedKib * kib,
+		DMUUID: supervisor.ConsumerUUID(sp.vgUUID, logical.UUID),
 	})
 	if err != nil {
 		err = fmt.Errorf("stand by %s/%s: %w", sp.vgName, logical.Name, err)
@@ -853,6 +855,7 @@ func (a *Attacher) keepThin(ctx context.Context, res *crdv1alpha1.Resource, sp s
 	path, err := a.Thin.Attach(ctx, &thin.Volume{
 		Definition: rdName, Number: vn, Image: "/dev/" + sp.vgName + "/" + logical.Name,
 		VirtualBytes: vol.Spec.VirtualSizeKib * kib, Policy: policy(sp, vol), Allocated: allocatedKib * kib,
+		DMUUID: supervisor.ConsumerUUID(sp.vgUUID, logical.UUID),
 	})
 	if err != nil {
 		return fmt.Errorf("serve %s/%s: %w", sp.vgName, logical.Name, err)
@@ -1147,7 +1150,7 @@ func (a *Attacher) spaceOf(ctx context.Context, res *crdv1alpha1.Resource) (spac
 		return space{}, fmt.Errorf("resolve the PVs of %s: %w", sp.Name, err)
 	}
 
-	return space{vgName: sp.Spec.VGName, devs: devs, qcow2: &sp.Spec.Qcow2, extentKib: sp.Status.ExtentSizeKib}, nil
+	return space{vgName: sp.Spec.VGName, vgUUID: sp.Status.VGUUID, devs: devs, qcow2: &sp.Spec.Qcow2, extentKib: sp.Status.ExtentSizeKib}, nil
 }
 
 // volumeNumbers are the definition's volumes, read directly, and every
