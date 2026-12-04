@@ -126,6 +126,9 @@ type Mapper interface {
 	Suspend(ctx context.Context, name string) error
 	Resume(ctx context.Context, name string) error
 	ReplaceWithError(ctx context.Context, name string) error
+	// DeviceNumber is the block device path as "major:minor", the way
+	// the kernel prints the device of a table back.
+	DeviceNumber(path string) (string, error)
 }
 
 // ManagerDaemons is Daemons on a daemon.Manager.

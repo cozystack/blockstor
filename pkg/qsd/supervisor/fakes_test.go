@@ -42,8 +42,11 @@ type world struct {
 	maxKiB         map[string]int64
 	lvBytes        map[string]int64 // image path -> size
 	dms            map[string]*fakeDM
-	loops          map[string]int // device path -> loop devices on it
-	loopsErr       error
+	// devnums are the device numbers of the disks; the kernel prints a
+	// table back with them in place of the paths it was given.
+	devnums  map[string]string
+	loops    map[string]int // device path -> loop devices on it
+	loopsErr error
 
 	// daemons
 	attached []daemon.Spec
@@ -78,7 +81,19 @@ func newWorld() *world {
 		inflight: map[string]int64{}, flushes: map[string]int64{}, maxKiB: map[string]int64{},
 		lvBytes: map[string]int64{},
 		dms:     map[string]*fakeDM{}, loops: map[string]int{},
+		devnums: map[string]string{"/dev/vdz": "252:0", "/dev/vdy": "252:16"},
 	}
+}
+
+func (w *world) DeviceNumber(path string) (string, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if n, ok := w.devnums[path]; ok {
+		return n, nil
+	}
+
+	return "", errNoDevice
 }
 
 // --- Daemons ---
@@ -361,7 +376,7 @@ func (w *world) Create(_ context.Context, name, table string) error {
 	defer w.mu.Unlock()
 
 	w.log("dm create " + table)
-	w.dms[name] = &fakeDM{table: table}
+	w.dms[name] = &fakeDM{table: w.kernelTable(table)}
 
 	return nil
 }
@@ -404,7 +419,7 @@ func (w *world) Reload(_ context.Context, name, table string) error {
 	defer w.mu.Unlock()
 
 	w.log("dm reload " + table)
-	w.dms[name].table = table
+	w.dms[name].table = w.kernelTable(table)
 
 	return nil
 }
@@ -589,4 +604,17 @@ func (w *world) set(m map[string]int64, key string, val int64) {
 	defer w.mu.Unlock()
 
 	m[key] = val
+}
+
+// kernelTable is table as the kernel prints it back; called with mu
+// held.
+func (w *world) kernelTable(table string) string {
+	fields := strings.Fields(table)
+	for i, f := range fields {
+		if n, ok := w.devnums[f]; ok {
+			fields[i] = n
+		}
+	}
+
+	return strings.Join(fields, " ")
 }

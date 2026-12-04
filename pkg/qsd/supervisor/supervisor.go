@@ -1142,20 +1142,10 @@ func (v *volume) limitRequests() error {
 // stays suspended.
 func (v *volume) mapConsumer(ctx context.Context, held bool) error {
 	spec := &v.rec.Spec
-	table := dm.LinearTable(v.disk, spec.Size)
 
-	_, err := v.sup.DM.Info(ctx, spec.DMName)
-	if errors.Is(err, dm.ErrNotFound) {
-		return errors.WithStack(v.sup.DM.Create(ctx, spec.DMName, table))
-	}
-
-	if err != nil {
-		return errors.WithStack(err)
-	}
-
-	current, err := v.sup.DM.Table(ctx, spec.DMName)
-	if err != nil || current == table {
-		return errors.WithStack(err)
+	table, current, err := v.placeConsumer(ctx)
+	if err != nil || current == "" || current == table {
+		return err
 	}
 
 	err = v.sup.DM.Reload(ctx, spec.DMName, table)
@@ -1164,6 +1154,40 @@ func (v *volume) mapConsumer(ctx context.Context, held bool) error {
 	}
 
 	return errors.WithStack(v.sup.DM.Resume(ctx, spec.DMName))
+}
+
+// placeConsumer creates the consumer's device over the disk if it does
+// not exist. It returns the table the device is to have and the table
+// it has, which is empty for a device it created.
+//
+// The table names the disk by its device number, which is how the
+// kernel prints it back, so that a device already in place compares
+// equal to it.
+func (v *volume) placeConsumer(ctx context.Context) (string, string, error) {
+	spec := &v.rec.Spec
+
+	devnum, err := v.sup.DM.DeviceNumber(v.disk)
+	if err != nil {
+		return "", "", errors.WithStack(err)
+	}
+
+	table := dm.LinearTable(devnum, spec.Size)
+
+	_, err = v.sup.DM.Info(ctx, spec.DMName)
+	if errors.Is(err, dm.ErrNotFound) {
+		return table, "", errors.WithStack(v.sup.DM.Create(ctx, spec.DMName, table))
+	}
+
+	if err != nil {
+		return "", "", errors.WithStack(err)
+	}
+
+	current, err := v.sup.DM.Table(ctx, spec.DMName)
+	if err != nil {
+		return "", "", errors.WithStack(err)
+	}
+
+	return table, current, nil
 }
 
 // syncSuspend makes the device's state the recorded one: a suspend

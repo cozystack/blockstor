@@ -230,7 +230,7 @@ func (v *volume) convergeStandby(ctx context.Context) error {
 }
 
 // mapStandby makes the kernel device exist and puts the consumer's
-// device over it.
+// device over it, or leaves the one that is there.
 func (v *volume) mapStandby(ctx context.Context) error {
 	spec := &v.rec.Spec
 
@@ -258,7 +258,17 @@ func (v *volume) mapStandby(ctx context.Context) error {
 		return err
 	}
 
-	return v.mapConsumer(ctx, false)
+	// A device that exists keeps its table. Its disk has the size the
+	// first daemon gave it, which only the image daemon grows (prepare,
+	// which then reloads the table), and a reload without a daemon
+	// would wait for ever for requests that nothing answers (Q5).
+	table, current, err := v.placeConsumer(ctx)
+	if err == nil && current != "" && current != table {
+		v.sup.logf("a standby device keeps its table until the image daemon serves it", "volume", spec.Name,
+			"table", current, "wanted", table)
+	}
+
+	return err
 }
 
 // flushBuffers drops the page cache of the consumer's device and of the

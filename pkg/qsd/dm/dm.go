@@ -31,6 +31,7 @@ import (
 
 	"github.com/cockroachdb/errors"
 
+	"github.com/cozystack/blockstor/pkg/qsd/holders"
 	"github.com/cozystack/blockstor/pkg/storage"
 )
 
@@ -64,6 +65,40 @@ type DM struct {
 // LinearTable is the table of a dm-linear over all of dev.
 func LinearTable(dev string, sizeBytes int64) string {
 	return "0 " + strconv.FormatInt(sizeBytes>>sectorShift, 10) + " linear " + dev + " 0"
+}
+
+// The split of a device number into major and minor (glibc's
+// gnu_dev_major and gnu_dev_minor): the low 8 bits of the minor, then
+// 12 bits of the major, then 24 more bits of the minor, then 20 more
+// bits of the major.
+const (
+	minorLow   = 0xff
+	majorLow   = 0xfff
+	majorShift = 8
+	minorShift = 12
+	majorHigh  = 32
+	majorRest  = 0xfffff000
+	minorRest  = 0xffffff00
+)
+
+// DeviceNumber is rdev as "major:minor", the way the kernel prints the
+// device of a table back: a table written with it reads back the same.
+// The encoding is Linux's, whatever the build's OS.
+func DeviceNumber(rdev uint64) string {
+	major := (rdev>>majorShift)&majorLow | (rdev>>majorHigh)&majorRest
+	minor := rdev&minorLow | (rdev>>minorShift)&minorRest
+
+	return strconv.FormatUint(major, 10) + ":" + strconv.FormatUint(minor, 10)
+}
+
+// DeviceNumber is the block device path as DeviceNumber prints it.
+func (*DM) DeviceNumber(path string) (string, error) {
+	rdev, err := holders.Rdev(path)
+	if err != nil {
+		return "", errors.Wrap(err, "dm: device number")
+	}
+
+	return DeviceNumber(rdev), nil
 }
 
 // ErrorTable is a table of the same length that fails every request.

@@ -189,7 +189,7 @@ func TestPutServesTheConsumerDevice(t *testing.T) {
 	// The request limit comes before the device that inherits it: 4
 	// queues of 256 within three quarters of 1 GiB is 768 KiB.
 	calls := strings.Join(r.w.callLog(), "|")
-	if !strings.Contains(calls, "max_sectors_kb 768|dm create 0 209715200 linear /dev/vdz 0") {
+	if !strings.Contains(calls, "max_sectors_kb 768|dm create 0 209715200 linear 252:0 0") {
 		t.Fatalf("calls = %s", calls)
 	}
 
@@ -531,7 +531,7 @@ func TestResizeByPut(t *testing.T) {
 	}
 
 	calls := strings.Join(r.w.callLog(), "|")
-	if !strings.Contains(calls, "block_resize 214748364800|dm reload 0 419430400 linear /dev/vdz 0|dm resume") {
+	if !strings.Contains(calls, "block_resize 214748364800|dm reload 0 419430400 linear 252:0 0|dm resume") {
 		t.Fatalf("calls = %s", calls)
 	}
 
@@ -553,7 +553,7 @@ func TestRecordedSuspendIsApplied(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	r.w.dms[dmName] = &fakeDM{table: "0 209715200 linear /dev/vdz 0"}
+	r.w.dms[dmName] = &fakeDM{table: "0 209715200 linear 252:0 0"}
 
 	if _, err := r.sup.Put(context.Background(), &r.spec); err != nil {
 		t.Fatal(err)

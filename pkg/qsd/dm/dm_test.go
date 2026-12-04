@@ -53,6 +53,26 @@ func TestTables(t *testing.T) {
 	}
 }
 
+// The device number the way `dmsetup table` prints it (Linux's
+// new_encode_dev): the low byte of the minor first, then 12 bits of the
+// major, then the rest of the minor, and the rest of the major above
+// 32 bits.
+func TestDeviceNumber(t *testing.T) {
+	for _, tc := range []struct {
+		rdev uint64
+		want string
+	}{
+		{rdev: 252 << 8, want: "252:0"},
+		{rdev: 253<<8 | 3, want: "253:3"},
+		{rdev: 300&0xff | 259<<8 | (300&^0xff)<<12, want: "259:300"},
+		{rdev: 4097&0xfff<<8 | (4097&^0xfff)<<32 | 5, want: "4097:5"},
+	} {
+		if got := dm.DeviceNumber(tc.rdev); got != tc.want {
+			t.Errorf("DeviceNumber(%#x) = %s, want %s", tc.rdev, got, tc.want)
+		}
+	}
+}
+
 func TestCreateAndRemove(t *testing.T) {
 	f := storage.NewFakeExec()
 	d := &dm.DM{Exec: f}

@@ -183,6 +183,8 @@ func (*node) SetMaxSectorsKiB(string, int64) error { return nil }
 
 func (*node) DeviceBytes(string) (int64, error) { return 4 * gib, nil }
 
+func (*node) DeviceNumber(string) (string, error) { return "252:0", nil }
+
 func (*node) Loops(string) (int, error) { return 0, nil }
 
 func (*node) FlushBuffers(string) error { return nil }
