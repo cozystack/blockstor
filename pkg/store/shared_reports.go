@@ -86,6 +86,10 @@ func reservationWarnings(space *crdv1alpha1.SharedSpace, pool *apiv1.StoragePool
 	var out []apiv1.APICallRc
 
 	if msg, cause := SpaceReservationWarning(space); msg != "" {
+		if pool.ProviderKind == apiv1.StoragePoolKindSharedLVMQcow2 {
+			msg += qcow2Untrusted
+		}
+
 		out = append(out, warn(msg, cause))
 	}
 
@@ -152,6 +156,13 @@ func reportWarning(spaceName, node string, seen *crdv1alpha1.SharedSpaceNodeRese
 // unreachable node (docs/shared-lun.md 9.2).
 const trustedOnly = "the volumes of an unreachable node move to another node only on the out-of-service " +
 	"taint or node lost, which are trusted as given without the storage stopping the node"
+
+// qcow2Untrusted is what the same holds for a qcow2 pool
+// (docs/shared-lun-qcow2.md 2.5, QN11): a false statement lets a second
+// daemon open an image the first still writes.
+const qcow2Untrusted = "; on this qcow2 pool such a statement made while the node still runs lets a second " +
+	"daemon open an image the first still writes, which can corrupt the image's metadata beyond what " +
+	"qemu-img check repairs"
 
 // dmCoordinatorCause says why a space stays without reservations whatever
 // its state says: its coordinator cannot send reservation commands

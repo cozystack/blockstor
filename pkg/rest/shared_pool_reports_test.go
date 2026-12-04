@@ -234,3 +234,37 @@ func checkWarning(t *testing.T, node string, reports []apiv1.APICallRc, want str
 
 	t.Errorf("%s: want a warning containing %q, got %+v", node, want, reports)
 }
+
+// QN11 of docs/shared-lun-qcow2.md: a qcow2 pool of a space without a
+// held reservation is served, and its Warning says plainly what a false
+// fence costs there; the raw pool of the same space does not say it.
+func TestSharedQcow2PoolWarnsOfAFalseFence(t *testing.T) {
+	st := seedThickDefinition(t)
+
+	must(t, st.StoragePools().Create(t.Context(), &apiv1.StoragePool{
+		StoragePoolName: "thin", NodeName: "n1", ProviderKind: apiv1.StoragePoolKindSharedLVMQcow2,
+		SharedSpaceID: "san-a", FreeCapacity: 1 << 30, TotalCapacity: 1 << 30,
+	}))
+
+	space := &crdv1alpha1.SharedSpace{ObjectMeta: metav1.ObjectMeta{Name: "san-a"}}
+	space.Spec.Members = []crdv1alpha1.SharedSpaceMember{{Node: "n1", KeyEpoch: 1}}
+	space.Status.Reservations = crdv1alpha1.SharedSpaceReservations{
+		State: crdv1alpha1.SharedSpaceReservationsUnsupported, Reason: "refused",
+	}
+	must(t, st.SharedSpaces().Create(t.Context(), space))
+
+	base := startSharedServer(t, st)
+
+	var qcow2, raw apiv1.StoragePool
+
+	getJSON(t, base+"/v1/nodes/n1/storage-pools/thin", &qcow2)
+	getJSON(t, base+"/v1/nodes/n1/storage-pools/san", &raw)
+
+	checkWarning(t, "qcow2", qcow2.Reports, "beyond what qemu-img check repairs")
+
+	for _, rc := range raw.Reports {
+		if strings.Contains(rc.Message, "qemu-img") {
+			t.Fatalf("the raw pool warns of qcow2: %+v", rc)
+		}
+	}
+}
