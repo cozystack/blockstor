@@ -157,9 +157,10 @@ func TestHandoverChainWithAPILatency(t *testing.T) {
 
 	t.Logf("%-32s %3d calls %8s (API %s per call)", "total", all, total.Round(time.Millisecond), apiLatency)
 
-	// The budget: the round trips the chain makes today. More is a
-	// regression of T; fewer, update the budget and 9.3.
-	const budget = 25
+	// The budget: the round trips the chain makes today, the read of
+	// the space's registration before a mapping (D50) included. More is
+	// a regression of T; fewer, update the budget and 9.3.
+	const budget = 26
 	if all > budget {
 		t.Fatalf("%d API calls on the takeover path, budget %d", all, budget)
 	}

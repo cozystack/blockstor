@@ -739,10 +739,10 @@ Every link of the implementation reacts to the one before it: the qsd pod's chan
 | B's satellite writes `waiting` | – | 5 | the feed, about 1 ms |
 | A gives the image up: permit, `quit`, `lvchange -an`, report | 0.065 s + 0.088 s (X9) | 6 | 1 |
 | the controller moves the writer | – | 3 | 1 |
-| B takes the image: intent, direct read, `lvchange -ay`, cache drop, permit, daemon | 0.066 s + 0.002 s + 0.062 s (X9) | 11 | 1 |
-| total | about 0.3 s | 25 | 3 |
+| B takes the image: intent, direct reads of the volume and of the space's registration (D50 of docs/shared-lun.md), `lvchange -ay`, cache drop, permit, daemon | 0.066 s + 0.002 s + 0.062 s (X9) | 12 | 1 |
+| total | about 0.3 s | 26 | 3 |
 
-With 5 to 20 ms per round trip and 10 to 50 ms per watch delivery, T is about 0.45 to 0.9 s, against X9's 0.33 s by hand. Under QN8 A's part, 6 round trips and the old daemon's `quit`, starts at the source's inactivation, 0.2 to 0.3 s before the switchover, so the target guest waits only for what is left of it, the controller's move and B's takeover. `TestHandoverChainWithAPILatency` (pkg/sharedlun/attacher) drives the chain with 20 ms per call, logs each link and fails above 25 round trips; at 20 ms it takes 0.55 s of API time alone. The largest share is B's takeover, 11 round trips; cutting them is the follow-up if the stand shows T dominated by the API. The lock (X13) comes on top.
+With 5 to 20 ms per round trip and 10 to 50 ms per watch delivery, T is about 0.45 to 0.9 s, against X9's 0.33 s by hand. Under QN8 A's part, 6 round trips and the old daemon's `quit`, starts at the source's inactivation, 0.2 to 0.3 s before the switchover, so the target guest waits only for what is left of it, the controller's move and B's takeover. `TestHandoverChainWithAPILatency` (pkg/sharedlun/attacher) drives the chain with 20 ms per call, logs each link and fails above 26 round trips; at 20 ms it takes 0.55 s of API time alone. The largest share is B's takeover, 12 round trips; cutting them is the follow-up if the stand shows T dominated by the API. The lock (X13) comes on top.
 
 | Step | What the storage does | Who waits |
 |---|---|---|
