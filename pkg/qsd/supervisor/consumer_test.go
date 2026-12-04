@@ -222,3 +222,59 @@ func TestAStuckDeviceMapperCallHoldsNothingElse(t *testing.T) {
 		return d.table == "0 419430400 linear 252:0 0" && !d.suspended
 	})
 }
+
+// Q5: the image daemon exits while a resume of the consumer's device
+// waits for the requests below it, which only a daemon answers. The
+// resume is given up at once, the daemon is started again, and the
+// resume returns once the new daemon serves the disk: the restart does
+// not wait behind the device-mapper call.
+func TestADaemonThatExitsDuringAResumeIsRestartedFirst(t *testing.T) {
+	r := newRig(t)
+	r.dmTimeout = 5 * time.Second
+	r.reboot()
+	r.grant()
+
+	if _, err := r.sup.Put(context.Background(), &r.spec); err != nil {
+		t.Fatal(err)
+	}
+
+	var kill sync.Once
+
+	r.w.mu.Lock()
+	r.w.servedBy = map[string]string{dmName: name}
+	r.w.onResume = func() { kill.Do(func() { r.w.lastHandle().die() }) }
+	r.w.mu.Unlock()
+
+	mark := len(r.w.callLog())
+
+	bigger := r.spec
+	bigger.Size = 200 * gib
+	bigger.Policy.MaxPhysical = 202 * gib
+
+	answer := make(chan error, 1)
+
+	go func() {
+		_, err := r.sup.Put(context.Background(), &bigger)
+		answer <- err
+	}()
+
+	select {
+	case err := <-answer:
+		if !errors.Is(err, supervisor.ErrDMStuck) {
+			t.Fatalf("put: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the volume waited behind the resume")
+	}
+
+	eventually(t, "the daemon back and the resume done", func() bool {
+		st := r.status()
+
+		return st.Running && st.Restarts > 0 && st.Stuck == ""
+	})
+
+	calls := r.w.callLog()[mark:]
+	if slices.Index(calls, "attach image") < 0 || slices.Index(calls, "attach image") > slices.Index(calls, "dm resume") {
+		t.Fatalf("calls = %v", calls)
+	}
+}

@@ -123,7 +123,7 @@ func (v *volume) giveUp(ctx context.Context) error {
 		}
 	}
 
-	info, err := v.sup.dm().Info(ctx, spec.DMName)
+	info, err := v.dm().Info(ctx, spec.DMName)
 	if errors.Is(err, dm.ErrNotFound) {
 		return nil
 	}
@@ -132,7 +132,7 @@ func (v *volume) giveUp(ctx context.Context) error {
 		return errors.WithStack(err)
 	}
 
-	return errors.WithStack(v.sup.dm().Resume(ctx, spec.DMName))
+	return errors.WithStack(v.dm().Resume(ctx, spec.DMName))
 }
 
 // drainLog puts a drain daemon behind the device until nothing is in
@@ -279,7 +279,7 @@ func (v *volume) mapStandby(ctx context.Context) error {
 func (v *volume) flushBuffers(ctx context.Context) error {
 	spec := &v.rec.Spec
 
-	_, err := v.sup.dm().Info(ctx, spec.DMName)
+	_, err := v.dm().Info(ctx, spec.DMName)
 	if err == nil {
 		err = v.sup.Host.FlushBuffers(spec.DevicePath())
 	}

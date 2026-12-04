@@ -135,3 +135,19 @@ func TestTheWatcherHoldsOnlyUnderItsDaemon(t *testing.T) {
 		t.Fatalf("calls = %v", d.calls)
 	}
 }
+
+// Q5: a hold recorded for the device is not applied while no daemon
+// serves the disk; the device stays as it is.
+func TestARecordedHoldWaitsForADaemon(t *testing.T) {
+	d := &tableDM{}
+
+	err := consumerVolume(d, nil).syncSuspend(context.Background(), true)
+	if !errors.Is(err, ErrUnserved) || len(d.calls) > 0 {
+		t.Fatalf("err = %v, calls = %v", err, d.calls)
+	}
+
+	err = consumerVolume(d, daemonHandle{exited: make(chan struct{})}).syncSuspend(context.Background(), true)
+	if err != nil || !slices.Equal(d.calls, []string{"suspend"}) {
+		t.Fatalf("err = %v, calls = %v", err, d.calls)
+	}
+}

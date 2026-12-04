@@ -1172,12 +1172,12 @@ func (v *volume) mapConsumer(ctx context.Context, held bool) error {
 		return errors.Wrapf(ErrUnserved, "%s: %q to %q", spec.DMName, current, table)
 	}
 
-	err = v.sup.dm().Reload(ctx, spec.DMName, table)
+	err = v.dm().Reload(ctx, spec.DMName, table)
 	if err != nil || held {
 		return errors.WithStack(err)
 	}
 
-	return errors.WithStack(v.sup.dm().Resume(ctx, spec.DMName))
+	return errors.WithStack(v.dm().Resume(ctx, spec.DMName))
 }
 
 // placeConsumer creates the consumer's device over the disk if it does
@@ -1197,16 +1197,16 @@ func (v *volume) placeConsumer(ctx context.Context) (string, string, error) {
 
 	table := dm.LinearTable(devnum, spec.Size)
 
-	_, err = v.sup.dm().Info(ctx, spec.DMName)
+	_, err = v.dm().Info(ctx, spec.DMName)
 	if errors.Is(err, dm.ErrNotFound) {
-		return table, "", errors.WithStack(v.sup.dm().Create(ctx, spec.DMName, table))
+		return table, "", errors.WithStack(v.dm().Create(ctx, spec.DMName, table))
 	}
 
 	if err != nil {
 		return "", "", errors.WithStack(err)
 	}
 
-	current, err := v.sup.dm().Table(ctx, spec.DMName)
+	current, err := v.dm().Table(ctx, spec.DMName)
 	if err != nil {
 		return "", "", errors.WithStack(err)
 	}
@@ -1238,16 +1238,18 @@ func running(handle Handle) bool {
 // survives the daemon and the supervisor in the kernel, and a device
 // that was recorded as held stays held (5.4).
 func (v *volume) syncSuspend(ctx context.Context, held bool) error {
-	info, err := v.sup.dm().Info(ctx, v.rec.Spec.DMName)
+	info, err := v.dm().Info(ctx, v.rec.Spec.DMName)
 	if err != nil {
 		return errors.WithStack(err)
 	}
 
 	switch {
+	case held && !info.Suspended && !v.served():
+		err = errors.Wrapf(ErrUnserved, "%s: no hold", v.rec.Spec.DMName)
 	case held && !info.Suspended:
-		err = v.sup.dm().Suspend(ctx, v.rec.Spec.DMName)
+		err = v.dm().Suspend(ctx, v.rec.Spec.DMName)
 	case !held && info.Suspended:
-		err = v.sup.dm().Resume(ctx, v.rec.Spec.DMName)
+		err = v.dm().Resume(ctx, v.rec.Spec.DMName)
 	}
 
 	return errors.WithStack(err)
@@ -1297,20 +1299,20 @@ func (v *volume) startWatcher(ctx context.Context) {
 }
 
 // suspendFunc is the watcher's hold of the device. A hold waits for
-// the requests below the device, which only the daemon h completes:
+// the requests below the device, which only the daemon handle completes:
 // once it is gone the watcher is being stopped, and the hold is refused
 // instead of waiting for ever (Q5).
-func (v *volume) suspendFunc(dmName string, h Handle) func(context.Context, bool) error {
+func (v *volume) suspendFunc(dmName string, handle Handle) func(context.Context, bool) error {
 	return func(ctx context.Context, hold bool) error {
 		if hold {
-			if !running(h) {
+			if !running(handle) {
 				return errors.Wrapf(ErrUnserved, "%s: no hold", dmName)
 			}
 
-			return errors.WithStack(v.sup.dm().Suspend(ctx, dmName))
+			return errors.WithStack(v.sup.servedBy(handle).Suspend(ctx, dmName))
 		}
 
-		return errors.WithStack(v.sup.dm().Resume(ctx, dmName))
+		return errors.WithStack(v.sup.servedBy(handle).Resume(ctx, dmName))
 	}
 }
 
@@ -1355,7 +1357,7 @@ func (v *volume) stop(ctx context.Context) error {
 
 	spec := &v.rec.Spec
 
-	info, err := v.sup.dm().Info(ctx, spec.DMName)
+	info, err := v.dm().Info(ctx, spec.DMName)
 	found := err == nil
 
 	if err != nil && !errors.Is(err, dm.ErrNotFound) {
@@ -1372,13 +1374,13 @@ func (v *volume) stop(ctx context.Context) error {
 		// Nothing has the device open, so nothing waits behind a
 		// growth suspend.
 		if info.Suspended {
-			err = v.sup.dm().Resume(ctx, spec.DMName)
+			err = v.dm().Resume(ctx, spec.DMName)
 			if err != nil {
 				return errors.WithStack(err)
 			}
 		}
 
-		err = v.sup.dm().Remove(ctx, spec.DMName)
+		err = v.dm().Remove(ctx, spec.DMName)
 		if err != nil {
 			return errors.WithStack(err)
 		}
@@ -1543,7 +1545,7 @@ func (v *volume) teardown(ctx context.Context) error {
 func (v *volume) failConsumer(ctx context.Context) error {
 	name := v.rec.Spec.DMName
 
-	info, err := v.sup.dm().Info(ctx, name)
+	info, err := v.dm().Info(ctx, name)
 	if errors.Is(err, dm.ErrNotFound) {
 		return nil
 	}
@@ -1552,13 +1554,13 @@ func (v *volume) failConsumer(ctx context.Context) error {
 		return errors.WithStack(err)
 	}
 
-	table, err := v.sup.dm().Table(ctx, name)
+	table, err := v.dm().Table(ctx, name)
 	if err != nil {
 		return errors.WithStack(err)
 	}
 
 	if !strings.HasSuffix(table, " error") {
-		err = v.sup.dm().ReplaceWithError(ctx, name)
+		err = v.dm().ReplaceWithError(ctx, name)
 		if err != nil {
 			return errors.WithStack(err)
 		}
@@ -1568,7 +1570,7 @@ func (v *volume) failConsumer(ctx context.Context) error {
 		return errors.Wrapf(ErrInUse, "%s is open %d times", name, info.OpenCount)
 	}
 
-	return errors.WithStack(v.sup.dm().Remove(ctx, name))
+	return errors.WithStack(v.dm().Remove(ctx, name))
 }
 
 // shutdown quits the running daemon and keeps its kernel device and the

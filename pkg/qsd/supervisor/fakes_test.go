@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/cozystack/blockstor/pkg/qsd/daemon"
 	"github.com/cozystack/blockstor/pkg/qsd/dm"
@@ -50,7 +51,14 @@ type world struct {
 	// requests nothing answers.
 	dmGate map[string]chan struct{}
 	// gated counts the calls that waited at a gate.
-	gated    int
+	gated int
+	// servedBy names the VDUSE device under a device-mapper device;
+	// a suspend or resume of one that has it waits, ignoring the call's
+	// context, until a daemon of it runs: requests below the device are
+	// answered by nothing else (Q5).
+	servedBy map[string]string
+	// onResume runs when a resume starts.
+	onResume func()
 	loops    map[string]int // device path -> loop devices on it
 	loopsErr error
 
@@ -434,6 +442,7 @@ func (w *world) Reload(_ context.Context, name, table string) error {
 
 func (w *world) Suspend(_ context.Context, name string) error {
 	w.gate(name)
+	w.awaitDaemon(name)
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
@@ -444,7 +453,16 @@ func (w *world) Suspend(_ context.Context, name string) error {
 }
 
 func (w *world) Resume(_ context.Context, name string) error {
+	w.mu.Lock()
+	hook := w.onResume
+	w.mu.Unlock()
+
+	if hook != nil {
+		hook()
+	}
+
 	w.gate(name)
+	w.awaitDaemon(name)
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
@@ -641,5 +659,22 @@ func (w *world) gate(name string) {
 
 	if gate != nil {
 		<-gate
+	}
+}
+
+// awaitDaemon waits until a daemon serves the disk under the
+// device-mapper device name, if servedBy names one; called without mu.
+func (w *world) awaitDaemon(name string) {
+	for {
+		w.mu.Lock()
+		vduse := w.servedBy[name]
+		ok := vduse == "" || w.live(vduse)
+		w.mu.Unlock()
+
+		if ok {
+			return
+		}
+
+		time.Sleep(time.Millisecond)
 	}
 }

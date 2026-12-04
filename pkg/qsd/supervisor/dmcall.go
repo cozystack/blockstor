@@ -93,11 +93,32 @@ func (s *Supervisor) dmTimeout() time.Duration {
 // caller gets ErrDMStuck, Status shows the call, and the device takes no
 // other changing call until it returns. The actor of the volume, and
 // every other volume, go on.
+//
+// A changing call made while a daemon serves the disk is given up at
+// once when that daemon exits: the requests it waits for are answered
+// only by the next daemon, and the actor that starts it must not wait
+// behind the call (Q5).
 type boundedDM struct {
 	s *Supervisor
+	// exited is the end of the daemon that serves the disk; nil when
+	// none does.
+	exited <-chan struct{}
 }
 
-func (s *Supervisor) dm() boundedDM { return boundedDM{s: s} }
+func (s *Supervisor) dm() boundedDM { return boundedDM{s: s, exited: nil} }
+
+// servedBy is dm with its changing calls given up when handle exits.
+func (s *Supervisor) servedBy(handle Handle) boundedDM {
+	b := s.dm()
+	if handle != nil {
+		b.exited = handle.Exited()
+	}
+
+	return b
+}
+
+// dm is the Mapper of the volume's device, served by its daemon.
+func (v *volume) dm() boundedDM { return v.sup.servedBy(v.handle) }
 
 // Create is the Mapper's Create under the bound.
 func (b boundedDM) Create(ctx context.Context, name, table string) error {
@@ -134,12 +155,12 @@ func (b boundedDM) ReplaceWithError(ctx context.Context, name string) error {
 // Info is the Mapper's Info under the bound. A read is not held back
 // by a stuck call: the kernel answers it beside a suspend that waits.
 func (b boundedDM) Info(ctx context.Context, name string) (dm.Info, error) {
-	return bounded(ctx, b.s, name, "info", b.s.DM.Info)
+	return bounded(ctx, b.s, name, "info", nil, b.s.DM.Info)
 }
 
 // Table is the Mapper's Table under the bound.
 func (b boundedDM) Table(ctx context.Context, name string) (string, error) {
-	return bounded(ctx, b.s, name, "table", b.s.DM.Table)
+	return bounded(ctx, b.s, name, "table", nil, b.s.DM.Table)
 }
 
 func (b boundedDM) change(ctx context.Context, name, what string, call func(context.Context) error) error {
@@ -148,7 +169,17 @@ func (b boundedDM) change(ctx context.Context, name, what string, call func(cont
 			prev.since.UTC().Format(time.RFC3339), what)
 	}
 
-	_, err := bounded(ctx, b.s, name, what, func(ctx context.Context, _ string) (struct{}, error) {
+	// A daemon already gone when the call starts is no reason to give
+	// it up: only a call that waits for no request runs without one.
+	abort := b.exited
+
+	select {
+	case <-abort:
+		abort = nil
+	default:
+	}
+
+	_, err := bounded(ctx, b.s, name, what, abort, func(ctx context.Context, _ string) (struct{}, error) {
 		return struct{}{}, call(ctx)
 	})
 
@@ -161,8 +192,9 @@ type boundedResult[T any] struct {
 }
 
 // bounded runs call under DMTimeout, and gives up on it, recording it as
-// stuck, when it does not return after its cancellation either.
-func bounded[T any](ctx context.Context, s *Supervisor, name, what string,
+// stuck, when it does not return after its cancellation either, or at
+// once when abort closes.
+func bounded[T any](ctx context.Context, s *Supervisor, name, what string, abort <-chan struct{},
 	call func(context.Context, string) (T, error),
 ) (T, error) {
 	timeout := s.dmTimeout()
@@ -175,42 +207,63 @@ func bounded[T any](ctx context.Context, s *Supervisor, name, what string,
 		done <- boundedResult[T]{val: val, err: err}
 	}()
 
+	aborted := false
+
 	select {
 	case res := <-done:
 		cancel()
 
 		return res.val, res.err
 	case <-cctx.Done():
-	}
+	case <-abort:
+		aborted = true
 
-	grace := time.NewTimer(timeout)
-	defer grace.Stop()
-
-	select {
-	case res := <-done:
 		cancel()
-
-		if res.err != nil && ctx.Err() == nil {
-			res.err = errors.Wrapf(res.err, "dm: %s %s did not return within %s", what, name, timeout)
-		}
-
-		return res.val, res.err
-	case <-grace.C:
 	}
 
+	if !aborted {
+		grace := time.NewTimer(timeout)
+		defer grace.Stop()
+
+		select {
+		case res := <-done:
+			cancel()
+
+			if res.err != nil && ctx.Err() == nil {
+				res.err = errors.Wrapf(res.err, "dm: %s %s did not return within %s", what, name, timeout)
+			}
+
+			return res.val, res.err
+		case <-grace.C:
+		}
+	}
+
+	s.leaveStuck(name, what, start, func() {
+		<-done
+		cancel()
+	})
+
+	var zero T
+
+	if aborted {
+		return zero, errors.Wrapf(ErrDMStuck, "%s: %s since %s; the daemon behind it exited", name, what,
+			start.UTC().Format(time.RFC3339))
+	}
+
+	return zero, errors.Wrapf(ErrDMStuck, "%s: %s since %s", name, what, start.UTC().Format(time.RFC3339))
+}
+
+// leaveStuck records the call what on the device name, under way since
+// start, as stuck until wait returns.
+func (s *Supervisor) leaveStuck(name, what string, start time.Time, wait func()) {
 	s.stuck.set(name, dmCall{op: what, since: start})
 	s.logChange("a device-mapper call does not return", "device", name, "op", what, "since", start)
 	s.changed()
 
 	go func() {
-		<-done
-		cancel()
+		wait()
 		s.stuck.clear(name)
 		s.logChange("a stuck device-mapper call returned", "device", name, "op", what)
 		s.changed()
 	}()
-
-	var zero T
-
-	return zero, errors.Wrapf(ErrDMStuck, "%s: %s since %s", name, what, start.UTC().Format(time.RFC3339))
 }
