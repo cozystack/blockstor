@@ -18,7 +18,15 @@ limitations under the License.
 
 package v1
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"regexp"
+	"strings"
+	"sync/atomic"
+)
 
 // StoragePool mirrors the upstream `StoragePool` shape.
 // Field tags match upstream JSON exactly so golinstor unmarshals it.
@@ -61,6 +69,12 @@ type StoragePool struct {
 	// the upstream wire; we tag it `json:"-"` to keep responses byte-
 	// compatible. Mirrors the CRD's Status.PoolMissing.
 	PoolMissing bool `json:"-"`
+
+	// Deleting is an internal carrier, not on the wire: the pool's
+	// object is terminating and waits for its satellite's finalizer.
+	// Such a pool no longer counts as the node's pool of a shared space
+	// (docs/shared-lun.md D26).
+	Deleting bool `json:"-"`
 }
 
 // APICallRc is the upstream `ApiCallRc` envelope. We define a minimal subset
@@ -145,21 +159,108 @@ func IsSharedPoolKind(kind string) bool {
 	return kind == StoragePoolKindSharedLVM || kind == StoragePoolKindSharedLVMThin
 }
 
-// SharedSpaceNodePropPrefix prefixes the node property that says a node
-// belongs to a shared space (docs/shared-lun.md 10.4, D26): every node
-// with a pool of space <id> carries `Aux/shared-space.blockstor.org/<id>`
-// set to "true". linstor-csi turns it into a topology segment.
-const SharedSpaceNodePropPrefix = "Aux/shared-space.blockstor.org/"
+// DefaultSharedSpaceTopologyNamespace is the node property namespace the
+// shared-space property of D26 lives in unless the operator says
+// otherwise: the one piraeus-operator, and so Cozystack, starts
+// linstor-csi with (`--property-namespace=Aux/topology`).
+const DefaultSharedSpaceTopologyNamespace = "Aux/topology"
 
-// SharedSpaceNodeProp returns the node property of the shared space id.
+// SharedSpaceTopologyNamespaceEnv overrides the default namespace in every
+// binary; the controller and the apiserver also take it as the flag
+// --csi-topology-namespace.
+const SharedSpaceTopologyNamespaceEnv = "BLOCKSTOR_CSI_TOPOLOGY_NAMESPACE"
+
+// SharedSpaceKeyDomain is the topology key's prefix: a node of space <id>
+// has the segment `shared-space.blockstor.org/<id>`.
+const SharedSpaceKeyDomain = "shared-space.blockstor.org"
+
+// ErrSharedSpaceTopologyNamespace refuses a namespace that is not a
+// property path.
+var ErrSharedSpaceTopologyNamespace = errors.New("invalid CSI topology namespace")
+
+// topologyNamespacePattern is a property path: non-empty components of
+// letters, digits, '.', '_' and '-' joined by single slashes.
+var topologyNamespacePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)*$`)
+
+// sharedSpaceTopologyNamespace is the namespace in use; nil is the default.
+// It is process-wide because every door reaches the property through
+// SharedSpaceNodeProp, and set once at start-up from a flag.
+var sharedSpaceTopologyNamespace atomic.Pointer[string] //nolint:gochecknoglobals // see above
+
+// ValidateSharedSpaceTopologyNamespace checks a namespace for
+// SetSharedSpaceTopologyNamespace. linstor-csi strips `<its namespace>/`
+// from every node property below it and uses the rest as the topology
+// key, so the namespace must be a plain property path, and with it equal
+// to the driver's the key `shared-space.blockstor.org/<id>` is a valid
+// label key. Whether it equals the driver's cannot be seen from here.
+func ValidateSharedSpaceTopologyNamespace(namespace string) error {
+	if !topologyNamespacePattern.MatchString(namespace) {
+		return fmt.Errorf("%w %q: want a property path such as %s, equal to linstor-csi's --property-namespace",
+			ErrSharedSpaceTopologyNamespace, namespace, DefaultSharedSpaceTopologyNamespace)
+	}
+
+	return nil
+}
+
+// SetSharedSpaceTopologyNamespace sets the namespace the shared-space node
+// property is written under, once at start-up.
+func SetSharedSpaceTopologyNamespace(namespace string) error {
+	err := ValidateSharedSpaceTopologyNamespace(namespace)
+	if err != nil {
+		return err
+	}
+
+	sharedSpaceTopologyNamespace.Store(&namespace)
+
+	return nil
+}
+
+// SharedSpaceTopologyNamespaceDefault is the namespace a binary starts
+// with: SharedSpaceTopologyNamespaceEnv when set, else
+// DefaultSharedSpaceTopologyNamespace.
+func SharedSpaceTopologyNamespaceDefault() string {
+	if ns := os.Getenv(SharedSpaceTopologyNamespaceEnv); ns != "" {
+		return ns
+	}
+
+	return DefaultSharedSpaceTopologyNamespace
+}
+
+// SharedSpaceTopologyNamespace returns the namespace in use.
+func SharedSpaceTopologyNamespace() string {
+	if ns := sharedSpaceTopologyNamespace.Load(); ns != nil {
+		return *ns
+	}
+
+	return DefaultSharedSpaceTopologyNamespace
+}
+
+// SharedSpaceNodeProp returns the node property that says a node belongs
+// to the shared space id (docs/shared-lun.md 10.4, D26, D53):
+// `<namespace>/shared-space.blockstor.org/<id>`, set to "true" on every
+// node with a pool of the space.
 func SharedSpaceNodeProp(id string) string {
-	return SharedSpaceNodePropPrefix + id
+	return SharedSpaceTopologyNamespace() + "/" + SharedSpaceKeyDomain + "/" + id
+}
+
+// IsSharedSpaceNodeProp reports whether key is the property of space id
+// under any namespace: the current one or one the node was registered
+// under before (Aux, before D53, or a namespace since changed).
+func IsSharedSpaceNodeProp(key, id string) bool {
+	return id != "" && strings.HasSuffix(key, "/"+SharedSpaceKeyDomain+"/"+id)
 }
 
 // NodeInSharedSpace reports whether a node with props belongs to the
-// shared space id.
+// shared space id. A property under another namespace still counts, so a
+// node stays in its space until the property is rewritten.
 func NodeInSharedSpace(props map[string]string, id string) bool {
-	return id != "" && props[SharedSpaceNodeProp(id)] == "true"
+	for key, value := range props {
+		if value == "true" && IsSharedSpaceNodeProp(key, id) {
+			return true
+		}
+	}
+
+	return false
 }
 
 // WireProviderKind is the provider kind LINSTOR clients see for kind:

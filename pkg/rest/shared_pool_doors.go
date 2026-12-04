@@ -21,15 +21,13 @@ package rest
 import (
 	"context"
 	"errors"
-	"maps"
 	"net/http"
 
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/store"
-	"github.com/cozystack/blockstor/pkg/validate"
 )
 
-// The doors create SharedSpaces and record the PV UUID in their status;
+// `sp create` creates a SharedSpace for its node to adopt;
 // the explicit deletes of D12 delete SharedVolumes; `node lost` clears a
 // node from both kinds' status.
 // +kubebuilder:rbac:groups=blockstor.org,resources=sharedspaces,verbs=get;list;watch;create
@@ -79,118 +77,18 @@ func (s *Server) createSharedStoragePool(ctx context.Context, w http.ResponseWri
 		return
 	}
 
-	s.writeStoragePoolCreate(w, body, nodeObj.Name, err)
-}
-
-// sharedDevicePoolKinds maps the provider kind of `ps cdp` to the shared
-// kind its pool gets when the request names a shared space.
-//
-//nolint:gochecknoglobals // a fixed table
-var sharedDevicePoolKinds = map[string]string{
-	apiv1.StoragePoolKindLVM:     apiv1.StoragePoolKindSharedLVM,
-	apiv1.StoragePoolKindLVMThin: apiv1.StoragePoolKindSharedLVMThin,
-}
-
-// sharedDevicePoolRefusal refuses a shared kind this release does not
-// serve (400) and one the node's satellite does not serve (409).
-func sharedDevicePoolRefusal(node *apiv1.Node, kind string) (int, error) {
-	err := validate.SharedPoolKindServed(kind)
 	if err != nil {
-		return http.StatusBadRequest, err //nolint:wrapcheck // the refusal is the answer
-	}
-
-	if !node.SatelliteServes(kind) {
-		return http.StatusConflict, store.ErrSharedKindNotServed
-	}
-
-	return 0, nil
-}
-
-// createSharedDevicePool is `ps cdp` with a shared space, the one door that
-// writes to the LUN (4.3). It does not stamp the device for the local
-// attach path, which would wipe it: it creates the SharedSpace with this
-// node and device recorded, and the node's satellite initialises the LUN
-// under the space's Lease. When the space exists, nothing is initialised
-// and only the pool is registered.
-func (s *Server) createSharedDevicePool(w http.ResponseWriter, r *http.Request, node string, req *physicalStorageCreateRequest) {
-	ctx := r.Context()
-
-	nodeObj, err := getNodeWithCacheRetry(ctx, s.Store, node)
-	if err != nil {
-		writeStoreError(w, err)
+		s.writeStoragePoolCreate(w, body, nodeObj.Name, err)
 
 		return
 	}
 
-	pool := sharedDevicePool(node, req)
-
-	code, err := sharedDevicePoolRefusal(&nodeObj, pool.ProviderKind)
-	if err != nil {
-		writeError(w, code, err.Error())
-
-		return
-	}
-
-	targets, busy, err := pickCDPDevicesWithCacheRetry(ctx, s.Store, node, req.DevicePaths)
-	if err != nil {
-		writeStoreError(w, err)
-
-		return
-	}
-
-	if busy != nil {
-		writePhysicalStorageBusyDevice(w, node, busy)
-
-		return
-	}
-
-	if len(targets) != 1 {
-		writeError(w, http.StatusNotFound, "no free PhysicalDevice on node "+node+" matches "+req.DevicePaths[0])
-
-		return
-	}
-
-	_, err = store.ClaimSharedSpace(ctx, s.Store, store.SharedClaim{
-		SpaceID: pool.SharedSpaceID, VGName: req.PoolName, Node: node, Device: targets[0].DevicePath,
-	})
-	if err == nil {
-		err = store.RegisterSharedPool(ctx, s.Store, &nodeObj, pool, nil)
-	}
-
-	switch {
-	case err == nil:
-		writePhysicalStorageCreateAccepted(w, node, requestedVdoSetup(req), s.sharedProbeResult(ctx, pool.SharedSpaceID)...)
-	case errors.Is(err, store.ErrAlreadyExists):
-		s.refuseDuplicateStoragePool(w, pool, node)
-	default:
-		if status, ok := sharedDoorStatus(err); ok {
-			writeError(w, status, err.Error())
-
-			return
-		}
-
-		writeStoreError(w, err)
-	}
-}
-
-// sharedDevicePool is the pool a `ps cdp` with a shared space registers.
-func sharedDevicePool(node string, req *physicalStorageCreateRequest) *apiv1.StoragePool {
-	props := map[string]string{}
-	maps.Copy(props, req.WithStoragePool.Props)
-	props[propLvmVG] = req.PoolName
-
-	name := req.WithStoragePool.Name
-	if name == "" {
-		name = req.PoolName
-	}
-
-	return &apiv1.StoragePool{
-		StoragePoolName: name,
-		NodeName:        node,
-		ProviderKind:    sharedDevicePoolKinds[req.ProviderKind],
-		SharedSpaceID:   req.WithStoragePool.SharedSpace,
-		Props:           props,
-	}
+	// D48: the answer carries the probe of persistent reservations, the
+	// warning `sp l` shows, now that `sp create` is the only door.
+	writeJSON(w, http.StatusCreated, append([]apiv1.APICallRc{{
+		RetCode: maskInfo,
+		Message: "storage pool created: " + body.StoragePoolName + " on " + nodeObj.Name,
+	}}, s.sharedProbeResult(ctx, body.SharedSpaceID)...))
 }
 
 // dropSharedNodeProp removes the property of D26 after the node's last

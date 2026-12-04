@@ -294,16 +294,19 @@ func TestSharedSecondConsumerRaw(t *testing.T) {
 
 	unmake := base + "/v1/resource-definitions/pvc-t/resources/n1/unmake-available"
 
+	// D54: the source's inUse may be one satellite poll old when
+	// linstor-csi unpublishes it after the migration; the release is
+	// recorded, and n1 lets go once its device is closed.
 	code, body = sharedCall(t, http.MethodPost, unmake, "")
-	if code != http.StatusConflict {
-		t.Fatalf("unmake of an open source: %d %s", code, body)
+	if code != http.StatusOK {
+		t.Fatalf("unmake of a source still reported open: %d %s", code, body)
 	}
 
 	reportAs(t, st, "n1", crdv1alpha1.ResourceSharedStateActive, 2, false)
 
 	code, body = sharedCall(t, http.MethodPost, unmake, "")
 	if code != http.StatusOK {
-		t.Fatalf("unmake of the closed source: %d %s", code, body)
+		t.Fatalf("repeat of the unmake: %d %s", code, body)
 	}
 
 	cur = attachOf(t, st)
@@ -406,9 +409,10 @@ func TestSharedMakeAvailableOutsideTheSpace(t *testing.T) {
 	}
 }
 
-// 8.1: unmake-available is FAIL_IN_USE while the device is open; then the
-// node moves to releasing and its replica stays (D13). resource activate
-// and deactivate are the same gate (6.1).
+// 8.1, D54: unmake-available moves the node to releasing even while its
+// device is reported open, and its replica stays (D13); the node lets go
+// once the device is closed. resource activate and deactivate are the
+// same gate (6.1).
 func TestSharedUnmakeAvailableAndDeactivate(t *testing.T) {
 	st := seedThickDefinition(t)
 	base := startSharedServer(t, st)
@@ -420,14 +424,7 @@ func TestSharedUnmakeAvailableAndDeactivate(t *testing.T) {
 
 	reportAs(t, st, "n1", crdv1alpha1.ResourceSharedStateActive, 1, true)
 
-	code, body := sharedCall(t, http.MethodPost, base+"/v1/resource-definitions/pvc-t/resources/n1/unmake-available", "")
-	if code != http.StatusConflict || !strings.Contains(body, "in use") {
-		t.Fatalf("in use: %d %s", code, body)
-	}
-
-	reportAs(t, st, "n1", crdv1alpha1.ResourceSharedStateActive, 1, false)
-
-	code, body = sharedCall(t, http.MethodPost, base+"/v1/resource-definitions/pvc-t/resources/n1/deactivate", "")
+	code, body := sharedCall(t, http.MethodPost, base+"/v1/resource-definitions/pvc-t/resources/n1/deactivate", "")
 	if code != http.StatusOK {
 		t.Fatalf("deactivate: %d %s", code, body)
 	}

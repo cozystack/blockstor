@@ -85,14 +85,12 @@ func TestStoragePoolCreateSharedNeedsSpace(t *testing.T) {
 }
 
 // qcow2 over a shared LUN is not served yet: the native door refuses
-// its pool kind, by `sp c shared-lvm-thin` and by `ps cdp lvmthin
-// --shared-space`, and creates nothing.
+// its pool kind and creates nothing.
 func TestSharedQcow2PoolIsRefusedNativeDoor(t *testing.T) {
 	t.Parallel()
 
 	for name, argv := range map[string][]string{
 		"sp create": {"sp", "c", "shared-lvm-thin", "node-1", "san", "san_a", "--shared-space", "san-a"},
-		"ps cdp":    {"ps", "cdp", "lvmthin", "node-1", "/dev/sdb", "--pool-name", "san_a", "--storage-pool", "san", "--shared-space", "san-a"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -117,10 +115,10 @@ func TestSharedQcow2PoolIsRefusedNativeDoor(t *testing.T) {
 	}
 }
 
-// docs/shared-lun.md 4.3 through the native door: create-device-pool with
-// a shared space claims the space for this node and device and does not
-// stamp the device; sp create registers the node with the property of D26;
-// sp delete of the node's last pool of the space drops the property.
+// docs/shared-lun.md 4.3 through the native door (D55): create-device-pool
+// with a shared space is refused with the commands to use instead and
+// creates nothing; sp create registers each node with the property of
+// D26; sp delete of the node's last pool of the space drops the property.
 func TestSharedDoorsNativeCLI(t *testing.T) {
 	t.Parallel()
 
@@ -137,6 +135,34 @@ func TestSharedDoorsNativeCLI(t *testing.T) {
 	})
 	backend := appStore(t, app)
 	shared, _ := backend.(store.SharedStore)
+
+	argv := []string{"physical-storage", "create-device-pool", "lvm", "node-1", "/dev/sdb", "--pool-name", "san_a", "--shared-space", "san-a"}
+	// The hint names only the native door: `linstor sp c lvm ...
+	// --shared-space` makes a local LVM pool with a label (D56). The
+	// metadata area is D7's, which cannot be grown later.
+	if got := app.Run(t.Context(), argv); got == 0 ||
+		!strings.Contains(errBuf.String(), "pvcreate --metadatasize 64m --pvmetadatacopies 2 /dev/sdb") ||
+		!strings.Contains(errBuf.String(), "vgcreate --setautoactivation n --physicalextentsize 4m san_a /dev/sdb") ||
+		!strings.HasSuffix(strings.TrimSpace(errBuf.String()), "blockstor storage-pool create shared-lvm <node> <pool> san_a --shared-space san-a") {
+		t.Fatalf("ps cdp --shared-space: exit %d, stderr %q; want the refusal with the commands to use", got, errBuf.String())
+	}
+
+	errBuf.Reset()
+
+	if spaces, _ := shared.SharedSpaces().List(t.Context()); len(spaces) != 0 {
+		t.Fatalf("the refused ps cdp created %+v", spaces)
+	}
+
+	if dev, _ := backend.PhysicalDevices().Get(t.Context(), "node-1.sdb"); dev.AttachTo != nil {
+		t.Fatalf("the refused ps cdp stamped the device: %+v", dev.AttachTo)
+	}
+
+	err := shared.SharedSpaces().Create(t.Context(), &crdv1alpha1.SharedSpace{
+		ObjectMeta: metav1.ObjectMeta{Name: "san-a"}, Spec: crdv1alpha1.SharedSpaceSpec{VGName: "san_a"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	run := func(argv ...string) {
 		t.Helper()
@@ -157,20 +183,12 @@ func TestSharedDoorsNativeCLI(t *testing.T) {
 		return apiv1.NodeInSharedSpace(n.Props, "san-a")
 	}
 
-	run("physical-storage", "create-device-pool", "lvm", "node-1", "/dev/sdb", "--pool-name", "san_a", "--shared-space", "san-a")
-
-	space, err := shared.SharedSpaces().Get(t.Context(), "san-a")
-	if err != nil || space.Annotations["blockstor.org/initialize-node"] != "node-1" ||
-		space.Annotations["blockstor.org/initialize-device"] != "/dev/sdb" || len(space.Status.PVUUIDs) != 1 {
-		t.Fatalf("space %+v %v", space, err)
-	}
-
-	dev, _ := backend.PhysicalDevices().Get(t.Context(), "node-1.sdb")
-	if dev.AttachTo != nil || !member("node-1") {
-		t.Fatalf("device stamped %+v, or node-1 not a member", dev.AttachTo)
-	}
-
+	run("sp", "c", "shared-lvm", "node-1", "san_a", "san_a", "--shared-space", "san-a")
 	run("sp", "c", "shared-lvm", "node-2", "san_a", "san_a", "--shared-space", "san-a")
+
+	if !member("node-1") {
+		t.Fatal("node-1 is not a member after sp create")
+	}
 
 	if !member("node-2") {
 		t.Fatal("node-2 is not a member after sp create")

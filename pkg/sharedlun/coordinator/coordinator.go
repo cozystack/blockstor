@@ -374,12 +374,10 @@ func (c *Coordinator) pass(ctx context.Context) error {
 		return client.IgnoreNotFound(err) //nolint:wrapcheck // the client's error
 	}
 
+	// D55: blockstor never creates the volume group; until a node adopted
+	// the one the operator made, there is nothing to coordinate.
 	if space.Status.VGUUID == "" {
-		if !strings.EqualFold(space.Annotations[crdv1alpha1.SharedSpaceInitNodeAnnotation], c.cfg.Node) {
-			return nil
-		}
-
-		return c.initialize(ctx, &space)
+		return nil
 	}
 
 	devs, err := c.cfg.Devices.Resolve(ctx, space.Status.PVUUIDs)

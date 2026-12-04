@@ -72,22 +72,26 @@ func physicalStorageCreateDevicePool(ctx context.Context, run *runContext) error
 		return fmt.Errorf("%w: unknown storage provider %q", command.ErrUsage, run.Flags.Positionals[0])
 	}
 
-	// docs/shared-lun.md 4.3: a shared kind is never a device pool on
-	// one node; a shared space on lvm or lvmthin claims the space.
-	if apiv1.IsSharedPoolKind(provider.kind) {
-		return fmt.Errorf("%w: %w", command.ErrUsage, validate.ErrSharedDevicePool)
-	}
-
 	node := run.Flags.Positionals[1]
 	devices := run.Flags.Positionals[2:]
 
 	poolName := run.Flags.Values["pool-name"]
-	if poolName == "" {
-		return fmt.Errorf("%w: create-device-pool needs --pool-name", command.ErrUsage)
+
+	// docs/shared-lun.md 4.3, D55: a shared pool is never a device pool;
+	// `sp create --shared-space` registers it on a volume group the
+	// operator made on the LUN.
+	if apiv1.IsSharedPoolKind(provider.kind) || run.Flags.Values["shared-space"] != "" {
+		device := ""
+		if len(devices) == 1 {
+			device = devices[0]
+		}
+
+		return fmt.Errorf("%w: %w", command.ErrUsage,
+			validate.SharedDevicePoolRefusal(poolName, device, run.Flags.Values["shared-space"]))
 	}
 
-	if run.Flags.Values["shared-space"] != "" {
-		return createSharedDevicePool(ctx, run, provider, node, devices, poolName)
+	if poolName == "" {
+		return fmt.Errorf("%w: create-device-pool needs --pool-name", command.ErrUsage)
 	}
 
 	attach := attachRequest(provider, poolName)

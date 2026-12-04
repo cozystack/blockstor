@@ -272,14 +272,42 @@ func TestUnmakeAvailable(t *testing.T) {
 
 	raw := v1alpha1.SharedVolumeFormatRaw
 
-	t.Run("in use", func(t *testing.T) {
+	// D54: a report of inUse, current or one poll old, does not refuse
+	// the release. linstor-csi answers success to a refused unpublish and
+	// never asks again, so the release is recorded; the node lets go once
+	// its device is closed.
+	t.Run("in use: the release is recorded", func(t *testing.T) {
 		t.Parallel()
 
 		vol := volume(raw, v1alpha1.SharedVolumeAttach{Epoch: 2, Nodes: []string{"a"}})
 
-		_, err := attach.UnmakeAvailable(vol, "a", reports(online("a", v1alpha1.ResourceSharedStateActive, 2, true)))
-		if !errors.Is(err, attach.ErrInUse) {
-			t.Fatalf("err %v, want ErrInUse", err)
+		got, err := attach.UnmakeAvailable(vol, "a", reports(online("a", v1alpha1.ResourceSharedStateActive, 2, true)))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		want := v1alpha1.SharedVolumeAttach{Epoch: 3, Releasing: []v1alpha1.SharedVolumeRelease{{Node: "a", SinceEpoch: 3}}}
+		if !got.Changed || !attachEqual(&got.Attach, &want) {
+			t.Fatalf("got %+v", got)
+		}
+
+		mustValid(t, vol, got)
+
+		// Until the node confirms, nobody else maps: a move to b waits
+		// for a's release.
+		next := volume(raw, got.Attach)
+		if action := attach.Decide(next, "a", attach.Local{Mapped: true, Open: true}); action != attach.Wait {
+			t.Fatalf("a with its device open: %v, want wait", action)
+		}
+
+		moved, err := attach.MakeAvailable(next, "b", reports(online("a", v1alpha1.ResourceSharedStateActive, 2, true),
+			online("b", v1alpha1.ResourceSharedStateInactive, 2, false)), attach.Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if action := attach.Decide(volume(raw, moved.Attach), "b", attach.Local{}); action != attach.Wait {
+			t.Fatalf("b while a is letting go: %v, want wait", action)
 		}
 	})
 

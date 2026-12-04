@@ -20,13 +20,18 @@ description: |
        over the shared pool: r c is refused (exit 10).
     6. rd d removes every row.
 
-  The shared pool must exist on three nodes before the run (docs/usage.md,
-  "Shared-LUN pools"): this workflow does not initialise a LUN. Without it
-  the storage_pool_min_nodes gate SKIPs the workflow.
+  The shared pool must exist on three nodes before the run, made as
+  docs/usage.md "Shared-LUN pools" says (D55): the volume group created
+  once on the LUN with `vgcreate --setautoactivation n`, then `sp c` of
+  the SHARED_LVM kind on every node. The runner drives only the `linstor`
+  client, which can neither run a command on a node nor create that kind
+  (N1), so this workflow does neither; the cli-matrix cell below does
+  both. Without the pool the storage_pool_min_nodes gate SKIPs the
+  workflow.
 
   L6 companion: tests/e2e/cli-matrix/shared-lvm-lifecycle.sh (creates the
-  pools, checks the mappings on the nodes, the data across a move, two
-  consumers and the REST-only refusals).
+  volume group and the pools, checks the mappings on the nodes, the data
+  across a move, two consumers and the REST-only refusals).
 
 prerequisites:
   min_nodes: 3

@@ -42,6 +42,7 @@ import (
 
 	blockstoriov1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	"github.com/cozystack/blockstor/internal/controller"
+	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/apihealth"
 	"github.com/cozystack/blockstor/pkg/passphrase"
 	"github.com/cozystack/blockstor/pkg/rest"
@@ -99,6 +100,13 @@ func main() {
 	flag.StringVar(&metricsCertKey, "metrics-cert-key", "tls.key", "The name of the metrics server key file.")
 	flag.BoolVar(&enableHTTP2, "enable-http2", false,
 		"If set, HTTP/2 will be enabled for the metrics and webhook servers")
+	var topologyNamespace string
+
+	flag.StringVar(&topologyNamespace, "csi-topology-namespace", apiv1.SharedSpaceTopologyNamespaceDefault(),
+		"Node property namespace the shared-space property is written under; must equal linstor-csi's "+
+			"--property-namespace (piraeus-operator runs it with Aux/topology). Default $"+
+			apiv1.SharedSpaceTopologyNamespaceEnv+" then "+apiv1.DefaultSharedSpaceTopologyNamespace+".")
+
 	opts := zap.Options{
 		Development: true,
 	}
@@ -106,6 +114,11 @@ func main() {
 	flag.Parse()
 
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
+
+	if err := apiv1.SetSharedSpaceTopologyNamespace(topologyNamespace); err != nil {
+		setupLog.Error(err, "Invalid --csi-topology-namespace")
+		os.Exit(1)
+	}
 
 	controllerNamespace = resolveControllerNamespace(controllerNamespace)
 
@@ -353,6 +366,11 @@ func main() {
 			SharedProbeWait:    rest.DefaultSharedProbeWait,
 		}); err != nil {
 			setupLog.Error(err, "Failed to register REST API server")
+			os.Exit(1)
+		}
+
+		if err := mgr.Add(&store.SharedSpaceNodePropSync{Store: st, Log: ctrl.Log.WithName("shared-space")}); err != nil {
+			setupLog.Error(err, "Failed to register the shared-space property sync")
 			os.Exit(1)
 		}
 	} else {

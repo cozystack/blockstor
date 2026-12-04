@@ -387,10 +387,14 @@ func TestSharedAutoplaceGate(t *testing.T) {
 	}
 }
 
-// docs/shared-lun.md 4.3: `ps cdp` makes a shared pool only as the door
-// that initialises one LUN: lvm or lvmthin, one device, a volume group.
+// docs/shared-lun.md 4.3, D55: `ps cdp` never makes a shared pool, not even
+// lvm on one device with a volume group, which was once the door that
+// initialised the LUN: the answer says how to make the volume group and
+// register the pool instead, and nothing is created or stamped.
 func TestSharedDevicePoolRefused(t *testing.T) {
 	cases := map[string]string{
+		"shared space, lvm, one device": `{"provider_kind":"LVM","pool_name":"san_a","device_paths":["/dev/sdb"],` +
+			`"with_storage_pool":{"name":"san","shared_space":"san-a"}}`,
 		"shared space, no VG": `{"provider_kind":"LVM_THIN","device_paths":["/dev/sdb"],"with_storage_pool":{"name":"san","shared_space":"san-a"}}`,
 		"shared space, two devices": `{"provider_kind":"LVM","pool_name":"san_a","device_paths":["/dev/sdb","/dev/sdc"],` +
 			`"with_storage_pool":{"name":"san","shared_space":"san-a"}}`,
@@ -409,9 +413,22 @@ func TestSharedDevicePoolRefused(t *testing.T) {
 			defer stop()
 
 			code, got := sharedCall(t, http.MethodPost, base+"/v1/physical-storage/n3", body)
-			refused := strings.Contains(got, "a shared pool is created by") || strings.Contains(got, "external_locking is not supported")
+			refused := strings.Contains(got, "storage-pool create --shared-space") && strings.Contains(got, "vgcreate --setautoactivation n") ||
+				strings.Contains(got, "external_locking is not supported")
 			if code != http.StatusBadRequest || !refused {
-				t.Fatalf("got %d %s; want 400", code, got)
+				t.Fatalf("got %d %s; want 400 with the commands to use", code, got)
+			}
+
+			spaces, _ := st.(store.SharedStore).SharedSpaces().List(t.Context())
+			if len(spaces) != 0 {
+				t.Fatalf("spaces %+v: the refusal created one", spaces)
+			}
+
+			devs, _ := st.PhysicalDevices().ListForNode(t.Context(), "n3")
+			for i := range devs {
+				if devs[i].AttachTo != nil {
+					t.Fatalf("device %s stamped: %+v", devs[i].Name, devs[i].AttachTo)
+				}
 			}
 		})
 	}

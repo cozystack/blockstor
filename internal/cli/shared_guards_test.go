@@ -153,15 +153,15 @@ func TestSharedPoolRefusalsNativeDoor(t *testing.T) {
 				"physical-storage", "create-device-pool", "lvmthin", "n3", "/dev/sdb", "/dev/sdc",
 				"--pool-name", "san", "--shared-space", "san-a",
 			},
-			"a shared pool is created by",
+			"registered with storage-pool create --shared-space",
 		},
-		"device pool with a shared space on an older satellite": {
+		"device pool with a shared space": {
 			[]string{"physical-storage", "create-device-pool", "lvm", "n3", "/dev/sdb", "--pool-name", "san", "--shared-space", "san-a"},
-			"does not serve this pool kind",
+			"registered with storage-pool create --shared-space",
 		},
 		"device pool of a shared kind": {
 			[]string{"physical-storage", "create-device-pool", "shared-lvm", "n3", "/dev/sdb", "--pool-name", "san"},
-			"a shared pool is created by",
+			"registered with storage-pool create --shared-space",
 		},
 	}
 

@@ -50,8 +50,18 @@ func sharedAttacher(cli client.Client, cfg *Config) *attacher.Attacher {
 
 	return &attacher.Attacher{
 		Node: cfg.NodeName, Client: cli, Reader: reader, LVM: cfg.SharedLVM, Devices: cfg.SharedDevices,
-		Log: log.Log.WithName("shared-attach"),
+		Exec: sharedExec(cfg), Log: log.Log.WithName("shared-attach"),
 	}
+}
+
+// sharedExec is the runner the attacher formats with; nil, and no
+// format, when the satellite has none.
+func sharedExec(cfg *Config) attacher.Runner {
+	if cfg.Exec == nil {
+		return nil
+	}
+
+	return cfg.Exec
 }
 
 // sharedPoolOf reports whether res is placed in a pool of a shared kind on

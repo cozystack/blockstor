@@ -20,12 +20,11 @@ package store
 
 import (
 	"context"
-	"crypto/rand"
 	"errors"
 	"fmt"
-	"math/big"
 	"strings"
 
+	"github.com/go-logr/logr"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/validation"
 
@@ -55,52 +54,7 @@ const propLvmVG = "StorDriver/LvmVg"
 // sharedNodePropValue is the value of the property of D26.
 const sharedNodePropValue = "true"
 
-// SharedClaim is what `ps cdp` with a shared space records: the node
-// allowed to initialise the LUN and the device it names there.
-type SharedClaim struct {
-	SpaceID string
-	VGName  string
-	Node    string
-	Device  string
-}
-
-// ClaimSharedSpace is the first door of 4.3: it creates the space with the
-// one node allowed to initialise it and the PV UUID it will write.
-// Creating the object is the claim; it reports false when the space
-// already existed, and then changes nothing.
-func ClaimSharedSpace(ctx context.Context, st Store, claim SharedClaim) (bool, error) {
-	shared, ok := st.(SharedStore)
-	if !ok {
-		return false, ErrNoSharedStore
-	}
-
-	err := checkSharedNames(claim.SpaceID, claim.VGName)
-	if err != nil {
-		return false, err
-	}
-
-	space := &crdv1alpha1.SharedSpace{
-		ObjectMeta: metav1.ObjectMeta{Name: claim.SpaceID, Annotations: map[string]string{
-			crdv1alpha1.SharedSpaceInitNodeAnnotation:   claim.Node,
-			crdv1alpha1.SharedSpaceInitDeviceAnnotation: claim.Device,
-		}},
-		Spec:   crdv1alpha1.SharedSpaceSpec{VGName: claim.VGName},
-		Status: crdv1alpha1.SharedSpaceStatus{PVUUIDs: []string{NewPVUUID()}},
-	}
-
-	err = shared.SharedSpaces().Create(ctx, space)
-	if errors.Is(err, ErrAlreadyExists) {
-		return false, nil
-	}
-
-	if err != nil {
-		return false, fmt.Errorf("claim shared space %s: %w", claim.SpaceID, err)
-	}
-
-	return true, nil
-}
-
-// RegisterSharedPool is the second and third door of 4.3: it registers a
+// RegisterSharedPool is the door of 4.3 (D55): it registers a
 // node's pool of a shared space, and gives the node the property of D26 in
 // the same call. A pool of a shared kind on a node without the property
 // is never placed on (10.4), so the pool is created first; when the
@@ -136,11 +90,7 @@ func RegisterSharedPool(ctx context.Context, st Store, node *apiv1.Node, pool *a
 		return err //nolint:wrapcheck // the caller maps the store's errors
 	}
 
-	err = st.Nodes().PatchProps(ctx, node.Name, func(props map[string]string) error {
-		props[apiv1.SharedSpaceNodeProp(pool.SharedSpaceID)] = sharedNodePropValue
-
-		return nil
-	})
+	err = markSharedNode(ctx, st, node.Name, pool.SharedSpaceID)
 	if err != nil {
 		rollback := st.StoragePools().Delete(ctx, pool.NodeName, pool.StoragePoolName)
 
@@ -192,7 +142,9 @@ func ensureSharedSpace(ctx context.Context, shared SharedStore, node, spaceID, v
 }
 
 // UnregisterSharedPool removes the property of D26 from a node whose last
-// pool of the space was deleted.
+// pool of the space was deleted. A pool whose object is still terminating,
+// held by its satellite's finalizer, is already deleted for this count:
+// the REST delete calls here right after asking for the deletion.
 func UnregisterSharedPool(ctx context.Context, st Store, node, spaceID string) error {
 	if spaceID == "" {
 		return nil
@@ -205,13 +157,13 @@ func UnregisterSharedPool(ctx context.Context, st Store, node, spaceID string) e
 
 	for i := range pools {
 		if naming.Same(pools[i].NodeName, node) && apiv1.IsSharedPoolKind(pools[i].ProviderKind) &&
-			pools[i].SharedSpaceID == spaceID {
+			pools[i].SharedSpaceID == spaceID && !pools[i].Deleting {
 			return nil
 		}
 	}
 
 	err = st.Nodes().PatchProps(ctx, node, func(props map[string]string) error {
-		delete(props, apiv1.SharedSpaceNodeProp(spaceID))
+		dropSharedNodeProps(props, spaceID, "")
 
 		return nil
 	})
@@ -220,6 +172,114 @@ func UnregisterSharedPool(ctx context.Context, st Store, node, spaceID string) e
 	}
 
 	return nil
+}
+
+// markSharedNode gives node the property of D26 for spaceID under the
+// namespace in use, and removes the property of the space under any other
+// namespace: linstor-csi sees only the one under its own namespace, and a
+// key under another one, Aux before D53 or a namespace since changed,
+// would read as a different and invalid topology key.
+func markSharedNode(ctx context.Context, st Store, node, spaceID string) error {
+	key := apiv1.SharedSpaceNodeProp(spaceID)
+
+	return st.Nodes().PatchProps(ctx, node, func(props map[string]string) error { //nolint:wrapcheck // callers wrap
+		dropSharedNodeProps(props, spaceID, key)
+		props[key] = sharedNodePropValue
+
+		return nil
+	})
+}
+
+// dropSharedNodeProps deletes the properties of spaceID under every
+// namespace but keep's.
+func dropSharedNodeProps(props map[string]string, spaceID, keep string) {
+	for key := range props {
+		if key != keep && apiv1.IsSharedSpaceNodeProp(key, spaceID) {
+			delete(props, key)
+		}
+	}
+}
+
+// SyncSharedSpaceNodeProps writes the property of D26 under the namespace
+// in use on every node with a pool of a shared space whose property is not
+// there yet, removing it under any other namespace. It runs once when the
+// REST server starts, so nodes registered before D53 or before the
+// namespace was changed get the key linstor-csi reads without their pools
+// being created again. A node's csi-node pod reads the key when it
+// registers, so it still needs a restart to report it.
+func SyncSharedSpaceNodeProps(ctx context.Context, st Store) error {
+	pools, err := st.StoragePools().List(ctx)
+	if err != nil {
+		return fmt.Errorf("list storage pools: %w", err)
+	}
+
+	var errs []error
+
+	done := map[[2]string]bool{}
+
+	for i := range pools {
+		pool := &pools[i]
+		if !apiv1.IsSharedPoolKind(pool.ProviderKind) || pool.SharedSpaceID == "" || pool.Deleting {
+			continue
+		}
+
+		id := [2]string{naming.Key(pool.NodeName), pool.SharedSpaceID}
+		if done[id] {
+			continue
+		}
+
+		done[id] = true
+
+		node, err := st.Nodes().Get(ctx, pool.NodeName)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("node %s: %w", pool.NodeName, err))
+
+			continue
+		}
+
+		if sharedNodeCurrent(node.Props, pool.SharedSpaceID) {
+			continue
+		}
+
+		err = markSharedNode(ctx, st, pool.NodeName, pool.SharedSpaceID)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("mark %s a node of shared space %s: %w", pool.NodeName, pool.SharedSpaceID, err))
+		}
+	}
+
+	return errors.Join(errs...)
+}
+
+// SharedSpaceNodePropSync runs SyncSharedSpaceNodeProps once when the
+// manager has started; a failure is logged, not fatal: the nodes it could
+// not fix keep the property they had.
+type SharedSpaceNodePropSync struct {
+	Store Store
+	Log   logr.Logger
+}
+
+// Start implements manager.Runnable.
+func (s *SharedSpaceNodePropSync) Start(ctx context.Context) error {
+	err := SyncSharedSpaceNodeProps(ctx, s.Store)
+	if err != nil {
+		s.Log.Error(err, "move the shared-space node properties under the CSI topology namespace",
+			"namespace", apiv1.SharedSpaceTopologyNamespace())
+	}
+
+	return nil
+}
+
+// sharedNodeCurrent reports whether props carry the property of spaceID
+// under the namespace in use and under no other.
+func sharedNodeCurrent(props map[string]string, spaceID string) bool {
+	key := apiv1.SharedSpaceNodeProp(spaceID)
+	for k := range props {
+		if k != key && apiv1.IsSharedSpaceNodeProp(k, spaceID) {
+			return false
+		}
+	}
+
+	return props[key] == sharedNodePropValue
 }
 
 func checkSharedNames(spaceID, vgName string) error {
@@ -232,33 +292,4 @@ func checkSharedNames(spaceID, vgName string) error {
 	}
 
 	return nil
-}
-
-// NewPVUUID returns a random UUID in LVM's form: 32 characters of
-// [0-9A-Za-z] in groups of 6-4-4-4-4-4-6.
-func NewPVUUID() string {
-	const alphabet = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
-
-	groups := []int{6, 4, 4, 4, 4, 4, 6}
-
-	var out strings.Builder
-
-	limit := big.NewInt(int64(len(alphabet)))
-
-	for i, size := range groups {
-		if i > 0 {
-			out.WriteByte('-')
-		}
-
-		for range size {
-			n, err := rand.Int(rand.Reader, limit)
-			if err != nil {
-				panic(fmt.Sprintf("read random: %v", err))
-			}
-
-			out.WriteByte(alphabet[n.Int64()])
-		}
-	}
-
-	return out.String()
 }

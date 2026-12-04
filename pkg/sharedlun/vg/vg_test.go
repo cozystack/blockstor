@@ -164,31 +164,6 @@ func TestAKilledMappingIsNotRefreshed(t *testing.T) {
 	}
 }
 
-// 4.3: pvcreate and vgcreate never get --force; the VG is created with
-// autoactivation off.
-func TestInitialisationHasNoForce(t *testing.T) {
-	t.Parallel()
-
-	fx := storage.NewFakeExec()
-	lvm := &vg.Commands{Exec: fx}
-
-	_ = lvm.PVCreate(t.Context(), "/dev/sdb", "Jx2bQa")
-	_ = lvm.VGCreate(t.Context(), "san_a", "/dev/sdb")
-
-	calls := fx.CallsSnapshot()
-	for _, call := range calls {
-		for _, arg := range call.Args {
-			if arg == "--force" || arg == "-f" || arg == "-ff" || arg == "--yes" {
-				t.Fatalf("%s %v forces", call.Name, call.Args)
-			}
-		}
-	}
-
-	if !slices.Contains(calls[0].Args, "Jx2bQa") || !slices.Contains(calls[1].Args, "--setautoactivation") {
-		t.Fatalf("calls %v", calls)
-	}
-}
-
 func TestSignature(t *testing.T) {
 	t.Parallel()
 

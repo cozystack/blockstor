@@ -150,26 +150,6 @@ func (f *Fake) PVs(_ context.Context, devs []string) ([]PVInfo, error) {
 	return out, err
 }
 
-// PVCreate implements LVM.
-func (f *Fake) PVCreate(_ context.Context, dev, pvUUID string) error {
-	return f.write("pvcreate "+dev+" "+pvUUID, func() {
-		f.Labels[dev] = pvUUID
-		f.Signatures[dev] = "LVM2_member"
-	})
-}
-
-// VGCreate implements LVM.
-func (f *Fake) VGCreate(_ context.Context, vgName, dev string) error {
-	return f.write("vgcreate "+vgName+" "+dev, func() {
-		f.VGName = vgName
-		f.UUID = "vg-uuid-" + vgName
-
-		if f.SizeKib == 0 {
-			f.SizeKib = fakeSizeKib
-		}
-	})
-}
-
 // ReadVG implements LVM.
 func (f *Fake) ReadVG(_ context.Context, vgName string, _ []string) (Info, error) {
 	err := f.record("vgs " + vgName)

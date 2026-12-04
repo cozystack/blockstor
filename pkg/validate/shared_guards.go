@@ -62,13 +62,35 @@ var (
 	ErrSharedNodeNotInSpace = errors.New("the node does not belong to the shared space yet")
 
 	// ErrSharedDevicePool refuses a `ps cdp` that would make a shared
-	// pool other than through the one door of docs/shared-lun.md 4.3:
-	// provider lvm or lvmthin, one device, a volume group name and a
-	// shared space.
-	ErrSharedDevicePool = errors.New(
-		"a shared pool is created by physical-storage create-device-pool lvm|lvmthin with one device, " +
-			"--pool-name and a shared space")
+	// pool (docs/shared-lun.md 4.3, D55): a shared pool creates nothing
+	// on its node, it only registers one, so `sp create` is its only
+	// door, after the operator created the volume group on the LUN.
+	ErrSharedDevicePool = errors.New("a shared pool is registered with storage-pool create --shared-space")
 )
+
+// SharedDevicePoolRefusal is ErrSharedDevicePool with the commands that
+// replace the refused `ps cdp`: the volume group made once on the LUN, then
+// one `storage-pool create` per node. Empty arguments are shown as
+// placeholders.
+func SharedDevicePoolRefusal(vgName, device, spaceID string) error {
+	vgName = orPlaceholder(vgName, "<vg>")
+	device = orPlaceholder(device, "<device>")
+	spaceID = orPlaceholder(spaceID, "<id>")
+
+	return fmt.Errorf("%w; create the volume group on the LUN first, once, from any node: "+
+		"pvcreate --metadatasize 64m --pvmetadatacopies 2 %s && "+
+		"vgcreate --setautoactivation n --physicalextentsize 4m %s %s; "+
+		"then on each node: blockstor storage-pool create shared-lvm <node> <pool> %s --shared-space %s",
+		ErrSharedDevicePool, device, vgName, device, vgName, spaceID)
+}
+
+func orPlaceholder(value, placeholder string) string {
+	if value == "" {
+		return placeholder
+	}
+
+	return value
+}
 
 // PoolNamed returns the pool called name on node from pools.
 func PoolNamed(pools []apiv1.StoragePool, node, name string) (apiv1.StoragePool, bool) {

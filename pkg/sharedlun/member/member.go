@@ -296,6 +296,9 @@ type Runner struct {
 	leaseSeen map[string]leaseObservation
 	// now replaces time.Now in tests.
 	now func() time.Time
+
+	// candidates are the electors running; Start waits for them.
+	candidates sync.WaitGroup
 }
 
 // leaseObservation is a coordinator Lease record and when this node first
@@ -315,7 +318,11 @@ func (r *Runner) ConflictsUnwatched(reason string) {
 // satellite runs it.
 func (*Runner) NeedLeaderElection() bool { return false }
 
-// Start implements manager.Runnable.
+// Start implements manager.Runnable. When ctx ends it returns only after
+// every candidate stopped: a coordinator steps down and releases its Lease
+// after its term's last command (5.1), and a runnable that returned at
+// once let the process exit first, so the Lease was never handed back on
+// a clean shutdown and the next coordinator waited out its full duration.
 func (r *Runner) Start(ctx context.Context) error {
 	ticker := time.NewTicker(r.Interval)
 	defer ticker.Stop()
@@ -325,6 +332,8 @@ func (r *Runner) Start(ctx context.Context) error {
 
 		select {
 		case <-ctx.Done():
+			r.candidates.Wait()
+
 			return nil
 		case <-ticker.C:
 		case <-r.Wake:
@@ -413,12 +422,12 @@ func (r *Runner) sync(ctx context.Context) {
 		r.running[spaceID] = cancel
 		elector := &coordinator.Elector{Config: cfg, Namespace: r.Namespace, Leases: r.Leases}
 
-		go func() {
+		r.candidates.Go(func() {
 			err := elector.Run(termCtx)
 			if err != nil {
 				r.Log.Info("coordinator candidate stopped", "space", spaceID, "err", err)
 			}
-		}()
+		})
 	}
 }
 
@@ -445,19 +454,9 @@ func (r *Runner) spaces(ctx context.Context) (map[string]bool, error) {
 }
 
 // candidate is 5.1's rule: a node that sees the volume group with the
-// recorded UUID, or, before there is one, the node the claim names.
+// recorded UUID. Before a node adopted the volume group there is none
+// (D55).
 func (r *Runner) candidate(ctx context.Context, spaceID string) bool {
-	var space crdv1alpha1.SharedSpace
-
-	err := r.Client.Get(ctx, client.ObjectKey{Name: spaceID}, &space)
-	if err != nil {
-		return false
-	}
-
-	if space.Status.VGUUID == "" {
-		return strings.EqualFold(space.Annotations[crdv1alpha1.SharedSpaceInitNodeAnnotation], r.Node)
-	}
-
 	return r.CheckPool(ctx, spaceID).Reason == ""
 }
 

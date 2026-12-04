@@ -393,84 +393,38 @@ func TestMetadataCopies(t *testing.T) {
 	}
 }
 
-// 4.3: initialisation is once, without --force, and refuses any signature
-// but the one an interrupted initialisation left.
-func TestInitialize(t *testing.T) {
-	t.Parallel()
-
-	for name, tc := range map[string]struct {
-		signature string
-		label     string
-		want      []string
-		refused   bool
-	}{
-		"blank":            {"", "", []string{"pvcreate /dev/sdb pv-uuid", "vgcreate san_a /dev/sdb"}, false},
-		"filesystem":       {"xfs", "", nil, true},
-		"other PV":         {"LVM2_member", "someone-else", nil, true},
-		"interrupted init": {"LVM2_member", "pv-uuid", []string{"vgcreate san_a /dev/sdb"}, false},
-	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-
-			lvm := vg.NewFake()
-			lvm.Signatures["/dev/sdb"] = tc.signature
-
-			if tc.label != "" {
-				lvm.Labels["/dev/sdb"] = tc.label
-			}
-
-			space := &crdv1alpha1.SharedSpace{
-				ObjectMeta: metav1.ObjectMeta{Name: spaceID, Annotations: map[string]string{
-					crdv1alpha1.SharedSpaceInitNodeAnnotation:   self,
-					crdv1alpha1.SharedSpaceInitDeviceAnnotation: "/dev/sdb",
-				}},
-				Spec: crdv1alpha1.SharedSpaceSpec{VGName: vgName},
-				Status: crdv1alpha1.SharedSpaceStatus{
-					PVUUIDs: []string{"pv-uuid"}, Coordinator: crdv1alpha1.SharedSpaceCoordinator{Node: self},
-				},
-			}
-			cli := newClient(t, space)
-
-			err := leading(t, cli, lvm).pass(t.Context())
-			if errors.Is(err, ErrDeviceNotBlank) != tc.refused {
-				t.Fatalf("err %v", err)
-			}
-
-			if !slices.Equal(lvm.Writes(), tc.want) {
-				t.Fatalf("writes %v, want %v", lvm.Writes(), tc.want)
-			}
-
-			got := getSpace(t, cli)
-			if tc.refused != (got.Status.VGUUID == "") {
-				t.Fatalf("status %+v", got.Status)
-			}
-
-			if !tc.refused && (got.Status.VGMetadataSHA256 == "" ||
-				!meta.IsStatusConditionTrue(got.Status.Conditions, crdv1alpha1.SharedSpaceConditionInitialized)) {
-				t.Fatalf("status %+v", got.Status)
-			}
-		})
-	}
-}
-
-// Only the node the claim names initialises.
-func TestOnlyTheClaimedNodeInitializes(t *testing.T) {
+// D55: the coordinator never creates the volume group. A space with no
+// adopted volume group yet, even one carrying the claim annotations an
+// earlier build wrote for `ps cdp`, is left alone: nothing runs on the
+// LUN and the status is not touched.
+func TestCoordinatorNeverInitializes(t *testing.T) {
 	t.Parallel()
 
 	lvm := vg.NewFake()
+	lvm.Signatures["/dev/sdb"] = ""
 	space := &crdv1alpha1.SharedSpace{
 		ObjectMeta: metav1.ObjectMeta{Name: spaceID, Annotations: map[string]string{
-			crdv1alpha1.SharedSpaceInitNodeAnnotation:   "node-b",
-			crdv1alpha1.SharedSpaceInitDeviceAnnotation: "/dev/sdb",
+			"blockstor.org/initialize-node":   self,
+			"blockstor.org/initialize-device": "/dev/sdb",
 		}},
-		Spec:   crdv1alpha1.SharedSpaceSpec{VGName: vgName},
-		Status: crdv1alpha1.SharedSpaceStatus{PVUUIDs: []string{"pv-uuid"}},
+		Spec: crdv1alpha1.SharedSpaceSpec{VGName: vgName},
+		Status: crdv1alpha1.SharedSpaceStatus{
+			PVUUIDs: []string{"pv-uuid"}, Coordinator: crdv1alpha1.SharedSpaceCoordinator{Node: self},
+		},
+	}
+	cli := newClient(t, space)
+
+	err := leading(t, cli, lvm).pass(t.Context())
+	if err != nil {
+		t.Fatal(err)
 	}
 
-	_ = leading(t, newClient(t, space), lvm).pass(t.Context())
+	if len(lvm.Writes()) != 0 {
+		t.Fatalf("wrote %v to the LUN", lvm.Writes())
+	}
 
-	if len(lvm.Commands()) != 0 {
-		t.Fatalf("ran %v", lvm.Commands())
+	if got := getSpace(t, cli); got.Status.VGUUID != "" {
+		t.Fatalf("status %+v", got.Status)
 	}
 }
 

@@ -64,6 +64,7 @@ import (
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	blockstoriov1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/apihealth"
 	"github.com/cozystack/blockstor/pkg/passphrase"
 	"github.com/cozystack/blockstor/pkg/rest"
@@ -84,6 +85,7 @@ type apiserverFlags struct {
 	metricsAddr         string
 	probeAddr           string
 	controllerNamespace string
+	topologyNamespace   string
 }
 
 func parseFlags() *apiserverFlags {
@@ -106,6 +108,10 @@ func parseFlags() *apiserverFlags {
 		"The address the probe endpoint binds to.")
 	flag.StringVar(&flags.controllerNamespace, "controller-namespace", "",
 		"Namespace for the apiserver's own Secrets/ConfigMaps (default $POD_NAMESPACE then blockstor-system).")
+	flag.StringVar(&flags.topologyNamespace, "csi-topology-namespace", apiv1.SharedSpaceTopologyNamespaceDefault(),
+		"Node property namespace the shared-space property is written under; must equal linstor-csi's "+
+			"--property-namespace (piraeus-operator runs it with Aux/topology). Default $"+
+			apiv1.SharedSpaceTopologyNamespaceEnv+" then "+apiv1.DefaultSharedSpaceTopologyNamespace+".")
 
 	opts := zap.Options{Development: true}
 	opts.BindFlags(flag.CommandLine)
@@ -241,6 +247,11 @@ func registerProbesAndREST(mgr manager.Manager, st store.Store, flags *apiserver
 		return errors.Wrap(err, "add rest server")
 	}
 
+	err = mgr.Add(&store.SharedSpaceNodePropSync{Store: st, Log: ctrl.Log.WithName("shared-space")})
+	if err != nil {
+		return errors.Wrap(err, "add the shared-space property sync")
+	}
+
 	return nil
 }
 
@@ -284,6 +295,12 @@ func main() {
 
 	flags := parseFlags()
 	namespace := resolveNamespace(flags.controllerNamespace)
+
+	err := apiv1.SetSharedSpaceTopologyNamespace(flags.topologyNamespace)
+	if err != nil {
+		setupLog.Error(err, "Invalid --csi-topology-namespace")
+		os.Exit(1)
+	}
 
 	mgr, st, err := buildManager(flags)
 	if err != nil {
