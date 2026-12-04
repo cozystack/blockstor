@@ -60,6 +60,9 @@ type fakeThin struct {
 	// that a holder has the write lock.
 	refused   int
 	keptArmed bool
+	// standbyErr is the pod's answer to a standby: a call that failed
+	// or timed out.
+	standbyErr error
 }
 
 func (f *fakeThin) Refuse(context.Context, string, int32) error {
@@ -77,6 +80,11 @@ func (f *fakeThin) Refuse(context.Context, string, int32) error {
 
 func (f *fakeThin) Standby(_ context.Context, vol *thin.Volume) (string, error) {
 	f.events = append(f.events, "standby")
+
+	if f.standbyErr != nil {
+		return "", f.standbyErr
+	}
+
 	lv, _ := f.e.lvm.LV(lvName)
 	f.lvActiveAtStandby = lv.Active
 	f.dev.Exists = true

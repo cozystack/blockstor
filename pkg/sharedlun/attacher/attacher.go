@@ -731,7 +731,9 @@ func (a *Attacher) standby(ctx context.Context, res *crdv1alpha1.Resource, sp sp
 		VirtualBytes: vol.Spec.VirtualSizeKib * kib, Policy: policy(sp, vol), Allocated: prev.AllocatedKib * kib,
 	})
 	if err != nil {
-		return fmt.Errorf("stand by %s/%s: %w", sp.vgName, logical.Name, err)
+		err = fmt.Errorf("stand by %s/%s: %w", sp.vgName, logical.Name, err)
+
+		return errors.Join(err, a.reportWaiting(ctx, res, vol, logical, vn))
 	}
 
 	if logical.Active {
@@ -760,6 +762,55 @@ func (a *Attacher) standby(ctx context.Context, res *crdv1alpha1.Resource, sp sp
 		VolumeNumber: vn, StoragePool: res.Spec.StoragePool, DevicePath: path,
 		AppliedSizeKib: vol.Spec.VirtualSizeKib, AllocatedKib: logical.SizeKib,
 	})
+}
+
+// reportWaiting reports what waits on the standby device of volume vn
+// and what its holders hold when the pod did not answer the standby
+// (Q5). The controller decides a takeover on that report, and a call to
+// the pod that fails or hangs must not hide a member that asks for the
+// image. The report says that the image is not open here, which holds
+// while the LV is not active on this node: no daemon has it open then.
+// It is written when the report says so already at this epoch, or when
+// requests wait on the device, which then exists; the volume's device
+// entry stays as it was.
+func (a *Attacher) reportWaiting(ctx context.Context, res *crdv1alpha1.Resource, vol *crdv1alpha1.SharedVolume,
+	logical vg.LVInfo, vn int32,
+) error {
+	if logical.Active {
+		return nil
+	}
+
+	rdName := res.Spec.ResourceDefinitionName
+	prev := sharedOf(res, vn)
+	epoch := vol.Spec.Attach.Epoch
+
+	usage, err := a.Thin.Observe(ctx, rdName, vn)
+	if err != nil {
+		return fmt.Errorf("watch volume %d of %s: %w", vn, rdName, err)
+	}
+
+	standing := prev.ObservedEpoch == epoch && prev.State == crdv1alpha1.ResourceSharedStateActive &&
+		prev.ImageOpenEpoch == nil
+	if !standing && !usage.Waiting {
+		return nil
+	}
+
+	report := crdv1alpha1.ResourceSharedStatus{
+		VolumeNumber: vn, ObservedEpoch: epoch, State: crdv1alpha1.ResourceSharedStateActive,
+		ReleasedEpoch: prev.ReleasedEpoch, Waiting: usage.Waiting, Holder: usage.Holder,
+	}
+
+	var device *crdv1alpha1.ResourceVolumeStatus
+
+	idx := slices.IndexFunc(res.Status.Volumes, func(v crdv1alpha1.ResourceVolumeStatus) bool {
+		return v.VolumeNumber == vn
+	})
+	if idx >= 0 {
+		kept := res.Status.Volumes[idx]
+		device = &kept
+	}
+
+	return a.report(ctx, res, vn, &report, device)
 }
 
 // keepThin brings the writer's data path up or keeps it (7.3): the LV

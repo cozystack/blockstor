@@ -3,6 +3,7 @@
 package attacher_test
 
 import (
+	"errors"
 	"slices"
 	"testing"
 
@@ -207,6 +208,85 @@ func TestFormerWriterFinishesGivingUp(t *testing.T) {
 	}
 
 	if got := sharedOf(e.replica(t, self)); got.ImageOpenEpoch != nil || got.ObservedEpoch != 5 {
+		t.Fatalf("report %+v", got)
+	}
+}
+
+var errPodTimeout = errors.New("the qsd pod did not answer in time")
+
+// Q5: the standby of a member fails, as when the pod hangs in it, while
+// its QEMU has the write lock and requests wait on the device. The
+// member still reports both at the epoch, with the image not open, so
+// that the writer gives the image up; the pass fails.
+func TestAMemberWhoseStandbyFailsReportsWhatWaits(t *testing.T) {
+	t.Parallel()
+
+	e, fake := newThinEnv(t, crdv1alpha1.SharedVolumeAttach{Epoch: 3, Nodes: []string{other, self}, WriterNode: other})
+	fake.standbyErr = errPodTimeout
+	fake.waiting, fake.holder = true, crdv1alpha1.ResourceSharedHolderWriteLocked
+
+	if _, err := e.sync(t); !errors.Is(err, errPodTimeout) {
+		t.Fatalf("sync: %v", err)
+	}
+
+	got := sharedOf(e.replica(t, self))
+	if got.State != crdv1alpha1.ResourceSharedStateActive || got.ObservedEpoch != 3 || got.ImageOpenEpoch != nil ||
+		!got.Waiting || got.Holder != crdv1alpha1.ResourceSharedHolderWriteLocked {
+		t.Fatalf("report %+v", got)
+	}
+
+	// Later passes keep the report current while the standby fails.
+	fake.waiting, fake.holder = false, crdv1alpha1.ResourceSharedHolderNone
+
+	if _, err := e.sync(t); !errors.Is(err, errPodTimeout) {
+		t.Fatalf("sync: %v", err)
+	}
+
+	if got := sharedOf(e.replica(t, self)); got.Waiting || got.Holder != crdv1alpha1.ResourceSharedHolderNone {
+		t.Fatalf("report %+v", got)
+	}
+}
+
+// Q5: a failed standby of a member that has not reported at the epoch
+// and has nothing waiting reports nothing: the device may not exist.
+func TestAFailedStandbyWithNothingWaitingReportsNothing(t *testing.T) {
+	t.Parallel()
+
+	e, fake := newThinEnv(t, crdv1alpha1.SharedVolumeAttach{Epoch: 3, Nodes: []string{other, self}, WriterNode: other})
+	fake.standbyErr = errPodTimeout
+
+	if _, err := e.sync(t); !errors.Is(err, errPodTimeout) {
+		t.Fatalf("sync: %v", err)
+	}
+
+	if got := sharedOf(e.replica(t, self)); got.State != "" || got.ObservedEpoch != 0 {
+		t.Fatalf("report %+v", got)
+	}
+}
+
+// Q5: a writer whose give-up fails in the pod has its LV active and is
+// never reported with the image closed.
+func TestAWriterWhoseGiveUpFailsKeepsTheImageReportedOpen(t *testing.T) {
+	t.Parallel()
+
+	e, fake := newThinEnv(t, crdv1alpha1.SharedVolumeAttach{Epoch: 3, Nodes: []string{self, other}, WriterNode: self})
+
+	if _, err := e.sync(t); err != nil {
+		t.Fatal(err)
+	}
+
+	e.setReport(t, other, crdv1alpha1.ResourceSharedStatus{
+		ObservedEpoch: 3, State: crdv1alpha1.ResourceSharedStateActive, Waiting: true,
+	})
+
+	fake.standbyErr = errPodTimeout
+	fake.waiting = true
+
+	if _, err := e.sync(t); !errors.Is(err, errPodTimeout) {
+		t.Fatalf("sync: %v", err)
+	}
+
+	if got := sharedOf(e.replica(t, self)); got.ImageOpenEpoch == nil || *got.ImageOpenEpoch != 3 || got.Waiting {
 		t.Fatalf("report %+v", got)
 	}
 }
