@@ -21,6 +21,7 @@ limitations under the License.
 package integration
 
 import (
+	"slices"
 	"testing"
 	"time"
 
@@ -277,5 +278,91 @@ func TestSharedQcow2ImageMovesMakeAVolumeContended(t *testing.T) {
 		cond := e.contended(t)
 
 		return cond != nil && cond.Status == metav1.ConditionTrue && cond.Reason == "ImageMoves"
+	})
+}
+
+// settling writes the coordinator's report that node's keys are
+// preempted and the fence waits for the target to drain (D57): Fenced
+// and settling, the preempt not recorded yet.
+func (e *attachEnv) settling(t *testing.T, node string) {
+	t.Helper()
+
+	epoch := e.member(t, node).KeyEpoch
+
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var space blockstoriov1alpha1.SharedSpace
+
+		err := e.cli.Get(t.Context(), client.ObjectKey{Name: "san-a"}, &space)
+		if err != nil {
+			return err
+		}
+
+		r := &space.Status.Reservations
+		r.State = blockstoriov1alpha1.SharedSpaceReservationsEnabled
+		r.Nodes = slices.DeleteFunc(r.Nodes, func(n blockstoriov1alpha1.SharedSpaceNodeReservation) bool { return n.Node == node })
+		r.Nodes = append(r.Nodes, blockstoriov1alpha1.SharedSpaceNodeReservation{
+			Node: node, State: blockstoriov1alpha1.SharedSpaceNodeFenced, KeyEpoch: epoch, Settling: true,
+		})
+
+		return e.cli.Status().Update(t.Context(), &space)
+	})
+	if err != nil {
+		t.Fatalf("settling %s: %v", node, err)
+	}
+}
+
+// D45, D57 for the qcow2 takeover: the writer of a qcow2 volume that is
+// lost keeps the image while its fence settles. Its keys are preempted
+// and the entry says Fenced, but until the coordinator records the
+// preempt after the target drain, it does not enter attach.fenced, which
+// is what the other member's acquire reads (NobodyElse), it stays in
+// attach.nodes, and the writer does not move. Only the recorded preempt
+// releases it.
+func TestSharedQcow2TakeoverWaitsForTheRecordedPreempt(t *testing.T) {
+	e := startTakeover(t)
+	w1, w2 := harness.NodeWorker1, harness.NodeWorker2
+	at := func(epoch int64) *int64 { return &epoch }
+
+	e.takeoverReport(t, w1, takeoverReport{epoch: 2, opened: at(2)})
+	e.takeoverReport(t, w2, takeoverReport{epoch: 2, waiting: true})
+
+	e.enableReservations(t)
+	e.stack.Satellite.SimulateNodeOffline(w1)
+	waitForNodeConnectionStatus(t, e.stack, w1, blockstoriov1alpha1.NodeConnectionStatusOffline)
+
+	cli := &harness.CLI{URL: e.stack.RestURL}
+	harness.AssertNotRefused(t, "node lost "+w1, cli.JSON(t, "node", "lost", w1))
+
+	attachEventually(t, attachWithin, "the controller decides to fence worker-1", func() bool {
+		return e.member(t, w1).Fenced
+	})
+
+	e.settling(t, w1)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		cur := e.takeoverAttach(t)
+		if cur.WriterNode != w1 || !slices.Contains(cur.Nodes, w1) || slices.ContainsFunc(cur.Fenced, func(f blockstoriov1alpha1.SharedVolumeFence) bool {
+			return f.Node == w1
+		}) {
+			t.Fatalf("worker-1 lost the image while its fence settles: %+v", cur)
+		}
+
+		if e.member(t, w1).Preempted {
+			t.Fatal("the controller recorded the preempt from a settling entry")
+		}
+
+		time.Sleep(100 * time.Millisecond)
+	}
+
+	e.observe(t, w1, blockstoriov1alpha1.SharedSpaceNodeFenced, true)
+
+	// The recorded preempt overrules worker-1: it leaves the volume
+	// (through attach.fenced, which the controller drops again at once
+	// because its node object is gone), and worker-2 is the writer.
+	attachEventually(t, attachWithin, "worker-1 leaves the volume once the preempt is recorded", func() bool {
+		cur := e.takeoverAttach(t)
+
+		return !slices.Contains(cur.Nodes, w1) && cur.WriterNode == w2
 	})
 }
