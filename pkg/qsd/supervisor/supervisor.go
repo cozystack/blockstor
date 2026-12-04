@@ -105,6 +105,11 @@ var (
 	// takes no new volume.
 	ErrRetired = errors.New("qsd: the supervisor is handing its volumes over")
 
+	// ErrUnserved: no daemon runs behind the disk, and the consumer's
+	// device is not suspended or given a new table, which would wait for
+	// requests that nothing answers (Q5).
+	ErrUnserved = errors.New("qsd: no daemon serves the disk; the consumer's device is left as it is")
+
 	// errGone: the actor ended before it took the request.
 	errGone = errors.New("qsd: the volume's actor ended")
 )
@@ -1140,12 +1145,23 @@ func (v *volume) limitRequests() error {
 // mapConsumer creates the dm-linear over the disk, or grows it to the
 // virtual size. A device held for growth keeps the new table loaded and
 // stays suspended.
+//
+// A reload is resumed, and the resume is a suspend, which waits for
+// every request below the device: with no daemon behind the disk
+// nothing ever answers them, and the call hangs with the volume's actor
+// in it (Q5). The table therefore changes only while a daemon serves
+// the disk; without one the call fails with ErrUnserved and the device
+// stays as it is.
 func (v *volume) mapConsumer(ctx context.Context, held bool) error {
 	spec := &v.rec.Spec
 
 	table, current, err := v.placeConsumer(ctx)
 	if err != nil || current == "" || current == table {
 		return err
+	}
+
+	if !v.served() {
+		return errors.Wrapf(ErrUnserved, "%s: %q to %q", spec.DMName, current, table)
 	}
 
 	err = v.sup.DM.Reload(ctx, spec.DMName, table)
@@ -1190,6 +1206,26 @@ func (v *volume) placeConsumer(ctx context.Context) (string, string, error) {
 	return table, current, nil
 }
 
+// served reports whether a daemon runs behind the disk and answers what
+// is below the consumer's device.
+func (v *volume) served() bool {
+	return running(v.handle)
+}
+
+// running reports whether handle is a daemon that has not exited.
+func running(handle Handle) bool {
+	if handle == nil {
+		return false
+	}
+
+	select {
+	case <-handle.Exited():
+		return false
+	default:
+		return true
+	}
+}
+
 // syncSuspend makes the device's state the recorded one: a suspend
 // survives the daemon and the supervisor in the kernel, and a device
 // that was recorded as held stays held (5.4).
@@ -1224,7 +1260,7 @@ func (v *volume) startWatcher(ctx context.Context) {
 		Policy:   spec.Policy,
 		Monitor:  v.handle.QMP(),
 		LVSize:   func() (int64, error) { return v.sup.Host.DeviceBytes(spec.Image) },
-		Suspend:  v.suspendFunc(spec.DMName),
+		Suspend:  v.suspendFunc(spec.DMName, v.handle),
 		Save:     func(st WatchState) error { return v.sup.Store.SaveWatch(spec.Name, &st) },
 		Poll:     v.sup.Poll,
 		FastPoll: v.sup.FastPoll,
@@ -1252,9 +1288,17 @@ func (v *volume) startWatcher(ctx context.Context) {
 	}
 }
 
-func (v *volume) suspendFunc(dmName string) func(context.Context, bool) error {
+// suspendFunc is the watcher's hold of the device. A hold waits for
+// the requests below the device, which only the daemon h completes:
+// once it is gone the watcher is being stopped, and the hold is refused
+// instead of waiting for ever (Q5).
+func (v *volume) suspendFunc(dmName string, h Handle) func(context.Context, bool) error {
 	return func(ctx context.Context, hold bool) error {
 		if hold {
+			if !running(h) {
+				return errors.Wrapf(ErrUnserved, "%s: no hold", dmName)
+			}
+
 			return errors.WithStack(v.sup.DM.Suspend(ctx, dmName))
 		}
 
