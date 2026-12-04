@@ -132,7 +132,7 @@ func (c *Coordinator) createVolume(ctx context.Context, space *crdv1alpha1.Share
 		}
 	}
 
-	err := c.write(ctx, space, devs, func(ctx context.Context) error {
+	err := c.write(ctx, space, devs, "lvcreate "+tmp, func(ctx context.Context) error {
 		return c.cfg.LVM.LVCreate(ctx, space.Spec.VGName, devs, tmp, vol.Spec.PhysicalSizeKib, []string{vg.TagCreating})
 	})
 	if err != nil {
@@ -164,7 +164,7 @@ func (c *Coordinator) createVolume(ctx context.Context, space *crdv1alpha1.Share
 func (c *Coordinator) renameVolume(ctx context.Context, space *crdv1alpha1.SharedSpace, devs []string,
 	vol *crdv1alpha1.SharedVolume, tmp, final string,
 ) error {
-	err := c.write(ctx, space, devs, func(ctx context.Context) error {
+	err := c.write(ctx, space, devs, "lvrename "+tmp+" "+final, func(ctx context.Context) error {
 		return c.cfg.LVM.LVRename(ctx, space.Spec.VGName, devs, tmp, final)
 	})
 	if err != nil {
@@ -235,7 +235,7 @@ func (c *Coordinator) finishVolume(ctx context.Context, space *crdv1alpha1.Share
 	}
 
 	if len(add)+len(del) > 0 {
-		err := c.write(ctx, space, devs, func(ctx context.Context) error {
+		err := c.write(ctx, space, devs, "lvchange --addtag/--deltag "+info.Name, func(ctx context.Context) error {
 			return c.cfg.LVM.LVTags(ctx, space.Spec.VGName, devs, info.Name, add, del)
 		})
 		if err != nil {
@@ -281,7 +281,7 @@ func (c *Coordinator) removeLeftover(ctx context.Context, space *crdv1alpha1.Sha
 		}
 	}
 
-	err := c.write(ctx, space, devs, func(ctx context.Context) error {
+	err := c.write(ctx, space, devs, "lvremove "+leftover.Name, func(ctx context.Context) error {
 		return c.cfg.LVM.LVRemove(ctx, space.Spec.VGName, devs, leftover.Name)
 	})
 	if err != nil {
@@ -323,7 +323,7 @@ func (c *Coordinator) extendVolume(ctx context.Context, space *crdv1alpha1.Share
 		return c.setVolume(ctx, vol, func(status *crdv1alpha1.SharedVolumeStatus) { status.PhysicalSizeKib = current.SizeKib })
 	}
 
-	err := c.write(ctx, space, devs, func(ctx context.Context) error {
+	err := c.write(ctx, space, devs, fmt.Sprintf("lvextend %s to %d KiB", final, target), func(ctx context.Context) error {
 		return c.cfg.LVM.LVExtend(ctx, space.Spec.VGName, devs, final, target)
 	})
 	if err != nil {
@@ -378,7 +378,7 @@ func (c *Coordinator) removeVolume(ctx context.Context, space *crdv1alpha1.Share
 			}
 		}
 
-		err := c.write(ctx, space, devs, func(ctx context.Context) error {
+		err := c.write(ctx, space, devs, "lvremove "+name, func(ctx context.Context) error {
 			return c.cfg.LVM.LVRemove(ctx, space.Spec.VGName, devs, name)
 		})
 		if err != nil {

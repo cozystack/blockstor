@@ -43,8 +43,10 @@ const backupMode = 0o600
 // deadline leaves room for it, the on-disk metadata is what the last
 // coordinator recorded, and the command is bounded by its timeout. After
 // it, failed or not, the metadata is read again and recorded, with a copy
-// on this node: a command that failed may still have written.
-func (c *Coordinator) write(ctx context.Context, space *crdv1alpha1.SharedSpace, devs []string,
+// on this node: a command that failed may still have written. what names
+// the command and its LV for the log line every command leaves, which is
+// what an operator compares a metadata difference with (D58).
+func (c *Coordinator) write(ctx context.Context, space *crdv1alpha1.SharedSpace, devs []string, what string,
 	command func(ctx context.Context) error,
 ) error {
 	if !c.deadline.Allows(c.cfg.Timings.CommandTimeout) {
@@ -61,10 +63,17 @@ func (c *Coordinator) write(ctx context.Context, space *crdv1alpha1.SharedSpace,
 		return fmt.Errorf("metadata of %s: %w", space.Spec.VGName, err)
 	}
 
-	if mismatch(space, seqno, sum) && !c.recordPending(ctx, space, seqno, sum) {
-		c.markInconsistent(ctx, space, seqno, sum)
+	if mismatch(space, seqno, sum) {
+		proven, err := c.recordPending(ctx, space, seqno, sum)
+		if !proven {
+			c.markInconsistent(ctx, space, seqno, sum)
 
-		return ErrMetadataInconsistent
+			return ErrMetadataInconsistent
+		}
+
+		if err != nil {
+			return errors.Join(ErrRecordPending, err)
+		}
 	}
 
 	// The read took time of its own.
@@ -81,10 +90,17 @@ func (c *Coordinator) write(ctx context.Context, space *crdv1alpha1.SharedSpace,
 	// write next, the record and the volume's status, belongs to the next
 	// coordinator, and the next write's check will see this one.
 	if ctx.Err() != nil {
+		c.cfg.Log.Info("metadata command", "space", c.cfg.SpaceID, "command", what, "seqnoBefore", seqno,
+			"err", errors.Join(err, ErrTermEnded))
+
 		return errors.Join(err, ErrTermEnded)
 	}
 
-	return errors.Join(err, c.record(ctx, space, devs))
+	after, recErr := c.record(ctx, space, devs)
+	c.cfg.Log.Info("metadata command", "space", c.cfg.SpaceID, "command", what, "seqnoBefore", seqno,
+		"seqno", after, "err", err, "recordErr", recErr)
+
+	return errors.Join(err, recErr)
 }
 
 // readMetadata reads the volume group's metadata section, bounded by the
@@ -108,30 +124,30 @@ func (c *Coordinator) readMetadata(ctx context.Context, space *crdv1alpha1.Share
 // record the space refuses is an error, and the caller's copy of the
 // space keeps the old record, so the next pass does not take its own
 // write for a foreign one unless the note proves it (recordPending).
-func (c *Coordinator) record(ctx context.Context, space *crdv1alpha1.SharedSpace, devs []string) error {
+func (c *Coordinator) record(ctx context.Context, space *crdv1alpha1.SharedSpace, devs []string) (int64, error) {
 	section, err := c.readMetadata(ctx, space, devs)
 	if err != nil {
-		return err
+		return 0, err
 	}
 
 	seqno, sum, err := vg.MetadataDigest(section)
 	if err != nil {
-		return fmt.Errorf("metadata of %s: %w", space.Spec.VGName, err)
+		return 0, fmt.Errorf("metadata of %s: %w", space.Spec.VGName, err)
 	}
 
 	err = c.backup(seqno, section)
 	if err != nil {
-		return err
+		return seqno, err
 	}
 
 	err = c.writePending(pendingRecord{
 		BaseSeqno: space.Status.VGSeqno, BaseSum: space.Status.VGMetadataSHA256, Seqno: seqno, Sum: sum,
 	})
 	if err != nil {
-		return err
+		return seqno, err
 	}
 
-	return c.persist(ctx, space, seqno, sum)
+	return seqno, c.persist(ctx, space, seqno, sum)
 }
 
 // persist writes seqno and sum into the space and the caller's copy, and
@@ -154,6 +170,15 @@ func (c *Coordinator) persist(ctx context.Context, space *crdv1alpha1.SharedSpac
 		return true
 	})
 	if err != nil {
+		// The write is this node's own and its note says so; what the
+		// space shows is a wait, not a foreign change to restore.
+		c.setCondition(ctx, crdv1alpha1.SharedSpaceConditionMetadataConsistent, metav1.ConditionUnknown,
+			ReasonRecordPending, fmt.Sprintf("the coordinator's own write, seqno %d sha256 %s, is not recorded yet: %v; "+
+				"nothing else is written until it is. This is not a foreign change: do not restore (docs/shared-lun.md D58)",
+				seqno, sum, err))
+		c.cfg.Log.Info("the record of this node's own write was refused; it stays pending",
+			"space", c.cfg.SpaceID, "seqno", seqno, "err", err)
+
 		return err
 	}
 
@@ -180,25 +205,46 @@ func mismatch(space *crdv1alpha1.SharedSpace, seqno int64, sum string) bool {
 // commands, and the space still holds exactly the record that this node
 // checked the metadata against right before that command. Nothing else
 // can have written in between without changing the text, so the change
-// is the command's, and it is recorded now. It reports whether it was.
-func (c *Coordinator) recordPending(ctx context.Context, space *crdv1alpha1.SharedSpace, seqno int64, sum string) bool {
+// is the command's, and it is recorded now. proven reports whether the
+// note proves the difference; err whether the record failed again, in
+// which case the space waits with MetadataConsistent Unknown, reason
+// RecordPending, and is never marked as changed behind the coordinator.
+func (c *Coordinator) recordPending(ctx context.Context, space *crdv1alpha1.SharedSpace, seqno int64,
+	sum string,
+) (bool, error) {
 	pending, ok := c.readPending()
 	if !ok || pending.Seqno != seqno || pending.Sum != sum ||
 		pending.BaseSeqno != space.Status.VGSeqno || pending.BaseSum != space.Status.VGMetadataSHA256 {
-		return false
+		return false, nil
 	}
 
 	err := c.persist(ctx, space, seqno, sum)
 	if err != nil {
-		c.cfg.Log.Info("record this node's pending write", "space", c.cfg.SpaceID, "seqno", seqno, "err", err)
-
-		return false
+		return true, err
 	}
 
 	c.cfg.Log.Info("recorded this node's own write whose record had failed", "space", c.cfg.SpaceID,
 		"seqno", seqno, "recordedSeqno", pending.BaseSeqno)
 
-	return true
+	return true, nil
+}
+
+// ReasonRecordPending is MetadataConsistent's reason, with status Unknown,
+// while this coordinator's own write waits for its record (D58).
+const ReasonRecordPending = "RecordPending"
+
+const (
+	reasonMatches  = "Matches"
+	messageMatches = "the on-disk metadata matches the recorded hash"
+)
+
+// heldBack: writes wait for the metadata, stopped by a difference or for
+// an own write whose record is pending.
+func heldBack(space *crdv1alpha1.SharedSpace) (*metav1.Condition, bool) {
+	cond := meta.FindStatusCondition(space.Status.Conditions, crdv1alpha1.SharedSpaceConditionMetadataConsistent)
+
+	return cond, cond != nil && (cond.Status == metav1.ConditionFalse ||
+		cond.Status == metav1.ConditionUnknown && cond.Reason == ReasonRecordPending)
 }
 
 // consistent checks the metadata once per pass. While MetadataConsistent
@@ -207,7 +253,7 @@ func (c *Coordinator) recordPending(ctx context.Context, space *crdv1alpha1.Shar
 // vgcfgrestore ends the stop. On the first pass of a term whose hash
 // matched it writes the copy of 5.2. It reports whether writes may go on.
 func (c *Coordinator) consistent(ctx context.Context, space *crdv1alpha1.SharedSpace, devs []string) (bool, error) {
-	stopped := meta.IsStatusConditionFalse(space.Status.Conditions, crdv1alpha1.SharedSpaceConditionMetadataConsistent)
+	cond, stopped := heldBack(space)
 	if !stopped && c.backedUp {
 		return true, nil
 	}
@@ -222,17 +268,26 @@ func (c *Coordinator) consistent(ctx context.Context, space *crdv1alpha1.SharedS
 		return false, fmt.Errorf("metadata of %s: %w", space.Spec.VGName, err)
 	}
 
-	if mismatch(space, seqno, sum) && !c.recordPending(ctx, space, seqno, sum) {
-		if !stopped {
+	if mismatch(space, seqno, sum) {
+		proven, err := c.recordPending(ctx, space, seqno, sum)
+		if !proven && (!stopped || cond.Reason == ReasonRecordPending) {
 			c.markInconsistent(ctx, space, seqno, sum)
 		}
 
-		return false, nil
+		if !proven {
+			return false, nil
+		}
+
+		if err != nil {
+			return false, errors.Join(ErrRecordPending, err)
+		}
 	}
 
 	if stopped {
 		c.setCondition(ctx, crdv1alpha1.SharedSpaceConditionMetadataConsistent, metav1.ConditionTrue,
-			"Matches", "the on-disk metadata matches the recorded hash")
+			reasonMatches, messageMatches)
+		c.cfg.Log.Info("the on-disk metadata matches the record again; writes resume", "space", c.cfg.SpaceID,
+			"seqno", seqno)
 	}
 
 	if !c.backedUp {
@@ -247,18 +302,26 @@ func (c *Coordinator) consistent(ctx context.Context, space *crdv1alpha1.SharedS
 	return true, nil
 }
 
+// ReasonMetadataChanged is MetadataConsistent's reason, with status False,
+// for the fail-stop of 5.2.
+const ReasonMetadataChanged = "MetadataChanged"
+
 // markInconsistent is the fail-stop of 5.2.
 func (c *Coordinator) markInconsistent(ctx context.Context, space *crdv1alpha1.SharedSpace, seqno int64, sum string) {
-	where := c.lastBackup
-	if where == "" {
-		where = c.backupPath(space.Status.VGSeqno) + " on this node or on a previous coordinator's"
-	} else {
+	where := c.backupPath(space.Status.VGSeqno)
+
+	_, err := os.Stat(where)
+	if err == nil {
 		where += " on node " + c.cfg.Node
+	} else {
+		where += " on a previous coordinator's node"
 	}
 
 	c.setCondition(ctx, crdv1alpha1.SharedSpaceConditionMetadataConsistent, metav1.ConditionFalse,
-		"MetadataChanged", fmt.Sprintf("on-disk metadata has seqno %d sha256 %s, recorded are seqno %d sha256 %s; "+
-			"nothing is written until it is restored, for example from %s (docs/shared-lun.md 5.2)",
+		ReasonMetadataChanged, fmt.Sprintf("on-disk metadata has seqno %d sha256 %s, recorded are seqno %d sha256 %s; "+
+			"nothing is written until they match. A foreign change is undone by restoring the recorded text, %s; "+
+			"a change this coordinator made itself (its log has a line \"metadata command\" for it) is kept by "+
+			"recording the on-disk seqno and hash instead (docs/shared-lun.md 5.2, D58)",
 			seqno, sum, space.Status.VGSeqno, space.Status.VGMetadataSHA256, where))
 	c.cfg.Log.Info("shared space metadata changed behind the coordinator; writes stopped",
 		"space", c.cfg.SpaceID, "seqno", seqno, "recordedSeqno", space.Status.VGSeqno)
@@ -352,8 +415,6 @@ func (c *Coordinator) backup(seqno int64, section []byte) error {
 	if err != nil {
 		return fmt.Errorf("metadata copy: %w", err)
 	}
-
-	c.lastBackup = path
 
 	return c.prune(filepath.Dir(path))
 }
