@@ -103,7 +103,7 @@ Phase 2 uses the lock as phase 1 decided it (D39 to D52): the exclusion is API s
 |---|---|---|
 | acquire | the intent write: the node's report `Activating` with `imageOpenEpoch` at the current epoch, acknowledged; then the direct read (`mayMap`, `pkg/sharedlun/attacher`): the node is the writer at that epoch and `Decide` maps, its entry of the space is `Registered` on an enforced space (D50), and no attachment that is not fenced reports the image open (`NobodyElse`, `pkg/sharedlun/attach`) | attach (8.2); taking the image during a live migration (9.2) |
 | release | the permit removed, the daemon gone and the LV deactivated, and then the report: `Active` with `imageOpenEpoch` empty at the current epoch when the node gives the image up (9.2), `Inactive` with `releasedEpoch` when it detaches (8.3) | detach (8.3); handing the image over (9.2) |
-| lost | the node is in `attach.fenced`: on an enforced space only after its keys were preempted and the preempt verified (D45) | cleanup (8.4) |
+| lost | the node is in `attach.fenced`: on an enforced space only after its keys were preempted, the preempt verified (D45) and the target drained (D57): while the coordinator's entry says `Fenced` and `settling`, the node keeps the volume | cleanup (8.4) |
 
 The controller moves `writerNode` only on a report of the current epoch that says the image is closed (`MoveWriter`), and the new writer's direct read refuses while any other attachment reports it open, so a stale cache in the controller or in a satellite cannot make two openers.
 
