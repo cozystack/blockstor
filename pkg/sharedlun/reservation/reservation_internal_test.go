@@ -21,7 +21,9 @@ package reservation
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -43,6 +45,13 @@ func TestKeyLayout(t *testing.T) {
 
 	if Ours(0x2) {
 		t.Fatal("a key without the marker is not ours")
+	}
+
+	// The prefix logs show is the marker and the node's hash, every
+	// epoch's key starting with it.
+	if p := FormatPrefix("Node-A"); p != fmt.Sprintf("0xb5%08x", NodeHash("node-a")) ||
+		!strings.HasPrefix(FormatKey(key), p) {
+		t.Fatalf("prefix %s of key %s", p, FormatKey(key))
 	}
 }
 

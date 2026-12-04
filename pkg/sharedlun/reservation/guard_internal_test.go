@@ -1,0 +1,248 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/*
+Copyright 2026 Cozystack contributors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package reservation
+
+import (
+	"errors"
+	"slices"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+const stuckWait = 50 * time.Millisecond
+
+// stuckMap is node-b on a map over sdc and sdd, registered on both, with
+// sdd stuck: its commands do not return until release.
+func stuckMap(t *testing.T) (*FakeTarget, Multipath, func()) {
+	t.Helper()
+
+	target := NewFakeTarget()
+	target.Guard.Wait = stuckWait
+	target.Multipath = map[string][]string{"node-a": {"sda"}, "node-b": {"sdc", "sdd"}}
+
+	a, err := target.Opener("node-a").Open("")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ka, kb := Key("node-a", 1), Key("node-b", 1)
+
+	dev, err := target.Opener("node-b").Open("")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, step := range []error{a.Register(0, ka), a.Reserve(ka), dev.Register(0, kb)} {
+		if step != nil {
+			t.Fatal(step)
+		}
+	}
+
+	release := target.StickPath("node-b", "sdd")
+	t.Cleanup(release)
+
+	mp, ok := dev.(Multipath)
+	if !ok {
+		t.Fatal("want a multipath device")
+	}
+
+	return target, mp, release
+}
+
+// Stand finding (E15 d, e): a path whose iSCSI session is in recovery
+// holds its command in the queue, where the command's own timeout does
+// not run. The command is left behind after the guard's wait, the path
+// is left out of the check like a path that is not live, and gets no
+// second command while the first is in flight.
+func TestAStuckPathIsLeftOut(t *testing.T) {
+	t.Parallel()
+
+	target, mp, release := stuckMap(t)
+	kb := Key("node-b", 1)
+	sent := target.Sent("node-b/sdd register")
+
+	start := time.Now()
+
+	err := mp.Register(kb, kb)
+	if err != nil {
+		t.Fatalf("want the check decided by the path that answered, got %v", err)
+	}
+
+	if took := time.Since(start); took > 10*stuckWait {
+		t.Fatalf("the check waited %v for a stuck path", took)
+	}
+
+	if !target.Guard.Stuck("node-b/sdd") {
+		t.Fatal("the stuck command must be in flight")
+	}
+
+	// The next checks do not send a second command to the path.
+	for range 3 {
+		err = mp.Register(kb, kb)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if n := target.Sent("node-b/sdd register") - sent; n != 1 {
+		t.Fatalf("want one command sent to the stuck path, got %d", n)
+	}
+
+	// Reads move on to the path that answers.
+	keys, err := mp.ReadKeys()
+	if err != nil || !slices.Contains(keys, kb) {
+		t.Fatalf("want the keys read through another path, got %v %v", keys, err)
+	}
+
+	release()
+
+	deadline := time.Now().Add(time.Second)
+	for target.Guard.Stuck("node-b/sdd") && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+
+	err = mp.Register(kb, kb)
+	if err != nil || target.Sent("node-b/sdd register")-sent != 2 {
+		t.Fatalf("want the path back in the check once its command returned, got %v", err)
+	}
+}
+
+// With every path stuck the check is undecided, never a lost key, and a
+// reservation or a clear does not move on past a stuck path, where it
+// may still run later.
+func TestEveryPathStuckDecidesNothing(t *testing.T) {
+	t.Parallel()
+
+	target, mp, _ := stuckMap(t)
+	release := target.StickPath("node-b", "sdc")
+	t.Cleanup(release)
+
+	kb := Key("node-b", 1)
+
+	err := mp.Register(kb, kb)
+	if !errors.Is(err, ErrPathStuck) || errors.Is(err, ErrConflict) {
+		t.Fatalf("want the check undecided, got %v", err)
+	}
+
+	err = mp.Register(0, Key("node-b", 2))
+	if !errors.Is(err, ErrPathStuck) {
+		t.Fatalf("want a register on no path that answered to fail, got %v", err)
+	}
+
+	_, mp2, _ := stuckMap(t)
+
+	// sdd is stuck, sdc comes first and answers.
+	err = mp2.Reserve(kb)
+	if errors.Is(err, ErrPathStuck) {
+		t.Fatalf("a reservation through the path that answers must not wait for a stuck one: %v", err)
+	}
+
+	// An unregister leaves the stuck path out, as a path that is not live.
+	err = mp2.Register(kb, 0)
+	if err != nil {
+		t.Fatalf("want the unregister decided by the path that answered, got %v", err)
+	}
+}
+
+// A reservation or a clear whose first path is stuck is not sent through
+// another path: the stuck one may still run. Reads and a preempt move on.
+func TestReserveAndClearDoNotMoveOnPastAStuckPath(t *testing.T) {
+	t.Parallel()
+
+	target, mp, sdd := stuckMap(t)
+	sdd()
+
+	release := target.StickPath("node-b", "sdc")
+	t.Cleanup(release)
+
+	kb := Key("node-b", 1)
+
+	keys, err := mp.ReadKeys()
+	if err != nil || !slices.Contains(keys, kb) {
+		t.Fatalf("want the keys read through the next path, got %v %v", keys, err)
+	}
+
+	err = mp.PreemptAbort(kb, Key("node-a", 1))
+	if err != nil || target.Sent("node-b/sdd preempt-abort") != 1 {
+		t.Fatalf("want the preempt sent through the next path, got %v", err)
+	}
+
+	for name, cmd := range map[string]func() error{
+		"reserve": func() error { return mp.Reserve(kb) },
+		"clear":   func() error { return mp.Clear(kb) },
+	} {
+		err := cmd()
+		if !errors.Is(err, ErrPathStuck) || target.Sent("node-b/sdd "+name) != 0 {
+			t.Fatalf("%s: want it refused at the stuck path, got %v", name, err)
+		}
+	}
+}
+
+type closeCounter struct {
+	Device
+
+	closed atomic.Int32
+}
+
+func (c *closeCounter) Close() error {
+	c.closed.Add(1)
+
+	return nil
+}
+
+// A device stays open under a command in flight and is closed once the
+// command returned.
+func TestAStuckPathIsClosedOnceItsCommandReturned(t *testing.T) {
+	t.Parallel()
+
+	target := NewFakeTarget()
+	target.Multipath = map[string][]string{"node-b": {"sdd"}}
+	release := target.StickPath("node-b", "sdd")
+
+	guard := &PathGuard{Wait: stuckWait}
+	dev := &closeCounter{Device: &fakeDevice{t: target, node: "node-b", path: "sdd"}}
+
+	mp, err := NewMultipath([]Path{{Name: "node-b/sdd", Device: dev}}, 0, guard)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = mp.ReadKeys()
+	if !errors.Is(err, ErrPathStuck) {
+		t.Fatalf("want the read stuck, got %v", err)
+	}
+
+	_ = mp.Close()
+
+	if dev.closed.Load() != 0 {
+		t.Fatal("a device must stay open under a command in flight")
+	}
+
+	release()
+
+	deadline := time.Now().Add(time.Second)
+	for dev.closed.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+
+	if dev.closed.Load() != 1 {
+		t.Fatal("the device must be closed once its command returned")
+	}
+}

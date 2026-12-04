@@ -19,11 +19,15 @@ limitations under the License.
 package controller_test
 
 import (
+	"strings"
 	"testing"
+
+	"github.com/go-logr/logr/funcr"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	blockstoriov1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
@@ -51,6 +55,8 @@ type fenceCase struct {
 	// disabled sets spec.reservations Disabled.
 	enforced bool
 	disabled bool
+	// logs, when set, collects the reconciler's log.
+	logs *strings.Builder
 }
 
 func (tc *fenceCase) run(t *testing.T) (client.Client, *blockstoriov1alpha1.SharedSpace) {
@@ -102,7 +108,14 @@ func (tc *fenceCase) run(t *testing.T) (client.Client, *blockstoriov1alpha1.Shar
 	cli := sharedFixture(t, objs...)
 	r := &controllerpkg.FenceReconciler{Client: cli, Store: storek8s.New(cli)}
 
-	_, err := r.Reconcile(t.Context(), reconcile.Request{NamespacedName: client.ObjectKey{Name: "san-a"}})
+	ctx := t.Context()
+	if tc.logs != nil {
+		ctx = log.IntoContext(ctx, funcr.New(func(prefix, args string) {
+			tc.logs.WriteString(prefix + " " + args + "\n")
+		}, funcr.Options{}))
+	}
+
+	_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKey{Name: "san-a"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -189,6 +202,56 @@ func TestFenceDecision(t *testing.T) {
 
 			if got.Fenced && got.Evidence == "" {
 				t.Fatalf("a fence without its evidence: %+v", got)
+			}
+		})
+	}
+}
+
+// Every fence decision the controller writes is logged with the node,
+// its key prefix and epoch, so an operator can reconstruct a fence
+// (E12a retest).
+func TestFenceDecisionsAreLogged(t *testing.T) {
+	t.Parallel()
+
+	enabled := blockstoriov1alpha1.SharedSpaceReservationsEnabled
+	verified := seen(blockstoriov1alpha1.SharedSpaceNodeFenced, 1, true, "")
+
+	for name, tc := range map[string]struct {
+		fenceCase
+
+		want string
+	}{
+		"fenced": {
+			fenceCase: fenceCase{state: enabled, members: member(1, false), tainted: true},
+			want:      `"msg"="shared space member fenced; the coordinator preempts its keys"`,
+		},
+		"preempt recorded": {
+			fenceCase: fenceCase{state: enabled, members: member(1, true), observed: verified, tainted: true},
+			want:      `"msg"="shared space member's preempt verified and recorded; its volumes are released"`,
+		},
+		"admitted again": {
+			fenceCase: fenceCase{state: enabled, members: member(1, true), observed: verified},
+			want:      `"msg"="fenced shared space member admitted again at a new epoch"`,
+		},
+		"registration lost": {fenceCase: fenceCase{
+			state: enabled, members: member(1, false),
+			observed: seen(blockstoriov1alpha1.SharedSpaceNodeUnregistered, 1, false, reservation.ReasonRegistrationLost),
+		}, want: `"msg"="shared space member lost its registration; it registers again at a new epoch"`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			tc.logs = &strings.Builder{}
+			tc.run(t)
+
+			out := tc.logs.String()
+			for _, want := range []string{
+				tc.want, `"space"="san-a"`, `"node"="n1"`,
+				`"keyPrefix"="` + reservation.FormatPrefix("n1") + `"`,
+			} {
+				if !strings.Contains(out, want) {
+					t.Fatalf("log lacks %s:\n%s", want, out)
+				}
 			}
 		})
 	}

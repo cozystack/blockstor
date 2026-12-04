@@ -133,9 +133,19 @@ func (r *Runner) register(ctx context.Context, spaceID string) error {
 
 	defer func() { _ = dev.Close() }()
 
-	// Reported after this pass's check, so a path is added only on a pass
-	// after the entry says Multipath (D52).
-	defer r.reportKind(ctx, spaceID, dev)
+	// Reported before any command of the pass: the kind and the map's
+	// command bound come from sysfs, so a path whose command does not
+	// return cannot delay them, and the coordinator settles a fence of
+	// this node for the bound of every path, a stuck one included. A path
+	// is added only on a pass after the entry said Multipath with a bound
+	// that covers the map (D52), and a fresh entry is reported once
+	// written, at the end of the pass.
+	pending := r.reportKind(ctx, spaceID, dev)
+	if pending != nil {
+		ctx = context.WithValue(ctx, reportedThisPass{}, pending)
+	}
+
+	defer func() { _ = r.reportKind(ctx, spaceID, dev) }()
 
 	done, err := r.atEpoch(ctx, space, dev, member, devs)
 	if done || err != nil {
@@ -498,7 +508,11 @@ func (r *Runner) check(ctx context.Context, spaceID string, dev reservation.Devi
 	if mp, isMP := dev.(reservation.Multipath); isMP && errors.Is(err, reservation.ErrPartial) {
 		var lost bool
 
-		lost, err = r.addPaths(ctx, spaceID, mp, member, key, devs)
+		lost, err = false, reportedNow(ctx)
+		if err == nil {
+			lost, err = r.addPaths(ctx, spaceID, mp, member, key, devs)
+		}
+
 		ok = !lost && err == nil
 
 		if lost {
@@ -925,12 +939,27 @@ func (r *Runner) writeEntry(ctx context.Context, spaceID string, member crdv1alp
 	})
 }
 
+// reportedThisPass carries, in a pass's context, why no path may be added
+// in it: the pass changed the device kind or the bound in the entry.
+type reportedThisPass struct{}
+
+// reportedNow is why no path may be added in the pass of ctx, nil when
+// one may.
+func reportedNow(ctx context.Context) error {
+	pending, _ := ctx.Value(reportedThisPass{}).(error)
+
+	return pending
+}
+
 // reportKind writes in the node's entry, when there is one, how the node
 // reaches the LUN (D52) and, on a multipath map, how long a command to
 // one of its paths can still reach the target (M1 of review r6). It
 // compares against a direct read and writes only those fields, so a
-// stale cache neither skips nor undoes the report (m1 of review r6).
-func (r *Runner) reportKind(ctx context.Context, spaceID string, dev reservation.Device) {
+// stale cache neither skips nor undoes the report (m1 of review r6). It
+// answers, after a write, why no path may be added in this pass:
+// errNotReportedMultipath when the kind changed, errBoundNotReported when
+// only the bound did; nil when nothing was written.
+func (r *Runner) reportKind(ctx context.Context, spaceID string, dev reservation.Device) error {
 	kind := crdv1alpha1.SharedSpaceNodeSinglePath
 
 	var bound int32
@@ -944,11 +973,14 @@ func (r *Runner) reportKind(ctx context.Context, spaceID string, dev reservation
 
 	err := r.reader().Get(ctx, client.ObjectKey{Name: spaceID}, &space)
 	if err != nil {
-		return
+		r.Log.Info("read the shared space to report the device kind", "space", spaceID, "err", err)
+
+		return nil
 	}
 
-	if seen, ok := attach.Observed(&space, r.Node); !ok || (seen.Device == kind && seen.PathCommandBoundSeconds == bound) {
-		return
+	seen, ok := attach.Observed(&space, r.Node)
+	if !ok || (seen.Device == kind && seen.PathCommandBoundSeconds == bound) {
+		return nil
 	}
 
 	err = r.updateSpace(ctx, spaceID, func(s *crdv1alpha1.SharedSpaceStatus) {
@@ -961,7 +993,15 @@ func (r *Runner) reportKind(ctx context.Context, spaceID string, dev reservation
 	})
 	if err != nil {
 		r.Log.Info("report the device kind", "space", spaceID, "err", err)
+
+		return nil
 	}
+
+	if seen.Device != kind {
+		return errNotReportedMultipath
+	}
+
+	return errBoundNotReported
 }
 
 func (r *Runner) conflictsUnwatched() string {

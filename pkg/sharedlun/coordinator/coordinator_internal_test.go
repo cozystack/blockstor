@@ -31,6 +31,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -58,9 +59,11 @@ func newClient(t *testing.T, objs ...client.Object) client.Client {
 
 	scheme := runtime.NewScheme()
 
-	err := crdv1alpha1.AddToScheme(scheme)
-	if err != nil {
-		t.Fatal(err)
+	for _, add := range []func(*runtime.Scheme) error{crdv1alpha1.AddToScheme, corev1.AddToScheme} {
+		err := add(scheme)
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	return fake.NewClientBuilder().WithScheme(scheme).
@@ -738,12 +741,288 @@ func TestRecordOnlyByTheCoordinator(t *testing.T) {
 	cli := newClient(t, space)
 
 	err := leading(t, cli, lvm).record(t.Context(), space, []string{"/dev/sdb"})
-	if err != nil {
-		t.Fatal(err)
+	if !errors.Is(err, ErrNotRecorded) {
+		t.Fatalf("record without the role: %v", err)
 	}
 
 	if got := getSpace(t, cli).Status.VGMetadataSHA256; got != "recorded-by-node-b" {
 		t.Fatalf("recorded %q over node-b's", got)
+	}
+
+	// B7: the caller's copy keeps the record the space holds; a copy
+	// that moved on would make the next check mistake this node's own
+	// write for a foreign one, or a foreign one for this node's.
+	if space.Status.VGMetadataSHA256 != "recorded-by-node-b" {
+		t.Fatalf("local copy moved to %q though nothing was recorded", space.Status.VGMetadataSHA256)
+	}
+}
+
+// clearCoordinator empties status.coordinator, as a status write under an
+// older CRD schema did on the stand (B7).
+func clearCoordinator(t *testing.T, cli client.Client) {
+	t.Helper()
+
+	space := getSpace(t, cli)
+	space.Status.Coordinator = crdv1alpha1.SharedSpaceCoordinator{}
+
+	err := cli.Status().Update(t.Context(), &space)
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// B7: status.coordinator lost mid-term is written again before the next
+// write, so the write is recorded and the pass after it does not take it
+// for a foreign one.
+func TestTheCoordinatorIsReassertedEveryPass(t *testing.T) {
+	t.Parallel()
+
+	lvm := vg.NewFake()
+	cli := newClient(t, initialised(lvm), volume("pvc-1"), blockstorNode(self))
+	c := leading(t, cli, lvm)
+
+	err := c.pass(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	clearCoordinator(t, cli)
+
+	for _, name := range []string{"pvc-2", "pvc-3"} {
+		err = cli.Create(t.Context(), volume(name))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		err = c.pass(t.Context())
+		if err != nil {
+			t.Fatalf("pass for %s: %v", name, err)
+		}
+	}
+
+	space := getSpace(t, cli)
+	if space.Status.Coordinator.Node != self || space.Status.VGSeqno != lvm.Seqno ||
+		meta.IsStatusConditionFalse(space.Status.Conditions, crdv1alpha1.SharedSpaceConditionMetadataConsistent) {
+		t.Fatalf("coordinator %q, recorded seqno %d of %d, conditions %+v",
+			space.Status.Coordinator.Node, space.Status.VGSeqno, lvm.Seqno, space.Status.Conditions)
+	}
+
+	if getVolume(t, cli, "pvc-3").Status.Phase != crdv1alpha1.SharedVolumePhaseReady {
+		t.Fatal("pvc-3 not created")
+	}
+}
+
+// A coordinator.node naming another node while this one holds the Lease
+// stops the pass before anything is written.
+func TestAnotherCoordinatorStopsThePass(t *testing.T) {
+	t.Parallel()
+
+	lvm := vg.NewFake()
+	space := initialised(lvm)
+	space.Status.Coordinator.Node = "node-b"
+	cli := newClient(t, space, volume("pvc-1"), blockstorNode(self))
+
+	err := leading(t, cli, lvm).pass(t.Context())
+	if !errors.Is(err, ErrCoordinatorTaken) || len(lvm.Writes()) != 0 {
+		t.Fatalf("err %v, writes %v", err, lvm.Writes())
+	}
+
+	if got := getSpace(t, cli).Status.Coordinator.Node; got != "node-b" {
+		t.Fatalf("coordinator.node overwritten with %q", got)
+	}
+}
+
+// The controller empties coordinator.node when it fences this node (9.2);
+// a coordinator still holding the Lease does not write it back, on a
+// space without reservations too, where nothing else would stop it.
+func TestAFencedCoordinatorDoesNotReassert(t *testing.T) {
+	t.Parallel()
+
+	cases := map[string]func(*crdv1alpha1.SharedSpace) []client.Object{
+		"tainted": func(*crdv1alpha1.SharedSpace) []client.Object {
+			return []client.Object{blockstorNode(self), taintedNode(self)}
+		},
+		"node object gone": func(*crdv1alpha1.SharedSpace) []client.Object { return nil },
+		"member fenced": func(space *crdv1alpha1.SharedSpace) []client.Object {
+			space.Spec.Members = []crdv1alpha1.SharedSpaceMember{{Node: self, KeyEpoch: 2, Fenced: true}}
+
+			return []client.Object{blockstorNode(self)}
+		},
+	}
+
+	for name, setup := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			lvm := vg.NewFake()
+			space := initialised(lvm)
+			space.Status.Coordinator.Node = ""
+			objs := append(setup(space), space, volume("pvc-1"))
+			cli := newClient(t, objs...)
+
+			err := leading(t, cli, lvm).pass(t.Context())
+			if !errors.Is(err, ErrFencedSelf) || len(lvm.Writes()) != 0 {
+				t.Fatalf("err %v, writes %v", err, lvm.Writes())
+			}
+
+			if got := getSpace(t, cli).Status.Coordinator.Node; got != "" {
+				t.Fatalf("coordinator.node written back as %q", got)
+			}
+		})
+	}
+}
+
+// unrecordedWrite has the coordinator write once while status.coordinator
+// is empty, so the write's record fails, as on the stand (B7).
+func unrecordedWrite(t *testing.T, cli client.Client, lvm *vg.Fake, c *Coordinator) {
+	t.Helper()
+
+	clearCoordinator(t, cli)
+
+	space := getSpace(t, cli)
+
+	err := c.write(t.Context(), &space, []string{"/dev/sdb"}, func(ctx context.Context) error {
+		return lvm.LVCreate(ctx, vgName, nil, "pvc-own_00000", 4096, nil)
+	})
+	if !errors.Is(err, ErrNotRecorded) {
+		t.Fatalf("write without coordinator.node: %v", err)
+	}
+}
+
+// B7: a write whose record failed is this node's own; the next pass
+// proves it from the pending note (the record checked before the command,
+// the metadata read after it) and records it instead of stopping, also
+// when an earlier pass already stopped the space for it.
+func TestAnUnrecordedOwnWriteIsRecordedLater(t *testing.T) {
+	t.Parallel()
+
+	for _, stopped := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stopped=%v", stopped), func(t *testing.T) {
+			t.Parallel()
+
+			lvm := vg.NewFake()
+			cli := newClient(t, initialised(lvm), volume("pvc-1"), blockstorNode(self))
+			c := leading(t, cli, lvm)
+
+			err := c.pass(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			unrecordedWrite(t, cli, lvm, c)
+
+			if stopped {
+				c.setCondition(t.Context(), crdv1alpha1.SharedSpaceConditionMetadataConsistent,
+					metav1.ConditionFalse, "MetadataChanged", "test")
+			}
+
+			err = cli.Create(t.Context(), volume("pvc-2"))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			_ = c.pass(t.Context())
+
+			// The write of the next pass proves its predecessor itself:
+			// no stop, not even for one pass.
+			if !stopped && meta.IsStatusConditionFalse(getSpace(t, cli).Status.Conditions,
+				crdv1alpha1.SharedSpaceConditionMetadataConsistent) {
+				t.Fatal("the space stopped for this node's own write")
+			}
+
+			_ = c.pass(t.Context())
+
+			space := getSpace(t, cli)
+			if space.Status.VGSeqno != lvm.Seqno ||
+				meta.IsStatusConditionFalse(space.Status.Conditions, crdv1alpha1.SharedSpaceConditionMetadataConsistent) ||
+				getVolume(t, cli, "pvc-2").Status.Phase != crdv1alpha1.SharedVolumePhaseReady {
+				t.Fatalf("recorded seqno %d of %d, conditions %+v",
+					space.Status.VGSeqno, lvm.Seqno, space.Status.Conditions)
+			}
+
+			_, err = os.Stat(c.pendingPath())
+			if !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("pending note left: %v", err)
+			}
+		})
+	}
+}
+
+// The pending note proves a write only against the record it was checked
+// against: a record that moved on since, by anyone, is not this node's to
+// overwrite, and the space stops.
+func TestAPendingNoteNeedsItsBaseRecord(t *testing.T) {
+	t.Parallel()
+
+	lvm := vg.NewFake()
+	cli := newClient(t, initialised(lvm), volume("pvc-1"), blockstorNode(self))
+	c := leading(t, cli, lvm)
+
+	err := c.pass(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	unrecordedWrite(t, cli, lvm, c)
+
+	space := getSpace(t, cli)
+	space.Status.VGSeqno = 1
+	space.Status.VGMetadataSHA256 = "recorded-by-someone-else"
+
+	err = cli.Status().Update(t.Context(), &space)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = cli.Create(t.Context(), volume("pvc-2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_ = c.pass(t.Context())
+
+	space = getSpace(t, cli)
+	if !meta.IsStatusConditionFalse(space.Status.Conditions, crdv1alpha1.SharedSpaceConditionMetadataConsistent) ||
+		space.Status.VGMetadataSHA256 != "recorded-by-someone-else" {
+		t.Fatalf("recorded %q, conditions %+v", space.Status.VGMetadataSHA256, space.Status.Conditions)
+	}
+}
+
+// The pending note proves only the exact metadata this node read after
+// its command: a foreign write on top of it still stops the space.
+func TestAPendingNoteDoesNotCoverAForeignWrite(t *testing.T) {
+	t.Parallel()
+
+	lvm := vg.NewFake()
+	cli := newClient(t, initialised(lvm), volume("pvc-1"), blockstorNode(self))
+	c := leading(t, cli, lvm)
+
+	err := c.pass(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	recorded := getSpace(t, cli).Status.VGSeqno
+
+	unrecordedWrite(t, cli, lvm, c)
+
+	lvm.Extra = "\tsecond-writer = 1\n"
+
+	err = cli.Create(t.Context(), volume("pvc-2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	before := len(lvm.Writes())
+
+	_ = c.pass(t.Context())
+	_ = c.pass(t.Context())
+
+	space := getSpace(t, cli)
+	if !meta.IsStatusConditionFalse(space.Status.Conditions, crdv1alpha1.SharedSpaceConditionMetadataConsistent) ||
+		space.Status.VGSeqno != recorded || len(lvm.Writes()) != before {
+		t.Fatalf("recorded seqno %d (was %d), conditions %+v, writes %v",
+			space.Status.VGSeqno, recorded, space.Status.Conditions, lvm.Writes()[before:])
 	}
 }
 
