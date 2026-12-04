@@ -2561,14 +2561,19 @@ func (r *Reconciler) restoreTargetOnDisk(ctx context.Context, provider storage.P
 
 // recordRestoreClonedHere records, once, whether this process cloned or
 // received the snapshot into a volume that was not on disk before. The
-// first record stands: every later pass finds the volume on disk.
+// first record stands: every later pass finds the volume on disk. A
+// positive clone is also persisted as a StateDir marker so a genuine
+// clone keeps its restore fast path across a satellite restart.
 func (r *Reconciler) recordRestoreClonedHere(rdName string, volNum int32, cloned bool) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
-
 	key := restoreSeedKey(rdName, volNum)
 	if _, known := r.restoreClonedHere[key]; !known {
 		r.restoreClonedHere[key] = cloned
+	}
+	r.mu.Unlock()
+
+	if cloned {
+		r.writeCloneProof(rdName, volNum)
 	}
 }
 
@@ -2589,8 +2594,6 @@ func (r *Reconciler) forgetResource(rdName string, volNums []int32) {
 // that went with it.
 func (r *Reconciler) forgetRestoreRecord(rdName string, volNum int32) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
-
 	key := restoreSeedKey(rdName, volNum)
 	delete(r.restoreBlankFallback, key)
 	delete(r.restoreClonedHere, key)
@@ -2598,6 +2601,9 @@ func (r *Reconciler) forgetRestoreRecord(rdName string, volNum int32) {
 	delete(r.metadataSlots, growKey(rdName, volNum))
 	delete(r.luksHeaders, growKey(rdName, volNum))
 	delete(r.luksUnfitted, growKey(rdName, volNum))
+	r.mu.Unlock()
+
+	r.removeCloneProof(rdName, volNum)
 }
 
 // bumpRestoreSnapshotMissing increments and returns the consecutive
@@ -2689,28 +2695,39 @@ func (r *Reconciler) crossNodeClone(
 // volume as a copy of the snapshot on a pass after the one that created it.
 func (r *Reconciler) recordRestoreBlankFallback(rdName string, volNum int32, blank bool) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
-
 	key := restoreSeedKey(rdName, volNum)
 	if !blank && r.restoreBlankFallback[key] {
+		r.mu.Unlock()
+
 		return
 	}
 
 	r.restoreBlankFallback[key] = blank
+	r.mu.Unlock()
+
+	if blank {
+		r.removeCloneProof(rdName, volNum)
+	}
 }
 
 // isRestoredFromSnapshot reports whether the given (resource, volume) was
-// materialised from the snapshot on this node by this process, by a local
-// clone or a cross-node receive into a volume that was not on disk before.
-// False when nothing is recorded, when the volume was already there, or
-// for a blank fallback, which leaves the volume to the ordinary seed path.
+// materialised from the snapshot on this node, by a local clone or a
+// cross-node receive into a volume that was not on disk before. The proof
+// may be the current process's record or the durable StateDir marker left
+// by an earlier process. False when nothing is recorded, when the volume
+// was already there, or for a blank fallback.
 func (r *Reconciler) isRestoredFromSnapshot(rdName string, volNum int32) bool {
 	r.mu.Lock()
-	defer r.mu.Unlock()
-
 	key := restoreSeedKey(rdName, volNum)
+	cloned := r.restoreClonedHere[key]
+	blank := r.restoreBlankFallback[key]
+	r.mu.Unlock()
 
-	return r.restoreClonedHere[key] && !r.restoreBlankFallback[key]
+	if blank {
+		return false
+	}
+
+	return cloned || r.hasCloneProof(rdName, volNum)
 }
 
 // isRestoreBlankFallback reports whether the given (resource, volume) was
@@ -2727,6 +2744,39 @@ func (r *Reconciler) isRestoreBlankFallback(rdName string, volNum int32) bool {
 // restoreSeedKey builds the map key for the blank-fallback table.
 func restoreSeedKey(rdName string, volNum int32) string {
 	return rdName + "/" + strconv.Itoa(int(volNum))
+}
+
+// cloneProofPath is the durable per-volume marker that this node genuinely
+// cloned/received the restore source into a volume that was not on disk
+// before. It lives beside the other per-resource state files in StateDir.
+func (r *Reconciler) cloneProofPath(rdName string, volNum int32) string {
+	return filepath.Join(r.cfg.StateDir, fmt.Sprintf("%s_%05d.cloned", rdName, volNum))
+}
+
+func (r *Reconciler) writeCloneProof(rdName string, volNum int32) {
+	if r.cfg.StateDir == "" {
+		return
+	}
+
+	_ = os.WriteFile(r.cloneProofPath(rdName, volNum), []byte("cloned\n"), 0o600)
+}
+
+func (r *Reconciler) hasCloneProof(rdName string, volNum int32) bool {
+	if r.cfg.StateDir == "" {
+		return false
+	}
+
+	_, err := os.Stat(r.cloneProofPath(rdName, volNum))
+
+	return err == nil
+}
+
+func (r *Reconciler) removeCloneProof(rdName string, volNum int32) {
+	if r.cfg.StateDir == "" {
+		return
+	}
+
+	_ = os.Remove(r.cloneProofPath(rdName, volNum))
 }
 
 // tearDownRemovedPeers runs `drbdadm del-peer` AND `drbdmeta
