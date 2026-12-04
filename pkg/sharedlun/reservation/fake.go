@@ -82,6 +82,13 @@ type FakeTarget struct {
 	// target's lock, with the command's port: a test makes another node
 	// act between two commands of a node.
 	BeforeRegister func(port string, oldKey, newKey uint64)
+	// StuckPaths are the paths, as "<node>/<path>", whose commands do not
+	// return until the channel is closed, as on a path whose iSCSI
+	// session is in recovery (StickPath).
+	StuckPaths map[string]chan struct{}
+	// Guard runs the commands of the multipath paths this target's
+	// openers open; a test shortens its Wait.
+	Guard *PathGuard
 	// Caps is what REPORT CAPABILITIES answers; CapsErr replaces it.
 	Caps    Capabilities
 	CapsErr error
@@ -96,7 +103,46 @@ func NewFakeTarget() *FakeTarget {
 		regs:  map[string]uint64{},
 		ports: map[string]string{},
 		Caps:  Capabilities{PTPLCapable: true, PTPLActive: true, TypeMaskValid: true, WriteExclusiveAllRegistrants: true},
+		Guard: &PathGuard{},
 	}
+}
+
+// StickPath makes every command on one path of a multipath node block
+// until release is called; release lets the blocked commands run.
+func (t *FakeTarget) StickPath(node, path string) func() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	if t.StuckPaths == nil {
+		t.StuckPaths = map[string]chan struct{}{}
+	}
+
+	ch := make(chan struct{})
+	t.StuckPaths[node+"/"+path] = ch
+
+	return sync.OnceFunc(func() {
+		t.mu.Lock()
+		delete(t.StuckPaths, node+"/"+path)
+		t.mu.Unlock()
+		close(ch)
+	})
+}
+
+// Sent counts the commands logged so far whose entry starts with prefix,
+// such as "node-b/sdd register".
+func (t *FakeTarget) Sent(prefix string) int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	n := 0
+
+	for _, entry := range t.Log {
+		if strings.HasPrefix(entry, prefix) {
+			n++
+		}
+	}
+
+	return n
 }
 
 // Opener returns node's opener: every path opens the LUN through the
@@ -244,11 +290,11 @@ func (o fakeOpener) Open(path string) (Device, error) {
 
 	for _, name := range names {
 		if !down[name] {
-			live = append(live, Path{Name: name, Device: &fakeDevice{t: o.t, node: o.node, path: name}})
+			live = append(live, Path{Name: name, id: o.node + "/" + name, Device: &fakeDevice{t: o.t, node: o.node, path: name}})
 		}
 	}
 
-	return NewMultipath(live, bound)
+	return NewMultipath(live, bound, o.t.Guard)
 }
 
 type fakeDevice struct {
@@ -419,8 +465,8 @@ func (d *fakeDevice) name() string {
 	return d.node + "/" + d.path
 }
 
-// begin locks the target, logs the command and answers ErrNotSupported
-// on an unsupported target.
+// begin locks the target, logs the command, waits while its path is
+// stuck, and answers ErrNotSupported on an unsupported target.
 func (d *fakeDevice) begin(command string, args ...uint64) (string, error) {
 	d.t.mu.Lock()
 
@@ -433,6 +479,14 @@ func (d *fakeDevice) begin(command string, args ...uint64) (string, error) {
 	}
 
 	d.t.Log = append(d.t.Log, entry.String())
+
+	// A command on a stuck path is logged as sent and waits for the
+	// path, outside the lock.
+	if stuck := d.t.StuckPaths[d.name()]; stuck != nil {
+		d.t.mu.Unlock()
+		<-stuck
+		d.t.mu.Lock()
+	}
 
 	if d.t.Unsupported {
 		return "", fmt.Errorf("%w: fake target", ErrNotSupported)

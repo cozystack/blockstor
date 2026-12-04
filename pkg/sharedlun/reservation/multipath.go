@@ -36,6 +36,9 @@ type Path struct {
 
 	// Name is the path's block device, such as sdc.
 	Name string
+	// id names the path to the guard when Name is not unique, as the
+	// fake target's paths of several nodes are.
+	id string
 }
 
 // Multipath is the Device of a multipath map (D52): reads and the
@@ -80,12 +83,25 @@ func (p Path) RegisterNoRetry(oldKey, newKey uint64) error {
 
 // NewMultipath is the Device over the live paths of a map, with the
 // map's command bound (zero for unknown). At least one path is needed.
-func NewMultipath(paths []Path, bound time.Duration) (Multipath, error) {
+// Every command on a path runs under guard, so a path whose command does
+// not return is left out after the guard's wait (ErrPathStuck) and never
+// holds the caller longer.
+func NewMultipath(paths []Path, bound time.Duration, guard *PathGuard) (Multipath, error) {
 	if len(paths) == 0 {
 		return nil, fmt.Errorf("%w: no path of the multipath map is live", ErrTransient)
 	}
 
-	return &multipath{paths: paths, bound: bound}, nil
+	guarded := make([]Path, 0, len(paths))
+	for _, path := range paths {
+		id := path.id
+		if id == "" {
+			id = path.Name
+		}
+
+		guarded = append(guarded, Path{Name: path.Name, id: id, Device: guardedPath{dev: path.Device, name: id, guard: guard}})
+	}
+
+	return &multipath{paths: guarded, bound: bound}, nil
 }
 
 type multipath struct {
@@ -140,22 +156,25 @@ func (m *multipath) Register(oldKey, newKey uint64) error {
 	}
 }
 
+// Reserve and Clear do not move on past a stuck path: the command may
+// still run there later, and a second one through another path would
+// act twice. A preempt may: a late one finds the victim gone.
 func (m *multipath) Reserve(key uint64) error {
-	return m.first(true, func(path Path) error { return path.Reserve(key) })
+	return m.first(true, false, func(path Path) error { return path.Reserve(key) })
 }
 
 func (m *multipath) PreemptAbort(key, victim uint64) error {
-	return m.first(true, func(path Path) error { return path.PreemptAbort(key, victim) })
+	return m.first(true, true, func(path Path) error { return path.PreemptAbort(key, victim) })
 }
 
 func (m *multipath) Clear(key uint64) error {
-	return m.first(true, func(path Path) error { return path.Clear(key) })
+	return m.first(true, false, func(path Path) error { return path.Clear(key) })
 }
 
 func (m *multipath) ReadKeys() ([]uint64, error) {
 	var keys []uint64
 
-	err := m.first(false, func(path Path) error {
+	err := m.first(false, true, func(path Path) error {
 		var err error
 
 		keys, err = path.ReadKeys()
@@ -169,7 +188,7 @@ func (m *multipath) ReadKeys() ([]uint64, error) {
 func (m *multipath) ReadReservation() (Reservation, error) {
 	var rsv Reservation
 
-	err := m.first(false, func(path Path) error {
+	err := m.first(false, true, func(path Path) error {
 		var err error
 
 		rsv, err = path.ReadReservation()
@@ -183,7 +202,7 @@ func (m *multipath) ReadReservation() (Reservation, error) {
 func (m *multipath) Capabilities() (Capabilities, error) {
 	var caps Capabilities
 
-	err := m.first(false, func(path Path) error {
+	err := m.first(false, true, func(path Path) error {
 		var err error
 
 		caps, err = path.Capabilities()
@@ -194,10 +213,13 @@ func (m *multipath) Capabilities() (Capabilities, error) {
 	return caps, err
 }
 
+// check is the register over itself on every path. A stuck path is left
+// out, as a path that is not live; with every path stuck the check is
+// undecided.
 func (m *multipath) check(key uint64) error {
 	var held, missing int
 
-	var errs []error
+	var errs, stuck []error
 
 	for _, path := range m.paths {
 		err := path.Register(key, key)
@@ -207,6 +229,8 @@ func (m *multipath) check(key uint64) error {
 			held++
 		case errors.Is(err, ErrConflict):
 			missing++
+		case errors.Is(err, ErrPathStuck):
+			stuck = append(stuck, fmt.Errorf("path %s: %w", path.Name, err))
 		default:
 			errs = append(errs, fmt.Errorf("path %s: %w", path.Name, err))
 		}
@@ -215,6 +239,8 @@ func (m *multipath) check(key uint64) error {
 	switch {
 	case len(errs) > 0:
 		return errors.Join(errs...)
+	case held == 0 && missing == 0:
+		return errors.Join(stuck...)
 	case held == 0:
 		return ErrConflict
 	case missing > 0:
@@ -225,14 +251,26 @@ func (m *multipath) check(key uint64) error {
 }
 
 // each runs fn on every path and joins the failures with the path names.
+// A stuck path is left out, as a path that is not live, unless every path
+// is: the paths that answered decide, and the check of a later pass, or
+// the path add of D52, deals with the stuck one once it is back.
 func (m *multipath) each(fn func(Path) error) error {
-	var errs []error
+	var errs, stuck []error
 
 	for _, path := range m.paths {
 		err := fn(path)
-		if err != nil {
+
+		switch {
+		case err == nil:
+		case errors.Is(err, ErrPathStuck):
+			stuck = append(stuck, fmt.Errorf("path %s: %w", path.Name, err))
+		default:
 			errs = append(errs, fmt.Errorf("path %s: %w", path.Name, err))
 		}
+	}
+
+	if len(stuck) == len(m.paths) {
+		return errors.Join(stuck...)
 	}
 
 	return errors.Join(errs...)
@@ -241,9 +279,9 @@ func (m *multipath) each(fn func(Path) error) error {
 // first runs fn on the paths in order until one answers: a transient
 // failure moves on to the next path, and so does a conflict when
 // nextOnConflict (a command that needs this node's registration, which a
-// path that came back may not have yet). Every failure is returned when
-// no path answers.
-func (m *multipath) first(nextOnConflict bool, fn func(Path) error) error {
+// path that came back may not have yet), and a stuck path when
+// nextOnStuck. Every failure is returned when no path answers.
+func (m *multipath) first(nextOnConflict, nextOnStuck bool, fn func(Path) error) error {
 	var errs []error
 
 	for _, path := range m.paths {
@@ -254,7 +292,8 @@ func (m *multipath) first(nextOnConflict bool, fn func(Path) error) error {
 
 		errs = append(errs, fmt.Errorf("path %s: %w", path.Name, err))
 
-		moveOn := errors.Is(err, ErrTransient) || (nextOnConflict && errors.Is(err, ErrConflict))
+		moveOn := errors.Is(err, ErrTransient) || (nextOnConflict && errors.Is(err, ErrConflict)) ||
+			(nextOnStuck && errors.Is(err, ErrPathStuck))
 		if !moveOn {
 			break
 		}
