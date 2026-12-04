@@ -1,0 +1,172 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/*
+Copyright 2026 Cozystack contributors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller_test
+
+import (
+	"context"
+	"slices"
+	"testing"
+
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+
+	blockstoriov1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	controllerpkg "github.com/cozystack/blockstor/internal/controller"
+	"github.com/cozystack/blockstor/pkg/store/k8s"
+)
+
+func lostPool(lost bool) *blockstoriov1alpha1.StoragePool {
+	pool := &blockstoriov1alpha1.StoragePool{
+		ObjectMeta: metav1.ObjectMeta{Name: "lvm.n2"},
+		Spec:       blockstoriov1alpha1.StoragePoolSpec{NodeName: "n2", PoolName: "lvm", ProviderKind: "LVM"},
+	}
+
+	if lost {
+		pool.Spec.Lost = &blockstoriov1alpha1.StorageLost{At: metav1.Now(), Requester: "admin", Pool: "n2/lvm"}
+	}
+
+	return pool
+}
+
+func reconcilePool(ctx context.Context, t *testing.T, cli client.Client) ctrl.Result {
+	t.Helper()
+
+	rec := &controllerpkg.StoragePoolReconciler{Client: cli, Scheme: cli.Scheme(), Store: k8s.New(cli)}
+
+	res, err := rec.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "lvm.n2"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return res
+}
+
+func poolExists(ctx context.Context, t *testing.T, cli client.Client) bool {
+	t.Helper()
+
+	err := cli.Get(ctx, client.ObjectKey{Name: "lvm.n2"}, &blockstoriov1alpha1.StoragePool{})
+	if apierrors.IsNotFound(err) {
+		return false
+	}
+
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return true
+}
+
+// docs/storage-pool-lost.md 4.3: a lost pool stays while a replica uses
+// it, and goes once it is empty. A pool that is not lost never goes.
+func TestALostPoolGoesOnceEmpty(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+
+	for name, lost := range map[string]bool{"lost": true, "not lost": false} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			replica := &blockstoriov1alpha1.Resource{
+				ObjectMeta: metav1.ObjectMeta{Name: "pvc1.n2"},
+				Spec:       blockstoriov1alpha1.ResourceSpec{ResourceDefinitionName: "pvc1", NodeName: "n2", StoragePool: "lvm"},
+			}
+			cli := fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(lostPool(lost), replica).
+				WithStatusSubresource(&blockstoriov1alpha1.Resource{}, &blockstoriov1alpha1.StoragePool{}).Build()
+
+			if res := reconcilePool(ctx, t, cli); !poolExists(ctx, t, cli) || lost && res.RequeueAfter == 0 {
+				t.Fatalf("a pool with a replica went, or is not looked at again: %+v", res)
+			}
+
+			if err := cli.Delete(ctx, replica); err != nil {
+				t.Fatal(err)
+			}
+
+			reconcilePool(ctx, t, cli)
+
+			if poolExists(ctx, t, cli) == lost {
+				t.Fatalf("empty pool, lost=%v: exists=%v", lost, !lost)
+			}
+		})
+	}
+}
+
+// 4.1: `sp lost` leaves the replica to the normal two-phase delete. Once
+// its Resource is gone, its node id stays taken while a peer still
+// observes it, and is free only after every peer forgot it: a new
+// replica of the definition never gets the id of the lost one while its
+// kernel resource may still be up.
+func TestAReplicaOfALostPoolKeepsItsNodeIDUntilPeersForgetIt(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	scheme := newScheme(t)
+	cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(lostPool(true)).
+		WithStatusSubresource(&blockstoriov1alpha1.Resource{}).Build()
+
+	const rd = "pvc-lost"
+
+	seedReplica(ctx, t, cli, rd, "n0", 0, map[string]int32{rd + ".n1": 1, rd + ".n2": 2})
+	seedReplica(ctx, t, cli, rd, "n1", 1, map[string]int32{rd + ".n0": 0, rd + ".n2": 2})
+	seedReplica(ctx, t, cli, rd, "n2", 2, map[string]int32{rd + ".n0": 0, rd + ".n1": 1})
+
+	// The replica on the lost pool is deleted: its Resource goes after
+	// its satellite downed it, before the peers forgot it.
+	deleteRes(ctx, t, cli, rd, "n2")
+
+	target := newTarget(ctx, t, cli, rd, "n3")
+	rec := &controllerpkg.ResourceReconciler{Client: cli, Scheme: scheme}
+
+	taken, err := rec.CollectTakenNodeIDsForTest(ctx, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !slices.Contains(taken, 2) {
+		t.Fatalf("taken %v: the lost replica's id is free while its peers still observe it", taken)
+	}
+
+	for _, node := range []string{"n0", "n1"} {
+		var res blockstoriov1alpha1.Resource
+		if err := cli.Get(ctx, client.ObjectKey{Name: rd + "." + node}, &res); err != nil {
+			t.Fatal(err)
+		}
+
+		res.Status.Connections = slices.DeleteFunc(res.Status.Connections, func(c blockstoriov1alpha1.ResourceConnectionStatus) bool {
+			return c.PeerDRBDNodeID != nil && *c.PeerDRBDNodeID == 2
+		})
+
+		if err := cli.Status().Update(ctx, &res); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	taken, err = rec.CollectTakenNodeIDsForTest(ctx, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if slices.Contains(taken, 2) {
+		t.Fatalf("taken %v: the id stays taken after every peer forgot it", taken)
+	}
+}

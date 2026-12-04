@@ -239,6 +239,7 @@ func main() {
 	if err := (&controller.StoragePoolReconciler{
 		Client: mgr.GetClient(),
 		Scheme: mgr.GetScheme(),
+		Store:  st,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "storagepool")
 		os.Exit(1)

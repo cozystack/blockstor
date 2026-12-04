@@ -1585,6 +1585,12 @@ func matchesPoolFilter(pool *apiv1.StoragePool, filter *apiv1.AutoSelectFilter, 
 		return false
 	}
 
+	// A pool whose storage was declared lost takes nothing again
+	// (docs/storage-pool-lost.md 4.1).
+	if pool.Lost != nil {
+		return false
+	}
+
 	if filter.StoragePool != "" && !naming.Same(pool.StoragePoolName, filter.StoragePool) {
 		return false
 	}
