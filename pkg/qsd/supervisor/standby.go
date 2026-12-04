@@ -276,12 +276,18 @@ func (v *volume) mapStandby(ctx context.Context) error {
 // node cached while it last had the image are stale once another node
 // wrote it. A request that reads while the image daemon starts waits
 // for it and does not fill the cache from before.
+//
+// BLKFLSBUF writes the device's dirty pages back first, and on a device
+// with no daemon behind it nothing completes them: the flush is bounded
+// like a changing device-mapper call (Q5). One that does not return is
+// left behind, the volume reports it as Stuck and DeviceStuck, and the
+// takeover waits; the next request flushes again once it has returned.
 func (v *volume) flushBuffers(ctx context.Context) error {
 	spec := &v.rec.Spec
 
 	_, err := v.dm().Info(ctx, spec.DMName)
 	if err == nil {
-		err = v.sup.Host.FlushBuffers(spec.DevicePath())
+		err = v.flush(ctx, spec.DevicePath())
 	}
 
 	if err != nil && !errors.Is(err, dm.ErrNotFound) {
@@ -290,7 +296,7 @@ func (v *volume) flushBuffers(ctx context.Context) error {
 
 	disk, err := v.sup.Host.Disk(spec.Name)
 	if err == nil {
-		err = v.sup.Host.FlushBuffers(disk)
+		err = v.flush(ctx, disk)
 	}
 
 	if err != nil && !errors.Is(err, vdpa.ErrNoDisk) {
@@ -539,4 +545,14 @@ func (s *Supervisor) opened(ctx context.Context, dmName, path string) bool {
 	}
 
 	return info.OpenCount > loops
+}
+
+// flush drops the page cache of the block device path, under the bound
+// and the stuck record of the volume's device-mapper device.
+func (v *volume) flush(ctx context.Context, path string) error {
+	host := v.sup.Host
+
+	return v.sup.dm().change(ctx, v.rec.Spec.DMName, "flush "+path, func(context.Context) error {
+		return errors.WithStack(host.FlushBuffers(path))
+	})
 }

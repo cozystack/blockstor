@@ -898,18 +898,13 @@ func (v *volume) put(ctx context.Context, spec *VolumeSpec) result {
 
 	next := Record{Spec: *spec}
 
-	err = v.sup.Store.Put(&next)
-	if err != nil {
-		return result{err: err}
-	}
-
-	changed := v.known && !sameServe(&next.Spec, &v.rec.Spec)
-	taking := v.known && v.rec.Standby != ""
-	v.rec, v.known = next, true
-
-	if taking {
+	if v.known && v.rec.Standby != "" {
 		// The node takes the image (9.2, step 5): the device stays, and
-		// the image daemon goes behind it with the growth loop.
+		// the image daemon goes behind it with the growth loop. The page
+		// cache goes first, while the record still says standby: a
+		// flush that fails or does not return leaves the volume a
+		// standby, and the next request flushes again, so the image is
+		// never opened over a cache that was not dropped.
 		v.stopArming()
 		v.ready = false
 
@@ -918,6 +913,14 @@ func (v *volume) put(ctx context.Context, spec *VolumeSpec) result {
 			return result{err: v.note(err)}
 		}
 	}
+
+	err = v.sup.Store.Put(&next)
+	if err != nil {
+		return result{err: err}
+	}
+
+	changed := v.known && !sameServe(&next.Spec, &v.rec.Spec)
+	v.rec, v.known = next, true
 
 	if changed && v.handle != nil {
 		// A larger virtual size or a new policy: the watcher stops
@@ -1704,6 +1707,8 @@ func (v *volume) note(err error) error {
 		v.blocked = "InUse"
 	case errors.Is(err, ErrHandoverStuck):
 		v.blocked = "HandoverStuck"
+	case errors.Is(err, ErrDMStuck):
+		v.blocked = "DeviceStuck"
 	case errors.Is(err, ErrHeldByPeer):
 		v.blocked = "HeldByPeer"
 	}

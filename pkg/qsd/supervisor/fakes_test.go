@@ -46,9 +46,10 @@ type world struct {
 	// devnums are the device numbers of the disks; the kernel prints a
 	// table back with them in place of the paths it was given.
 	devnums map[string]string
-	// dmGate holds every changing call on a device-mapper device until
-	// it closes, ignoring the call's context: a suspend that waits for
-	// requests nothing answers.
+	// dmGate holds every changing call on a device-mapper device, and a
+	// flush of a device path, until it closes, ignoring the call's
+	// context: a suspend or a writeback that waits for requests nothing
+	// answers.
 	dmGate map[string]chan struct{}
 	// gated counts the calls that waited at a gate.
 	gated int
@@ -376,6 +377,8 @@ func (w *world) Loops(path string) (int, error) {
 }
 
 func (w *world) FlushBuffers(path string) error {
+	w.gate(path)
+
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
