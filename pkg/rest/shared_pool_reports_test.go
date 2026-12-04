@@ -268,3 +268,58 @@ func TestSharedQcow2PoolWarnsOfAFalseFence(t *testing.T) {
 		}
 	}
 }
+
+// Q5 of the qcow2 stand: the satellite of one node stopped updating its
+// pool, and a scheduler took the shared space's free capacity from that
+// stale row. Every node's row of a shared pool shows the capacity the
+// space's coordinator recorded; a node that does not see the volume
+// group keeps its own, empty one.
+func TestSharedPoolRowsShowTheSpaceCapacity(t *testing.T) {
+	st := seedThickDefinition(t)
+	ctx := t.Context()
+
+	stale, err := st.StoragePools().Get(ctx, "n1", "san")
+	must(t, err)
+
+	stale.FreeCapacity, stale.TotalCapacity = 3<<20, 20<<20
+	must(t, st.StoragePools().Update(ctx, &stale))
+
+	blind, err := st.StoragePools().Get(ctx, "n2", "san")
+	must(t, err)
+
+	blind.PoolMissing, blind.FreeCapacity, blind.TotalCapacity = true, 0, 0
+	must(t, st.StoragePools().Update(ctx, &blind))
+
+	space := &crdv1alpha1.SharedSpace{ObjectMeta: metav1.ObjectMeta{Name: "san-a"}}
+	space.Status.TotalCapacity, space.Status.FreeCapacity = 20<<20, 10<<20
+	must(t, st.SharedSpaces().Create(ctx, space))
+
+	base := startSharedServer(t, st)
+
+	var pools []apiv1.StoragePool
+
+	getJSON(t, base+"/v1/view/storage-pools", &pools)
+
+	if len(pools) == 0 {
+		t.Fatal("no pools")
+	}
+
+	for _, pool := range pools {
+		want := int64(10 << 20)
+		if pool.NodeName == "n2" {
+			want = 0
+		}
+
+		if pool.FreeCapacity != want {
+			t.Errorf("%s: free %d of %d KiB, want %d free", pool.NodeName, pool.FreeCapacity, pool.TotalCapacity, want)
+		}
+	}
+
+	var one apiv1.StoragePool
+
+	getJSON(t, base+"/v1/nodes/n1/storage-pools/san", &one)
+
+	if one.FreeCapacity != 10<<20 {
+		t.Errorf("get: free %d KiB", one.FreeCapacity)
+	}
+}

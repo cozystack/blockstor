@@ -72,8 +72,25 @@ func DecorateSharedPools(ctx context.Context, st Store, pools []apiv1.StoragePoo
 
 		if space != nil {
 			pools[i].Reports = append(pools[i].Reports, reservationWarnings(space, &pools[i])...)
+			spaceCapacity(space, &pools[i])
 		}
 	}
+}
+
+// spaceCapacity puts on pool the capacity of its space as the space's
+// coordinator last recorded it (docs/shared-lun.md 4.4). The volume
+// group is one for every node, so every node's row shows the same
+// number, and a node whose satellite stopped reporting does not show a
+// stale one that a scheduler would take. A node that does not see the
+// volume group keeps its own row, as does a space that has recorded no
+// capacity yet.
+func spaceCapacity(space *crdv1alpha1.SharedSpace, pool *apiv1.StoragePool) {
+	if pool.PoolMissing || space.Status.TotalCapacity == 0 {
+		return
+	}
+
+	pool.TotalCapacity = space.Status.TotalCapacity
+	pool.FreeCapacity = space.Status.FreeCapacity
 }
 
 // reservationWarnings are the warnings of one pool of space.
