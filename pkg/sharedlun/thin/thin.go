@@ -283,6 +283,24 @@ func (e *Exporter) Kill(ctx context.Context, rdName string, vn int32) (bool, err
 	return found && st.OpenCount > 0, nil
 }
 
+// Purge takes away a volume of a lost space (docs/storage-pool-lost.md
+// 4.2) as Kill does, and reports whether the pod still has its record.
+// The pod drops the record last, once the consumer's and the VDUSE
+// devices are gone, so no later pod revives the volume.
+func (e *Exporter) Purge(ctx context.Context, rdName string, vn int32) (bool, error) {
+	_, err := e.Kill(ctx, rdName, vn)
+	if err != nil {
+		return true, err
+	}
+
+	_, found, err := e.status(ctx, rdName, vn)
+	if err != nil {
+		return true, err
+	}
+
+	return found, nil
+}
+
 func (e *Exporter) status(ctx context.Context, rdName string, vn int32) (supervisor.Status, bool, error) {
 	list, err := e.QSD.List(ctx)
 	if err != nil {

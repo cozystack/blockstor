@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -374,4 +375,55 @@ func TestInfoReadsTheUUIDAndSetUUIDSetsIt(t *testing.T) {
 	}
 
 	expectCalls(t, f, "dmsetup rename bs-v --noudevsync --setuuid BSQ-vg-lv")
+}
+
+// docs/storage-pool-lost.md 4.2: List reads every device with its open
+// count and dm UUID, a name with a space and a device without a UUID
+// included; WipeTable runs the orphan kill's command.
+func TestListReadsTheDevicesAndWipeTableFailsOne(t *testing.T) {
+	f := storage.NewFakeExec()
+	d := &dm.DM{Exec: f}
+	ctx := context.Background()
+	list := "dmsetup info -c --noheadings --separator   -o name,open,uuid"
+
+	f.Responses[list] = storage.FakeResponse{Stdout: []byte(
+		"san_a-pvc--1_00000 1 LVM-vguuidlvuuid\nbs-pvc-1_00000 0\nodd name 2 BSQ-a-b\n")}
+
+	got, err := d.List(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	want := []dm.Device{
+		{Name: "san_a-pvc--1_00000", OpenCount: 1, UUID: "LVM-vguuidlvuuid"},
+		{Name: "bs-pvc-1_00000"},
+		{Name: "odd name", OpenCount: 2, UUID: "BSQ-a-b"},
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("List = %+v", got)
+	}
+
+	f.Responses[list] = storage.FakeResponse{Stdout: []byte("No devices found\n")}
+
+	got, err = d.List(ctx)
+	if err != nil || len(got) != 0 {
+		t.Fatalf("List of no device = %+v, %v", got, err)
+	}
+
+	for _, bad := range []string{"lonely\n", "5 LVM-a\n", "name x LVM-a\n"} {
+		f.Responses[list] = storage.FakeResponse{Stdout: []byte(bad)}
+
+		if _, err := d.List(ctx); !errors.Is(err, dm.ErrBadInfo) {
+			t.Fatalf("List of %q: %v", bad, err)
+		}
+	}
+
+	f = storage.NewFakeExec()
+	d = &dm.DM{Exec: f}
+
+	if err := d.WipeTable(ctx, "san_a-lv"); err != nil {
+		t.Fatal(err)
+	}
+
+	expectCalls(t, f, "dmsetup wipe_table san_a-lv")
 }

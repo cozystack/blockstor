@@ -431,7 +431,7 @@ func (r *ResourceReconciler) reconcileResource(ctx context.Context, req ctrl.Req
 	shared := found && apiv1.IsSharedPoolKind(pool.Spec.ProviderKind)
 
 	if !res.DeletionTimestamp.IsZero() {
-		return r.deleteReplica(ctx, &res, shared)
+		return r.deleteReplica(ctx, &res, pool, shared)
 	}
 
 	if !hasFinalizer {
@@ -455,7 +455,7 @@ func (r *ResourceReconciler) reconcileLive(
 	// docs/storage-pool-lost.md 4.1: a live replica of a lost pool is
 	// held as it is until it is deleted.
 	if pool.Spec.Lost != nil {
-		return r.holdLostReplica(ctx, res, pool)
+		return r.holdLostReplica(ctx, res, pool, shared)
 	}
 
 	// Bug 40: REST shim sets Spec.ToggleDiskCancel when the operator
@@ -474,9 +474,16 @@ func (r *ResourceReconciler) reconcileLive(
 	return r.runApply(ctx, res, logger)
 }
 
-// deleteReplica deletes a replica of a shared pool through the attacher
-// and any other through the satellite's delete.
-func (r *ResourceReconciler) deleteReplica(ctx context.Context, res *blockstoriov1alpha1.Resource, shared bool) (ctrl.Result, error) {
+// deleteReplica deletes a replica of a shared pool through the attacher,
+// one of a lost shared space by its teardown, and any other through the
+// satellite's delete.
+func (r *ResourceReconciler) deleteReplica(
+	ctx context.Context, res *blockstoriov1alpha1.Resource, pool *blockstoriov1alpha1.StoragePool, shared bool,
+) (ctrl.Result, error) {
+	if shared && pool.Spec.Lost != nil {
+		return r.deleteLostShared(ctx, res)
+	}
+
 	if shared {
 		return r.deleteShared(ctx, res)
 	}

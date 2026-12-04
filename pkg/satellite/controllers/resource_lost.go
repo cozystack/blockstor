@@ -30,6 +30,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	blockstoriov1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	"github.com/cozystack/blockstor/pkg/sharedlun/attacher"
 )
 
 // storageLostFieldOwner owns the StorageLost condition of a replica.
@@ -39,10 +40,37 @@ const storageLostFieldOwner = "blockstor-satellite-storage-lost"
 // state instead of an apply (docs/storage-pool-lost.md 4.1): no storage
 // operation and no DRBD change runs, the replica carries the StorageLost
 // condition, and nothing is requeued. The replica's deletion is the next
-// event that does something.
+// event that does something. A replica of a lost shared space also has
+// its mappings taken down (4.2), looked at again until nothing is left.
 func (r *ResourceReconciler) holdLostReplica(
-	ctx context.Context, res *blockstoriov1alpha1.Resource, pool *blockstoriov1alpha1.StoragePool,
+	ctx context.Context, res *blockstoriov1alpha1.Resource, pool *blockstoriov1alpha1.StoragePool, shared bool,
 ) (ctrl.Result, error) {
+	err := r.markStorageLost(ctx, res, pool)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+
+	if !shared {
+		return ctrl.Result{}, nil
+	}
+
+	done, err := sharedAttacher(r.Client, &r.Config).TearDownLost(ctx, res)
+	if err != nil {
+		return ctrl.Result{}, errors.Wrapf(err, "tear down %s on a lost space", res.Name)
+	}
+
+	if !done {
+		return ctrl.Result{RequeueAfter: attacher.Poll}, nil
+	}
+
+	return ctrl.Result{}, nil
+}
+
+// markStorageLost sets the StorageLost condition of a replica of a lost
+// pool, once.
+func (r *ResourceReconciler) markStorageLost(
+	ctx context.Context, res *blockstoriov1alpha1.Resource, pool *blockstoriov1alpha1.StoragePool,
+) error {
 	lost := pool.Spec.Lost
 	message := "storage pool " + pool.Spec.PoolName + " on " + pool.Spec.NodeName + " was declared lost at " +
 		lost.At.UTC().Format(time.RFC3339) + " by " + lost.Requester +
@@ -50,7 +78,7 @@ func (r *ResourceReconciler) holdLostReplica(
 
 	current := meta.FindStatusCondition(res.Status.Conditions, blockstoriov1alpha1.ConditionStorageLost)
 	if current != nil && current.Status == metav1.ConditionTrue && current.Message == message {
-		return ctrl.Result{}, nil
+		return nil
 	}
 
 	apply := &blockstoriov1alpha1.Resource{
@@ -74,11 +102,11 @@ func (r *ResourceReconciler) holdLostReplica(
 		client.Apply, //nolint:staticcheck // SA1019: applyconfiguration-gen output not yet available for our CRDs
 		client.FieldOwner(storageLostFieldOwner))
 	if err != nil {
-		return ctrl.Result{}, errors.Wrapf(err, "ssa StorageLost Condition on Resource %s", res.Name)
+		return errors.Wrapf(err, "ssa StorageLost Condition on Resource %s", res.Name)
 	}
 
 	log.FromContext(ctx).Info("holding a replica of a lost storage pool until it is deleted",
 		"resource", res.Name, "pool", pool.Spec.PoolName)
 
-	return ctrl.Result{}, nil
+	return nil
 }

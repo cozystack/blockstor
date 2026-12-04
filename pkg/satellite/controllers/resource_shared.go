@@ -28,6 +28,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -39,6 +40,7 @@ import (
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/naming"
 	qsdclient "github.com/cozystack/blockstor/pkg/qsd/client"
+	"github.com/cozystack/blockstor/pkg/qsd/dm"
 	"github.com/cozystack/blockstor/pkg/qsd/permit"
 	"github.com/cozystack/blockstor/pkg/qsd/server"
 	"github.com/cozystack/blockstor/pkg/sharedlun/attacher"
@@ -173,8 +175,18 @@ func sharedAttacher(cli client.Client, cfg *Config) *attacher.Attacher {
 
 	return &attacher.Attacher{
 		Node: cfg.NodeName, Client: cli, Reader: reader, LVM: cfg.SharedLVM, Devices: cfg.SharedDevices,
-		Exec: sharedExec(cfg), Thin: thinPath(cfg), Log: log.Log.WithName("shared-attach"),
+		Exec: sharedExec(cfg), Thin: thinPath(cfg), DM: sharedMapper(cfg), Log: log.Log.WithName("shared-attach"),
 	}
+}
+
+// sharedMapper is the node's device-mapper for the teardown of a lost
+// space; nil when the satellite has no runner.
+func sharedMapper(cfg *Config) attacher.Mapper {
+	if cfg.Exec == nil {
+		return nil
+	}
+
+	return &dm.DM{Exec: cfg.Exec}
 }
 
 // sharedExec is the runner the attacher formats with; nil, and no
@@ -257,18 +269,33 @@ func (r *ResourceReconciler) deleteShared(ctx context.Context, res *blockstoriov
 		return ctrl.Result{RequeueAfter: attacher.Poll}, nil
 	}
 
-	if !slices.Contains(res.Finalizers, SatelliteResourceFinalizer) {
+	return r.releaseShared(ctx, res)
+}
+
+// deleteLostShared deletes a replica of a lost shared space: its
+// mappings are taken down without LVM, and the finalizer goes once
+// nothing of them is left (docs/storage-pool-lost.md 4.2).
+func (r *ResourceReconciler) deleteLostShared(ctx context.Context, res *blockstoriov1alpha1.Resource) (ctrl.Result, error) {
+	done, err := sharedAttacher(r.Client, &r.Config).TearDownLost(ctx, res)
+	if err != nil {
+		return ctrl.Result{}, errors.Wrapf(err, "tear down %s on a lost space", res.Name)
+	}
+
+	if !done {
+		return ctrl.Result{RequeueAfter: attacher.Poll}, nil
+	}
+
+	return r.releaseShared(ctx, res)
+}
+
+// releaseShared removes the satellite's finalizer of a replica of a
+// shared pool once nothing of it is mapped here.
+func (r *ResourceReconciler) releaseShared(ctx context.Context, res *blockstoriov1alpha1.Resource) (ctrl.Result, error) {
+	if !controllerutil.RemoveFinalizer(res, SatelliteResourceFinalizer) {
 		return ctrl.Result{}, nil
 	}
 
-	res.Finalizers = slices.DeleteFunc(res.Finalizers, func(f string) bool { return f == SatelliteResourceFinalizer })
-
-	err = r.Update(ctx, res)
-	if err != nil {
-		return ctrl.Result{}, errors.Wrap(err, "remove finalizer")
-	}
-
-	return ctrl.Result{}, nil
+	return ctrl.Result{}, errors.Wrap(r.Update(ctx, res), "remove finalizer")
 }
 
 // enqueueForSharedVolume maps a SharedVolume to this node's replica of

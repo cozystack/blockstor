@@ -63,6 +63,8 @@ type fakeThin struct {
 	// standbyErr is the pod's answer to a standby: a call that failed
 	// or timed out.
 	standbyErr error
+	// recordPasses is how many Purge calls still find the record.
+	recordPasses int
 }
 
 func (f *fakeThin) Refuse(context.Context, string, int32) error {
@@ -157,6 +159,20 @@ func (f *fakeThin) Kill(context.Context, string, int32) (bool, error) {
 	}
 
 	return open, nil
+}
+
+// Purge keeps the record for recordPasses calls, as a pod that waits for
+// the consumer to close its device.
+func (f *fakeThin) Purge(context.Context, string, int32) (bool, error) {
+	f.events = append(f.events, "purge")
+
+	if f.recordPasses > 0 {
+		f.recordPasses--
+
+		return true, nil
+	}
+
+	return false, nil
 }
 
 // newThinEnv is newEnv with the volume made qcow2 and a thin data path.

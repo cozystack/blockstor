@@ -281,6 +281,85 @@ func (d *DM) ReplaceWithError(ctx context.Context, name string) error {
 	return nil
 }
 
+// Device is one device-mapper device of the node.
+type Device struct {
+	Name      string
+	OpenCount int
+	// UUID is the device's dm UUID, empty when it has none.
+	UUID string
+}
+
+// noDevices is what dmsetup prints when the node has no device.
+const noDevices = "No devices found"
+
+// List returns every device-mapper device of the node with its open
+// count and dm UUID. It reads the kernel's list of devices and nothing
+// below them.
+func (d *DM) List(ctx context.Context) ([]Device, error) {
+	out, err := d.Exec.Run(ctx, dmsetup, "info", "-c", "--noheadings", "--separator", " ",
+		"-o", "name,open,uuid")
+	if err != nil {
+		return nil, errors.Wrap(err, "dm: list the devices")
+	}
+
+	var devices []Device
+
+	for line := range strings.Lines(string(out)) {
+		line = strings.TrimSpace(line)
+		if line == "" || line == noDevices {
+			continue
+		}
+
+		dev, ok := parseDevice(strings.Fields(line))
+		if !ok {
+			return nil, errors.Wrapf(ErrBadInfo, "%q", line)
+		}
+
+		devices = append(devices, dev)
+	}
+
+	return devices, nil
+}
+
+// parseDevice reads one line of List: the name, which may hold spaces,
+// the open count, and the UUID when there is one.
+func parseDevice(fields []string) (Device, bool) {
+	const minFields = 2 // name, open
+
+	if len(fields) < minFields {
+		return Device{}, false
+	}
+
+	last := len(fields) - 1
+
+	open, err := strconv.Atoi(fields[last])
+	if err == nil {
+		return Device{Name: strings.Join(fields[:last], " "), OpenCount: open}, true
+	}
+
+	if len(fields) == minFields {
+		return Device{}, false
+	}
+
+	open, err = strconv.Atoi(fields[last-1])
+	if err != nil {
+		return Device{}, false
+	}
+
+	return Device{Name: strings.Join(fields[:last-1], " "), OpenCount: open, UUID: fields[last]}, true
+}
+
+// WipeTable replaces the table of name with the error target, as the
+// orphan kill of an LV does (docs/shared-lun.md D23).
+func (d *DM) WipeTable(ctx context.Context, name string) error {
+	_, err := d.Exec.Run(ctx, dmsetup, "wipe_table", name)
+	if err != nil {
+		return errors.Wrapf(err, "dm: wipe the table of %s", name)
+	}
+
+	return nil
+}
+
 func notFound(err error, action, name string) error {
 	msg := strings.ToLower(err.Error())
 	if strings.Contains(msg, "no such device or address") || strings.Contains(msg, "device does not exist") {
