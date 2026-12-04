@@ -214,6 +214,7 @@ Each node's satellite keeps writing the VG's size and free space into its own po
 | linstor-csi GetCapacity | deduplicated by the driver | none |
 | `blockstor rg query-size-info` | counts every row (`internal/cli/definition.go:339-410`) | the same rule as REST |
 | placer | scores rows independently; a placement through one node is not seen on the others until their next probe, up to 30 s | reserve per space within a placement pass, and read `SharedSpace.status.freeCapacity` for shared kinds; volumes asked for and not yet created are reserved from it, except the definition's own, so placements before the coordinator's next pass do not count the same extents twice |
+| REST storage-pool lists and gets (`linstor sp l`, schedulers that read the free space per node) | each node's row as its satellite last wrote it: a satellite that stopped updating left a stale number, which a scheduler took for the space's and refused volumes on | every row of a shared pool shows `SharedSpace.status.totalCapacity` and `freeCapacity` as the coordinator last recorded them; a node that does not see the VG keeps its own row (`store.DecorateSharedPools`) |
 
 A member node is one with the property of D26; a pool on a node without it counts for neither placement nor capacity, so what `query-size-info` reports is what autoplace can use.
 
