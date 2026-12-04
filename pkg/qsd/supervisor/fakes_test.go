@@ -35,7 +35,7 @@ type world struct {
 	// holders are the processes that hold the consumer's device.
 	holders []holders.FD
 	// scans counts the walks of every process; walkUnreadable makes a
-	// walk say a process could not be read, hostPIDErr is HostPID's.
+	// walk say a process could not be read, hostPIDErr is OthersVisible's.
 	scans          int
 	walkUnreadable bool
 	hostPIDErr     error
@@ -461,7 +461,7 @@ func (w *world) Rdev(path string) (uint64, error) {
 	return holderRdev, nil
 }
 
-func (w *world) HostPID() error {
+func (w *world) OthersVisible() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 

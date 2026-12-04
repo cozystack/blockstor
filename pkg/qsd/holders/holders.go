@@ -122,28 +122,55 @@ func Rdev(path string) (uint64, error) {
 	return rdevOf(st), nil
 }
 
-// ErrNotHostPID is the answer of HostPID in a PID namespace other than
-// the host's: the holders of a device in another pod are not visible.
-var ErrNotHostPID = errors.New("holders: not in the host's PID namespace (hostPID)")
+// ErrOthersInvisible is the answer of OthersVisible when the reader sees
+// no process of another pod: the holders of a device in another pod are
+// not visible either.
+var ErrOthersInvisible = errors.New("holders: the processes of other pods are not visible (hostPID)")
 
-// hostPIDNS is the initial PID namespace, the host's: its inode is
-// fixed (PROC_PID_INIT_INO, include/linux/proc_ns.h).
-const hostPIDNS = "pid:[4026531836]"
+// initPIDNS is the initial PID namespace: its inode is fixed
+// (PROC_PID_INIT_INO, include/linux/proc_ns.h).
+const initPIDNS = "pid:[4026531836]"
 
-// HostPID checks that the reader runs in the host's PID namespace. A pod
-// without hostPID sees only its own processes, and every device would
-// look unheld.
-func (p Proc) HostPID() error {
+// OthersVisible checks that the reader sees the processes of other pods,
+// as it has to see the QEMU of a virt-launcher pod that holds a device.
+// A pod without hostPID sees only its own processes, and every device
+// would look unheld.
+//
+// The initial PID namespace sees every process. A hostPID pod is not
+// always in it: Talos runs containerd and the kubelet in a PID namespace
+// of their own, and a hostPID pod shares that one, which sees every pod
+// just as well. So past the initial namespace the check is what the
+// reader sees: a process in a PID namespace other than its own lives in
+// one below it, a pod's. A namespace link that cannot be read counts for
+// nothing, and a reader that sees no such process is answered no.
+func (p Proc) OthersVisible() error {
 	self, err := os.Readlink(filepath.Join(p.root(), "self", "ns", "pid"))
 	if err != nil {
 		return errors.WithStack(err)
 	}
 
-	if self != hostPIDNS {
-		return errors.Wrapf(ErrNotHostPID, "in %s", self)
+	if self == initPIDNS {
+		return nil
 	}
 
-	return nil
+	entries, err := os.ReadDir(p.root())
+	if err != nil {
+		return errors.WithStack(err)
+	}
+
+	for _, entry := range entries {
+		_, err := strconv.Atoi(entry.Name())
+		if err != nil {
+			continue
+		}
+
+		ns, err := os.Readlink(filepath.Join(p.root(), entry.Name(), "ns", "pid"))
+		if err == nil && ns != self {
+			return nil
+		}
+	}
+
+	return errors.Wrapf(ErrOthersInvisible, "no process outside %s", self)
 }
 
 // Scan walks every process and returns the descriptors open on the

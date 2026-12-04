@@ -50,8 +50,9 @@ const (
 // Locks reads the holders of devices and their locks (pkg/qsd/holders).
 type Locks interface {
 	Rdev(path string) (uint64, error)
-	// HostPID fails when the holders of other pods are not visible.
-	HostPID() error
+	// OthersVisible fails when the holders of other pods are not
+	// visible.
+	OthersVisible() error
 	Scan(rdevs map[uint64]bool) (holders.Scanned, error)
 	Refresh(rdev uint64, known []holders.FD) []holders.FD
 }
@@ -526,7 +527,7 @@ func lost(before, after []holders.FD) bool {
 // checkVisible checks, at start and on every safety walk, that the
 // holders of other pods can be seen at all, and logs a change of it.
 func (s *Supervisor) checkVisible() {
-	err := s.Locks.HostPID()
+	err := s.Locks.OthersVisible()
 
 	s.health.mu.Lock()
 	was, checked := s.health.visible, s.health.checked

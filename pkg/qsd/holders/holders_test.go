@@ -260,7 +260,7 @@ func TestScanWithoutDevices(t *testing.T) {
 	}
 }
 
-func TestHostPID(t *testing.T) {
+func TestOthersVisible(t *testing.T) {
 	t.Parallel()
 
 	ns := func(t *testing.T, root, pid, target string) {
@@ -276,21 +276,55 @@ func TestHostPID(t *testing.T) {
 		}
 	}
 
+	const (
+		initNS   = "pid:[4026531836]"
+		talosNS  = "pid:[4026532100]" // containerd's own, on Talos
+		podNS    = "pid:[4026532999]" // a pod without hostPID
+		otherPod = "pid:[4026533111]" // a virt-launcher below talosNS
+	)
+
 	host := t.TempDir()
-	ns(t, host, "self", "pid:[4026531836]")
+	ns(t, host, "self", initNS)
 
-	if err := (holders.Proc{Root: host}).HostPID(); err != nil {
-		t.Fatalf("host: %v", err)
+	if err := (holders.Proc{Root: host}).OthersVisible(); err != nil {
+		t.Fatalf("the initial namespace: %v", err)
 	}
 
+	// A hostPID pod on Talos shares containerd's namespace, not the
+	// initial one, and sees the processes of other pods below it.
+	talos := t.TempDir()
+	ns(t, talos, "self", talosNS)
+	ns(t, talos, "1", talosNS)
+	ns(t, talos, "200", talosNS)
+	ns(t, talos, "300", otherPod)
+
+	if err := (holders.Proc{Root: talos}).OthersVisible(); err != nil {
+		t.Fatalf("a hostPID pod on Talos: %v", err)
+	}
+
+	// A pod without hostPID sees only its own namespace.
 	pod := t.TempDir()
-	ns(t, pod, "self", "pid:[4026532999]")
+	ns(t, pod, "self", podNS)
+	ns(t, pod, "1", podNS)
+	ns(t, pod, "7", podNS)
 
-	if err := (holders.Proc{Root: pod}).HostPID(); !errors.Is(err, holders.ErrNotHostPID) {
-		t.Fatalf("a pod's namespace passed: %v", err)
+	if err := (holders.Proc{Root: pod}).OthersVisible(); !errors.Is(err, holders.ErrOthersInvisible) {
+		t.Fatalf("a pod's own namespace passed: %v", err)
 	}
 
-	if err := (holders.Proc{Root: t.TempDir()}).HostPID(); err == nil {
+	// A process whose namespace cannot be read proves nothing.
+	unread := t.TempDir()
+	ns(t, unread, "self", podNS)
+
+	if err := os.MkdirAll(filepath.Join(unread, "9", "ns"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := (holders.Proc{Root: unread}).OthersVisible(); !errors.Is(err, holders.ErrOthersInvisible) {
+		t.Fatalf("an unreadable process passed: %v", err)
+	}
+
+	if err := (holders.Proc{Root: t.TempDir()}).OthersVisible(); err == nil {
 		t.Fatal("an unreadable namespace passed")
 	}
 }
