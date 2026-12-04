@@ -868,7 +868,7 @@ A full VG does not corrupt anything, and it does pause every growing volume at o
 |---|---|
 | `provider_kind` | `LVM_THIN` |
 | `shared_space`, `free_space_mgr_name` | the space id |
-| `props` | `StorDriver/LvmVg` and `StorDriver/StorPoolName` = the VG; no `StorDriver/ThinPool`, there is none |
+| `props` | `StorDriver/LvmVg` and `StorDriver/StorPoolName` = the VG; no `StorDriver/ThinPool`, there is none. A pool created without `StorDriver/StorPoolName` (the native CLI, `kubectl apply`) gets it on the wire: the python client prints a pool's driver pool from it first, and for `LVM_THIN` would otherwise print `<vg>/<thin pool>`, that is `<vg>/` |
 | `supports_snapshots` | `false` until the snapshot follow-up |
 | volume `device_path` | `/dev/mapper/bs-<definition>_<number>` on a node that has it attached, empty elsewhere |
 | replica flags | `INACTIVE` on every node outside `attach.nodes`, never `DISKLESS` |
@@ -887,7 +887,7 @@ Rows for `docs/cli-parity-known-deltas.md`:
 
 | Command | Delta | Why |
 |---|---|---|
-| `sp l`, `sp lp` on a qcow2 pool | reads `LVM_THIN` with no `StorDriver/ThinPool` | there is no thin pool LV; the VG is the pool |
+| `sp l`, `sp lp` on a qcow2 pool | reads `LVM_THIN` with no `StorDriver/ThinPool`, and `PoolName` is the bare VG where an `LVM_THIN` pool of LINSTOR's reads `<vg>/<thin pool>` (row 126) | there is no thin pool LV; the VG is the pool |
 | `blockstor sp c shared-lvm-qcow2 <node> <pool> <vg> --shared-space <id>`, or `SHARED_LVM_QCOW2` on `POST .../storage-pools` | the driver pool is a bare VG name, not `vg/thinpool`; `sp c lvmthin --shared-space` stays a local `LVM_THIN` pool with a label (D56) and `ps cdp` with a shared space is refused (D55) | the same |
 | `v l` allocated size | the LV's size, which moves in steps | LINSTOR shows the thin LV's used blocks |
 | `vd set-size` while two nodes are attached | `FAIL_IN_USE` | 8.5 |
