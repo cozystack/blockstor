@@ -129,8 +129,12 @@ func (s *Server) handleResourceList(w http.ResponseWriter, r *http.Request) {
 	vdSizes := s.definitionVolumeSizes(r.Context(), rdName)
 
 	out := make([]apiv1.ResourceWithVolumes, 0, len(resList))
+	kinds := s.providerKinds()
+
 	for i := range resList {
-		out = append(out, wrapResourceWithLayers(&resList[i], rd.LayerStack, s.placeholderPool(r.Context(), &resList[i]), vdSizes))
+		rwv := wrapResourceWithLayers(&resList[i], rd.LayerStack, s.placeholderPool(r.Context(), &resList[i]), vdSizes)
+		kinds.stamp(r.Context(), &resList[i], rwv.Volumes)
+		out = append(out, rwv)
 	}
 
 	// Bug 188 (P0): scrub deny-listed sensitive keys (passphrase,
@@ -295,7 +299,10 @@ func (s *Server) handleResourceGet(w http.ResponseWriter, r *http.Request) {
 	// outer `volumes` JSON key serialises as `[]` instead of `null` when
 	// the Resource carries no Volumes; protects python-linstor's
 	// `rsc._rest_data['volumes']` dereference.
-	writeJSON(w, http.StatusOK, wrapResourceWithLayers(&res, rd.LayerStack, s.placeholderPool(r.Context(), &res), s.definitionVolumeSizes(r.Context(), rdName)))
+	rwv := wrapResourceWithLayers(&res, rd.LayerStack, s.placeholderPool(r.Context(), &res), s.definitionVolumeSizes(r.Context(), rdName))
+	s.providerKinds().stamp(r.Context(), &res, rwv.Volumes)
+
+	writeJSON(w, http.StatusOK, rwv)
 }
 
 // handleAutoplace selects up to `place_count` nodes that have a storage
