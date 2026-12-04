@@ -278,3 +278,37 @@ func TestADaemonThatExitsDuringAResumeIsRestartedFirst(t *testing.T) {
 		t.Fatalf("calls = %v", calls)
 	}
 }
+
+// X3: the satellite sends its last reported allocation with nearly
+// every request. A new one alone does not restart the growth loop,
+// which would arm its marks again and lose the observation under way;
+// a new policy does.
+func TestANewAllocationDoesNotRestartTheGrowthLoop(t *testing.T) {
+	r := newRig(t)
+	r.grant()
+
+	if _, err := r.sup.Put(context.Background(), &r.spec); err != nil {
+		t.Fatal(err)
+	}
+
+	eventually(t, "the first mark armed", func() bool { return r.w.armings() > 0 })
+
+	armed := r.w.armings()
+	seeded := r.spec
+	seeded.Allocated = gib
+
+	if _, err := r.sup.Put(context.Background(), &seeded); err != nil {
+		t.Fatal(err)
+	}
+
+	never(t, "the marks armed again", func() bool { return r.w.armings() > armed })
+
+	widened := seeded
+	widened.Policy.ExtendBelow += gib
+
+	if _, err := r.sup.Put(context.Background(), &widened); err != nil {
+		t.Fatal(err)
+	}
+
+	eventually(t, "the loop restarted under the new policy", func() bool { return r.w.armings() > armed })
+}

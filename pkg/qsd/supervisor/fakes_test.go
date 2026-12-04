@@ -678,3 +678,16 @@ func (w *world) awaitDaemon(name string) {
 		time.Sleep(time.Millisecond)
 	}
 }
+
+// armings is how many times the image daemon last started has had a
+// write threshold set.
+func (w *world) armings() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if len(w.handles) == 0 {
+		return 0
+	}
+
+	return len(w.handles[len(w.handles)-1].qmp.threshold)
+}

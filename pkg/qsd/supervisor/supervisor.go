@@ -918,7 +918,7 @@ func (v *volume) put(ctx context.Context, spec *VolumeSpec) result {
 		return result{err: err}
 	}
 
-	changed := v.known && next.Spec != v.rec.Spec
+	changed := v.known && !sameServe(&next.Spec, &v.rec.Spec)
 	taking := v.known && v.rec.Standby != ""
 	v.rec, v.known = next, true
 
@@ -948,6 +948,18 @@ func (v *volume) put(ctx context.Context, spec *VolumeSpec) result {
 	}
 
 	return result{path: v.rec.Spec.DevicePath()}
+}
+
+// sameServe reports whether two specs serve the volume alike. The
+// allocation is only the seed of a growth loop that starts, and the
+// satellite sends a new one with nearly every request: a loop that runs
+// keeps its own state, and restarting it for that would only lose the
+// observation under way.
+func sameServe(a, b *VolumeSpec) bool {
+	x, y := *a, *b
+	x.Allocated, y.Allocated = 0, 0
+
+	return x == y
 }
 
 // converge brings the volume one step towards what was asked for and
