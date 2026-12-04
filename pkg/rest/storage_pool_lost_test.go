@@ -1,0 +1,437 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/*
+Copyright 2026 Cozystack contributors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package rest
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	eventsv1 "k8s.io/api/events/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+
+	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
+	"github.com/cozystack/blockstor/pkg/store"
+)
+
+// lostFixture is a store with node n1 and its LVM pool lvm, a replica in
+// it, and a satellite that answers probes with answer.
+type lostFixture struct {
+	st     *store.InMemory
+	events client.Client
+	srv    *Server
+}
+
+func newLostFixture(t *testing.T, online bool, answer func(apiv1.StoragePool) *apiv1.PoolProbe) *lostFixture {
+	t.Helper()
+
+	st := store.NewInMemory()
+	ctx := t.Context()
+
+	for _, node := range []string{"n1", "n2", "n3"} {
+		if err := st.Nodes().Create(ctx, &apiv1.Node{Name: node}); err != nil {
+			t.Fatal(err)
+		}
+
+		if online || node != "n1" {
+			if err := st.Nodes().SetConnectionStatus(ctx, node, apiv1.NodeTypeOnline); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	err := st.StoragePools().Create(ctx, &apiv1.StoragePool{
+		NodeName: "n1", StoragePoolName: "lvm", ProviderKind: apiv1.StoragePoolKindLVM,
+		Props: map[string]string{"StorDriver/LvmVg": "vg"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if answer != nil {
+		st.SetPoolProber(func(pool apiv1.StoragePool, token string) *apiv1.PoolProbe {
+			probe := answer(pool)
+			if probe != nil {
+				probe.Token, probe.ObservedAt = token, time.Now()
+			}
+
+			return probe
+		})
+	}
+
+	scheme := runtime.NewScheme()
+	if err := eventsv1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+
+	events := fake.NewClientBuilder().WithScheme(scheme).Build()
+
+	return &lostFixture{st: st, events: events, srv: &Server{Store: st, Client: events, LostProbeWait: 300 * time.Millisecond}}
+}
+
+func (f *lostFixture) call(t *testing.T, method, node, pool string) (int, []apiv1.APICallRc) {
+	t.Helper()
+
+	req := httptest.NewRequestWithContext(t.Context(), method, "/v1/nodes/"+node+"/storage-pools/"+pool+"/lost", nil)
+	req.SetPathValue("node", node)
+	req.SetPathValue("pool", pool)
+
+	rec := httptest.NewRecorder()
+	f.srv.handleStoragePoolLost(rec, req)
+
+	var rcs []apiv1.APICallRc
+	if err := json.Unmarshal(rec.Body.Bytes(), &rcs); err != nil || len(rcs) == 0 {
+		t.Fatalf("answer %d %q: %v", rec.Code, rec.Body.String(), err)
+	}
+
+	return rec.Code, rcs
+}
+
+func (f *lostFixture) pool(t *testing.T, node, pool string) apiv1.StoragePool {
+	t.Helper()
+
+	sp, err := f.st.StoragePools().Get(t.Context(), node, pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return sp
+}
+
+func (f *lostFixture) eventCount(t *testing.T) int {
+	t.Helper()
+
+	var list eventsv1.EventList
+	if err := f.events.List(t.Context(), &list); err != nil {
+		t.Fatal(err)
+	}
+
+	for i := range list.Items {
+		if list.Items[i].Reason != lostEventReason || list.Items[i].Type != "Warning" {
+			t.Fatalf("event %+v", list.Items[i])
+		}
+	}
+
+	return len(list.Items)
+}
+
+func gone(apiv1.StoragePool) *apiv1.PoolProbe { return &apiv1.PoolProbe{} }
+
+// docs/storage-pool-lost.md 4.4: every refusal of a local pool leaves
+// the pool as it is, and the answer says why.
+func TestSPLostRefusesALocalPool(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		online bool
+		answer func(apiv1.StoragePool) *apiv1.PoolProbe
+		want   string
+	}{
+		"node not online": {false, gone, "not ONLINE"},
+		"no answer":       {true, nil, "no probe answer"},
+		"backing present": {true, func(apiv1.StoragePool) *apiv1.PoolProbe {
+			return &apiv1.PoolProbe{BackingPresent: true}
+		}, "is there"},
+		"disk attached": {true, func(apiv1.StoragePool) *apiv1.PoolProbe {
+			return &apiv1.PoolProbe{Active: []string{"DRBD volume r1/0 is UpToDate"}}
+		}, "r1/0 is UpToDate"},
+		"device left": {true, func(apiv1.StoragePool) *apiv1.PoolProbe {
+			return &apiv1.PoolProbe{Active: []string{"device-mapper device vg-r1_00000"}}
+		}, "vg-r1_00000"},
+		"unknown": {true, func(apiv1.StoragePool) *apiv1.PoolProbe {
+			return &apiv1.PoolProbe{Unknown: "vgs did not return"}
+		}, "vgs did not return"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			f := newLostFixture(t, tc.online, tc.answer)
+
+			code, rcs := f.call(t, http.MethodDelete, "n1", "lvm")
+			if code != http.StatusConflict || rcs[0].RetCode&apiCallRcError == 0 {
+				t.Fatalf("answer %d %+v", code, rcs)
+			}
+
+			if text := rcs[0].Message + " " + rcs[0].Cause; !strings.Contains(text, tc.want) {
+				t.Fatalf("answer %q does not say %q", text, tc.want)
+			}
+
+			if sp := f.pool(t, "n1", "lvm"); sp.Lost != nil || sp.State == "Faulty" {
+				t.Fatalf("a refused call marked the pool: %+v", sp.Lost)
+			}
+
+			if n := f.eventCount(t); n != 0 {
+				t.Fatalf("%d events for a refused call", n)
+			}
+		})
+	}
+}
+
+// 4.1, 4.5: a pool whose backing is gone and of which nothing is active
+// is marked lost, with one Warning Event, and nothing else changes: the
+// replica in it stays for the normal deletion. A second call answers
+// success with an info entry and keeps the first record.
+func TestSPLostMarksALocalPoolAndIsIdempotent(t *testing.T) {
+	t.Parallel()
+
+	f := newLostFixture(t, true, gone)
+	ctx := t.Context()
+
+	if err := f.st.Resources().Create(ctx, &apiv1.Resource{
+		Name: "r1", NodeName: "n1", Props: map[string]string{"StorPoolName": "lvm"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	code, rcs := f.call(t, http.MethodDelete, "n1", "lvm")
+	if code != http.StatusOK || rcs[0].RetCode&maskInfo == 0 || !strings.Contains(rcs[0].Message, "declared lost") {
+		t.Fatalf("answer %d %+v", code, rcs)
+	}
+
+	sp := f.pool(t, "n1", "lvm")
+	if sp.Lost == nil || sp.Lost.Pool != "n1/lvm" || sp.Lost.Requester == "" || sp.State != "Faulty" {
+		t.Fatalf("pool %+v %q", sp.Lost, sp.State)
+	}
+
+	if _, err := f.st.Resources().Get(ctx, "r1", "n1"); err != nil {
+		t.Fatalf("the call touched the replica: %v", err)
+	}
+
+	if n := f.eventCount(t); n != 1 {
+		t.Fatalf("%d events, want 1", n)
+	}
+
+	first := sp.Lost.At
+
+	code, rcs = f.call(t, http.MethodPost, "n1", "lvm")
+	if code != http.StatusOK || rcs[0].RetCode&maskInfo == 0 || !strings.Contains(rcs[0].Message, "lost already") {
+		t.Fatalf("second answer %d %+v", code, rcs)
+	}
+
+	if sp = f.pool(t, "n1", "lvm"); !sp.Lost.At.Equal(first) {
+		t.Fatalf("the second call changed the record: %v != %v", sp.Lost.At, first)
+	}
+
+	if n := f.eventCount(t); n != 1 {
+		t.Fatalf("%d events after the second call, want 1", n)
+	}
+}
+
+// sharedLostFixture is a space san-a of three members, n1 to n3, each
+// with a pool san of it.
+func sharedLostFixture(t *testing.T, answer func(apiv1.StoragePool) *apiv1.PoolProbe, fenced string) *lostFixture {
+	t.Helper()
+
+	f := newLostFixture(t, true, answer)
+	ctx := t.Context()
+
+	var members []crdv1alpha1.SharedSpaceMember
+	if fenced != "" {
+		members = []crdv1alpha1.SharedSpaceMember{{Node: fenced, Fenced: true}}
+	}
+
+	if err := f.st.SharedSpaces().Create(ctx, &crdv1alpha1.SharedSpace{
+		ObjectMeta: metav1.ObjectMeta{Name: "san-a"},
+		Spec:       crdv1alpha1.SharedSpaceSpec{VGName: "san_a", Members: members},
+		Status:     crdv1alpha1.SharedSpaceStatus{VGUUID: "vg-uuid", PVUUIDs: []string{"pv"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, node := range []string{"n1", "n2", "n3"} {
+		if err := f.st.StoragePools().Create(ctx, &apiv1.StoragePool{
+			NodeName: node, StoragePoolName: "san", ProviderKind: apiv1.StoragePoolKindSharedLVM,
+			SharedSpaceID: "san-a", Props: map[string]string{"StorDriver/LvmVg": "san_a"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	return f
+}
+
+// 4.2, 4.4: every refusal of a shared pool leaves the space and its
+// pools as they are and names the node.
+func TestSPLostRefusesASharedPool(t *testing.T) {
+	t.Parallel()
+
+	sees := func(node string) func(apiv1.StoragePool) *apiv1.PoolProbe {
+		return func(pool apiv1.StoragePool) *apiv1.PoolProbe {
+			return &apiv1.PoolProbe{BackingPresent: pool.NodeName == node, VGUUID: "vg-uuid"}
+		}
+	}
+
+	for name, tc := range map[string]struct {
+		answer  func(apiv1.StoragePool) *apiv1.PoolProbe
+		offline string
+		mapped  bool
+		want    string
+	}{
+		"a member sees the VG": {answer: sees("n2"), want: "node n2 sees the volume group"},
+		"a member hangs": {answer: func(pool apiv1.StoragePool) *apiv1.PoolProbe {
+			if pool.NodeName == "n3" {
+				return &apiv1.PoolProbe{Unknown: "the PV label read of [/dev/sdb] did not return"}
+			}
+
+			return &apiv1.PoolProbe{}
+		}, want: "node n3 could not tell"},
+		"a member does not answer": {answer: func(pool apiv1.StoragePool) *apiv1.PoolProbe {
+			if pool.NodeName == "n2" {
+				return nil
+			}
+
+			return &apiv1.PoolProbe{}
+		}, want: "n2/san"},
+		"an offline member maps a volume": {answer: gone, offline: "n3", mapped: true, want: "out-of-service"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			f := sharedLostFixture(t, tc.answer, "")
+			markOffline(t, f, tc.offline, tc.mapped)
+
+			code, rcs := f.call(t, http.MethodDelete, "n1", "san")
+			if code != http.StatusConflict {
+				t.Fatalf("answer %d %+v", code, rcs)
+			}
+
+			if text := rcs[0].Message + " " + rcs[0].Correc; !strings.Contains(text, tc.want) {
+				t.Fatalf("answer %q does not say %q", text, tc.want)
+			}
+
+			space, _ := f.st.SharedSpaces().Get(t.Context(), "san-a")
+			if space.Spec.Lost != nil || f.pool(t, "n2", "san").Lost != nil {
+				t.Fatal("a refused call marked the space")
+			}
+		})
+	}
+}
+
+func markOffline(t *testing.T, f *lostFixture, node string, mapped bool) {
+	t.Helper()
+
+	if node == "" {
+		return
+	}
+
+	ctx := t.Context()
+
+	if err := f.st.Nodes().SetConnectionStatus(ctx, node, "OFFLINE"); err != nil {
+		t.Fatal(err)
+	}
+
+	if mapped {
+		if err := f.st.SharedVolumes().Create(ctx, &crdv1alpha1.SharedVolume{
+			ObjectMeta: metav1.ObjectMeta{Name: "pvc1-0"},
+			Spec: crdv1alpha1.SharedVolumeSpec{
+				SharedSpaceID: "san-a", ResourceDefinition: "pvc1",
+				Attach: crdv1alpha1.SharedVolumeAttach{Epoch: 1, Nodes: []string{node}},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// 4.2: a space whose online members all see no VG with its UUID is
+// declared lost, with every pool of it; a fenced offline member with a
+// mapping does not count, and the call on another pool of the lost
+// space answers success with an info entry.
+func TestSPLostMarksASharedSpaceAndAllItsPools(t *testing.T) {
+	t.Parallel()
+
+	f := sharedLostFixture(t, gone, "n3")
+	markOffline(t, f, "n3", true)
+
+	code, rcs := f.call(t, http.MethodDelete, "n1", "san")
+	if code != http.StatusOK || !strings.Contains(rcs[0].Message, "shared space san-a") {
+		t.Fatalf("answer %d %+v", code, rcs)
+	}
+
+	space, err := f.st.SharedSpaces().Get(t.Context(), "san-a")
+	if err != nil || space.Spec.Lost == nil || space.Spec.Lost.Pool != "n1/san" {
+		t.Fatalf("space %+v %v", space.Spec.Lost, err)
+	}
+
+	for _, node := range []string{"n1", "n2", "n3"} {
+		if sp := f.pool(t, node, "san"); sp.Lost == nil || sp.State != "Faulty" {
+			t.Fatalf("pool %s/san %+v", node, sp.Lost)
+		}
+	}
+
+	if n := f.eventCount(t); n != 3 {
+		t.Fatalf("%d events, want one per pool", n)
+	}
+
+	code, rcs = f.call(t, http.MethodDelete, "n2", "san")
+	if code != http.StatusOK || !strings.Contains(rcs[0].Message, "lost already") {
+		t.Fatalf("second answer %d %+v", code, rcs)
+	}
+}
+
+// 4.4: only an answer to this call's token counts; an answer the pool
+// kept from an earlier probe is a report taken before the call.
+func TestSPLostDoesNotDecideOnAnEarlierAnswer(t *testing.T) {
+	t.Parallel()
+
+	f := newLostFixture(t, true, nil)
+
+	err := f.st.StoragePools().PatchStoragePoolSpec(t.Context(), "n1", "lvm", func(sp *apiv1.StoragePool) error {
+		sp.Probe = &apiv1.PoolProbe{Token: "earlier", ObservedAt: time.Now().Add(-time.Hour)}
+
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	code, rcs := f.call(t, http.MethodDelete, "n1", "lvm")
+	if code != http.StatusConflict || !strings.Contains(rcs[0].Message, "no probe answer") {
+		t.Fatalf("answer %d %+v", code, rcs)
+	}
+}
+
+// 4.6: a call that races another keeps the record the first one wrote.
+func TestSPLostKeepsTheFirstRecord(t *testing.T) {
+	t.Parallel()
+
+	f := newLostFixture(t, true, gone)
+	ctx := t.Context()
+	pool := f.pool(t, "n1", "lvm")
+	first := &apiv1.StorageLost{At: time.Unix(1000, 0).UTC(), Requester: "first", Pool: "n1/lvm"}
+
+	if err := f.srv.markPoolLost(ctx, &pool, first); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := f.srv.markPoolLost(ctx, &pool, &apiv1.StorageLost{At: time.Now(), Requester: "second", Pool: "n1/lvm"}); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := f.pool(t, "n1", "lvm").Lost; got == nil || got.Requester != "first" {
+		t.Fatalf("record %+v", got)
+	}
+}
