@@ -38,6 +38,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	"github.com/cozystack/blockstor/pkg/sharedlun/reservation"
 	"github.com/cozystack/blockstor/pkg/sharedlun/thin"
 	"github.com/cozystack/blockstor/pkg/sharedlun/vg"
 )
@@ -769,5 +770,30 @@ func TestWriteStopsWhenTheTermEnds(t *testing.T) {
 
 	if got := getSpace(t, cli).Status.VGMetadataSHA256; got != "" {
 		t.Fatalf("recorded %q after the term ended", got)
+	}
+}
+
+// unopenable is a LUN whose reservation commands cannot be sent.
+type unopenable struct{}
+
+func (unopenable) Open(string) (reservation.Device, error) {
+	return nil, errors.New("no such device") //nolint:err113 // test
+}
+
+// m14 of the holistic review r1: on a space enforced in spec, a pass
+// whose reservation step fails writes no metadata, even when the status
+// lost its Enabled state (9.5).
+func TestAnEnforcedSpaceWritesNothingWithoutItsReservation(t *testing.T) {
+	t.Parallel()
+
+	lvm := vg.NewFake()
+	space := initialised(lvm)
+	space.Spec.ReservationsEnforced = true
+	cli := newClient(t, space, volume("pvc-1"))
+	c := leading(t, cli, lvm)
+	c.cfg.Reservations = unopenable{}
+
+	if err := c.pass(t.Context()); err == nil || len(lvm.Writes()) != 0 {
+		t.Fatalf("pass %v, writes %v; want the pass failed before any write", err, lvm.Writes())
 	}
 }

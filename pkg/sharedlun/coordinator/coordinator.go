@@ -399,13 +399,15 @@ func (c *Coordinator) pass(ctx context.Context) error {
 	// The probe of D47 runs here, on the existing VG's device, the first
 	// time; afterwards a coordinator whose own key is not registered
 	// cannot write on a space with reservations, and one that was fenced
-	// stops (9.5).
+	// stops (9.5). The space counts as enforced on the spec too: a status
+	// that lost Enabled must not let the pass write (m14 of the holistic
+	// review r1).
 	err = c.reservations(ctx, &space, devs)
 	if err != nil {
 		c.setCondition(ctx, crdv1alpha1.SharedSpaceConditionCoordinatorReady, metav1.ConditionFalse,
 			"Reservations", err.Error())
 
-		if errors.Is(err, ErrFencedSelf) || space.Status.Reservations.State == crdv1alpha1.SharedSpaceReservationsEnabled {
+		if errors.Is(err, ErrFencedSelf) || attach.Enforced(&space) {
 			return fmt.Errorf("persistent reservations of %s: %w", space.Name, err)
 		}
 
