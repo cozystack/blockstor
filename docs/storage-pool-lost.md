@@ -32,12 +32,12 @@ The answer is LINSTOR's `ApiCallRc` list: a success entry naming the pool (or ev
 
 ### 4.1 A local pool
 
-The pool is marked lost: `StoragePool.spec.lost` gets the time and the requester, and a CEL rule refuses to clear or change it. The pool turns `Faulty` with a `StorageLost` condition, the placer skips it, and `sp c` of the same name on the node is refused until `sp d` removed it.
+The pool is marked lost: `StoragePool.spec.lost` gets the time and the requester (section 4.5). The pool turns `Faulty` with a `StorageLost` condition, the placer skips it, and `sp c` of the same name on the node is refused until `sp d` removed it.
 
 Then, in the one call:
 
 - every replica on the node whose volumes are all in the pool and that is not in use is deleted from the store, as `node lost` deletes a node's replicas (`pkg/store/cascade.go`). Its DRBD peers stay and are told to drop the connection by the normal resource-delete path; the satellite of the node takes the DRBD resource down and deletes no volume in a lost pool, since it reads the pool's mark;
-- a replica that is in use is turned diskless instead: with `on-io-error detach` its disk is already detached and the consumer runs over its peers, so the device stays and only the record of its disk goes. The answer names it;
+- a replica that is in use is turned diskless instead, when it has a diskful peer that is `UpToDate`: with `on-io-error detach` its disk is already detached and the consumer runs over that peer, so the device stays and only the record of its disk goes. The answer names it. A replica in use without such a peer refuses the whole call (4.3): the consumer must be stopped first;
 - a replica with volumes in this pool and in another pool is deleted through the normal path: the satellite deletes the volumes of the other pool and skips those of the lost one;
 - the snapshot volumes of the node in the pool are deleted from the store;
 - a replica that is the last diskful one of its definition is deleted all the same; the answer says that its data is gone, as it was before the call.
@@ -46,7 +46,7 @@ Nothing on the node's storage is touched: no `lvremove`, no `zfs destroy`, no wi
 
 ### 4.2 A shared pool
 
-The loss belongs to the space, not to one node's pool row: every pool of the space sees the same LUN. Declaring any pool row of a space lost declares the space lost. `SharedSpace.spec.lost` gets the time, the requester and the pool the call named; a CEL rule refuses to clear or change it. Then:
+The loss belongs to the space, not to one node's pool row: every pool of the space sees the same LUN. Declaring any pool row of a space lost declares the space lost. `SharedSpace.spec.lost` gets the time, the requester and the pool the call named (section 4.5). Then:
 
 - every pool of the space turns `Faulty` with `StorageLost`; the placer skips them, and no volume of the space is attached anywhere again;
 - each satellite tears down its local mappings of the space without LVM and without I/O on the LUN: a thick LV's device-mapper device gets the error table and is removed once it is closed, as the orphan kill does (`docs/shared-lun.md` D23); for a qcow2 volume the daemon is stopped and the consumer's and the VDUSE devices are torn down first, as for a fenced node (`docs/shared-lun-qcow2.md` 8.4), then the LV's device as above;
@@ -61,8 +61,11 @@ A new LUN is a new space. `vgUUID` is immutable and recorded PV UUIDs cannot be 
 A VG that one node cannot see may be a path that is broken on that node; one that no node can see may be a SAN fabric that is down. Neither is evidence that the storage is gone, and a call that is wrong here deletes the records of data that still exists. So the call checks first, against reports taken after it arrived:
 
 - **Local pool:** the node's satellite must be `ONLINE` and report, in a probe made after the call, that the pool's backing (the VG, the thin pool, the zpool or the directory) does not exist. The handler asks for a probe and waits for it, bounded (30 s); a satellite that does not answer, or one that is not `ONLINE`, refuses the call: a node that is down may come back with its storage, and `node lost` is the call for a node that is gone.
+- **Local pool, a replica in use:** a replica of the pool on the node that is in use and has no diskful peer reported `UpToDate` refuses the call, and the answer names the resource. Turning it diskless would leave its consumer with no data under it; the consumer must be stopped first, and the call made again.
 - **Shared pool:** every `ONLINE` member of the space must report, in a probe made after the call, that it sees no VG with the space's recorded `vgUUID`. One that sees it refuses the call, and the answer names the node. Members that are not `ONLINE` do not count; they hold no new mapping, since the space is lost for every attach.
 - A pool that is already lost answers success with an info entry (4.4).
+
+**The probe.** A satellite reports a pool's backing on its own schedule, and `status.poolMissing` carries no time, so a report cannot be told apart from one made before the call. The handler therefore asks for a probe: it writes a fresh random token into the annotation `blockstor.org/probe-requested` of each `StoragePool` it needs a report from (the named pool, or every pool of the space on an `ONLINE` node). The satellite's pool reconciler sees the annotation change, probes the backing at once (`vgs`, `zpool list` or `stat` for a local pool; the PV labels and the VG's UUID through the space's device filter for a shared one) and writes `status.probe`: `{token, observedAt, backingPresent, vgUUID}`. The handler waits until every `status.probe.token` equals its token, bounded by 30 s, and decides on those reports only. A token, not a time, matches the answer to the request, so the clocks of the nodes play no part; `observedAt` is for the answer and the Event. A pool whose report does not arrive in time refuses the call and is named.
 
 A VG with the old name and a different UUID counts as absent for a shared space and as present for a local pool, as it does everywhere else.
 
@@ -70,8 +73,17 @@ A VG with the old name and a different UUID counts as absent for a shared space 
 
 - **Irreversible.** The mark has no undo; the pool is removed and created again. A storage that comes back after the call (a fabric that recovers) is not used: its records are gone, and taking it back means adopting it as a new space or a new pool and restoring the data from it by hand.
 - **Idempotent.** A second call on a lost pool, or on another pool of a lost space, changes nothing and answers success with an info entry.
-- **Audited.** The call emits a Warning Event `StorageLost` on each affected pool, naming the requester and the replicas it deleted or made diskless, and the controller logs the same. The mark in spec keeps the time and the requester.
-- **In use.** A shared volume whose device is still open, as by a VM paused on its I/O errors, gets the error table at once and is removed when the consumer closes it; the replica's deletion waits for that, as an unmake does (`docs/shared-lun.md` D54). The consumer is not killed: a VM on a lost space has to be stopped. A local replica in use turns diskless (4.1).
+- **Audited.** The call emits a Warning Event `StorageLost` on each affected pool, naming the requester, the probe reports it decided on, and the replicas it deleted or made diskless, and the controller logs the same. The mark in spec keeps the time and the requester.
+- **In use.** A shared volume whose device is still open, as by a VM paused on its I/O errors, gets the error table at once and is removed when the consumer closes it; the replica's deletion waits for that, as an unmake does (`docs/shared-lun.md` D54). The consumer is not killed: a VM on a lost space has to be stopped. A local replica in use turns diskless when an `UpToDate` diskful peer serves it, and refuses the call otherwise (4.1, 4.3).
+
+### 4.5 The record
+
+`StoragePool.spec.lost` and `SharedSpace.spec.lost` are written only by the REST handler of this call, after its checks. They are not an interface: nothing else sets them, and an operator does not patch them. Two things hold that:
+
+- a CEL rule on each kind refuses to clear or change the field once set, so the decision survives any rewrite of the object, including the handler's own retries;
+- a CRD's CEL rule cannot see who writes, and other components hold `update` on these kinds (the satellite's role updates `storagepools` for its finalizer, `config/rbac/satellite_role.yaml`), so RBAC alone does not limit the writer. A `ValidatingAdmissionPolicy` shipped with blockstor therefore admits a change of `spec.lost` (from absent to set) only from the apiserver's service account, read from `request.userInfo`, and refuses it from anyone else, a cluster administrator included. An administrator who removes the policy skips every check of 4.3; `docs/usage.md` says so.
+
+Satellites, the coordinator and the placer read the field; the controller copies the space's mark into the conditions of its pools.
 
 ## 5. Alternatives
 
