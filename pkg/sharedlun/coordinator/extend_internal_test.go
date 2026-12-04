@@ -5,8 +5,10 @@ package coordinator
 import (
 	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 
+	"github.com/go-logr/logr/funcr"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/events"
@@ -248,5 +250,89 @@ func TestAnUnrecordedExtendIsNoFailedExtension(t *testing.T) {
 
 	if got := getVolume(t, cli, name).Status.PhysicalSizeKib; got != 8192 {
 		t.Fatalf("physicalSizeKib %d", got)
+	}
+}
+
+// D58 for growth: while the record of an lvextend is pending, no other
+// extension runs, none is taken for failed, and the command left its
+// "metadata command" log line. Once the record goes through, growth
+// resumes from the pending note.
+func TestGrowthWaitsForAPendingRecord(t *testing.T) {
+	t.Parallel()
+
+	const name = "pvc-grow-pending"
+
+	var refuse atomic.Bool
+
+	lvm := vg.NewFake()
+	vol := volume(name, func(v *crdv1alpha1.SharedVolume) { v.Spec.PhysicalSizeKib = 4096 })
+	cli := refusingClient(t, &refuse, initialised(lvm), vol, blockstorNode(self))
+	c := leading(t, cli, lvm)
+
+	var out strings.Builder
+
+	c.cfg.Log = funcr.New(func(prefix, args string) { out.WriteString(prefix + " " + args + "\n") }, funcr.Options{})
+
+	err := c.pass(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	grow := func(kib int64) {
+		t.Helper()
+
+		fresh := getVolume(t, cli, name)
+		fresh.Spec.PhysicalSizeKib = kib
+
+		err := cli.Update(t.Context(), &fresh)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	refuse.Store(true)
+	grow(8192)
+
+	_ = c.pass(t.Context())
+
+	if lv, _ := lvm.LV(name + "_00000"); lv.SizeKib != 8192 {
+		t.Fatalf("the first extension did not run: %+v", lv)
+	}
+
+	writes := len(lvm.Writes())
+
+	grow(12288)
+
+	for range 3 {
+		_ = c.pass(t.Context())
+	}
+
+	if got := lvm.Writes()[writes:]; len(got) != 0 {
+		t.Fatalf("extended while the record was pending: %v", got)
+	}
+
+	if got := meta.FindStatusCondition(getVolume(t, cli, name).Status.Conditions,
+		crdv1alpha1.SharedVolumeConditionExtendFailed); got != nil && got.Status == metav1.ConditionTrue {
+		t.Fatalf("ExtendFailed while the record was pending: %+v", got)
+	}
+
+	line := `"msg"="metadata command" "space"="` + spaceID + `" "command"="lvextend ` + name + `_00000 to 8192 KiB"`
+	if !strings.Contains(out.String(), line) {
+		t.Fatalf("no log line %s in\n%s", line, out.String())
+	}
+
+	refuse.Store(false)
+
+	for range 3 {
+		_ = c.pass(t.Context())
+	}
+
+	if lv, _ := lvm.LV(name + "_00000"); lv.SizeKib != 12288 {
+		t.Fatalf("growth did not resume: %+v", lv)
+	}
+
+	space := getSpace(t, cli)
+	if space.Status.VGSeqno != lvm.Seqno || getVolume(t, cli, name).Status.PhysicalSizeKib != 12288 {
+		t.Fatalf("seqno %d of %d, volume %+v", space.Status.VGSeqno, lvm.Seqno, getVolume(t, cli, name).Status)
 	}
 }
