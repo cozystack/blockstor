@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"regexp"
 	"strings"
@@ -286,6 +287,13 @@ func WireProviderKind(kind string) string {
 	return kind
 }
 
+// The driver properties of an LVM pool: its volume group, and the name
+// of the driver pool as the python client prints it.
+const (
+	propStorDriverLvmVG        = "StorDriver/LvmVg"
+	propStorDriverStorPoolName = "StorDriver/StorPoolName"
+)
+
 // storagePoolWire has StoragePool's fields without its methods, so that
 // MarshalJSON can encode the value it built without calling itself.
 type storagePoolWire StoragePool
@@ -295,8 +303,13 @@ type storagePoolWire StoragePool
 // kind LVM or LVM_THIN, external_locking false (blockstor arbitrates, no
 // external lock manager), supports_snapshots false. shared_space and
 // free_space_mgr_name carry the shared space id as they do for any pool
-// with one. The Go value keeps the real kind, so code inside blockstor,
-// the native CLI and kubectl still tell the kinds apart.
+// with one. StorDriver/StorPoolName names the volume group when the pool
+// does not carry it: the python client prints a pool's driver pool from
+// it before anything else, and for an LVM_THIN pool would otherwise
+// print "<vg>/<thin pool>", which is "<vg>/" for a qcow2 pool that has
+// no thin pool. The Go value keeps the real kind and props, so code
+// inside blockstor, the native CLI and kubectl still tell the kinds
+// apart.
 //
 //nolint:gocritic // hugeParam: a value receiver is what makes a StoragePool value, not only a pointer, marshal this way
 func (sp StoragePool) MarshalJSON() ([]byte, error) {
@@ -304,9 +317,27 @@ func (sp StoragePool) MarshalJSON() ([]byte, error) {
 		sp.ProviderKind = WireProviderKind(sp.ProviderKind)
 		sp.ExternalLocking = false
 		sp.SupportsSnapshot = false
+		sp.Props = withDriverPoolName(sp.Props)
 	}
 
 	return json.Marshal(storagePoolWire(sp)) //nolint:wrapcheck // a marshaller returns the encoder's error as is
+}
+
+// withDriverPoolName returns props with StorDriver/StorPoolName set to
+// the volume group when it is missing, in a copy: the map belongs to the
+// Go value.
+func withDriverPoolName(props map[string]string) map[string]string {
+	vg := props[propStorDriverLvmVG]
+	if vg == "" || props[propStorDriverStorPoolName] != "" {
+		return props
+	}
+
+	out := make(map[string]string, len(props)+1)
+	maps.Copy(out, props)
+
+	out[propStorDriverStorPoolName] = vg
+
+	return out
 }
 
 // DfltDisklessStorPoolName matches upstream LINSTOR's canonical
