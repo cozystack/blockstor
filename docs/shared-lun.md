@@ -217,6 +217,18 @@ A member node is one with the property of D26; a pool on a node without it count
 
 For the thin kind of the qcow2 design the existing oversubscription ratio applies, with `SHARED_LVM_QCOW2` already classified as thin.
 
+### 4.5 Host requirements
+
+Every node of a space needs, besides the satellite:
+
+- **The host LVM filter of 7.5**, which keeps the host from activating the guests' volume groups inside the shared VG's LVs.
+- **For a multipathed LUN, dm-multipath on the host.** blockstor does not manage paths: it finds the PV label on the multipath map and works on it (D8), and sends reservation commands through the map's SCSI paths (D52). On Talos this is required:
+  - the `siderolabs/multipath-tools` system extension in the node's image;
+  - `/etc/multipath.conf` written with an `EtcFileConfig` document (Talos 1.14 and later), with no `reservation_key`, so that multipathd never registers keys of its own (D52);
+  - the modules `dm_multipath` and `dm_round_robin` in `machine.kernel.modules`.
+
+  The satellite reads the host's `/etc` read-only to check the multipath configuration (D52), so a `reservation_key` set there keeps the node out of the space's reservation.
+
 ## 5. The metadata coordinator
 
 ### 5.1 Who writes VG metadata
@@ -853,15 +865,15 @@ Also not verified: that a blockstor satellite can run next to a `linstor-satelli
 - `tests/e2e/cli-matrix/shared-lvm-lifecycle.sh`: through the `linstor` client, pools on three nodes, `rd c`, `vd c`, `r c`, `make-available` and `unmake-available` handover, a second consumer, resize, the refusals (DRBD and LUKS stacks, `lvmthin` device pool, a third active node), delete; no LV or mapping left.
 - A replay file `tests/operator-harness/replay/shared-lvm-lifecycle.yaml` with `replica_count`, `vd_size_kib`, `resource_absent`, `rd_absent` and the `no_orphans` invariant.
 
-**The OCI stand.** Three Talos v1.14.2 nodes, kernel 6.18, with LINSTOR installed as the storage backend and in use.
+**The stand.** Three Talos v1.14.2 nodes, kernel 6.18, on OCI, with blockstor as the cluster's storage backend.
 
-- One block volume attached to all three instances as shareable read/write. Paravirtualized for this pull request, which needs no extension on the nodes; iSCSI with reservations enabled for the checks of stage 4b, which also need a target that implements reservations correctly (E12).
-- Talos machine configuration: the host LVM filter of 7.5.
-- **Decision (D29): blockstor is installed next to LINSTOR, not in place of it.** Its own namespace, its own API service, satellites on the three nodes with only the shared pool registered. The stand's volumes stay with LINSTOR. Before the satellites start, it must be confirmed that a blockstor satellite leaves alone DRBD resources and volume groups it has no object for (section 13); if it does not, that is fixed first or the test moves to a cluster without LINSTOR.
+- The shared LUN is an iSCSI export from a target that runs on the stand itself: istgt for the lifecycle, failover, reboot and fence runs, and LIO, which implements reservations correctly, for the checks of stage 4b, E12 and E15. No paid shareable cloud volume is used.
+- Talos machine configuration: the host LVM filter of 7.5, and for the multipath runs the host setup of 4.5.
+- **Decision (D29): blockstor is the stand's storage backend.** The stand was moved from LINSTOR to blockstor with the migration tool, so linstor-csi there already talks to blockstor and no second CSI driver is needed; linstor-csi's driver name is a constant (`pkg/linstor/const.go:27`), so a second instance could not be registered next to the first.
 - First, without CSI: the lifecycle, failover, reboot and fence scenarios above, driven through the `linstor` client pointed at blockstor's API, with privileged pods using the devices.
-- Then, with KubeVirt: live migration of a VM on a thick volume, under I/O with verification in the guest. This needs a CSI driver that talks to blockstor, and linstor-csi's driver name is a constant (`pkg/linstor/const.go:27`), so a second instance cannot be registered next to the first.
+- Then, with KubeVirt: live migration of a VM on a thick volume, under I/O with verification in the guest, through linstor-csi.
 
-**Needs owner (N3): the stand.** The shareable volume costs money. The KubeVirt run needs either a build of linstor-csi with another driver name deployed as a second driver for the test only, or the stand's backend switched from LINSTOR to blockstor with the migration tool. The first is the smaller intervention.
+**Decision (N3): the stand is the one described above.** A shared LUN exported by istgt and by LIO from the stand, which costs nothing beyond the stand, and blockstor as the backend the stand's linstor-csi talks to.
 
 The pull request's Testing section names which of these ran and on which pre-release, as `CLAUDE.md` asks.
 
@@ -897,7 +909,7 @@ The pull request's Testing section names which of these ran and on which pre-rel
 | D26 | Topology | A node property per space, used through `allowRemoteVolumeAccess: fromSame` |
 | D27 | LINSTOR converter | Shared pools are skipped and reported |
 | D28 | Order of work | Seven stages in two phases; thick before thin, no QEMU before stage 5 |
-| D29 | The OCI stand | blockstor next to LINSTOR |
+| D29 | The stand | blockstor as the stand's storage backend; linstor-csi talks to it directly |
 | D30 | Coordinator takeover | Only on evidence about the previous coordinator; metadata hash check behind it, `vgcfgbackup` files on the coordinator's node |
 | D31 | Where the permission to map lives | `SharedVolume.spec.attach` with an epoch; CEL transition rules; satellites re-read before acting; confirmations name their epoch and their act |
 | D32 | State of a new attachment | Inactive, the first one included |
@@ -926,12 +938,17 @@ The pull request's Testing section names which of these ran and on which pre-rel
 | D55 | How a shared pool is created | The operator creates the VG once (`pvcreate --metadatasize 64m --pvmetadatacopies 2`, `vgcreate --setautoactivation n --physicalextentsize 4m`); `sp create --shared-space` registers each node, the first one adopts; `ps cdp` with a shared space or kind is refused with those commands; the satellite never writes a PV label or a VG |
 | D56 | `LVM` / `LVM_THIN` with `shared_space` on `sp create` (was N1) | Not mapped: a local pool with the upstream free space manager label, as in LINSTOR, so no existing call changes meaning; shared pools come only from `blockstor storage-pool create shared-lvm`, REST `SHARED_LVM` or `kubectl apply` |
 
+**Decided owner questions**
+
+| # | Question | Decision |
+|---|---|---|
+| N2 | Is "no failover from an unreachable node until it is fenced" the default (section 9.2) | Yes (2026-12-03); with reservations the fence is a preempt on evidence; without them the evidence (the taint or `node lost`) is trusted as given (D39) |
+| N3 | The stand, and how a CSI driver reaches blockstor there (section 14) | An iSCSI LUN exported by istgt and LIO on the stand; blockstor is the stand's backend, so linstor-csi talks to it directly |
+
 **Needs owner**
 
 | # | Question | Proposed |
 |---|---|---|
-| N2 | Is "no failover from an unreachable node until it is fenced" the default (section 9.2) | Decided by the owner on 2026-12-03: yes; with reservations the fence is a preempt on evidence; without them the evidence (the taint or `node lost`) is trusted as given (D39) |
-| N3 | The stand: a paid shareable volume, and how a CSI driver reaches blockstor there (section 14) | Paravirtualized shareable volume; a renamed linstor-csi build as a second driver |
 | N4 | New API surface: the kinds `SharedSpace` and `SharedVolume`, the values `SHARED_LVM` and `SHARED_LVM_QCOW2` (the second refused in phase 1), `Resource.status.shared`, the node property `<namespace>/shared-space.blockstor.org/<id>` and the flag `--csi-topology-namespace` | As written in sections 4.1, 5.3, 6.1 and 10.4 |
 | N5 | Should blockstor check for a KubeVirt migration before admitting a second RWX consumer (section 8.3) | No; same contract as linstor-csi for these stacks |
 | N6 | Zeroing new thick volumes on a LUN shared by tenants (section 5.3) | An option per space, default off |

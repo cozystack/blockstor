@@ -291,11 +291,12 @@ A bound PVC plus an `UpToDate` resource in `linstor resource list` confirms the 
 
 A shared-LUN pool is one LVM volume group on a block device that several nodes see at once: a SAN LUN, or a cloud volume attached to several instances. There is one copy of the data, no DRBD, and a volume can be attached on any node of the pool. This is what KubeVirt VM disks on a SAN need: an RWX block volume that live-migrates between nodes. The design, with the reasons behind every rule below, is [`shared-lun.md`](shared-lun.md).
 
-Volumes are thick (raw LVs). Thin volumes, snapshots, clones, LUKS and DRBD on a shared pool are not available; the pool kind for thin volumes (`SHARED_LVM_QCOW2`) is refused.
+Volumes of a `SHARED_LVM` pool are thick (raw LVs). Thin volumes are qcow2 images in a `SHARED_LVM_QCOW2` pool over the same volume group ([`shared-lun-qcow2.md`](shared-lun-qcow2.md)). Snapshots, clones, LUKS and DRBD on a shared pool are not available.
 
 ### Requirements
 
 - Every node of the pool sees the LUN as a local block device, a single path or a multipath map. blockstor finds the device by the PV label and takes the topmost device that carries it, so for a multipathed LUN it uses the multipath map; it does not manage paths.
+- For a multipathed LUN on Talos: the `siderolabs/multipath-tools` system extension, `/etc/multipath.conf` written with an `EtcFileConfig` document (Talos 1.14 and later) with no `reservation_key`, and the modules `dm_multipath` and `dm_round_robin` in `machine.kernel.modules`. The satellite reads the host's `/etc` to check that multipathd does not manage reservation keys ([`shared-lun.md`](shared-lun.md) 4.5).
 - blockstor never writes a PV label or a volume group on the LUN: you create the volume group once (step 1). `physical-storage create-device-pool` with a shared space is refused, and a plain one on the LUN is refused once the volume group is there.
 - Every satellite runs a release that serves the `SHARED_LVM` kind: a pool is refused on a node whose satellite does not advertise it.
 - On Talos, or any host that activates LVM volume groups on its own, the host's LVM `global_filter` rejects the LVs of the shared VG, so that a guest's volume group inside a VM disk is not activated on the host.
