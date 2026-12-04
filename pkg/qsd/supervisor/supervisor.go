@@ -172,6 +172,9 @@ type Supervisor struct {
 	// DefaultHolderPoll, DefaultHolderScan, DefaultLocklessAfter and
 	// DefaultHolderConfirm.
 	HolderPoll, HolderScan, LocklessAfter, HolderConfirm time.Duration
+	// Clock is the time of the arming rule, the holder watch and the
+	// drain of a log; nil is the wall clock.
+	Clock Clock
 
 	// feed counts the changes the satellite waits for (Changes).
 	feed changes

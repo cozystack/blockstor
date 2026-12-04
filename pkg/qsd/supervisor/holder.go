@@ -338,18 +338,20 @@ type holderWatch struct {
 // watchHolders keeps the holder state of every volume until ctx ends,
 // and tells the satellite at once when one changes (9.3).
 func (s *Supervisor) watchHolders(ctx context.Context) {
-	ticker := time.NewTicker(s.holderPoll())
+	clock := s.clock()
+
+	ticker := clock.NewTicker(s.holderPoll())
 	defer ticker.Stop()
 
 	watch := &holderWatch{tracks: map[string]*holderTrack{}}
 
 	for {
-		s.observeHolders(time.Now(), watch)
+		s.observeHolders(clock.Now(), watch)
 
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-ticker.C():
 		}
 	}
 }

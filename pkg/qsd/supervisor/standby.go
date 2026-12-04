@@ -149,17 +149,21 @@ func (v *volume) drainLog(ctx context.Context) error {
 		wait = DefaultLogDrainWait
 	}
 
-	deadline := time.Now().Add(wait)
+	clock := v.sup.clock()
+	deadline := clock.Now().Add(wait)
+
+	ticker := clock.NewTicker(v.sup.armPoll())
+	defer ticker.Stop()
 
 	for v.inFlight() {
-		if time.Now().After(deadline) {
+		if clock.Now().After(deadline) {
 			return errors.Wrapf(ErrLogNotDrained, "%s", v.rec.Spec.Name)
 		}
 
 		select {
 		case <-ctx.Done():
 			return errors.WithStack(ctx.Err())
-		case <-time.After(v.sup.armPoll()):
+		case <-ticker.C():
 		}
 	}
 
@@ -448,7 +452,7 @@ func (s *Supervisor) waitingWatch(spec *VolumeSpec, disk string) func(ctx contex
 		inflight, _ := s.Host.Inflight(disk)
 
 		now := s.waiting(ctx, spec, disk, inflight)
-		s.marks.setWaiting(spec.Name, now, time.Now())
+		s.marks.setWaiting(spec.Name, now, s.clock().Now())
 
 		if now != last {
 			last = now
@@ -471,7 +475,7 @@ func (s *Supervisor) waitForOpener(ctx context.Context, dmName, path string, rul
 		after = s.disarmAfter()
 	}
 
-	ticker := time.NewTicker(s.armPoll())
+	ticker := s.clock().NewTicker(s.armPoll())
 	defer ticker.Stop()
 
 	var since time.Time
@@ -480,7 +484,7 @@ func (s *Supervisor) waitForOpener(ctx context.Context, dmName, path string, rul
 		select {
 		case <-ctx.Done():
 			return false
-		case now := <-ticker.C:
+		case now := <-ticker.C():
 			if rule.tick != nil {
 				rule.tick(ctx)
 			}
