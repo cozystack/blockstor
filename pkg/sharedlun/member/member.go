@@ -26,7 +26,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -100,7 +99,7 @@ func (m *Member) CheckPool(ctx context.Context, spaceID string) PoolState {
 	}
 
 	if space.Status.VGUUID == "" {
-		if !strings.EqualFold(space.Annotations[crdv1alpha1.SharedSpaceAdoptNodeAnnotation], m.Node) {
+		if !naming.Same(space.Annotations[crdv1alpha1.SharedSpaceAdoptNodeAnnotation], m.Node) {
 			return PoolState{Reason: ReasonNotInitialized, Message: "shared space " + spaceID + " has no volume group yet"}
 		}
 

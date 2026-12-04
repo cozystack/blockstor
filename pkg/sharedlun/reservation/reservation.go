@@ -30,7 +30,8 @@ import (
 	"hash/fnv"
 	"math"
 	"slices"
-	"strings"
+
+	"github.com/cozystack/blockstor/pkg/naming"
 )
 
 // Errors a device answers with.
@@ -138,10 +139,11 @@ func Key(node string, epoch int64) uint64 {
 	return keyMarker<<56 | uint64(NodeHash(node))<<24 | uint64(epoch&MaxEpoch)
 }
 
-// NodeHash is the node part of the node's keys.
+// NodeHash is the node part of the node's keys: a hash of the node's
+// name as a key (pkg/naming), so every spelling of the node hashes alike.
 func NodeHash(node string) uint32 {
 	h := fnv.New32a()
-	_, _ = h.Write([]byte(strings.ToLower(node)))
+	_, _ = h.Write([]byte(naming.Key(node)))
 
 	return h.Sum32()
 }

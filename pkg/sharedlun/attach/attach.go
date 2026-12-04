@@ -32,6 +32,7 @@ import (
 	"strings"
 
 	"github.com/cozystack/blockstor/api/v1alpha1"
+	"github.com/cozystack/blockstor/pkg/naming"
 	"github.com/cozystack/blockstor/pkg/sharedlun/reservation"
 )
 
@@ -71,12 +72,8 @@ type Reports map[string]Report
 // Lookup returns the report of node, matching names without regard to
 // case, as node names are matched everywhere (pkg/naming).
 func (r Reports) Lookup(node string) (Report, bool) {
-	if rep, ok := r[node]; ok {
-		return rep, true
-	}
-
 	for name, rep := range r {
-		if strings.EqualFold(name, node) {
+		if naming.Same(name, node) {
 			return rep, true
 		}
 	}
@@ -233,7 +230,7 @@ func otherInUse(cur *v1alpha1.SharedVolumeAttach, reports Reports, node string) 
 // releasing and is not online blocks every new activation.
 func blockedByUnfenced(cur *v1alpha1.SharedVolumeAttach, target string, reports Reports) error {
 	for _, node := range Holders(cur) {
-		if strings.EqualFold(node, target) {
+		if naming.Same(node, target) {
 			continue
 		}
 
@@ -275,7 +272,7 @@ func release(cur *v1alpha1.SharedVolumeAttach, node string) v1alpha1.SharedVolum
 	next.Releasing = append(withoutRelease(next.Releasing, node),
 		v1alpha1.SharedVolumeRelease{Node: node, SinceEpoch: next.Epoch})
 
-	if strings.EqualFold(next.WriterNode, node) {
+	if naming.Same(next.WriterNode, node) {
 		next.WriterNode = ""
 		if len(next.Nodes) == 1 {
 			next.WriterNode = next.Nodes[0]
@@ -301,7 +298,7 @@ func Fence(cur *v1alpha1.SharedVolumeAttach, node string) Change {
 	next.Releasing = withoutRelease(next.Releasing, node)
 	next.Fenced = append(withoutFence(next.Fenced, node), v1alpha1.SharedVolumeFence{Node: node, Epoch: next.Epoch})
 
-	if strings.EqualFold(next.WriterNode, node) {
+	if naming.Same(next.WriterNode, node) {
 		next.WriterNode = ""
 		if len(next.Nodes) == 1 {
 			next.WriterNode = next.Nodes[0]
@@ -369,7 +366,7 @@ func releaseGone(next *v1alpha1.SharedVolumeAttach, epoch int64, reports Reports
 			v1alpha1.SharedVolumeRelease{Node: node, SinceEpoch: epoch})
 		changed = true
 
-		if strings.EqualFold(next.WriterNode, node) {
+		if naming.Same(next.WriterNode, node) {
 			next.WriterNode = ""
 			if len(next.Nodes) == 1 {
 				next.WriterNode = next.Nodes[0]
@@ -498,7 +495,7 @@ func Registered(space *v1alpha1.SharedSpace, node string) error {
 // Member is node's fence decision in space.spec.members (D51).
 func Member(space *v1alpha1.SharedSpace, node string) (v1alpha1.SharedSpaceMember, bool) {
 	for _, m := range space.Spec.Members {
-		if strings.EqualFold(m.Node, node) {
+		if naming.Same(m.Node, node) {
 			return m, true
 		}
 	}
@@ -509,7 +506,7 @@ func Member(space *v1alpha1.SharedSpace, node string) (v1alpha1.SharedSpaceMembe
 // Observed is what is observed of node's key in space.status.
 func Observed(space *v1alpha1.SharedSpace, node string) (v1alpha1.SharedSpaceNodeReservation, bool) {
 	for i := range space.Status.Reservations.Nodes {
-		if strings.EqualFold(space.Status.Reservations.Nodes[i].Node, node) {
+		if naming.Same(space.Status.Reservations.Nodes[i].Node, node) {
 			return space.Status.Reservations.Nodes[i], true
 		}
 	}
@@ -613,20 +610,20 @@ func Holders(cur *v1alpha1.SharedVolumeAttach) []string {
 
 // InNodes reports whether node is in attach.nodes.
 func InNodes(cur *v1alpha1.SharedVolumeAttach, node string) bool {
-	return slices.ContainsFunc(cur.Nodes, func(n string) bool { return strings.EqualFold(n, node) })
+	return slices.ContainsFunc(cur.Nodes, func(n string) bool { return naming.Same(n, node) })
 }
 
 // Releasing reports whether node is in attach.releasing.
 func Releasing(cur *v1alpha1.SharedVolumeAttach, node string) bool {
 	return slices.ContainsFunc(cur.Releasing, func(r v1alpha1.SharedVolumeRelease) bool {
-		return strings.EqualFold(r.Node, node)
+		return naming.Same(r.Node, node)
 	})
 }
 
 // Fenced reports whether node is in attach.fenced.
 func Fenced(cur *v1alpha1.SharedVolumeAttach, node string) bool {
 	return slices.ContainsFunc(cur.Fenced, func(f v1alpha1.SharedVolumeFence) bool {
-		return strings.EqualFold(f.Node, node)
+		return naming.Same(f.Node, node)
 	})
 }
 
@@ -634,7 +631,7 @@ func Fenced(cur *v1alpha1.SharedVolumeAttach, node string) bool {
 // the API server's CEL exactly, so an entry that moves keeps its spelling.
 func spelled(cur *v1alpha1.SharedVolumeAttach, node string) string {
 	for _, n := range Holders(cur) {
-		if strings.EqualFold(n, node) {
+		if naming.Same(n, node) {
 			return n
 		}
 	}
@@ -646,7 +643,7 @@ func without(nodes []string, node string) []string {
 	out := make([]string, 0, len(nodes))
 
 	for _, n := range nodes {
-		if !strings.EqualFold(n, node) {
+		if !naming.Same(n, node) {
 			out = append(out, n)
 		}
 	}
@@ -658,7 +655,7 @@ func withoutRelease(entries []v1alpha1.SharedVolumeRelease, node string) []v1alp
 	out := make([]v1alpha1.SharedVolumeRelease, 0, len(entries)+1)
 
 	for _, e := range entries {
-		if !strings.EqualFold(e.Node, node) {
+		if !naming.Same(e.Node, node) {
 			out = append(out, e)
 		}
 	}
@@ -670,7 +667,7 @@ func withoutFence(entries []v1alpha1.SharedVolumeFence, node string) []v1alpha1.
 	out := make([]v1alpha1.SharedVolumeFence, 0, len(entries)+1)
 
 	for _, e := range entries {
-		if !strings.EqualFold(e.Node, node) {
+		if !naming.Same(e.Node, node) {
 			out = append(out, e)
 		}
 	}

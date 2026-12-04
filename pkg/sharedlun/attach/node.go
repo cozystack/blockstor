@@ -21,9 +21,9 @@ package attach
 import (
 	"errors"
 	"fmt"
-	"strings"
 
 	"github.com/cozystack/blockstor/api/v1alpha1"
+	"github.com/cozystack/blockstor/pkg/naming"
 )
 
 // Action is what a node does with its mapping of one volume.
@@ -117,7 +117,7 @@ func killIfMapped(local Local) Action {
 func decideMember(vol *v1alpha1.SharedVolume, node string, local Local) Action {
 	cur := &vol.Spec.Attach
 
-	if vol.Spec.Format == v1alpha1.SharedVolumeFormatQcow2 && !strings.EqualFold(cur.WriterNode, node) {
+	if vol.Spec.Format == v1alpha1.SharedVolumeFormatQcow2 && !naming.Same(cur.WriterNode, node) {
 		// A member that is not the writer only forwards (8.4); until
 		// that is served it maps nothing.
 		return killIfMapped(local)
@@ -147,7 +147,7 @@ func NobodyElse(vol *v1alpha1.SharedVolume, node string, reports Reports) error 
 	cur := &vol.Spec.Attach
 
 	for name, rep := range reports {
-		if strings.EqualFold(name, node) || rep.Shared == nil || Fenced(cur, name) {
+		if naming.Same(name, node) || rep.Shared == nil || Fenced(cur, name) {
 			continue
 		}
 

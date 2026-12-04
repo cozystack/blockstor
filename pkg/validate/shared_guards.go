@@ -99,7 +99,7 @@ func PoolNamed(pools []apiv1.StoragePool, node, name string) (apiv1.StoragePool,
 	}
 
 	for i := range pools {
-		if naming.Same(pools[i].NodeName, node) && pools[i].StoragePoolName == name {
+		if naming.Same(pools[i].NodeName, node) && naming.Same(pools[i].StoragePoolName, name) {
 			return pools[i], true
 		}
 	}

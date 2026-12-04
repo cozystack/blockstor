@@ -24,7 +24,6 @@ import (
 	"fmt"
 	"slices"
 	"sort"
-	"strings"
 	"sync"
 	"time"
 
@@ -279,7 +278,7 @@ func (r *Runner) registerFresh(ctx context.Context, space *crdv1alpha1.SharedSpa
 // registers, and the next registered node stands for the Lease.
 func (r *Runner) waitForCoordinator(ctx context.Context, space *crdv1alpha1.SharedSpace) (bool, error) {
 	coord := space.Status.Coordinator.Node
-	if coord == "" || strings.EqualFold(coord, r.Node) ||
+	if coord == "" || naming.Same(coord, r.Node) ||
 		space.Status.Reservations.State != crdv1alpha1.SharedSpaceReservationsEnabled {
 		return false, nil
 	}

@@ -23,7 +23,6 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
-	"strings"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -32,6 +31,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	"github.com/cozystack/blockstor/pkg/naming"
 	"github.com/cozystack/blockstor/pkg/sharedlun/vg"
 	"github.com/cozystack/blockstor/pkg/validate"
 )
@@ -264,7 +264,7 @@ func (c *Coordinator) removeLeftover(ctx context.Context, space *crdv1alpha1.Sha
 	vol *crdv1alpha1.SharedVolume, leftover *vg.LVInfo,
 ) (bool, error) {
 	creating := vol.Status.CreatingNode
-	if creating != "" && !strings.EqualFold(creating, c.cfg.Node) {
+	if creating != "" && !naming.Same(creating, c.cfg.Node) {
 		return false, c.setVolume(ctx, vol, func(status *crdv1alpha1.SharedVolumeStatus) {
 			meta.SetStatusCondition(&status.Conditions, metav1.Condition{
 				Type: crdv1alpha1.SharedVolumeConditionCreated, Status: metav1.ConditionFalse, Reason: "LeftoverMapped",
@@ -352,7 +352,7 @@ func (c *Coordinator) removeVolume(ctx context.Context, space *crdv1alpha1.Share
 
 	creating := vol.Status.CreatingNode
 	if len(vol.Spec.Attach.Nodes) > 0 || len(vol.Spec.Attach.Releasing) > 0 ||
-		(creating != "" && !strings.EqualFold(creating, c.cfg.Node)) {
+		(creating != "" && !naming.Same(creating, c.cfg.Node)) {
 		return c.setVolume(ctx, vol, func(status *crdv1alpha1.SharedVolumeStatus) {
 			status.Phase = crdv1alpha1.SharedVolumePhaseDeleting
 			meta.SetStatusCondition(&status.Conditions, metav1.Condition{

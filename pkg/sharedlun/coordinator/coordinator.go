@@ -27,7 +27,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -325,7 +324,7 @@ func (c *Coordinator) claim(ctx context.Context) (bool, string, error) {
 
 	err := c.updateSpace(ctx, func(space *crdv1alpha1.SharedSpace) bool {
 		holder := space.Status.Coordinator.Node
-		if holder != "" && !strings.EqualFold(holder, c.cfg.Node) {
+		if holder != "" && !naming.Same(holder, c.cfg.Node) {
 			previous = holder
 
 			return false
@@ -348,7 +347,7 @@ func (c *Coordinator) stepDown() {
 	defer cancel()
 
 	err := c.updateSpace(ctx, func(space *crdv1alpha1.SharedSpace) bool {
-		if !strings.EqualFold(space.Status.Coordinator.Node, c.cfg.Node) {
+		if !naming.Same(space.Status.Coordinator.Node, c.cfg.Node) {
 			return false
 		}
 

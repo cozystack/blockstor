@@ -33,6 +33,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	"github.com/cozystack/blockstor/pkg/naming"
 	"github.com/cozystack/blockstor/pkg/sharedlun/vg"
 )
 
@@ -139,14 +140,14 @@ func ReleaseStale(ctx context.Context, cfg *Config, procs Processes) error {
 		return err
 	}
 
-	if !strings.EqualFold(space.Status.Coordinator.Node, cfg.Node) {
+	if !naming.Same(space.Status.Coordinator.Node, cfg.Node) {
 		return nil
 	}
 
 	c := New(cfg, NewDeadline(0))
 
 	return c.updateSpace(ctx, func(fresh *crdv1alpha1.SharedSpace) bool {
-		if !strings.EqualFold(fresh.Status.Coordinator.Node, cfg.Node) {
+		if !naming.Same(fresh.Status.Coordinator.Node, cfg.Node) {
 			return false
 		}
 
@@ -174,7 +175,7 @@ func releaseCreating(ctx context.Context, cfg *Config, space *crdv1alpha1.Shared
 
 	for i := range list.Items {
 		vol := &list.Items[i]
-		if vol.Spec.SharedSpaceID != space.Name || !strings.EqualFold(vol.Status.CreatingNode, cfg.Node) {
+		if vol.Spec.SharedSpaceID != space.Name || !naming.Same(vol.Status.CreatingNode, cfg.Node) {
 			continue
 		}
 

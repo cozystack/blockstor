@@ -24,6 +24,7 @@ import (
 	"slices"
 
 	"github.com/cozystack/blockstor/api/v1alpha1"
+	"github.com/cozystack/blockstor/pkg/naming"
 )
 
 // ErrSharedAttach is wrapped by every refusal of a SharedVolume attach
@@ -108,7 +109,7 @@ func SharedVolumeAttachChange(format v1alpha1.SharedVolumeFormat, before, after 
 	}
 
 	for _, node := range before.Nodes {
-		if slices.Contains(after.Nodes, node) {
+		if slices.ContainsFunc(after.Nodes, func(n string) bool { return naming.Same(n, node) }) {
 			continue
 		}
 

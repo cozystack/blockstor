@@ -24,7 +24,6 @@ import (
 	"fmt"
 	"maps"
 	"slices"
-	"strings"
 	"sync"
 
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
@@ -223,12 +222,12 @@ func forgetSharedNode(ctx context.Context, shared SharedStore, node string, in f
 	}
 
 	for i := range spaces {
-		if !in(spaces[i].Name) || !strings.EqualFold(spaces[i].Status.Coordinator.Node, node) {
+		if !in(spaces[i].Name) || !naming.Same(spaces[i].Status.Coordinator.Node, node) {
 			continue
 		}
 
 		err = shared.SharedSpaces().PatchStatus(ctx, spaces[i].Name, func(status *crdv1alpha1.SharedSpaceStatus) {
-			if strings.EqualFold(status.Coordinator.Node, node) {
+			if naming.Same(status.Coordinator.Node, node) {
 				status.Coordinator = crdv1alpha1.SharedSpaceCoordinator{}
 			}
 		})
@@ -252,12 +251,12 @@ func forgetSharedNode(ctx context.Context, shared SharedStore, node string, in f
 			return err
 		}
 
-		if !strings.EqualFold(vols[i].Status.CreatingNode, node) {
+		if !naming.Same(vols[i].Status.CreatingNode, node) {
 			continue
 		}
 
 		err = shared.SharedVolumes().PatchStatus(ctx, vols[i].Name, func(status *crdv1alpha1.SharedVolumeStatus) {
-			if strings.EqualFold(status.CreatingNode, node) {
+			if naming.Same(status.CreatingNode, node) {
 				status.CreatingNode = ""
 			}
 		})

@@ -32,6 +32,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	"github.com/cozystack/blockstor/pkg/naming"
 	"github.com/cozystack/blockstor/pkg/sharedlun/vg"
 )
 
@@ -117,7 +118,7 @@ func (c *Coordinator) record(ctx context.Context, space *crdv1alpha1.SharedSpace
 	// role while a command hung must not record the metadata its late
 	// write produced: that would make the check accept it.
 	err = c.updateSpace(ctx, func(fresh *crdv1alpha1.SharedSpace) bool {
-		if !strings.EqualFold(fresh.Status.Coordinator.Node, c.cfg.Node) {
+		if !naming.Same(fresh.Status.Coordinator.Node, c.cfg.Node) {
 			return false
 		}
 
