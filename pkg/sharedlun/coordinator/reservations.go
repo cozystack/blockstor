@@ -165,6 +165,8 @@ func (c *Coordinator) reservations(ctx context.Context, space *crdv1alpha1.Share
 
 	defer func() { _ = dev.Close() }()
 
+	c.scanKeys(ctx, dev, space)
+
 	switch state {
 	case crdv1alpha1.SharedSpaceReservationsEnabled:
 		return c.maintainReservations(ctx, dev, space)
@@ -246,6 +248,57 @@ func nextSenseProbes(n int, err error) int {
 	}
 
 	return 0
+}
+
+// scanKeys records, once, the highest epoch of each blockstor-marked key
+// the LU carries before any member registered: a re-initialised LU can
+// still hold the keys of a lost space (docs/storage-pool-lost.md 4.2). A
+// space with a registered member was scanned in effect before the scan
+// existed, and is recorded with nothing found. A read that fails is
+// tried again on the next pass; the probe reports it.
+func (c *Coordinator) scanKeys(ctx context.Context, dev reservation.Device, space *crdv1alpha1.SharedSpace) {
+	if space.Status.Reservations.KeyScan.Done {
+		return
+	}
+
+	found := map[string]int64{}
+
+	registered := slices.ContainsFunc(space.Status.Reservations.Nodes, func(e crdv1alpha1.SharedSpaceNodeReservation) bool {
+		return e.State == crdv1alpha1.SharedSpaceNodeRegistered
+	})
+	if !registered {
+		keys, err := dev.ReadKeys()
+		if err != nil {
+			c.cfg.Log.Info("scan the keys of the LU", "space", c.cfg.SpaceID, "err", err)
+
+			return
+		}
+
+		for _, key := range keys {
+			if reservation.Ours(key) {
+				prefix := reservation.KeyPrefix(key)
+				found[prefix] = max(found[prefix], reservation.KeyEpoch(key))
+			}
+		}
+	}
+
+	err := c.updateSpace(ctx, func(space *crdv1alpha1.SharedSpace) bool {
+		scan := &space.Status.Reservations.KeyScan
+		if scan.Done {
+			return false
+		}
+
+		scan.Done, scan.MaxEpochByPrefix = true, found
+
+		return true
+	})
+	if err != nil {
+		c.cfg.Log.Info("write the key scan", "space", c.cfg.SpaceID, "err", err)
+
+		return
+	}
+
+	space.Status.Reservations.KeyScan = crdv1alpha1.SharedSpaceKeyScan{Done: true, MaxEpochByPrefix: found}
 }
 
 // probe is D47, read-only: the keys, the reservation and the target's

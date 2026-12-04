@@ -262,7 +262,19 @@ func step(space *blockstoriov1alpha1.SharedSpace, m *blockstoriov1alpha1.SharedS
 		m.KeyEpoch++
 	}
 
+	aboveScannedKey(space, m)
+
 	m.KeyEpoch = min(m.KeyEpoch, reservation.MaxEpoch)
+}
+
+// aboveScannedKey moves a member that is not fenced above the epoch of
+// its key the LU carried before the space registered any: that key is
+// not one it may issue again (docs/storage-pool-lost.md 4.2).
+func aboveScannedKey(space *blockstoriov1alpha1.SharedSpace, m *blockstoriov1alpha1.SharedSpaceMember) {
+	floor, found := reservation.EpochFloor(space.Status.Reservations.KeyScan.MaxEpochByPrefix, m.Node)
+	if found && !m.Fenced && m.KeyEpoch <= floor {
+		m.KeyEpoch = floor + 1
+	}
 }
 
 // registrationLost: the member's satellite reported its key of the

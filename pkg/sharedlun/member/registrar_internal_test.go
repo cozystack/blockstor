@@ -64,7 +64,8 @@ func newRegWorld(t *testing.T, epoch int64, mutate func(*crdv1alpha1.SharedSpace
 		}
 
 		s.Status.Reservations = crdv1alpha1.SharedSpaceReservations{
-			State: crdv1alpha1.SharedSpaceReservationsEnabled,
+			State:   crdv1alpha1.SharedSpaceReservationsEnabled,
+			KeyScan: crdv1alpha1.SharedSpaceKeyScan{Done: true},
 			Nodes: []crdv1alpha1.SharedSpaceNodeReservation{
 				{Node: "node-a", State: crdv1alpha1.SharedSpaceNodeRegistered, KeyEpoch: 1},
 			},
@@ -919,5 +920,60 @@ func TestAMemberOfALostSpaceDoesNotRegister(t *testing.T) {
 	err := w.register(t)
 	if !errors.Is(err, errNoEntry) || isRegistered(w.target) {
 		t.Fatalf("a member of a lost space registered: %v", err)
+	}
+}
+
+// docs/storage-pool-lost.md 4.2: a node registers fresh only once the
+// coordinator recorded the LU's keys and its member's epoch is above the
+// one found for its prefix; a node already registered is checked as
+// before.
+func TestANodeRegistersOnlyAboveTheScannedKeys(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		scan crdv1alpha1.SharedSpaceKeyScan
+		want bool
+	}{
+		"not scanned":           {scan: crdv1alpha1.SharedSpaceKeyScan{}},
+		"at the scanned epoch":  {scan: crdv1alpha1.SharedSpaceKeyScan{Done: true, MaxEpochByPrefix: map[string]int64{reservation.FormatPrefix(node): 2}}},
+		"above the scanned one": {scan: crdv1alpha1.SharedSpaceKeyScan{Done: true, MaxEpochByPrefix: map[string]int64{reservation.FormatPrefix(node): 1}}, want: true},
+		"another prefix found":  {scan: crdv1alpha1.SharedSpaceKeyScan{Done: true, MaxEpochByPrefix: map[string]int64{reservation.FormatPrefix("node-a"): 9}}, want: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			w := newRegWorld(t, 2, func(s *crdv1alpha1.SharedSpace) { s.Status.Reservations.KeyScan = tc.scan })
+			w.runner.Swept.Mark("san-a")
+
+			err := w.register(t)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if isRegistered(w.target) != tc.want {
+				t.Fatalf("registered %v, want %v", isRegistered(w.target), tc.want)
+			}
+		})
+	}
+}
+
+// The wait for the key scan holds a fresh registration only: a node
+// registered before it is checked, and a key gone from its path is
+// reported.
+func TestARegisteredNodeIsCheckedBeforeTheScan(t *testing.T) {
+	t.Parallel()
+
+	w := newRegWorld(t, 1, func(s *crdv1alpha1.SharedSpace) {
+		s.Status.Reservations.KeyScan = crdv1alpha1.SharedSpaceKeyScan{}
+		s.Status.Reservations.Nodes = append(s.Status.Reservations.Nodes, crdv1alpha1.SharedSpaceNodeReservation{
+			Node: node, State: crdv1alpha1.SharedSpaceNodeRegistered, KeyEpoch: 1,
+		})
+	})
+	w.runner.Swept.Mark("san-a")
+
+	_ = w.register(t)
+
+	if e := w.entry(t); e.State != crdv1alpha1.SharedSpaceNodeUnregistered || e.Reason != reservation.ReasonRegistrationLost {
+		t.Fatalf("a registered node was not checked before the scan, entry %+v", e)
 	}
 }

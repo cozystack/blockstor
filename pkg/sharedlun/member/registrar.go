@@ -156,11 +156,21 @@ func (r *Runner) register(ctx context.Context, spaceID string) error {
 		return r.writeEntry(ctx, spaceID, member, crdv1alpha1.SharedSpaceNodeUnregistered, ReasonKeyCollision+other)
 	}
 
-	if !r.Swept.Done(spaceID) {
+	if !r.Swept.Done(spaceID) || !keyScanned(space, r.Node, member.KeyEpoch) {
 		return nil
 	}
 
 	return r.registerFresh(ctx, space, dev, member, devs)
+}
+
+// keyScanned: the coordinator recorded the keys the LU carried before the
+// space registered any, and the member's epoch is above the node's found
+// there, so the key registered is none of a lost space's
+// (docs/storage-pool-lost.md 4.2).
+func keyScanned(space *crdv1alpha1.SharedSpace, node string, epoch int64) bool {
+	floor, found := reservation.EpochFloor(space.Status.Reservations.KeyScan.MaxEpochByPrefix, node)
+
+	return space.Status.Reservations.KeyScan.Done && (!found || epoch > floor)
 }
 
 // atEpoch acts on what the node's entry says at its member's epoch:
