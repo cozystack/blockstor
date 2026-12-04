@@ -35,15 +35,26 @@ var ErrNotADevice = errors.New("vdpa: not a block device")
 // file was unlinked while the loop device kept it.
 const deletedSuffix = " (deleted)"
 
+// kubeletDir is where the kubelet keeps the device files its loop
+// devices are backed by.
+const kubeletDir = "/var/lib/kubelet/"
+
 // LoopsBackedBy counts the loop devices whose backing file is the block
 // device device, a /dev path. The kubelet keeps a loop device on every
 // block volume a pod has mapped, so that the volume stays open for the
 // life of the pod (docs/shared-lun-qcow2.md 9); those openers are not a
 // consumer of the device.
 //
-// A backing file is resolved under HostRoot, where the host's kubelet
-// directory must be visible; one that cannot be read is an error, so
-// that the caller does not mistake it for a consumer or for nothing.
+// Only a loop device backed by a file in the kubelet's directory can be
+// one of those; any other (Talos keeps loop devices on its own squashfs
+// images, "/rootfs.sqsh", "/modules.dep.sqsh (deleted)") is not looked
+// at, and a loop device on the device that is not the kubelet's is a
+// consumer like any other opener. A backing file is resolved under
+// HostRoot, where the host's kubelet directory must be visible; one there
+// that cannot be read is an error, so that the caller does not mistake it
+// for a consumer or for nothing. One whose file was deleted and is gone
+// cannot be told apart, and is not counted: the device then counts as
+// opened, which arms rather than refuses.
 func (b *Bus) LoopsBackedBy(device string) (int, error) {
 	want, err := rdev(device)
 	if err != nil {
@@ -68,13 +79,15 @@ func (b *Bus) LoopsBackedBy(device string) (int, error) {
 			return 0, errors.Wrapf(err, "vdpa: read %s", file)
 		}
 
-		backing := strings.TrimSuffix(strings.TrimSpace(string(raw)), deletedSuffix)
-		if backing == "" {
+		name := strings.TrimSpace(string(raw))
+		backing := strings.TrimSuffix(name, deletedSuffix)
+
+		if !strings.HasPrefix(backing, kubeletDir) {
 			continue
 		}
 
 		got, err := rdev(filepath.Join(b.hostRoot(), backing))
-		if errors.Is(err, ErrNotADevice) {
+		if errors.Is(err, ErrNotADevice) || backing != name && errors.Is(err, os.ErrNotExist) {
 			continue
 		}
 

@@ -5,6 +5,7 @@ package vdpa_test
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 
 	"github.com/cozystack/blockstor/pkg/qsd/vdpa"
@@ -83,10 +84,55 @@ func TestLoopsBackedBy(t *testing.T) {
 		t.Fatalf("loops = %d, %v", n, err)
 	}
 
-	// A backing file that is not visible is an error, not "none".
+	// A backing file of the kubelet's that is not visible is an error,
+	// not "none".
 	writeLoop(t, sys, "loop4", "/var/lib/kubelet/gone")
 
 	if _, err := bus.LoopsBackedBy(dev); err == nil {
 		t.Fatal("an unreadable backing file was ignored")
+	}
+}
+
+// Talos keeps loop devices on its own squashfs images, deleted or not
+// visible from the pod (stand p2/m2): they are not the kubelet's and
+// cannot back the device, so they neither count nor fail the count.
+// Only a loop device backed by the kubelet's file of the device counts.
+func TestLoopsBackedBySkipsLoopsThatAreNotTheKubelets(t *testing.T) {
+	t.Parallel()
+
+	dev := someBlockDevice(t)
+	sys := t.TempDir()
+	host := t.TempDir()
+
+	kubelet := filepath.Join(host, "var", "lib", "kubelet", "plugins", "kubernetes.io", "csi", "volumeDevices",
+		"pvc-1", "dev", "pod-1")
+	if err := os.MkdirAll(filepath.Dir(kubelet), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Symlink(dev, kubelet); err != nil {
+		t.Fatal(err)
+	}
+
+	// /rootfs.sqsh is visible under HostRoot here and is a device: still
+	// not the kubelet's.
+	if err := os.Symlink(dev, filepath.Join(host, "rootfs.sqsh")); err != nil {
+		t.Fatal(err)
+	}
+
+	for i, backing := range []string{
+		"/modules.dep.sqsh (deleted)", "/rootfs.sqsh", "/usr/lib/initrd.sqsh", "/opt/images/extensions.sqsh (deleted)",
+		"/var/lib/kubelet/plugins/kubernetes.io/csi/volumeDevices/pvc-0/dev/pod-0 (deleted)",
+	} {
+		writeLoop(t, sys, "loop"+strconv.Itoa(i), backing)
+	}
+
+	writeLoop(t, sys, "loop12", "/var/lib/kubelet/plugins/kubernetes.io/csi/volumeDevices/pvc-1/dev/pod-1")
+
+	bus := &vdpa.Bus{SysRoot: sys, HostRoot: host}
+
+	n, err := bus.LoopsBackedBy(dev)
+	if err != nil || n != 1 {
+		t.Fatalf("loops = %d, %v; want the kubelet's one", n, err)
 	}
 }
