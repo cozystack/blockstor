@@ -20,6 +20,7 @@ package controllers
 
 import (
 	"context"
+	"time"
 
 	"github.com/go-logr/logr"
 
@@ -48,4 +49,10 @@ func DiscoveryTickForTest(ctx context.Context, d *DiscoveredStorageRunnable, log
 // OwnEventsForTest exposes the uevent filter of the discovery loop.
 func OwnEventsForTest(ctx context.Context, sysRoot string, in <-chan uevent.Event) <-chan uevent.Event {
 	return ownEvents(ctx, sysRoot, in)
+}
+
+// SetHeartbeatAfterForTest replaces the heartbeat's wait between stamps,
+// so a test steps the loop by hand.
+func SetHeartbeatAfterForTest(h *HeartbeatRunnable, after func(time.Duration) <-chan time.Time) {
+	h.after = after
 }

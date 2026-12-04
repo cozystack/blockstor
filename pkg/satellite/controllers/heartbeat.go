@@ -158,6 +158,10 @@ type HeartbeatRunnable struct {
 	// degraded is true while the Node CRD lacks a status field the
 	// heartbeat carries and the stamp goes without it.
 	degraded bool
+
+	// after replaces time.After in tests: the wait before the next
+	// stamp, so a test steps the loop instead of racing a wall clock.
+	after func(time.Duration) <-chan time.Time
 }
 
 // newHeartbeatRunnableFromConfig builds the heartbeat the manager runs, so
@@ -196,16 +200,19 @@ func (h *HeartbeatRunnable) Start(ctx context.Context) error {
 		retry = HeartbeatRetryPeriod
 	}
 
-	timer := time.NewTimer(0)
-	defer timer.Stop()
+	after := h.after
+	if after == nil {
+		after = time.After
+	}
 
 	backoff := retry
+	wait := after(0)
 
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
-		case <-timer.C:
+		case <-wait:
 			next := period
 
 			err := h.stampWithin(ctx, logger)
@@ -232,7 +239,7 @@ func (h *HeartbeatRunnable) Start(ctx context.Context) error {
 				backoff = min(2*backoff, period)
 			}
 
-			timer.Reset(next)
+			wait = after(next)
 		}
 	}
 }

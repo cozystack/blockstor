@@ -81,16 +81,6 @@ type (
 		Flags uint32
 		_     uint32
 	}
-	prReadKeys struct {
-		Generation uint32
-		NumKeys    uint32
-		KeysPtr    uint64
-	}
-	prReadReservation struct {
-		Key        uint64
-		Generation uint32
-		Type       uint32
-	}
 )
 
 // registerArg is the argument of a register. Flags stay zero: no
@@ -190,14 +180,3 @@ func noReadIoctl(err error) bool {
 // errNotGood: the target answered a status other than GOOD and
 // RESERVATION CONFLICT.
 var errNotGood = errors.New("not GOOD")
-
-// scsiType maps the kernel's enum pr_type (1 to 6) to the SCSI type
-// code (1, 3, 5, 6, 7, 8).
-func scsiType(kernel uint32) uint8 {
-	codes := [...]uint8{0, 1, 3, 5, 6, TypeWriteExclusiveAllRegistrants, 8}
-	if int(kernel) >= len(codes) {
-		return 0
-	}
-
-	return codes[kernel]
-}
