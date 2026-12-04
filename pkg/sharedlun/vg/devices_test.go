@@ -85,6 +85,93 @@ func TestResolveSkipsConsumerDevices(t *testing.T) {
 	}
 }
 
+// R1 (stand p2/m2): only devices that may be a LUN's PV are read. The
+// device-mapper device of a qcow2 volume (bs-*, an empty dm UUID) and a
+// VDUSE export are a consumer's: a read of them blocks behind the VM's
+// I/O on an armed standby device and takes the image from the VM. Nor
+// are loop devices, LVs, or dm devices that are not multipath maps.
+func TestScanReadsOnlyCandidateDevices(t *testing.T) {
+	t.Parallel()
+
+	fx := storage.NewFakeExec()
+	sys := t.TempDir()
+
+	// entry adds a device: a link to target, or a directory with the dm
+	// UUID dmUUID ("-" for none).
+	entry := func(name, target, dmUUID string) {
+		t.Helper()
+
+		var err error
+
+		switch {
+		case target != "":
+			err = os.Symlink(target, filepath.Join(sys, name))
+		case dmUUID == "-":
+			err = os.MkdirAll(filepath.Join(sys, name), 0o755)
+		default:
+			err = os.MkdirAll(filepath.Join(sys, name, "dm"), 0o755)
+			if err == nil {
+				err = os.WriteFile(filepath.Join(sys, name, "dm", "uuid"), []byte(dmUUID+"\n"), 0o600)
+			}
+		}
+
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		label(fx, name, "pv-"+name)
+	}
+
+	allowed := []string{"sdb", "sdc1", "vdb", "nvme0n1", "nvme0n1p2", "dm-1", "dm-2"}
+	entry("sdb", "../../devices/pci0000:00/0000:00:05.0/host2/target2:0:0/2:0:0:1/block/sdb", "-")
+	entry("sdc1", "", "-")
+	entry("vdb", "../../devices/pci0000:00/0000:00:04.0/virtio2/block/vdb", "-")
+	entry("nvme0n1", "", "-")
+	entry("nvme0n1p2", "", "-")
+	entry("dm-1", "", "mpath-3600140512345")
+	entry("dm-2", "", "part1-mpath-3600140512345")
+
+	// The bs-* device of a qcow2 volume: a dm device with an empty UUID.
+	entry("dm-5", "", "")
+	// An LV, a crypt mapping, a dm device whose UUID cannot be read.
+	entry("dm-6", "", "LVM-abcdef")
+	entry("dm-7", "", "CRYPT-LUKS2-abc")
+	entry("dm-8", "", "-")
+	// A VDUSE export, which is a vd disk on the vdpa bus.
+	entry("vdc", "../../devices/virtual/vduse/bs-pvc-1/vdpa0/virtio3/block/vdc", "-")
+	entry("vde", "../../devices/virtual/vduse/bs-pvc-2/bs-pvc-2/virtio5/block/vde", "-")
+	// A disk of a vDPA device in hardware, which is a consumer's too.
+	entry("vdd", "../../devices/pci0000:00/0000:00:06.0/vdpa1/virtio4/block/vdd", "-")
+	entry("loop0", "../../devices/virtual/block/loop0", "-")
+	entry("drbd1000", "", "-")
+	entry("zd0", "", "-")
+	entry("sr0", "", "-")
+
+	devices := &vg.SysfsDevices{Exec: fx, SysBlock: sys}
+
+	found, err := devices.Scan(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	probed := make([]string, 0, len(allowed))
+
+	for _, call := range fx.CallsSnapshot() {
+		probed = append(probed, filepath.Base(call.Args[len(call.Args)-1]))
+	}
+
+	slices.Sort(probed)
+	slices.Sort(allowed)
+
+	if !slices.Equal(probed, allowed) {
+		t.Fatalf("probed %v, want %v", probed, allowed)
+	}
+
+	if len(found) != len(allowed) {
+		t.Fatalf("found %v", found)
+	}
+}
+
 // sysTree builds a /sys/class/block of directories: holders lists, per
 // device, the devices stacked on it, and dmUUID the dm UUID of a dm
 // device.
