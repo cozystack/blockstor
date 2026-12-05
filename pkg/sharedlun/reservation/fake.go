@@ -107,8 +107,9 @@ func NewFakeTarget() *FakeTarget {
 	}
 }
 
-// StickPath makes every command on one path of a multipath node block
-// until release is called; release lets the blocked commands run.
+// StickPath makes every command on one path of a multipath node, or on
+// the device of a node without multipath when path is empty, block until
+// release is called; release lets the blocked commands run.
 func (t *FakeTarget) StickPath(node, path string) func() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -117,12 +118,17 @@ func (t *FakeTarget) StickPath(node, path string) func() {
 		t.StuckPaths = map[string]chan struct{}{}
 	}
 
+	key := node
+	if path != "" {
+		key += "/" + path
+	}
+
 	ch := make(chan struct{})
-	t.StuckPaths[node+"/"+path] = ch
+	t.StuckPaths[key] = ch
 
 	return sync.OnceFunc(func() {
 		t.mu.Lock()
-		delete(t.StuckPaths, node+"/"+path)
+		delete(t.StuckPaths, key)
 		t.mu.Unlock()
 		close(ch)
 	})
@@ -283,7 +289,7 @@ func (o fakeOpener) Open(path string) (Device, error) {
 	}
 
 	if names == nil {
-		return &fakeDevice{t: o.t, node: o.node}, nil
+		return guardedPath{dev: &fakeDevice{t: o.t, node: o.node}, name: o.node, guard: o.t.Guard}, nil
 	}
 
 	var live []Path

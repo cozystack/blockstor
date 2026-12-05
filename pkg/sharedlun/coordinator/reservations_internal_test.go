@@ -673,6 +673,47 @@ func TestATransientDeviceIsProbedAgain(t *testing.T) {
 	}
 }
 
+// A probe read on a device that is not a multipath map and does not
+// return holds the pass for the guard's wait only and is probed again,
+// never made Unsupported; no second read is sent while it hangs.
+func TestAHangingProbeReadIsProbedAgain(t *testing.T) {
+	t.Parallel()
+
+	w := newPRWorld(t, nil)
+	w.target.Guard.Wait = 200 * time.Millisecond
+	release := w.target.StickPath(self, "")
+
+	for range 2 {
+		start := time.Now()
+
+		mustPass(t, w)
+
+		if took := time.Since(start); took > 3*time.Second {
+			t.Fatalf("the pass took %v on a hanging read", took)
+		}
+
+		if w.state(t) != "" {
+			t.Fatalf("want no state while the read hangs, got %q", w.state(t))
+		}
+	}
+
+	if n := w.target.Sent(self + " "); n != 1 {
+		t.Fatalf("want one command sent while the read hangs, got %d", n)
+	}
+
+	release()
+
+	for w.target.Guard.Stuck(self) {
+		time.Sleep(time.Millisecond)
+	}
+
+	mustPass(t, w)
+
+	if w.state(t) != crdv1alpha1.SharedSpaceReservationsEnabling {
+		t.Fatalf("want Enabling once the read returned, got %q", w.state(t))
+	}
+}
+
 // m4 of review r5: a CHECK CONDITION a retry does not clear is retried a
 // bounded number of times, then the space is Unsupported with the sense
 // key in the reason; one that a retry clears in between restarts the count.

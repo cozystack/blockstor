@@ -19,6 +19,7 @@ limitations under the License.
 package member
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -67,6 +68,68 @@ func TestAStuckPathDoesNotHoldThePass(t *testing.T) {
 
 	if !w.active(t, lvName) {
 		t.Fatal("a stuck path must not kill a mapping")
+	}
+}
+
+// The lead's finding after scenario S: a reservation read on a device
+// that is not a multipath map and does not return held the space's pass
+// for as long as it hung. It is run under the guard as a path's command
+// is: the pass returns after the guard's wait, the device gets no second
+// command meanwhile, nothing is killed, and the entry says why: a
+// registered node keeps its registration and reports checkFailing after
+// CheckFailingAfter passes, an unregistered one RegisterFailing.
+func TestAHangingDeviceDoesNotHoldThePass(t *testing.T) {
+	t.Parallel()
+
+	for name, registered := range map[string]bool{"registered": true, "registering": false} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			w := newRegWorld(t, 1, nil)
+			w.runner.Swept.Mark("san-a")
+			w.target.Guard.Wait = 200 * time.Millisecond
+
+			if registered {
+				err := w.register(t)
+				if err != nil || w.entry(t).State != crdv1alpha1.SharedSpaceNodeRegistered {
+					t.Fatalf("register: %v %+v", err, w.entry(t))
+				}
+			}
+
+			release := w.target.StickPath(node, "")
+			t.Cleanup(release)
+
+			before := w.target.Sent(node + " ")
+			now := time.Now()
+			w.runner.now = func() time.Time { return now }
+
+			for pass := range CheckFailingAfter {
+				start := time.Now()
+
+				_ = w.register(t)
+
+				if took := time.Since(start); took > 3*time.Second {
+					t.Fatalf("pass %d took %v on a hanging device", pass, took)
+				}
+
+				now = now.Add(time.Hour) // past any register backoff
+			}
+
+			if n := w.target.Sent(node+" ") - before; n != 1 {
+				t.Fatalf("want one command sent while the device hangs, got %d", n)
+			}
+
+			e := w.entry(t)
+
+			switch {
+			case registered && (e.State != crdv1alpha1.SharedSpaceNodeRegistered ||
+				!strings.Contains(e.CheckFailing, "has not returned")):
+				t.Fatalf("want the registration kept and checkFailing, got %+v", e)
+			case !registered && (e.State != crdv1alpha1.SharedSpaceNodeUnregistered ||
+				!strings.HasPrefix(e.Reason, ReasonRegisterFailing) || !strings.Contains(e.Reason, "has not returned")):
+				t.Fatalf("want RegisterFailing, got %+v", e)
+			}
+		})
 	}
 }
 

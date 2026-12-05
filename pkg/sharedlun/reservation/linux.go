@@ -104,7 +104,12 @@ func (o BlockOpener) Open(path string) (Device, error) {
 	}
 
 	if paths == nil {
-		return openBlock(path)
+		dev, err := openBlock(path)
+		if err != nil {
+			return nil, err
+		}
+
+		return guardSingle(dev, path, processPathGuard), nil
 	}
 
 	err = MultipathdKeys(orDefault(o.Etc, HostEtc))
