@@ -40,7 +40,6 @@ type world struct {
 	scans          int
 	walkUnreadable bool
 	hostPIDErr     error
-	visibleChecks  int
 	maxKiB         map[string]int64
 	lvBytes        map[string]int64 // image path -> size
 	dms            map[string]*fakeDM
@@ -538,8 +537,6 @@ func (w *world) OthersVisible() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	w.visibleChecks++
-
 	return w.hostPIDErr
 }
 
@@ -624,15 +621,6 @@ func (w *world) attachedKinds() []daemon.Kind {
 	}
 
 	return out
-}
-
-// visibleCount is how many passes of the holder watch checked whether
-// other pods' processes can be seen; a pass reads its devices before.
-func (w *world) visibleCount() int {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-
-	return w.visibleChecks
 }
 
 func (w *world) lastHandle() *fakeHandle {
