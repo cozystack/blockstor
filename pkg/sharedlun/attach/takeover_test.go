@@ -72,6 +72,43 @@ func TestTakeoverAsked(t *testing.T) {
 	}
 }
 
+// inc1: once the writer reports the image closed at the epoch, requests
+// waiting on the other member ask for it whatever the holders say; a
+// closed report from an older epoch, an open image, or a writer whose
+// QEMU has the write lock again does not make them ask.
+func TestTakeoverAskedOfAWriterThatGaveUp(t *testing.T) {
+	t.Parallel()
+
+	closed := online("a", v1alpha1.ResourceSharedStateActive, 5, true)
+	older := online("a", v1alpha1.ResourceSharedStateActive, 4, true)
+	activating := online("a", v1alpha1.ResourceSharedStateActivating, 5, true)
+	open := online("a", v1alpha1.ResourceSharedStateActive, 5, true)
+	epoch := int64(5)
+	open.Shared.ImageOpenEpoch = &epoch
+
+	for _, tc := range []struct {
+		name         string
+		writer       attach.Report
+		other        attach.Report
+		writerHolder v1alpha1.ResourceSharedHolder
+		want         bool
+	}{
+		{"a target before its lock", closed, asking(unlocked, true), released, true},
+		{"a target after the source's pod restarted", closed, asking(noLocks, true), unlocked, true},
+		{"the writer's locks cannot be read", closed, asking(unknown, true), unknown, true},
+		{"nothing waits", closed, asking(unlocked, false), released, false},
+		{"the writer's QEMU locked again", closed, asking(unlocked, true), locked, false},
+		{"closed at an older epoch", older, asking(unlocked, true), released, false},
+		{"the image is still open", open, asking(unlocked, true), released, false},
+		{"the writer has not reported Active yet", activating, asking(unlocked, true), released, false},
+	} {
+		got := attach.TakeoverAsked(twoNodes(), "a", tc.writerHolder, reports(tc.writer, tc.other))
+		if got != tc.want {
+			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
 // QN8: the source gives the image up at its inactivation, before the
 // switchover; a writer alone never does.
 func TestGivesUp(t *testing.T) {

@@ -725,7 +725,14 @@ func (a *Attacher) drain(ctx context.Context, rdName string, vn int32, vol *crdv
 		}
 
 		writerHolder = ""
+
 		if rep, ok := reports.Lookup(vol.Spec.Attach.WriterNode); ok && rep.Shared != nil {
+			// A writer that gave the image up takes nothing from
+			// anybody: the requests ask for the image (inc1).
+			if gaveUp(rep.Shared, vol.Spec.Attach.Epoch) {
+				return false, nil
+			}
+
 			writerHolder = rep.Shared.Holder
 		}
 	}
@@ -795,10 +802,32 @@ func (a *Attacher) standby(ctx context.Context, res *crdv1alpha1.Resource, sp sp
 		ReleasedEpoch: prev.ReleasedEpoch, Waiting: usage.Waiting && !drained, Holder: usage.Holder,
 	}
 
+	a.logStandby(rdName, vn, vol, &prev, &report)
+
 	return a.report(ctx, res, vn, &report, &crdv1alpha1.ResourceVolumeStatus{
 		VolumeNumber: vn, StoragePool: res.Spec.StoragePool, DevicePath: path,
 		AppliedSizeKib: vol.Spec.VirtualSizeKib, AllocatedKib: logical.SizeKib,
 	})
+}
+
+// logStandby logs a standby device whose report changes: the image
+// given up here, or what waits on the device and what its holders
+// hold. A takeover is decided on these, and a handover that hangs is
+// read from them (inc1).
+func (a *Attacher) logStandby(rdName string, vn int32, vol *crdv1alpha1.SharedVolume,
+	prev, next *crdv1alpha1.ResourceSharedStatus,
+) {
+	if prev.ImageOpenEpoch != nil {
+		a.Log.Info("gave the image up", "resource", rdName, "volume", vn, "epoch", vol.Spec.Attach.Epoch,
+			"holder", next.Holder, "writer", vol.Spec.Attach.WriterNode)
+	}
+
+	if prev.ObservedEpoch == next.ObservedEpoch && prev.Waiting == next.Waiting && prev.Holder == next.Holder {
+		return
+	}
+
+	a.Log.Info("standing by", "resource", rdName, "volume", vn, "epoch", vol.Spec.Attach.Epoch,
+		"waiting", next.Waiting, "holder", next.Holder, "writer", vol.Spec.Attach.WriterNode)
 }
 
 // reportWaiting reports what waits on the standby device of volume vn
