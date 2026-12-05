@@ -36,6 +36,7 @@ import (
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/naming"
 	"github.com/cozystack/blockstor/pkg/sharedlun/attach"
+	"github.com/cozystack/blockstor/pkg/sharedlun/layer"
 	"github.com/cozystack/blockstor/pkg/store"
 	"github.com/cozystack/blockstor/pkg/validate"
 )
@@ -346,6 +347,11 @@ func Activate(ctx context.Context, st store.Store, rdName, node string, opts att
 			return granted, created, err
 		}
 
+		err = grantable(ctx, vols, vol)
+		if err != nil {
+			return granted, created, err
+		}
+
 		written, err := vols.SharedVolumes().UpdateAttach(ctx, vol.Name,
 			func(fresh *crdv1alpha1.SharedVolume) (crdv1alpha1.SharedVolumeAttach, bool, error) {
 				change, err := attach.MakeAvailable(fresh, node, reports, volOpts)
@@ -360,6 +366,37 @@ func Activate(ctx context.Context, st store.Store, rdName, node string, opts att
 	}
 
 	return granted, created, nil
+}
+
+// grantable refuses a grant of a volume whose chain holds a layer the
+// coordinator left writable outside a merge (docs/shared-lun-snapshots.md
+// S5), on a direct read of the layers.
+func grantable(ctx context.Context, vols store.SharedStore, vol *crdv1alpha1.SharedVolume) error {
+	if len(vol.Spec.Chain) == 0 {
+		return nil
+	}
+
+	layers := map[string]crdv1alpha1.SharedLayer{}
+
+	for _, entry := range vol.Spec.Chain {
+		read, err := vols.SharedLayers().GetDirect(ctx, entry.Layer)
+		if errors.Is(err, store.ErrNotFound) {
+			continue
+		}
+
+		if err != nil {
+			return fmt.Errorf("shared volume %s: read layer %s: %w", vol.Name, entry.Layer, err)
+		}
+
+		layers[entry.Layer] = read
+	}
+
+	err := layer.CheckGrant(vol.Spec.Chain, layers)
+	if err != nil {
+		return fmt.Errorf("%w: shared volume %s: %w", attach.ErrNotReady, vol.Name, err)
+	}
+
+	return nil
 }
 
 // ObserveWait bounds the wait for the report a move asked for when the

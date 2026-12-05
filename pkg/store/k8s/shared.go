@@ -278,12 +278,10 @@ func (s *sharedVolumes) UpdateAttach(ctx context.Context, name string, decide st
 			return nil
 		}
 
-		err = store.CheckAttachWrite(&vol, &next)
+		vol, err = store.ApplyAttach(&vol, &next)
 		if err != nil {
 			return &decided{err: err}
 		}
-
-		vol.Spec.Attach = next
 
 		err = s.c.Update(ctx, &vol)
 		if err == nil {

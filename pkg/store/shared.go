@@ -114,6 +114,34 @@ func CheckChainWrite(vol *crdv1alpha1.SharedVolume, next *ChainWrite) (crdv1alph
 	return out, nil
 }
 
+// ApplyAttach returns vol with the attach value next, checked against the
+// rules the CRD enforces. A write that grants a writer under a new epoch
+// also clears spec.top.pristine (docs/shared-lun-snapshots.md S9): no
+// daemon opens a top that a snapshot would skip as empty.
+func ApplyAttach(vol *crdv1alpha1.SharedVolume, next *crdv1alpha1.SharedVolumeAttach) (crdv1alpha1.SharedVolume, error) {
+	out := *vol.DeepCopy()
+	out.Spec.Attach = *next.DeepCopy()
+
+	err := CheckAttachWrite(vol, next)
+	if err != nil {
+		return out, err
+	}
+
+	top := vol.Spec.Top
+	if top == nil || !top.Pristine || next.WriterNode == "" || next.Epoch <= vol.Spec.Attach.Epoch {
+		return out, nil
+	}
+
+	out.Spec.Top.Pristine = false
+
+	err = validate.SharedVolumeChainChange(&vol.Spec, &out.Spec)
+	if err != nil {
+		return out, fmt.Errorf("%w: shared volume %s: %w", ErrSharedAttachRefused, vol.Name, err)
+	}
+
+	return out, nil
+}
+
 // AttachDecision is the write to SharedVolume.spec.attach a door makes:
 // the new value and whether it differs from vol's.
 type AttachDecision func(vol *crdv1alpha1.SharedVolume) (crdv1alpha1.SharedVolumeAttach, bool, error)
@@ -472,28 +500,16 @@ func (s *inMemorySharedVolumes) PatchStatus(_ context.Context, name string, muta
 }
 
 func (s *inMemorySharedVolumes) UpdateAttach(_ context.Context, name string, decide AttachDecision) (crdv1alpha1.SharedVolume, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	return s.update(name, func(vol *crdv1alpha1.SharedVolume) (crdv1alpha1.SharedVolume, bool, error) {
+		next, changed, err := decide(vol.DeepCopy())
+		if err != nil || !changed {
+			return *vol, false, err
+		}
 
-	vol, ok := s.m[name]
-	if !ok {
-		return crdv1alpha1.SharedVolume{}, fmt.Errorf("shared volume %q: %w", name, ErrNotFound)
-	}
+		written, err := ApplyAttach(vol, &next)
 
-	next, changed, err := decide(vol.DeepCopy())
-	if err != nil || !changed {
-		return *vol.DeepCopy(), err
-	}
-
-	err = CheckAttachWrite(&vol, &next)
-	if err != nil {
-		return *vol.DeepCopy(), err
-	}
-
-	vol.Spec.Attach = next
-	s.m[name] = vol
-
-	return *vol.DeepCopy(), nil
+		return written, true, err
+	})
 }
 
 // ListDirect implements SharedVolumeStore; the in-memory store has no
@@ -503,6 +519,23 @@ func (s *inMemorySharedVolumes) ListDirect(ctx context.Context) ([]crdv1alpha1.S
 }
 
 func (s *inMemorySharedVolumes) UpdateChain(_ context.Context, name string, decide ChainDecision) (crdv1alpha1.SharedVolume, error) {
+	return s.update(name, func(vol *crdv1alpha1.SharedVolume) (crdv1alpha1.SharedVolume, bool, error) {
+		next, changed, err := decide(vol.DeepCopy())
+		if err != nil || !changed {
+			return *vol, false, err
+		}
+
+		written, err := CheckChainWrite(vol, &next)
+
+		return written, true, err
+	})
+}
+
+// update applies write to the stored copy of name under the lock: write
+// returns the volume to store and whether to store it.
+func (s *inMemorySharedVolumes) update(name string,
+	write func(*crdv1alpha1.SharedVolume) (crdv1alpha1.SharedVolume, bool, error),
+) (crdv1alpha1.SharedVolume, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -511,13 +544,8 @@ func (s *inMemorySharedVolumes) UpdateChain(_ context.Context, name string, deci
 		return crdv1alpha1.SharedVolume{}, fmt.Errorf("shared volume %q: %w", name, ErrNotFound)
 	}
 
-	next, changed, err := decide(vol.DeepCopy())
+	written, changed, err := write(vol.DeepCopy())
 	if err != nil || !changed {
-		return *vol.DeepCopy(), err
-	}
-
-	written, err := CheckChainWrite(&vol, &next)
-	if err != nil {
 		return *vol.DeepCopy(), err
 	}
 
