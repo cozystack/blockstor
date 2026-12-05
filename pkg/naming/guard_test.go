@@ -1411,6 +1411,11 @@ func excluded(rel string) bool {
 // allowed are reviewed sites the rule reports whose names all come from one
 // source and must stay as they are, and why.
 func allowed() map[string]string {
+	sharedLayerNames := "SharedLayer object names, made only by layer.ObjectName from the space's CR name " +
+		"and a layer ID, and read back as the objects carry them, as the Kubernetes store does"
+	sharedVolumeNames := "SharedVolume object names, made only by store.SharedVolumeName from the " +
+		"definition's key, and read back as the objects carry them, as the Kubernetes store does"
+
 	oneIntent := "option keys the dispatcher writes and the satellite reads back by the intent's own peer " +
 		"names, the one list both sides iterate"
 	shownKeys := "a wire map whose keys are shown, filled from one listing"
@@ -1461,8 +1466,23 @@ func allowed() map[string]string {
 			"reads back the keys of the same map it ranges over",
 		"pkg/store/clone_snapshot.go: out.InUse[snaps[i].Name]": "" +
 			"keys are shown in the operator's message; filled and read from one listing",
-		"pkg/sharedlun/attacher/attacher.go: local[vg.LVName(res.Spec.ResourceDefinitionName, vn)]": "" +
+		"pkg/sharedlun/attacher/attacher.go: sp.lvs[lvName]": "" +
+			"LV names on the shared VG, made by vg.LVName or recorded as a top's LV name, and read back from the same VG",
+		"pkg/sharedlun/attacher/chain.go: sp.lvs[legacy]": "" +
 			"LV names on the shared VG, made by vg.LVName and read back from the same VG",
+		"pkg/sharedlun/layer/graph.go: g.direct[name]":  sharedLayerNames,
+		"pkg/sharedlun/layer/graph.go: g.holders[name]": sharedLayerNames,
+		"pkg/sharedlun/layer/graph.go: g.live[name]":    sharedLayerNames,
+		"pkg/sharedlun/layer/removal.go: read[name]":    sharedLayerNames,
+		"pkg/sharedlun/take/take.go: Name: frozen":      sharedLayerNames,
+		"pkg/store/shared_layer.go: s.m[name]":          sharedLayerNames,
+		"pkg/store/shared_layer.go: delete(s.m, name)":  sharedLayerNames,
+		"pkg/store/shared.go: s.m[name]":                sharedVolumeNames,
+		"pkg/store/shared.go: delete(s.m, name)":        sharedVolumeNames,
+		"pkg/sharedlun/vg/fake.go: f.readOnly[name]": "" +
+			"the test fake's LV permissions, keyed by the LV names its callers create",
+		"pkg/sharedlun/vg/fake.go: f.readOnlyMapped[name]": "" +
+			"the test fake's read-only mappings, keyed by the LV names its callers create",
 		"pkg/sharedlun/attacher/attacher.go: out[res.Spec.NodeName]": "" +
 			"attach.Reports keep the node as spelled; they are read only through Reports.Lookup, which uses naming.Same",
 		"pkg/sharedlun/door/door.go: out[res.NodeName]": "" +
