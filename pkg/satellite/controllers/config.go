@@ -193,6 +193,10 @@ type Config struct {
 	// SharedCheckWait bounds the pool pass's check of a shared pool
 	// (member.PoolChecks); zero means member.CheckPoolWait. Tests set it.
 	SharedCheckWait time.Duration
+
+	// ProbeWait bounds the probe of a pool's backing for `sp lost`;
+	// zero means the package's ProbeWait. Tests set it.
+	ProbeWait time.Duration
 }
 
 // QSDVisibility is the qsd pod's GET /v1/health and GET /v1/visibility.

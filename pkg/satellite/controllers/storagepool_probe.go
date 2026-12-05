@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -63,16 +64,13 @@ func (r *StoragePoolReconciler) answerProbe(ctx context.Context, pool *blockstor
 		return false
 	}
 
-	probeCtx, cancel := context.WithTimeout(ctx, ProbeWait)
-	defer cancel()
+	probe := r.probes.run(ctx, pool.Name, r.probeWait(), func(ctx context.Context) blockstoriov1alpha1.PoolProbe {
+		if apiv1.IsSharedPoolKind(pool.Spec.ProviderKind) {
+			return r.probeShared(ctx, pool)
+		}
 
-	var probe blockstoriov1alpha1.PoolProbe
-
-	if apiv1.IsSharedPoolKind(pool.Spec.ProviderKind) {
-		probe = r.probeShared(probeCtx, pool)
-	} else {
-		probe = r.probeLocal(probeCtx, pool)
-	}
+		return r.probeLocal(ctx, pool)
+	})
 
 	probe.Token = token
 	probe.ObservedAt = metav1.Now()
@@ -86,6 +84,76 @@ func (r *StoragePoolReconciler) answerProbe(ctx context.Context, pool *blockstor
 	}
 
 	return true
+}
+
+func (r *StoragePoolReconciler) probeWait() time.Duration {
+	if r.Config.ProbeWait > 0 {
+		return r.Config.ProbeWait
+	}
+
+	return ProbeWait
+}
+
+// probeRuns bounds the probes of the node's pools. A probe runs on its
+// own and is waited for at most its bound: a command that does not
+// return even once killed, a `vgs` in uninterruptible sleep on a LUN
+// that stopped answering, then holds neither the pool worker nor the
+// pool checks behind it, and the probe answers unknown, which refuses
+// the call. While it has not returned, no second probe of the pool is
+// started and a new request is answered unknown at once: the late answer
+// of the first would be a report taken before the request. The zero
+// value is ready to use.
+type probeRuns struct {
+	mu       sync.Mutex
+	inflight map[string]time.Time
+}
+
+func (p *probeRuns) run(ctx context.Context, pool string, wait time.Duration,
+	probe func(context.Context) blockstoriov1alpha1.PoolProbe,
+) blockstoriov1alpha1.PoolProbe {
+	p.mu.Lock()
+
+	if since, busy := p.inflight[pool]; busy {
+		p.mu.Unlock()
+
+		return blockstoriov1alpha1.PoolProbe{
+			Unknown: "a probe of the pool started at " + since.UTC().Format(time.RFC3339) + " has not returned",
+		}
+	}
+
+	if p.inflight == nil {
+		p.inflight = map[string]time.Time{}
+	}
+
+	p.inflight[pool] = time.Now()
+	p.mu.Unlock()
+
+	probeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), wait)
+	done := make(chan blockstoriov1alpha1.PoolProbe, 1)
+
+	go func() {
+		defer cancel()
+
+		done <- probe(probeCtx)
+
+		p.mu.Lock()
+		delete(p.inflight, pool)
+		p.mu.Unlock()
+	}()
+
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+
+	select {
+	case answer := <-done:
+		return answer
+	case <-timer.C:
+	case <-ctx.Done():
+	}
+
+	return blockstoriov1alpha1.PoolProbe{
+		Unknown: "the probe has not returned within " + wait.String() + " (a command on the backing hangs)",
+	}
 }
 
 // probeLocal is the probe of a local pool: whether its backing answers,

@@ -72,6 +72,10 @@ type StoragePoolReconciler struct {
 
 	// sharedChecks bounds the checks of the node's shared pools.
 	sharedChecks member.PoolChecks
+
+	// probes bounds the probes of `sp lost` (docs/storage-pool-lost.md
+	// 4.4).
+	probes probeRuns
 }
 
 // Reconcile runs one pass and retries one that lost an
