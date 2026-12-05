@@ -438,6 +438,11 @@ func crdToWireSnapshot(
 		AbortReason:             crd.Spec.AbortReason,
 	}
 
+	out.SharedSpaceID = crd.Labels[crdv1alpha1.SnapshotLabelSharedSpace]
+	for _, ref := range crd.Spec.SharedLayers {
+		out.SharedLayers = append(out.SharedLayers, apiv1.SnapshotSharedLayer{VolumeNumber: ref.VolumeNumber, Layer: ref.Layer})
+	}
+
 	// A writer that predates Spec.AbortReason keeps the record only in
 	// the annotation the controller writes beside it.
 	if out.AbortReason == "" {
@@ -615,7 +620,9 @@ func wireToCRDSnapshot(in *apiv1.Snapshot) *crdv1alpha1.Snapshot {
 	// suspend-io barrier on ALL siblings in one pass, so they enter
 	// suspend together. Leaving SuspendIO=false here is what defers
 	// Phase 1 entry to that coordinated flip.
-	if in.GroupID == "" {
+	// A shared snapshot is taken by the controller alone, with no
+	// suspend on any node (docs/shared-lun-snapshots.md S32).
+	if in.GroupID == "" && in.SharedSpaceID == "" {
 		spec.SuspendIO = true
 	}
 
@@ -631,6 +638,10 @@ func wireToCRDSnapshot(in *apiv1.Snapshot) *crdv1alpha1.Snapshot {
 	// scanning the whole Snapshot collection on every Reconcile.
 	if in.GroupID != "" {
 		labels[LabelSnapshotGroupID] = in.GroupID
+	}
+
+	if in.SharedSpaceID != "" {
+		labels[crdv1alpha1.SnapshotLabelSharedSpace] = in.SharedSpaceID
 	}
 
 	return &crdv1alpha1.Snapshot{
