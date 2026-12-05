@@ -615,7 +615,7 @@ func (c *Coordinator) maintainReservations(ctx context.Context, dev reservation.
 		errs = append(errs, c.lostKey(ctx, dev, space, m, keys))
 	}
 
-	errs = append(errs, c.preemptStale(dev, own, keys, space, false))
+	errs = append(errs, c.preemptStale(dev, own, keys, space, false), c.askRotation(ctx, dev, own, keys, space))
 
 	return errors.Join(errs...)
 }
@@ -1008,7 +1008,7 @@ func (c *Coordinator) preemptOwnStale(dev reservation.Device, own uint64, keys [
 		return nil
 	}
 
-	err := dev.Register(own, own)
+	err := reservation.HeldOnEveryPath(dev, own)
 	if err != nil {
 		c.cfg.Log.Info("keys of an older epoch of this node are left while a path does not hold its current key",
 			"space", c.cfg.SpaceID, "keys", len(stale), "err", err)
@@ -1029,6 +1029,63 @@ func (c *Coordinator) preemptOwnStale(dev reservation.Device, own uint64, keys [
 	}
 
 	return errors.Join(errs...)
+}
+
+// KeyRotationPasses is the fewest passes between two key rotations the
+// coordinator asks for its node: a target that keeps adding registrations
+// of the node's key gets no rotation loop.
+const KeyRotationPasses = 30
+
+// askRotation asks the controller for the next epoch of this node's key
+// when the device lists the current key more often than the device has
+// live paths: a path that re-logged in got the key again (D52) and its
+// dead nexus keeps it. Those copies cannot be preempted by their key,
+// which the live paths hold too; under the next epoch they are an older
+// key, which preemptOwnStale removes once every live path holds the new
+// one. The count is trusted only when every live path answered in this
+// pass, and the coordinator asks at most once per KeyRotationPasses.
+func (c *Coordinator) askRotation(ctx context.Context, dev reservation.Device, own uint64, keys []uint64,
+	space *crdv1alpha1.SharedSpace,
+) error {
+	c.passesSinceRotation++
+
+	copies := 0
+
+	for _, key := range keys {
+		if key == own {
+			copies++
+		}
+	}
+
+	live := reservation.LivePaths(dev)
+	if copies <= live || (c.rotationAsked && c.passesSinceRotation < KeyRotationPasses) {
+		return nil
+	}
+
+	seen, ok := attach.Observed(space, c.cfg.Node)
+	if !ok || seen.State != crdv1alpha1.SharedSpaceNodeRegistered || seen.KeyEpoch != reservation.KeyEpoch(own) ||
+		collision(space, c.cfg.Node) != "" {
+		return nil
+	}
+
+	err := reservation.HeldOnEveryPath(dev, own)
+	if err != nil {
+		c.cfg.Log.Info("this node's key is listed more often than it has live paths; a path did not answer, "+
+			"so no rotation is asked", "space", c.cfg.SpaceID, "copies", copies, "livePaths", live, "err", err)
+
+		return nil
+	}
+
+	c.cfg.Log.Info("this node's key is held by more I_T nexuses than it has live paths; asking for the next epoch",
+		"space", c.cfg.SpaceID, "key", reservation.FormatKey(own), "copies", copies, "livePaths", live)
+
+	c.rotationAsked, c.passesSinceRotation = true, 0
+	next := seen
+	next.Reason = reservation.ReasonKeyRotation
+
+	return c.observe(ctx, &next, func(cur crdv1alpha1.SharedSpaceNodeReservation) bool {
+		return cur.State == crdv1alpha1.SharedSpaceNodeRegistered && cur.KeyEpoch == seen.KeyEpoch && cur.Reason == ""
+	})
 }
 
 // observe upserts one node's entry in status.reservations.nodes, when

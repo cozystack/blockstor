@@ -136,6 +136,10 @@ type Coordinator struct {
 	device string
 	// now replaces time.Now in tests.
 	now func() time.Time
+	// rotationAsked says this term asked for a key rotation of its node,
+	// and passesSinceRotation counts the passes since (KeyRotationPasses).
+	rotationAsked       bool
+	passesSinceRotation int
 }
 
 // settle is a verified preempt waiting to be recorded.

@@ -174,12 +174,69 @@ func (r *Runner) registerAtEpoch(ctx context.Context, space *crdv1alpha1.SharedS
 		return err
 	}
 
+	rotated, err := r.rotate(ctx, space, dev, member, devs)
+	if rotated || err != nil {
+		return err
+	}
+
 	err = r.admit(ctx, space, dev, member, devs)
 	if errors.Is(err, errKeyLost) {
 		return nil // the next pass waits for the next epoch
 	}
 
 	return err
+}
+
+// rotate moves every live path from the key of the previous epoch to the
+// member's, after the coordinator asked for the rotation
+// (reservation.ReasonKeyRotation): a REGISTER naming the old key as the
+// reservation key succeeds only on a nexus registered with it, so the
+// path is never without a key and no write of the node is ever refused;
+// on the nexus LIO records as the reservation's holder the reservation is
+// kept (SPC-4, the REGISTER of a registered I_T nexus whose reservation
+// key matches: the key changes, the persistent reservation is retained).
+// No mapping is killed. Done false is any other epoch change, and a path
+// that refuses: the fresh registration with its kill.
+func (r *Runner) rotate(ctx context.Context, space *crdv1alpha1.SharedSpace, dev reservation.Device,
+	member crdv1alpha1.SharedSpaceMember, devs []string,
+) (bool, error) {
+	seen, _ := attach.Observed(space, r.Node)
+	if member.Fenced || seen.State != crdv1alpha1.SharedSpaceNodeRegistered ||
+		seen.Reason != reservation.ReasonKeyRotation || seen.KeyEpoch != member.KeyEpoch-1 {
+		return false, nil
+	}
+
+	old, key := reservation.Key(r.Node, seen.KeyEpoch), reservation.Key(r.Node, member.KeyEpoch)
+
+	// A path moved by an earlier pass answers a conflict here and holds
+	// the new key; what counts is that every live path holds it after.
+	_ = dev.Register(old, key)
+
+	err := reservation.HeldOnEveryPath(dev, key)
+	if errors.Is(err, reservation.ErrPathStuck) {
+		return true, fmt.Errorf("rotate the key to %s: %w", reservation.FormatKey(key), err)
+	}
+
+	if err != nil {
+		r.Log.Info("a path refused the move to the next key; registering it the normal way", "space", space.Name,
+			"key", reservation.FormatKey(key), "err", err)
+
+		return false, nil
+	}
+
+	// A fence or a new epoch decided while the key moved takes it back.
+	fresh, again, err := r.ownMember(ctx, space.Name)
+	if err != nil || again.Fenced || again.KeyEpoch != member.KeyEpoch {
+		undo := dev.Register(key, 0)
+		kill := r.killMappings(ctx, fresh, devs)
+
+		return true, errors.Join(fmt.Errorf("%w: %s unregistered", errEpochMoved, reservation.FormatKey(key)), err, undo, kill)
+	}
+
+	r.Log.Info("moved the reservation key of every live path to the next epoch", "space", space.Name,
+		"from", reservation.FormatKey(old), "key", reservation.FormatKey(key))
+
+	return true, r.writeEntry(ctx, space.Name, member, crdv1alpha1.SharedSpaceNodeRegistered, "")
 }
 
 // admit registers the key of the member's epoch afresh, unless the key

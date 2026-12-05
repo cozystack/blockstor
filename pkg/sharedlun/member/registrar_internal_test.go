@@ -462,6 +462,121 @@ func TestAHangingKillHoldsThePassForItsWaitOnly(t *testing.T) {
 	}
 }
 
+// killedLV reports whether node-b's mapping of name was killed: an open
+// LV keeps its mapping, switched to the error target.
+func (w *regWorld) killedLV(t *testing.T, name string) bool {
+	t.Helper()
+
+	lvs, err := w.lvm.LVs(t.Context(), "san_a", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, lv := range lvs {
+		if lv.Name == name {
+			return lv.Killed
+		}
+	}
+
+	return false
+}
+
+// askRotation plays the coordinator's request and the controller's next
+// epoch: node-b's Registered entry says KeyRotation, its member moves on.
+func (w *regWorld) askRotation(t *testing.T) {
+	t.Helper()
+
+	err := w.runner.updateSpace(t.Context(), "san-a", func(s *crdv1alpha1.SharedSpaceStatus) {
+		for i := range s.Reservations.Nodes {
+			if s.Reservations.Nodes[i].Node == node {
+				s.Reservations.Nodes[i].Reason = reservation.ReasonKeyRotation
+			}
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	w.setMemberEpoch(t, 2)
+}
+
+// A key rotation (the coordinator found the node's key on dead nexuses)
+// moves every live path from the old key to the new one with a REGISTER
+// naming the old key: no mapping is killed and the reservation the node
+// holds stays. A path that refuses the move registers the normal way,
+// with the kill; a path that does not answer is tried again on the next
+// pass, without one.
+func TestAKeyRotationMovesThePathsWithoutAKill(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		relogin, stuck, notAsked bool
+		killed                   bool
+	}{
+		"every path moves":                  {},
+		"no rotation asked: the normal way": {notAsked: true, killed: true},
+		"a path refuses: the normal way":    {relogin: true, killed: true},
+		"a path does not answer":            {stuck: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			w := newRegWorld(t, 1, nil)
+			w.runner.Swept.Mark("san-a")
+			w.target.Guard.Wait = 100 * time.Millisecond
+			must(t, w.register(t))
+			w.mapLV(t, "pvc-1_00000", true)
+
+			dev, err := w.target.Opener(node).Open("")
+			must(t, err)
+			must(t, dev.Reserve(reservation.Key(node, 1)))
+
+			if tc.notAsked {
+				w.setMemberEpoch(t, 2)
+			} else {
+				w.askRotation(t)
+			}
+
+			if tc.relogin {
+				w.target.Relogin(node)
+			}
+
+			if tc.stuck {
+				release := w.target.StickPath(node, "")
+
+				if err := w.register(t); !errors.Is(err, reservation.ErrPathStuck) {
+					t.Fatalf("want the stuck path reported, got %v", err)
+				}
+
+				if !w.active(t, "pvc-1_00000") || w.entry(t).KeyEpoch != 1 {
+					t.Fatalf("a stuck path must not kill or move on: %+v", w.entry(t))
+				}
+
+				release()
+			}
+
+			eventually(t, "the node registers at epoch 2", func() bool {
+				return w.register(t) == nil && w.entry(t).KeyEpoch == 2
+			})
+
+			e := w.entry(t)
+			got, ok := w.target.Registered(node)
+
+			if e.State != crdv1alpha1.SharedSpaceNodeRegistered || e.Reason != "" || !ok || got != reservation.Key(node, 2) {
+				t.Fatalf("want Registered at the next key, got %+v, %x", e, got)
+			}
+
+			if killed := !w.active(t, "pvc-1_00000") || w.killedLV(t, "pvc-1_00000"); killed != tc.killed {
+				t.Fatalf("killed %v, want %v", killed, tc.killed)
+			}
+
+			if holder, held := w.target.Holder(); !tc.killed && (!held || holder != reservation.Key(node, 2)) {
+				t.Fatalf("the reservation must stay with the node's new key, holder %x %v", holder, held)
+			}
+		})
+	}
+}
+
 // setMemberEpoch moves node-b's member to epoch, as the controller does.
 func (w *regWorld) setMemberEpoch(t *testing.T, epoch int64) {
 	t.Helper()

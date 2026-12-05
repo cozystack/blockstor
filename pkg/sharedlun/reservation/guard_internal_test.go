@@ -72,6 +72,38 @@ func stuckMap(t *testing.T) (*FakeTarget, Multipath, func()) {
 	return target, mp, release
 }
 
+// HeldOnEveryPath, unlike the check of a map, fails on a stuck path: the
+// path may be a live nexus holding another key.
+func TestHeldOnEveryPathFailsOnAStuckPath(t *testing.T) {
+	t.Parallel()
+
+	_, mp, release := stuckMap(t)
+	kb := Key("node-b", 1)
+
+	if err := mp.Register(kb, kb); err != nil {
+		t.Fatalf("the check leaves the stuck path out: %v", err)
+	}
+
+	if err := HeldOnEveryPath(mp, kb); !errors.Is(err, ErrPathStuck) {
+		t.Fatalf("want ErrPathStuck, got %v", err)
+	}
+
+	release()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for HeldOnEveryPath(mp, kb) != nil {
+		if time.Now().After(deadline) {
+			t.Fatal("every path holds the key once the stuck one answers")
+		}
+
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	if LivePaths(mp) != 2 {
+		t.Fatalf("live paths %d", LivePaths(mp))
+	}
+}
+
 // closer counts its closes.
 type closer struct{ closed *atomic.Int32 }
 
