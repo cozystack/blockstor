@@ -196,6 +196,7 @@ func TestFenceDecision(t *testing.T) {
 		"a new member starts above the scanned key": {fenceCase: fenceCase{state: enabling, floor: 5}, wantEpoch: 6},
 		"a member at the scanned key moves above":   {fenceCase: fenceCase{state: enabling, members: member(5, false), floor: 5}, wantEpoch: 6},
 		"a member above the scanned key stays":      {fenceCase: fenceCase{state: enabling, members: member(7, false), floor: 5}, wantEpoch: 7},
+		"no epoch above the last one":               {fenceCase: fenceCase{state: enabling, members: member(3, false), floor: reservation.MaxEpoch}, wantEpoch: 3},
 		"a fenced member keeps its epoch":           {fenceCase: fenceCase{state: enabled, members: member(1, true), floor: 5}, wantEpoch: 1, wantFenced: true},
 		"back, still the coordinator":               {fenceCase: fenceCase{state: enabled, members: member(1, true), observed: verified, coordNode: "n1"}, wantEpoch: 1, wantFenced: true},
 	} {

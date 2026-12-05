@@ -170,7 +170,8 @@ func (r *Runner) register(ctx context.Context, spaceID string) error {
 func keyScanned(space *crdv1alpha1.SharedSpace, node string, epoch int64) bool {
 	floor, found := reservation.EpochFloor(space.Status.Reservations.KeyScan.MaxEpochByPrefix, node)
 
-	return space.Status.Reservations.KeyScan.Done && (!found || epoch > floor)
+	return space.Status.Reservations.KeyScan.Done && (!found || epoch > floor) &&
+		len(reservation.EpochsExhausted(space.Status.Reservations.KeyScan.MaxEpochByPrefix)) == 0
 }
 
 // atEpoch acts on what the node's entry says at its member's epoch:

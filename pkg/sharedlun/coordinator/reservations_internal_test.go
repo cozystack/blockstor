@@ -1787,3 +1787,48 @@ func (d *countingDevice) ReadKeys() ([]uint64, error) {
 
 	return nil, nil
 }
+
+// A key at the last epoch leaves no epoch above it: the space reports
+// KeyEpochExhausted and is not probed until an operator cleared the
+// LU's keys; the next scan then records what is left.
+func TestAKeyAtTheLastEpochHoldsTheSpace(t *testing.T) {
+	t.Parallel()
+
+	w := newPRWorld(t, nil)
+	stale, _ := w.target.Opener("old").Open("")
+
+	if err := stale.Register(0, reservation.Key(peer, reservation.MaxEpoch)); err != nil {
+		t.Fatal(err)
+	}
+
+	mustPass(t, w)
+	mustPass(t, w)
+
+	space := getSpace(t, w.cli)
+	cond := meta.FindStatusCondition(space.Status.Conditions, crdv1alpha1.SharedSpaceConditionReservations)
+
+	if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != ReasonKeyEpochExhausted ||
+		!strings.Contains(cond.Message, reservation.FormatPrefix(peer)) {
+		t.Fatalf("condition %+v", cond)
+	}
+
+	if space.Status.Reservations.State != "" {
+		t.Fatalf("the space was probed over an exhausted key: %q", space.Status.Reservations.State)
+	}
+
+	// The operator clears the LU's keys.
+	if err := stale.Clear(reservation.Key(peer, reservation.MaxEpoch)); err != nil {
+		t.Fatal(err)
+	}
+
+	mustPass(t, w)
+
+	space = getSpace(t, w.cli)
+	if scan := space.Status.Reservations.KeyScan; !scan.Done || len(scan.MaxEpochByPrefix) != 0 {
+		t.Fatalf("scan after the clear %+v", scan)
+	}
+
+	if space.Status.Reservations.State != crdv1alpha1.SharedSpaceReservationsEnabling {
+		t.Fatalf("state after the clear %q", space.Status.Reservations.State)
+	}
+}

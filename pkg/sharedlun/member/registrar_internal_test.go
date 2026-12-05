@@ -934,10 +934,11 @@ func TestANodeRegistersOnlyAboveTheScannedKeys(t *testing.T) {
 		scan crdv1alpha1.SharedSpaceKeyScan
 		want bool
 	}{
-		"not scanned":           {scan: crdv1alpha1.SharedSpaceKeyScan{}},
-		"at the scanned epoch":  {scan: crdv1alpha1.SharedSpaceKeyScan{Done: true, MaxEpochByPrefix: map[string]int64{reservation.FormatPrefix(node): 2}}},
-		"above the scanned one": {scan: crdv1alpha1.SharedSpaceKeyScan{Done: true, MaxEpochByPrefix: map[string]int64{reservation.FormatPrefix(node): 1}}, want: true},
-		"another prefix found":  {scan: crdv1alpha1.SharedSpaceKeyScan{Done: true, MaxEpochByPrefix: map[string]int64{reservation.FormatPrefix("node-a"): 9}}, want: true},
+		"not scanned":                              {scan: crdv1alpha1.SharedSpaceKeyScan{}},
+		"at the scanned epoch":                     {scan: crdv1alpha1.SharedSpaceKeyScan{Done: true, MaxEpochByPrefix: map[string]int64{reservation.FormatPrefix(node): 2}}},
+		"above the scanned one":                    {scan: crdv1alpha1.SharedSpaceKeyScan{Done: true, MaxEpochByPrefix: map[string]int64{reservation.FormatPrefix(node): 1}}, want: true},
+		"a key at the last epoch, of another node": {scan: crdv1alpha1.SharedSpaceKeyScan{Done: true, MaxEpochByPrefix: map[string]int64{reservation.FormatPrefix("node-a"): reservation.MaxEpoch}}},
+		"another prefix found":                     {scan: crdv1alpha1.SharedSpaceKeyScan{Done: true, MaxEpochByPrefix: map[string]int64{reservation.FormatPrefix("node-a"): 9}}, want: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

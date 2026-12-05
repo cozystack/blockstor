@@ -272,7 +272,7 @@ func step(space *blockstoriov1alpha1.SharedSpace, m *blockstoriov1alpha1.SharedS
 // not one it may issue again (docs/storage-pool-lost.md 4.2).
 func aboveScannedKey(space *blockstoriov1alpha1.SharedSpace, m *blockstoriov1alpha1.SharedSpaceMember) {
 	floor, found := reservation.EpochFloor(space.Status.Reservations.KeyScan.MaxEpochByPrefix, m.Node)
-	if found && !m.Fenced && m.KeyEpoch <= floor {
+	if found && !m.Fenced && m.KeyEpoch <= floor && floor < reservation.MaxEpoch {
 		m.KeyEpoch = floor + 1
 	}
 }

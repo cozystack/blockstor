@@ -22,6 +22,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 	"strings"
@@ -67,6 +68,10 @@ const (
 	reasonUnsupported   = "Unsupported"
 	reasonDisabled      = "Disabled"
 	reasonStateLost     = "StateLost"
+	// ReasonKeyEpochExhausted: the LU carries a blockstor key at the last
+	// epoch, so no key above it can be issued; nothing registers until
+	// an operator clears the LU's keys (docs/storage-pool-lost.md 4.2).
+	ReasonKeyEpochExhausted = "KeyEpochExhausted"
 )
 
 // ReasonNoPersistence starts the reason of a space whose target cannot
@@ -165,7 +170,9 @@ func (c *Coordinator) reservations(ctx context.Context, space *crdv1alpha1.Share
 
 	defer func() { _ = dev.Close() }()
 
-	c.scanKeys(ctx, dev, space)
+	if c.heldByExhaustedKey(ctx, dev, space) {
+		return nil
+	}
 
 	switch state {
 	case crdv1alpha1.SharedSpaceReservationsEnabled:
@@ -250,15 +257,34 @@ func nextSenseProbes(n int, err error) int {
 	return 0
 }
 
+// heldByExhaustedKey scans the LU's keys and reports whether a key at
+// the last epoch holds the space (docs/storage-pool-lost.md 4.2).
+func (c *Coordinator) heldByExhaustedKey(ctx context.Context, dev reservation.Device, space *crdv1alpha1.SharedSpace) bool {
+	exhausted := c.scanKeys(ctx, dev, space)
+	if len(exhausted) == 0 {
+		return false
+	}
+
+	c.setCondition(ctx, crdv1alpha1.SharedSpaceConditionReservations, metav1.ConditionFalse, ReasonKeyEpochExhausted,
+		fmt.Sprintf("the LU carries a blockstor key at the last epoch (prefix %s); no member registers until "+
+			"the LU's blockstor keys are cleared (docs/storage-pool-lost.md 4.2)", strings.Join(exhausted, ", ")))
+
+	return true
+}
+
 // scanKeys records, once, the highest epoch of each blockstor-marked key
 // the LU carries before any member registered: a re-initialised LU can
 // still hold the keys of a lost space (docs/storage-pool-lost.md 4.2). A
 // space with a registered member was scanned in effect before the scan
 // existed, and is recorded with nothing found. A read that fails is
-// tried again on the next pass; the probe reports it.
-func (c *Coordinator) scanKeys(ctx context.Context, dev reservation.Device, space *crdv1alpha1.SharedSpace) {
-	if space.Status.Reservations.KeyScan.Done {
-		return
+// tried again on the next pass; the probe reports it. A scan that found
+// a key at the last epoch is taken again on every pass, so it clears
+// once an operator removed the key; it returns the prefixes of such
+// keys.
+func (c *Coordinator) scanKeys(ctx context.Context, dev reservation.Device, space *crdv1alpha1.SharedSpace) []string {
+	recorded := space.Status.Reservations.KeyScan
+	if recorded.Done && len(reservation.EpochsExhausted(recorded.MaxEpochByPrefix)) == 0 {
+		return nil
 	}
 
 	found := map[string]int64{}
@@ -271,7 +297,7 @@ func (c *Coordinator) scanKeys(ctx context.Context, dev reservation.Device, spac
 		if err != nil {
 			c.cfg.Log.Info("scan the keys of the LU", "space", c.cfg.SpaceID, "err", err)
 
-			return
+			return reservation.EpochsExhausted(recorded.MaxEpochByPrefix)
 		}
 
 		for _, key := range keys {
@@ -284,7 +310,7 @@ func (c *Coordinator) scanKeys(ctx context.Context, dev reservation.Device, spac
 
 	err := c.updateSpace(ctx, func(space *crdv1alpha1.SharedSpace) bool {
 		scan := &space.Status.Reservations.KeyScan
-		if scan.Done {
+		if scan.Done && (len(reservation.EpochsExhausted(scan.MaxEpochByPrefix)) == 0 || maps.Equal(scan.MaxEpochByPrefix, found)) {
 			return false
 		}
 
@@ -295,10 +321,12 @@ func (c *Coordinator) scanKeys(ctx context.Context, dev reservation.Device, spac
 	if err != nil {
 		c.cfg.Log.Info("write the key scan", "space", c.cfg.SpaceID, "err", err)
 
-		return
+		return reservation.EpochsExhausted(recorded.MaxEpochByPrefix)
 	}
 
 	space.Status.Reservations.KeyScan = crdv1alpha1.SharedSpaceKeyScan{Done: true, MaxEpochByPrefix: found}
+
+	return reservation.EpochsExhausted(found)
 }
 
 // probe is D47, read-only: the keys, the reservation and the target's
