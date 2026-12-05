@@ -29,6 +29,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	blockstoriov1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	k8sstore "github.com/cozystack/blockstor/pkg/store/k8s"
 	"github.com/cozystack/blockstor/tests/integration/harness"
 )
 
@@ -82,7 +83,6 @@ func epochAt(epoch int64, nodes ...string) blockstoriov1alpha1.SharedVolumeAttac
 	return at
 }
 
-//nolint:funlen // a table of transitions
 func celChainCases() []celChainCase {
 	type st = chainState
 
@@ -307,8 +307,6 @@ func newSharedLayer(id string) *blockstoriov1alpha1.SharedLayer {
 }
 
 // S22, S25 and 4.1: what the layer's CRD refuses.
-//
-//nolint:funlen // one object walked through its rules
 func TestSharedLayerCEL(t *testing.T) {
 	env := harness.Start(t)
 	ctx := context.Background()
@@ -451,4 +449,31 @@ func TestSharedVolumeNextTopCEL(t *testing.T) {
 	raw := newSharedVolume("next-top-raw", blockstoriov1alpha1.SharedVolumeFormatRaw, blockstoriov1alpha1.SharedVolumeAttach{Epoch: 1})
 	raw.Spec.NextTop = celTop(lC, 4096, true)
 	expectRefusal(t, env.Client.Create(ctx, raw), "nextTop is set only for qcow2")
+}
+
+// docs/shared-lun-snapshots.md S9: the grant that clears a pristine top
+// is one write under the next epoch, which the API server takes.
+func TestSharedVolumeGrantClearsPristine(t *testing.T) {
+	env := harness.Start(t)
+	ctx := context.Background()
+	st := k8sstore.New(env.Client)
+
+	sv := newSharedVolume("pristine-grant", blockstoriov1alpha1.SharedVolumeFormatQcow2, epochAt(5))
+	setChainState(sv, chainState{top: celTop(lB, 4096, true), chain: celChain(lA), attach: epochAt(5)})
+
+	if err := env.Client.Create(ctx, sv); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := st.SharedVolumes().UpdateAttach(ctx, sv.Name,
+		func(*blockstoriov1alpha1.SharedVolume) (blockstoriov1alpha1.SharedVolumeAttach, bool, error) {
+			return epochAt(6, "node-a"), true, nil
+		})
+	if err != nil {
+		t.Fatalf("grant: %v", err)
+	}
+
+	if got.Spec.Top.Pristine || got.Spec.Attach.WriterNode != "node-a" {
+		t.Fatalf("grant wrote %+v", got.Spec)
+	}
 }
