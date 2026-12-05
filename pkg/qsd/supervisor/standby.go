@@ -96,10 +96,15 @@ const DefaultLogDrainWait = 5 * time.Second
 // log, which the next daemon on the device would resubmit, perhaps after
 // the other node wrote: a drain daemon fails them first. So does a
 // device whose image daemon ended with requests in flight and was not
-// started again, in this pod or an earlier one (stranded).
+// started again, in this pod or an earlier one (stranded). A drain
+// daemon already behind such a device, started for want of the permit
+// (drainUnpermitted), counts the same: the give-up answers only once a
+// drain found nothing in flight, never on the quit of a drain daemon
+// that may not have failed it all yet.
 func (v *volume) giveUp(ctx context.Context) error {
 	v.stopWatcher()
-	stranded := v.exitedUnserved && v.stranded()
+	draining := v.drainedOnExit && v.handle != nil && isDrain(v.handle)
+	stranded := v.exitedUnserved && (draining || v.stranded())
 	killed := v.quitOrKill(ctx)
 	v.ready, v.watcher = false, nil
 
