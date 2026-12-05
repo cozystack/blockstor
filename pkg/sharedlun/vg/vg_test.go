@@ -296,3 +296,77 @@ func TestLVKill(t *testing.T) {
 
 // errNoDevice is what dmsetup answers for a device that is gone.
 var errNoDevice = errors.New("dmsetup table san_a-pvc--1_00000: device does not exist")
+
+// S5: a frozen layer's permission is set by lvchange --permission, and a
+// satellite maps it with the LV in the read-only list, inside the one
+// activation section of the accept-list config.
+func TestPermissionAndReadOnlyActivation(t *testing.T) {
+	t.Parallel()
+
+	fx := storage.NewFakeExec()
+	devs := []string{"/dev/sdb"}
+	lvm := &vg.Commands{Exec: fx}
+
+	if err := lvm.LVPermission(t.Context(), "san-a", devs, "bsl_0000000a", true); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := lvm.LVPermission(t.Context(), "san-a", devs, "bsl_0000000a", false); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := lvm.LVActivateReadOnly(t.Context(), "san-a", devs, "bsl_0000000a"); err != nil {
+		t.Fatal(err)
+	}
+
+	ro := vg.ReadOnlyConfig(devs, "san-a", "bsl_0000000a")
+	want := []string{
+		"lvchange --config " + vg.Config(devs) + " --permission r san-a/bsl_0000000a",
+		"lvchange --config " + vg.Config(devs) + " --permission rw san-a/bsl_0000000a",
+		"lvchange --config " + ro + " --activate y san-a/bsl_0000000a",
+	}
+
+	if got := fx.CommandLines(); !slices.Equal(got, want) {
+		t.Fatalf("commands %q, want %q", got, want)
+	}
+
+	if !strings.Contains(ro, `udev_sync=0 udev_rules=0 read_only_volume_list=["san-a/bsl_0000000a"] }`) ||
+		strings.Count(ro, "activation {") != 1 || !strings.HasPrefix(ro, vg.Config(devs)[:len(vg.Config(devs))-2]) {
+		t.Fatalf("read-only config %q", ro)
+	}
+
+	if err := lvm.LVActivateReadOnly(t.Context(), "san-a", nil, "bsl_0000000a"); !errors.Is(err, vg.ErrNoDevices) {
+		t.Fatalf("activation without devices: %v", err)
+	}
+}
+
+func TestFakePermissions(t *testing.T) {
+	t.Parallel()
+
+	f := vg.NewFake()
+	ctx := t.Context()
+
+	if err := f.LVCreate(ctx, "san-a", nil, "bsl_0000000a", 4096, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := f.LVPermission(ctx, "san-a", nil, "bsl_0000000a", true); err != nil || !f.ReadOnly("bsl_0000000a") {
+		t.Fatalf("permission r: %v", err)
+	}
+
+	if err := f.LVActivate(ctx, "san-a", nil, "bsl_0000000a"); err != nil || !f.MappedReadOnly("bsl_0000000a") {
+		t.Fatalf("an activation of a read-only LV maps it read-only: %v", err)
+	}
+
+	if err := f.LVPermission(ctx, "san-a", nil, "bsl_0000000a", false); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := f.LVActivate(ctx, "san-a", nil, "bsl_0000000a"); err != nil || f.MappedReadOnly("bsl_0000000a") {
+		t.Fatalf("an activation of a writable LV: %v", err)
+	}
+
+	if err := f.LVActivateReadOnly(ctx, "san-a", nil, "bsl_0000000a"); err != nil || !f.MappedReadOnly("bsl_0000000a") {
+		t.Fatalf("the read-only list maps it read-only whatever the permission: %v", err)
+	}
+}
