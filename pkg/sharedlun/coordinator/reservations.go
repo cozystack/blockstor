@@ -74,7 +74,7 @@ const (
 	// ReasonProbeRetrying: the device could not be read now (M4 of
 	// review r2); the state stays unset and the probe runs again. The
 	// pool Warning of an unprobed space quotes the condition's message.
-	ReasonProbeRetrying = "ProbeRetrying"
+	ReasonProbeRetrying = crdv1alpha1.SharedSpaceReasonProbeRetrying
 	reasonUnsupported   = "Unsupported"
 	reasonDisabled      = "Disabled"
 	reasonStateLost     = "StateLost"

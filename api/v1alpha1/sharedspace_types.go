@@ -112,6 +112,9 @@ const (
 	// SharedSpaceConditionReservations is True while the space's
 	// reservation is held and enforced (9.6).
 	SharedSpaceConditionReservations = "Reservations"
+	// SharedSpaceReasonProbeRetrying is the Reservations reason while the
+	// device could not be read; the probe runs again.
+	SharedSpaceReasonProbeRetrying = "ProbeRetrying"
 	// SharedSpaceConditionGrowthStarved is True while the volume group
 	// has less free space than the qcow2 volumes of the space ask for
 	// (docs/shared-lun-qcow2.md 10).
