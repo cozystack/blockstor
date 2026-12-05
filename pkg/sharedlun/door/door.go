@@ -30,6 +30,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
@@ -302,8 +303,12 @@ type Granted map[int32]int64
 // node gets a replica with its pool of the space when it has none, born
 // inactive (D32), then every volume of the definition gets the gate's
 // write. It stops at the first refusal; the volumes written before it
-// stay written, each safe on its own (6.1).
-func Activate(ctx context.Context, st store.Store, rdName, node string, opts attach.Options) (Granted, bool, error) {
+// stay written, each safe on its own (6.1). A move of a qcow2 volume
+// waits for the active node's fresh report until observeBy at most
+// (zero: ObserveWait from now).
+func Activate(ctx context.Context, st store.Store, rdName, node string, opts attach.Options,
+	observeBy time.Time,
+) (Granted, bool, error) {
 	def, err := Load(ctx, st, rdName, node)
 	if err != nil {
 		return nil, false, err
@@ -334,10 +339,16 @@ func Activate(ctx context.Context, st store.Store, rdName, node string, opts att
 	for i := range def.Volumes {
 		vol := &def.Volumes[i]
 		reports := Reports(ctx, st, def.Replicas, vol)
+		volOpts := opts
+
+		volOpts.ObservedSince, reports, err = askReport(ctx, st, vols, vol, node, reports, observeBy)
+		if err != nil {
+			return granted, created, err
+		}
 
 		written, err := vols.SharedVolumes().UpdateAttach(ctx, vol.Name,
 			func(fresh *crdv1alpha1.SharedVolume) (crdv1alpha1.SharedVolumeAttach, bool, error) {
-				change, err := attach.MakeAvailable(fresh, node, reports, opts)
+				change, err := attach.MakeAvailable(fresh, node, reports, volOpts)
 
 				return change.Attach, change.Changed, err //nolint:wrapcheck // the gate's refusal is the answer
 			})
@@ -349,6 +360,83 @@ func Activate(ctx context.Context, st store.Store, rdName, node string, opts att
 	}
 
 	return granted, created, nil
+}
+
+// ObserveWait bounds the wait for the report a move asked for when the
+// caller gives no time of its own: the satellite acts on the epoch at
+// once through its watch, and at the latest on its next pass
+// (attacher.Poll).
+const ObserveWait = 6 * time.Second
+
+// observePoll is how often the wait re-reads the active node's replica.
+const observePoll = 100 * time.Millisecond
+
+// askReport serves a make-available that would move a qcow2 volume (D59):
+// it asks the active node for a report made after the call and waits for
+// it, bounded, then answers the epoch it asked under and the reports read
+// afresh. A call that would not move answers zero and reports as given.
+// The ask stays written whatever the gate then decides.
+func askReport(ctx context.Context, st store.Store, vols store.SharedStore, vol *crdv1alpha1.SharedVolume, node string,
+	reports attach.Reports, observeBy time.Time,
+) (int64, attach.Reports, error) {
+	if !attach.MoveShaped(vol, node, reports) {
+		return 0, reports, nil
+	}
+
+	other := vol.Spec.Attach.Nodes[0]
+	asked := false
+
+	written, err := vols.SharedVolumes().UpdateAttach(ctx, vol.Name,
+		func(fresh *crdv1alpha1.SharedVolume) (crdv1alpha1.SharedVolumeAttach, bool, error) {
+			asked = attach.MoveShaped(fresh, node, reports)
+			if !asked {
+				return fresh.Spec.Attach, false, nil
+			}
+
+			change := attach.AskReport(fresh)
+
+			return change.Attach, change.Changed, nil
+		})
+	if err != nil {
+		return 0, reports, fmt.Errorf("shared volume %s: ask %s for a report: %w", vol.Name, other, err)
+	}
+
+	if !asked {
+		return 0, reports, nil
+	}
+
+	since := written.Spec.Attach.Epoch
+	awaitReport(ctx, st, vol.Spec.ResourceDefinition, other, vol.Spec.VolumeNumber, since, observeBy)
+
+	replicas, err := st.Resources().ListByDefinition(ctx, vol.Spec.ResourceDefinition)
+	if err != nil {
+		return since, reports, fmt.Errorf("list resources of %s: %w", vol.Spec.ResourceDefinition, err)
+	}
+
+	return since, Reports(ctx, st, replicas, &written), nil
+}
+
+// awaitReport waits until node reports volume vn under epoch since or
+// later, until deadline at most (zero: ObserveWait from now).
+func awaitReport(ctx context.Context, st store.Store, rdName, node string, vn int32, since int64, deadline time.Time) {
+	if deadline.IsZero() {
+		deadline = time.Now().Add(ObserveWait)
+	}
+
+	for {
+		res, err := st.Resources().Get(ctx, rdName, node)
+		if err == nil {
+			if report := SharedStatus(&res, vn); report != nil && report.ObservedEpoch >= since {
+				return
+			}
+		}
+
+		if !time.Now().Add(observePoll).Before(deadline) || ctx.Err() != nil {
+			return
+		}
+
+		time.Sleep(observePoll)
+	}
 }
 
 // ensureReplica creates node's replica with its pool of the space when it

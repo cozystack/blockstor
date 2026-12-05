@@ -257,6 +257,33 @@ func besideOne(vol *v1alpha1.SharedVolume, next *v1alpha1.SharedVolumeAttach, no
 	return nil
 }
 
+// MoveShaped reports whether a make-available of vol on node would move
+// it, were the active node's last report taken at its word: a qcow2
+// volume active on one other node, online and idle by that report. The
+// door then asks that node for a report made after the call (D59).
+func MoveShaped(vol *v1alpha1.SharedVolume, node string, reports Reports) bool {
+	cur := &vol.Spec.Attach
+	if vol.Spec.Format != v1alpha1.SharedVolumeFormatQcow2 || len(cur.Nodes) != 1 || InNodes(cur, node) ||
+		Releasing(cur, node) {
+		return false
+	}
+
+	other := cur.Nodes[0]
+	rep, ok := reports.Lookup(other)
+
+	return ok && rep.Online && !otherInUse(cur, reports, other)
+}
+
+// AskReport is the write that asks the active node of vol for a report
+// made after the call: the epoch one higher, nothing else changed (6.1
+// allows it). The node reports under it on its next pass.
+func AskReport(vol *v1alpha1.SharedVolume) Change {
+	next := vol.Spec.Attach.DeepCopy()
+	next.Epoch++
+
+	return Change{Attach: *next, Changed: true}
+}
+
 // MovableFrom reports whether node, the one active node of a volume with
 // a single active node (qcow2), is idle by a report made after the call
 // arrived: under observedSince, the epoch the caller asked it to report

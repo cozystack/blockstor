@@ -73,7 +73,11 @@ func (s *Server) sharedMakeAvailable(w http.ResponseWriter, r *http.Request, rdN
 	)
 
 	for {
-		got, made, err := door.Activate(ctx, s.Store, rdName, node, opts)
+		// A move asks the active node for a fresh report (D59); its
+		// wait leaves the call half of its bound for the device.
+		observeBy := time.Now().Add(min(time.Until(deadline)/2, door.ObserveWait))
+
+		got, made, err := door.Activate(ctx, s.Store, rdName, node, opts, observeBy)
 		created = created || made
 		granted = got
 
