@@ -1291,3 +1291,72 @@ func TestALostSpaceIsNotCoordinated(t *testing.T) {
 		t.Fatalf("condition %+v", cond)
 	}
 }
+
+// A space with no recorded metadata yet says so in MetadataConsistent,
+// Unknown with reason NoRecordYet, rather than having no condition; the
+// first recorded command turns it True.
+func TestASpaceWithoutARecordSaysSo(t *testing.T) {
+	t.Parallel()
+
+	lvm := vg.NewFake()
+	cli := newClient(t, initialised(lvm), blockstorNode(self))
+	c := leading(t, cli, lvm)
+
+	for range 2 {
+		err := c.pass(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		space := getSpace(t, cli)
+
+		cond := meta.FindStatusCondition(space.Status.Conditions, crdv1alpha1.SharedSpaceConditionMetadataConsistent)
+		if cond == nil || cond.Status != metav1.ConditionUnknown || cond.Reason != ReasonNoRecordYet {
+			t.Fatalf("no record: MetadataConsistent %+v", cond)
+		}
+	}
+
+	err := cli.Create(t.Context(), volume("pvc-1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for range 2 {
+		err = c.pass(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	space := getSpace(t, cli)
+	if space.Status.VGMetadataSHA256 == "" {
+		t.Fatal("the write was not recorded")
+	}
+
+	cond := meta.FindStatusCondition(space.Status.Conditions, crdv1alpha1.SharedSpaceConditionMetadataConsistent)
+	if cond == nil || cond.Status != metav1.ConditionTrue || cond.Reason != reasonMatches {
+		t.Fatalf("recorded: MetadataConsistent %+v", cond)
+	}
+
+	// An operator who clears the record is shown the space as unrecorded
+	// again within the coordinator's term.
+	space.Status.VGSeqno = 0
+	space.Status.VGMetadataSHA256 = ""
+
+	err = cli.Status().Update(t.Context(), &space)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = c.pass(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	space = getSpace(t, cli)
+
+	cond = meta.FindStatusCondition(space.Status.Conditions, crdv1alpha1.SharedSpaceConditionMetadataConsistent)
+	if cond == nil || cond.Status != metav1.ConditionUnknown || cond.Reason != ReasonNoRecordYet {
+		t.Fatalf("record cleared: MetadataConsistent %+v", cond)
+	}
+}

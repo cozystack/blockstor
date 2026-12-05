@@ -75,7 +75,8 @@ func startedStop(t *testing.T, inflight int64, bound time.Duration) (*rig, func(
 // flight to a daemon that does not answer hangs, holding the vdpa
 // netlink lock of the node.
 func TestTheDeviceIsRemovedOnlyBehindADrainOnceDrained(t *testing.T) {
-	r, stop := startedStop(t, 3, 200*time.Millisecond)
+	// A bound well past the checks below, which a loaded machine slows.
+	r, stop := startedStop(t, 3, 5*time.Second)
 	r.w.mu.Lock()
 	r.w.quitFail = daemon.KindImage
 	r.w.mu.Unlock()

@@ -247,6 +247,25 @@ func heldBack(space *crdv1alpha1.SharedSpace) (*metav1.Condition, bool) {
 		cond.Status == metav1.ConditionUnknown && cond.Reason == ReasonRecordPending)
 }
 
+// ReasonNoRecordYet is MetadataConsistent's reason, with status Unknown,
+// while the space has no recorded hash to compare with: no metadata
+// command has run on it yet.
+const ReasonNoRecordYet = "NoRecordYet"
+
+const messageNoRecordYet = "no metadata command has been recorded on this space yet; " +
+	"the first one records the seqno and hash that later ones are checked against"
+
+// settled: the condition already says what the record says, so a pass
+// that has its copy written has nothing to set. A record that appeared
+// since NoRecordYet is checked once and turns the condition True.
+func settled(space *crdv1alpha1.SharedSpace, cond *metav1.Condition) bool {
+	if space.Status.VGMetadataSHA256 == "" {
+		return cond != nil && cond.Reason == ReasonNoRecordYet
+	}
+
+	return cond != nil && cond.Status == metav1.ConditionTrue
+}
+
 // consistent checks the metadata once per pass. While MetadataConsistent
 // is False it re-reads the metadata and clears the condition once the
 // on-disk text matches the recorded hash again, which is how an operator's
@@ -254,7 +273,7 @@ func heldBack(space *crdv1alpha1.SharedSpace) (*metav1.Condition, bool) {
 // matched it writes the copy of 5.2. It reports whether writes may go on.
 func (c *Coordinator) consistent(ctx context.Context, space *crdv1alpha1.SharedSpace, devs []string) (bool, error) {
 	cond, stopped := heldBack(space)
-	if !stopped && c.backedUp {
+	if !stopped && c.backedUp && settled(space, cond) {
 		return true, nil
 	}
 
@@ -283,12 +302,7 @@ func (c *Coordinator) consistent(ctx context.Context, space *crdv1alpha1.SharedS
 		}
 	}
 
-	if stopped {
-		c.setCondition(ctx, crdv1alpha1.SharedSpaceConditionMetadataConsistent, metav1.ConditionTrue,
-			reasonMatches, messageMatches)
-		c.cfg.Log.Info("the on-disk metadata matches the record again; writes resume", "space", c.cfg.SpaceID,
-			"seqno", seqno)
-	}
+	c.reportConsistent(ctx, space, cond, stopped, seqno)
 
 	if !c.backedUp {
 		err = c.backup(seqno, section)
@@ -300,6 +314,29 @@ func (c *Coordinator) consistent(ctx context.Context, space *crdv1alpha1.SharedS
 	}
 
 	return true, nil
+}
+
+// reportConsistent sets MetadataConsistent for metadata found to match
+// the record: Unknown, NoRecordYet, while there is no record, True
+// otherwise, and logs the end of a stop.
+func (c *Coordinator) reportConsistent(ctx context.Context, space *crdv1alpha1.SharedSpace,
+	cond *metav1.Condition, stopped bool, seqno int64,
+) {
+	switch {
+	case space.Status.VGMetadataSHA256 == "":
+		if cond == nil || cond.Reason != ReasonNoRecordYet {
+			c.setCondition(ctx, crdv1alpha1.SharedSpaceConditionMetadataConsistent, metav1.ConditionUnknown,
+				ReasonNoRecordYet, messageNoRecordYet)
+		}
+	case stopped:
+		c.setCondition(ctx, crdv1alpha1.SharedSpaceConditionMetadataConsistent, metav1.ConditionTrue,
+			reasonMatches, messageMatches)
+		c.cfg.Log.Info("the on-disk metadata matches the record again; writes resume", "space", c.cfg.SpaceID,
+			"seqno", seqno)
+	case cond == nil || cond.Status != metav1.ConditionTrue:
+		c.setCondition(ctx, crdv1alpha1.SharedSpaceConditionMetadataConsistent, metav1.ConditionTrue,
+			reasonMatches, messageMatches)
+	}
 }
 
 // ReasonMetadataChanged is MetadataConsistent's reason, with status False,

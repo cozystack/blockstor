@@ -252,3 +252,263 @@ func TestALonePathUnderAHangingMapIsNotThePV(t *testing.T) {
 		t.Fatalf("got %v, %v", devs, err)
 	}
 }
+
+// wwid gives dev a SCSI WWID in the tree, its sysfs identity.
+func wwid(t *testing.T, sys, dev, id string) {
+	t.Helper()
+
+	dir := filepath.Join(sys, dev, "device")
+
+	err := os.MkdirAll(dir, 0o755)
+	if err == nil {
+		err = os.WriteFile(filepath.Join(dir, "wwid"), []byte(id+"\n"), 0o600)
+	}
+
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// twoSpaces is a node with the LUN of space a on sda and of space b on
+// sdb, both resolved once by the one SysfsDevices the node has.
+func twoSpaces(t *testing.T, wait time.Duration) (*hangingExec, string, *vg.SysfsDevices) {
+	t.Helper()
+
+	fx := newHangingExec()
+	label(fx.FakeExec, "sda", "pv-a")
+	label(fx.FakeExec, "sdb", "pv-b")
+
+	sys := sysTree(t, map[string][]string{"sda": nil, "sdb": nil}, nil)
+	wwid(t, sys, "sda", "naa.a")
+	wwid(t, sys, "sdb", "naa.b")
+
+	devices := &vg.SysfsDevices{Exec: fx, SysBlock: sys, ProbeWait: wait}
+
+	for _, uuid := range []string{"pv-a", "pv-b"} {
+		_, err := devices.Resolve(t.Context(), []string{uuid})
+		if err != nil {
+			t.Fatalf("resolve %s: %v", uuid, err)
+		}
+	}
+
+	return fx, sys, devices
+}
+
+// A new device whose read hangs (a multipath map whose path went into
+// recovery, stand E15(d)) holds no space that resolved its devices
+// already: resolving one space leaves the other's devices remembered, so
+// neither scans, and neither reads the new device.
+func TestAHangingDeviceHoldsNoOtherSpace(t *testing.T) {
+	t.Parallel()
+
+	fx, sys, devices := twoSpaces(t, 2*time.Second)
+
+	err := os.MkdirAll(filepath.Join(sys, "sdc", "holders"), 0o755)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(fx.stick("sdc"))
+
+	var wg sync.WaitGroup
+
+	for _, want := range [][2]string{{"pv-a", "/dev/sda"}, {"pv-b", "/dev/sdb"}, {"pv-a", "/dev/sda"}} {
+		wg.Go(func() {
+			start := time.Now()
+
+			devs, err := devices.Resolve(t.Context(), []string{want[0]})
+			if err != nil || !slices.Equal(devs, []string{want[1]}) {
+				t.Errorf("%s: got %v, %v", want[0], devs, err)
+			}
+
+			if waited := time.Since(start); waited > 500*time.Millisecond {
+				t.Errorf("%s waited %v on a device that is not its", want[0], waited)
+			}
+		})
+	}
+
+	wg.Wait()
+
+	if n := fx.reads("sdc"); n != 0 {
+		t.Errorf("the hanging device was read %d times", n)
+	}
+}
+
+// A space that has to scan does not read a device whose last read showed
+// another space's PV while that device's identity holds, so that
+// device's hanging read does not hold it; once the identity changes, the
+// device is read again.
+func TestAScanSkipsAnotherSpacesDevice(t *testing.T) {
+	t.Parallel()
+
+	fx, sys, devices := twoSpaces(t, 2*time.Second)
+	release := fx.stick("sdb")
+
+	// Space a's LUN came back as sdc, and sda now names another LUN: its
+	// remembered device fails its re-check, and its resolution scans.
+	err := os.MkdirAll(filepath.Join(sys, "sdc", "holders"), 0o755)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	wwid(t, sys, "sdc", "naa.a")
+	label(fx.FakeExec, "sdc", "pv-a")
+	wwid(t, sys, "sda", "naa.x")
+	label(fx.FakeExec, "sda", "pv-other")
+
+	reads := fx.reads("sdb")
+	start := time.Now()
+
+	devs, err := devices.Resolve(t.Context(), []string{"pv-a"})
+	if err != nil || !slices.Equal(devs, []string{"/dev/sdc"}) {
+		t.Fatalf("got %v, %v", devs, err)
+	}
+
+	if waited := time.Since(start); waited > 500*time.Millisecond {
+		t.Errorf("space a waited %v on space b's device", waited)
+	}
+
+	if n := fx.reads("sdb"); n != reads {
+		t.Errorf("space b's device was read %d times for space a", n-reads)
+	}
+
+	release()
+
+	// Space a's LUN moved to sdb's name, which now names another LUN;
+	// sdc names another LUN.
+	wwid(t, sys, "sdb", "naa.a")
+	label(fx.FakeExec, "sdb", "pv-a")
+	wwid(t, sys, "sdc", "naa.y")
+	label(fx.FakeExec, "sdc", "pv-other")
+
+	devs, err = devices.Resolve(t.Context(), []string{"pv-a"})
+	if err != nil || !slices.Equal(devs, []string{"/dev/sdb"}) {
+		t.Fatalf("a device whose identity changed was not read again: %v, %v", devs, err)
+	}
+}
+
+// A scan reads its devices side by side: with several reads hanging it
+// waits ProbeWait once, not once per device.
+func TestAScanWaitsOnceForManyHangingDevices(t *testing.T) {
+	t.Parallel()
+
+	fx := newHangingExec()
+	label(fx.FakeExec, "sda", "pv-a")
+
+	sys := sysTree(t, map[string][]string{"sda": nil, "sdc": nil, "sdd": nil, "sde": nil}, nil)
+
+	for _, dev := range []string{"sdc", "sdd", "sde"} {
+		t.Cleanup(fx.stick(dev))
+	}
+
+	const wait = 300 * time.Millisecond
+
+	devices := &vg.SysfsDevices{Exec: fx, SysBlock: sys, ProbeWait: wait}
+	start := time.Now()
+
+	devs, err := devices.Resolve(t.Context(), []string{"pv-a"})
+	if err != nil || !slices.Equal(devs, []string{"/dev/sda"}) {
+		t.Fatalf("got %v, %v", devs, err)
+	}
+
+	if waited := time.Since(start); waited > 2*wait {
+		t.Errorf("the scan waited %v with three reads hanging, ProbeWait is %v", waited, wait)
+	}
+}
+
+// What a read showed about another space's device is trusted for
+// Recheck: after that a scan reads the device again.
+func TestAnotherSpacesDeviceIsReadAgainAfterRecheck(t *testing.T) {
+	t.Parallel()
+
+	fx, sys, devices := twoSpaces(t, 100*time.Millisecond)
+	now := time.Now()
+	vg.SetClock(devices, func() time.Time { return now })
+
+	wwid(t, sys, "sda", "naa.a2")
+	label(fx.FakeExec, "sda", "pv-other")
+
+	now = now.Add(vg.Recheck + time.Second)
+	reads := fx.reads("sdb")
+
+	_, err := devices.Resolve(t.Context(), []string{"pv-a"})
+	if !errors.Is(err, vg.ErrDeviceNotFound) {
+		t.Fatalf("got %v", err)
+	}
+
+	if n := fx.reads("sdb"); n != reads+1 {
+		t.Errorf("space b's device was read %d times after Recheck, want once", n-reads)
+	}
+}
+
+// A device without a sysfs identity cannot be told from another device
+// under its name, so what its last read showed is not trusted: it is
+// read by every scan.
+func TestADeviceWithoutIdentityIsReadByEveryScan(t *testing.T) {
+	t.Parallel()
+
+	fx := newHangingExec()
+	label(fx.FakeExec, "sda", "pv-a")
+	label(fx.FakeExec, "sdb", "pv-b")
+
+	devices := &vg.SysfsDevices{Exec: fx, SysBlock: sysTree(t, map[string][]string{"sda": nil, "sdb": nil}, nil)}
+
+	for _, uuid := range []string{"pv-a", "pv-b"} {
+		_, err := devices.Resolve(t.Context(), []string{uuid})
+		if err != nil {
+			t.Fatalf("resolve %s: %v", uuid, err)
+		}
+	}
+
+	label(fx.FakeExec, "sda", "pv-other")
+	label(fx.FakeExec, "sdb", "pv-a")
+
+	devs, err := devices.Resolve(t.Context(), []string{"pv-a"})
+	if err != nil || !slices.Equal(devs, []string{"/dev/sdb"}) {
+		t.Fatalf("got %v, %v", devs, err)
+	}
+}
+
+// Scan, which adoption reads every PV of the node from, reads every
+// candidate, also the devices remembered with another PV.
+func TestScanReadsEveryDevice(t *testing.T) {
+	t.Parallel()
+
+	_, _, devices := twoSpaces(t, 100*time.Millisecond)
+
+	found, err := devices.Scan(t.Context())
+	if err != nil || len(found) != 2 || !slices.Equal(found["pv-a"], []string{"/dev/sda"}) ||
+		!slices.Equal(found["pv-b"], []string{"/dev/sdb"}) {
+		t.Fatalf("got %v, %v", found, err)
+	}
+}
+
+// Only a PV label is remembered: a device that held a file system when
+// it was read and is a PV now is read again by the next scan.
+func TestOnlyAPVLabelIsRemembered(t *testing.T) {
+	t.Parallel()
+
+	fx, sys, devices := twoSpaces(t, 100*time.Millisecond)
+
+	err := os.MkdirAll(filepath.Join(sys, "sdc", "holders"), 0o755)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	wwid(t, sys, "sdc", "naa.c")
+	fx.Responses["blkid -p -o export /dev/sdc"] = storage.FakeResponse{
+		Stdout: []byte("DEVNAME=/dev/sdc\nUUID=fs-1\nTYPE=xfs\n"),
+	}
+
+	_, err = devices.Resolve(t.Context(), []string{"pv-c"})
+	if !errors.Is(err, vg.ErrDeviceNotFound) {
+		t.Fatalf("before pvcreate: %v", err)
+	}
+
+	label(fx.FakeExec, "sdc", "pv-c")
+
+	devs, err := devices.Resolve(t.Context(), []string{"pv-c"})
+	if err != nil || !slices.Equal(devs, []string{"/dev/sdc"}) {
+		t.Fatalf("after pvcreate: %v, %v", devs, err)
+	}
+}

@@ -78,8 +78,16 @@ var multipathUUID = regexp.MustCompile(`^(part\d+-)?mpath-`)
 // A device found is remembered with its sysfs identity (its diskseq, its
 // device-mapper UUID, its SCSI WWID) and returned again without reading
 // it while that identity holds; the label is read again every Recheck.
+// One SysfsDevices serves every space of the node, and each space keeps
+// its own devices: resolving one space never makes another scan.
+//
 // Every read runs under a guard: a caller waits ProbeWait at most, and a
-// device whose read is still in flight is not read a second time.
+// device whose read is still in flight is not read a second time. A scan
+// reads its devices side by side, so it waits ProbeWait at most however
+// many of them hang, and it does not read a device whose identity holds
+// and whose last read, within Recheck, showed another PV's label: that
+// device cannot be one of the PVs looked for, as when it is another
+// space's (stand E15(d)).
 type SysfsDevices struct {
 	Exec storage.Exec
 	// SysBlock is /sys/class/block; tests point it elsewhere.
@@ -92,6 +100,9 @@ type SysfsDevices struct {
 	mu       sync.Mutex
 	cache    map[string]cachedDevice
 	inflight map[string]*probeCall
+	// labels is, by device, the PV label its last read showed, kept
+	// only for a device with a sysfs identity.
+	labels map[string]seenLabel
 	// now replaces time.Now in tests.
 	now func() time.Time
 }
@@ -102,6 +113,13 @@ type cachedDevice struct {
 	dev      string
 	identity string
 	verified time.Time
+}
+
+// seenLabel is the PV label a read of a device showed, with the device's
+// identity when the read started and when it started.
+type seenLabel struct {
+	identity, uuid string
+	read           time.Time
 }
 
 // probeCall is one blkid read of a device, maybe still running.
@@ -124,7 +142,7 @@ func (s *SysfsDevices) Resolve(ctx context.Context, pvUUIDs []string) ([]string,
 		return devs, nil
 	}
 
-	found, stuck, err := s.scan(ctx)
+	found, stuck, err := s.scan(ctx, pvUUIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -149,12 +167,17 @@ func (s *SysfsDevices) Resolve(ctx context.Context, pvUUIDs []string) ([]string,
 	now := s.clock()
 
 	s.mu.Lock()
-	s.cache = map[string]cachedDevice{}
+	defer s.mu.Unlock()
 
+	if s.cache == nil {
+		s.cache = map[string]cachedDevice{}
+	}
+
+	// Only this resolution's PVs are written: another space's stay, and
+	// one whose device now carries another label fails its own re-check.
 	for i, uuid := range pvUUIDs {
 		s.cache[uuid] = cachedDevice{dev: devs[i], identity: s.identity(devs[i]), verified: now}
 	}
-	s.mu.Unlock()
 
 	return devs, nil
 }
@@ -165,7 +188,7 @@ func (s *SysfsDevices) Resolve(ctx context.Context, pvUUIDs []string) ([]string,
 // read would have shown, so Scan fails with ErrProbeStuck rather than
 // report a path for the PV.
 func (s *SysfsDevices) Scan(ctx context.Context) (map[string][]string, error) {
-	found, stuck, err := s.scan(ctx)
+	found, stuck, err := s.scan(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -187,7 +210,7 @@ func (s *SysfsDevices) Scan(ctx context.Context) (map[string][]string, error) {
 // carry one, with the devices whose read did not return within ProbeWait
 // (docs/storage-pool-lost.md 4.4). Nothing is remembered from it.
 func (s *SysfsDevices) ScanFresh(ctx context.Context) (map[string][]string, []string, error) {
-	found, stuck, err := s.scan(ctx)
+	found, stuck, err := s.scan(ctx, nil)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -199,9 +222,11 @@ func (s *SysfsDevices) ScanFresh(ctx context.Context) (map[string][]string, []st
 	return found, stuck, nil
 }
 
-// scan reads the label of every candidate device, and names the devices
-// whose read did not return.
-func (s *SysfsDevices) scan(ctx context.Context) (map[string][]string, []string, error) {
+// scan reads the label of every candidate device, all side by side, and
+// names the devices whose read did not return. With want set it looks for
+// those PV UUIDs only and skips a device known to carry another PV
+// (otherPV); with want nil it reads every candidate.
+func (s *SysfsDevices) scan(ctx context.Context, want []string) (map[string][]string, []string, error) {
 	sysBlock := s.sysBlock()
 
 	entries, err := os.ReadDir(sysBlock)
@@ -209,26 +234,46 @@ func (s *SysfsDevices) scan(ctx context.Context) (map[string][]string, []string,
 		return nil, nil, fmt.Errorf("list block devices: %w", err)
 	}
 
+	type read struct {
+		dev, kind, uuid string
+		err             error
+	}
+
+	reads := make([]read, len(entries))
+
+	var wg sync.WaitGroup
+
+	for i, entry := range entries {
+		dev := filepath.Join(s.devDir(), entry.Name())
+		if want != nil && s.otherPV(dev, want) {
+			continue
+		}
+
+		// probe reads only candidates.
+		wg.Go(func() {
+			kind, uuid, err := s.probe(ctx, dev)
+			reads[i] = read{dev: dev, kind: kind, uuid: uuid, err: err}
+		})
+	}
+
+	wg.Wait()
+
 	found := map[string][]string{}
 
 	var stuck []string
 
-	for _, entry := range entries {
-		// probe reads only candidates.
-		dev := filepath.Join(s.devDir(), entry.Name())
-
-		kind, uuid, err := s.probe(ctx, dev)
-		if errors.Is(err, ErrProbeStuck) {
-			stuck = append(stuck, dev)
+	for _, got := range reads {
+		if errors.Is(got.err, ErrProbeStuck) {
+			stuck = append(stuck, got.dev)
 
 			continue
 		}
 
-		if err != nil || kind != lvmLabel || uuid == "" {
+		if got.dev == "" || got.err != nil || got.kind != lvmLabel || got.uuid == "" {
 			continue
 		}
 
-		found[uuid] = append(found[uuid], dev)
+		found[got.uuid] = append(found[got.uuid], got.dev)
 	}
 
 	err = ctx.Err()
@@ -264,6 +309,40 @@ func (s *SysfsDevices) topmost(matches, stuck []string) []string {
 	}
 
 	return top
+}
+
+// otherPV reports whether dev is known to carry the label of a PV not in
+// want: its last read, within Recheck, showed that label, and its sysfs
+// identity is the one it had then. Such a device is not read again for
+// want, so a device that hangs and is not one of want's PVs holds nobody
+// who looks for want; a device never read is read.
+func (s *SysfsDevices) otherPV(dev string, want []string) bool {
+	s.mu.Lock()
+	seen, ok := s.labels[dev]
+	s.mu.Unlock()
+
+	return ok && !slices.Contains(want, seen.uuid) && s.clock().Sub(seen.read) < Recheck &&
+		s.identity(dev) == seen.identity
+}
+
+// remember keeps what a read of dev that started with identity showed:
+// a PV label is kept for a device with an identity, anything else drops
+// what was kept.
+func (s *SysfsDevices) remember(dev, identity string, started time.Time, kind, uuid string, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if err != nil || kind != lvmLabel || uuid == "" || identity == "" {
+		delete(s.labels, dev)
+
+		return
+	}
+
+	if s.labels == nil {
+		s.labels = map[string]seenLabel{}
+	}
+
+	s.labels[dev] = seenLabel{identity: identity, uuid: uuid, read: started}
 }
 
 // cached returns the remembered devices when every one is still the
@@ -395,7 +474,10 @@ func (s *SysfsDevices) probe(ctx context.Context, dev string) (string, string, e
 
 		// The read outlives a caller that gave up on it.
 		go func() {
+			identity := s.identity(dev)
+
 			call.kind, call.uuid, call.err = s.blkid(context.WithoutCancel(ctx), dev)
+			s.remember(dev, identity, call.started, call.kind, call.uuid, call.err)
 
 			s.mu.Lock()
 			delete(s.inflight, dev)
