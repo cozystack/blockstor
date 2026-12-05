@@ -417,15 +417,15 @@ linters:
       - linters:
           - unconvert
         path: pkg/storage/file/diskfree\.go
-      # pkg/drbd/devnode.go casts stat.Rdev to uint64 for the same
+      # pkg/drbd/devnode_unix.go casts stat.Rdev to uint64 for the same
       # cross-platform reason: Rdev is uint64 on Linux (so the cast is
       # a no-op and unconvert flags it, while the //nolint:gosec for the
-      # G115 conversion looks unused) but uint32 on some platforms where
-      # both the cast and the gosec suppression are required.
+      # G115 conversion looks unused) but int32 on macOS, where both the
+      # cast and the gosec suppression are required.
       - linters:
           - unconvert
           - nolintlint
-        path: pkg/drbd/devnode(_test)?\.go
+        path: pkg/drbd/devnode(_unix|_test)?\.go
       # peer_delete_sync.go contains Bug 342 v10 plumbing (per-peer
       # forget-peer ACK annotations) that's staged on the satellite side
       # but not yet called from the REST handler. The unused-code is
