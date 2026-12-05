@@ -399,6 +399,7 @@ func mountREST(mgr manager.Manager, store *storek8s.Store) (string, error) {
 		Namespace:    restNamespace,
 		SecretReader: mgr.GetAPIReader(),
 		StateReader:  watches,
+		Events:       mgr.GetEventRecorder("blockstor-apiserver"),
 	})
 	if err != nil {
 		return "", fmt.Errorf("add REST: %w", err)

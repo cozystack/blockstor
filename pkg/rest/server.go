@@ -38,6 +38,7 @@ import (
 
 	"github.com/cockroachdb/errors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+	kevents "k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
@@ -194,6 +195,10 @@ type Server struct {
 	// carry the result (docs/shared-lun.md D48). Zero skips the wait;
 	// the binaries set DefaultSharedProbeWait.
 	SharedProbeWait time.Duration
+
+	// Events records the Warning Event of `sp lost` on each pool, as
+	// every other blockstor Event is recorded; nil records none.
+	Events kevents.EventRecorder
 
 	// idleTimeout overrides restIdleTimeout so a test can watch idle
 	// connections being closed without waiting two minutes. Zero is

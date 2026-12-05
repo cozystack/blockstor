@@ -29,8 +29,8 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
-	eventsv1 "k8s.io/api/events/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
@@ -359,7 +359,7 @@ func (s *Server) recordLost(ctx context.Context, pools []apiv1.StoragePool, lost
 	log.FromContext(ctx).WithName("rest").Info("storage pool declared lost", "pool", lost.Pool,
 		"requester", lost.Requester, "answers", answers)
 
-	if s.Client == nil {
+	if s.Events == nil {
 		return
 	}
 
@@ -373,24 +373,23 @@ func (s *Server) emitLostEvent(ctx context.Context, pool *apiv1.StoragePool, not
 		note = note[:maxEventNote-3] + "..."
 	}
 
-	event := &eventsv1.Event{
-		ObjectMeta: metav1.ObjectMeta{GenerateName: "storagepool-lost-", Namespace: metav1.NamespaceDefault},
-		EventTime:  metav1.NewMicroTime(time.Now()),
-		Reason:     lostEventReason,
-		Type:       corev1.EventTypeWarning,
-		Action:     "DeclareLost",
-		Note:       note,
-		Regarding: corev1.ObjectReference{
-			APIVersion: crdv1alpha1.GroupVersion.String(), Kind: "StoragePool",
-			Name: crdStoragePoolName(pool.NodeName, pool.StoragePoolName),
-		},
-		ReportingController: "blockstor.org/apiserver",
-		ReportingInstance:   "blockstor-apiserver",
+	s.Events.Eventf(s.lostEventObject(ctx, pool), nil, corev1.EventTypeWarning, lostEventReason, "DeclareLost", "%s", note)
+}
+
+// lostEventObject is the StoragePool object an Event of pool regards:
+// the one in the API, so the Event carries its UID, or one that only
+// names it when it cannot be read.
+func (s *Server) lostEventObject(ctx context.Context, pool *apiv1.StoragePool) *crdv1alpha1.StoragePool {
+	name := crdStoragePoolName(pool.NodeName, pool.StoragePoolName)
+	obj := &crdv1alpha1.StoragePool{}
+
+	if s.Client != nil && s.Client.Get(ctx, client.ObjectKey{Name: name}, obj) == nil {
+		return obj
 	}
 
-	err := s.Client.Create(ctx, event)
-	if err != nil {
-		log.FromContext(ctx).WithName("rest").Error(err, "emit the StorageLost event", "pool", pool.NodeName+"/"+pool.StoragePoolName)
+	return &crdv1alpha1.StoragePool{
+		TypeMeta:   metav1.TypeMeta{APIVersion: crdv1alpha1.GroupVersion.String(), Kind: "StoragePool"},
+		ObjectMeta: metav1.ObjectMeta{Name: name},
 	}
 }
 

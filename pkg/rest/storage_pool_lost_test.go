@@ -23,16 +23,17 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
-	eventsv1 "k8s.io/api/events/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
@@ -44,8 +45,36 @@ import (
 // it, and a satellite that answers probes with answer.
 type lostFixture struct {
 	st     *store.InMemory
-	events client.Client
+	events *eventLog
 	srv    *Server
+}
+
+// recordedEvent is one Event an eventLog was given.
+type recordedEvent struct {
+	regarding               runtime.Object
+	eventtype, reason, note string
+}
+
+// eventLog is an EventRecorder that keeps every Event.
+type eventLog struct {
+	mu     sync.Mutex
+	events []recordedEvent
+}
+
+func (l *eventLog) Eventf(regarding, _ runtime.Object, eventtype, reason, _, note string, args ...any) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	l.events = append(l.events, recordedEvent{
+		regarding: regarding, eventtype: eventtype, reason: reason, note: fmt.Sprintf(note, args...),
+	})
+}
+
+func (l *eventLog) all() []recordedEvent {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	return slices.Clone(l.events)
 }
 
 func newLostFixture(t *testing.T, online bool, answer func(apiv1.StoragePool) *apiv1.PoolProbe) *lostFixture {
@@ -86,13 +115,19 @@ func newLostFixture(t *testing.T, online bool, answer func(apiv1.StoragePool) *a
 	}
 
 	scheme := runtime.NewScheme()
-	if err := eventsv1.AddToScheme(scheme); err != nil {
+	if err := crdv1alpha1.AddToScheme(scheme); err != nil {
 		t.Fatal(err)
 	}
 
-	events := fake.NewClientBuilder().WithScheme(scheme).Build()
+	// The pool's object in the API, which the Event regards.
+	cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(&crdv1alpha1.StoragePool{
+		ObjectMeta: metav1.ObjectMeta{Name: crdStoragePoolName("n1", "lvm"), UID: "uid-n1-lvm"},
+	}).Build()
+	events := &eventLog{}
 
-	return &lostFixture{st: st, events: events, srv: &Server{Store: st, Client: events, LostProbeWait: 300 * time.Millisecond}}
+	return &lostFixture{st: st, events: events, srv: &Server{
+		Store: st, Client: cli, Events: events, LostProbeWait: 300 * time.Millisecond,
+	}}
 }
 
 func (f *lostFixture) call(t *testing.T, method, node, pool string) (int, []apiv1.APICallRc) {
@@ -127,18 +162,14 @@ func (f *lostFixture) pool(t *testing.T, node, pool string) apiv1.StoragePool {
 func (f *lostFixture) eventCount(t *testing.T) int {
 	t.Helper()
 
-	var list eventsv1.EventList
-	if err := f.events.List(t.Context(), &list); err != nil {
-		t.Fatal(err)
-	}
-
-	for i := range list.Items {
-		if list.Items[i].Reason != lostEventReason || list.Items[i].Type != "Warning" {
-			t.Fatalf("event %+v", list.Items[i])
+	list := f.events.all()
+	for _, ev := range list {
+		if ev.reason != lostEventReason || ev.eventtype != "Warning" {
+			t.Fatalf("event %+v", ev)
 		}
 	}
 
-	return len(list.Items)
+	return len(list)
 }
 
 func gone(apiv1.StoragePool) *apiv1.PoolProbe { return &apiv1.PoolProbe{} }
@@ -225,6 +256,12 @@ func TestSPLostMarksALocalPoolAndIsIdempotent(t *testing.T) {
 
 	if n := f.eventCount(t); n != 1 {
 		t.Fatalf("%d events, want 1", n)
+	}
+
+	// The Event regards the pool's object in the API, UID included, as
+	// every blockstor Event does.
+	if obj, ok := f.events.all()[0].regarding.(*crdv1alpha1.StoragePool); !ok || obj.UID != "uid-n1-lvm" {
+		t.Fatalf("regarding %+v", f.events.all()[0].regarding)
 	}
 
 	first := sp.Lost.At

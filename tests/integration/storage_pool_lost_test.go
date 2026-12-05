@@ -164,24 +164,31 @@ func createReplica(ctx context.Context, t *testing.T, cli client.Client, rd, nod
 	}
 }
 
+// assertLostEvent waits for the StorageLost Warning Event: recorded as
+// every blockstor Event is, so it names its reporter and regards the
+// StoragePool object by its UID.
 func assertLostEvent(ctx context.Context, t *testing.T, cli client.Client) {
 	t.Helper()
 
 	var events eventsv1.EventList
 
-	err := cli.List(ctx, &events, client.InNamespace(metav1.NamespaceDefault))
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	for i := range events.Items {
-		if events.Items[i].Reason == "StorageLost" && events.Items[i].Type == "Warning" &&
-			strings.Contains(events.Items[i].Note, "backing present=false") {
-			return
+	harness.Eventually(t, lostFlowTimeout, func() bool {
+		err := cli.List(ctx, &events, client.InNamespace(metav1.NamespaceDefault))
+		if err != nil {
+			t.Fatal(err)
 		}
-	}
 
-	t.Fatalf("no StorageLost Warning event with the probe answers among %d events", len(events.Items))
+		for i := range events.Items {
+			ev := &events.Items[i]
+			if ev.Reason == "StorageLost" && ev.Type == "Warning" && strings.Contains(ev.Note, "backing present=false") &&
+				ev.ReportingController == "blockstor-apiserver" && ev.ReportingInstance != "" &&
+				ev.Regarding.Kind == "StoragePool" && ev.Regarding.UID != "" {
+				return true
+			}
+		}
+
+		return false
+	}, "a StorageLost Warning event with the probe answers, its reporter and the pool's UID")
 }
 
 func waitGone(t *testing.T, cli client.Client, name string, obj client.Object) {
