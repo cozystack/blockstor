@@ -157,6 +157,11 @@ func TestACutSwitchesEveryVolumeUnderOneSuspend(t *testing.T) {
 	r.put(&second)
 
 	never(t, "a switch after the cut", func() bool { return len(r.switches()) > 2 })
+
+	// The cut still on the spec does not stage a volume already there.
+	if rec := r.record(); rec.Staged != nil || r.cutOf(name).Result != supervisor.CutTaken {
+		t.Fatalf("staged again after the cut: %+v, %+v", rec, r.cutOf(name))
+	}
 }
 
 // S24: a cut whose volumes are not all staged when it expires does not
@@ -338,6 +343,26 @@ func TestAPutWithoutTheCutSwitchesAlone(t *testing.T) {
 
 		return g != nil && g.Top == nextTop2 && g.Live
 	})
+}
+
+// S24: only a switch to a new top is staged; a put that names a cut but
+// keeps the volume's graph is served at once.
+func TestAPutThatSwitchesNothingIsNotStaged(t *testing.T) {
+	r := newRig(t)
+	first, _ := r.cutPair()
+
+	same := r.spec
+	same.Cut = first.Cut
+
+	r.put(&same)
+
+	if rec := r.record(); rec.Staged != nil {
+		t.Fatalf("staged: %+v", rec)
+	}
+
+	if cut := r.cutOf(name); cut.ID != "" {
+		t.Fatalf("in the cut: %+v", cut)
+	}
 }
 
 // A cut names the volume it is put for, two volumes at least, and a
