@@ -116,6 +116,11 @@ const (
 	// has less free space than the qcow2 volumes of the space ask for
 	// (docs/shared-lun-qcow2.md 10).
 	SharedSpaceConditionGrowthStarved = "GrowthStarved"
+	// SharedSpaceConditionQcow2PolicyFits is False while the volume
+	// group is smaller than the LV the smallest qcow2 volume starts with
+	// under spec.qcow2 (docs/shared-lun-qcow2.md 4.2, 4.3): no qcow2
+	// volume can be created in the space.
+	SharedSpaceConditionQcow2PolicyFits = "Qcow2PolicyFits"
 )
 
 // SharedSpaceThick is the policy for thick volumes of a shared space.
