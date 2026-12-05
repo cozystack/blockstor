@@ -94,6 +94,9 @@ type Volume struct {
 	// DMUUID is the consumer device's dm UUID, naming the LV it serves
 	// (supervisor.ConsumerUUID).
 	DMUUID string
+	// Cut puts the switch to Image into a cut of a group snapshot
+	// (docs/shared-lun-snapshots.md S24); nil switches alone.
+	Cut *supervisor.CutSpec
 }
 
 // Device is the state of a volume's consumer device on this node.
@@ -128,6 +131,9 @@ type Usage struct {
 	// (docs/shared-lun-snapshots.md S23); nil when the pod does not say,
 	// as a pod older than online snapshots.
 	Graph *supervisor.Graph
+	// Cut is how the cut of the volume's switch stands (S24); nil when
+	// it has none, or the pod does not say.
+	Cut *supervisor.CutStatus
 }
 
 // Exporter drives this node's qcow2 volumes.
@@ -186,6 +192,7 @@ func spec(vol *Volume) *supervisor.VolumeSpec {
 		DMUUID:    vol.DMUUID,
 		Policy:    vol.Policy,
 		Allocated: vol.Allocated,
+		Cut:       vol.Cut,
 	}
 }
 
@@ -208,7 +215,7 @@ func (e *Exporter) Observe(ctx context.Context, rdName string, vn int32) (Usage,
 	}
 
 	usage.Holder = crdv1alpha1.ResourceSharedHolder(st.Holder)
-	usage.Graph = st.Graph
+	usage.Graph, usage.Cut = st.Graph, st.Cut
 
 	return usage, nil
 }

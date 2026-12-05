@@ -69,6 +69,8 @@ type fakeThin struct {
 	// say.
 	graph  *supervisor.Graph
 	oldPod bool
+	// cut is what the pod says about the cut of the volume's switch.
+	cut *supervisor.CutStatus
 	// recordPasses is how many Purge calls still find the record.
 	recordPasses int
 	// records are the names Records answers.
@@ -132,7 +134,7 @@ func (f *fakeThin) Observe(context.Context, string, int32) (thin.Usage, error) {
 
 	usage := thin.Usage{
 		Requested: f.want, Allocated: f.allocated, Standby: f.standby, Waiting: f.waiting, Holder: f.holder,
-		Graph: f.graph,
+		Graph: f.graph, Cut: f.cut,
 	}
 
 	if usage.Graph == nil && !f.oldPod && f.got != nil {

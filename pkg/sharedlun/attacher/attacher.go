@@ -949,6 +949,7 @@ func activeReport(prev *crdv1alpha1.ResourceSharedStatus, vol *crdv1alpha1.Share
 		AllocatedKib:             max(allocatedKib, ceilKib(usage.Allocated)),
 		Holder:                   usage.Holder,
 		TopID:                    topID(vol),
+		Cut:                      cutReport(vol, usage.Cut),
 	}
 }
 
@@ -975,12 +976,23 @@ func (a *Attacher) keepThin(ctx context.Context, res *crdv1alpha1.Resource, sp *
 		return err
 	}
 
+	var cut *supervisor.CutSpec
+
+	spec, inCut, err := a.cutOf(ctx, vol)
+	if err != nil {
+		return err
+	}
+
+	if inCut {
+		cut = &spec
+	}
+
 	// The permit and the request to serve follow the activation (8.2):
 	// the pod opens the image only while the permit exists.
 	path, err := a.Thin.Attach(ctx, &thin.Volume{
 		Definition: rdName, Number: vn, Image: "/dev/" + sp.vgName + "/" + logical.Name,
 		VirtualBytes: vol.Spec.VirtualSizeKib * kib, Policy: policy(sp, vol), Allocated: allocatedKib * kib,
-		Backing: backing(sp, vol), DMUUID: consumerUUID(sp.vgUUID, vol),
+		Backing: backing(sp, vol), DMUUID: consumerUUID(sp.vgUUID, vol), Cut: cut,
 	})
 	if err != nil {
 		return fmt.Errorf("serve %s/%s: %w", sp.vgName, logical.Name, err)
