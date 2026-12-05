@@ -19,6 +19,7 @@ limitations under the License.
 package controller_test
 
 import (
+	"maps"
 	"strings"
 	"testing"
 
@@ -399,5 +400,125 @@ func sharedVolumeNaming(node string) *blockstoriov1alpha1.SharedVolume {
 			SharedSpaceID: "san-a", ResourceDefinition: "pvc-1", Format: "raw", VirtualSizeKib: 1024, PhysicalSizeKib: 1024,
 			Attach: blockstoriov1alpha1.SharedVolumeAttach{Epoch: 1, Nodes: []string{node}},
 		},
+	}
+}
+
+// propNode is a blockstor Node with props.
+func propNode(name string, props map[string]string) *blockstoriov1alpha1.Node {
+	return &blockstoriov1alpha1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: name},
+		Spec:       blockstoriov1alpha1.NodeSpec{Props: props},
+		Status:     blockstoriov1alpha1.NodeStatus{ConnectionStatus: blockstoriov1alpha1.NodeConnectionStatusOnline},
+	}
+}
+
+func nodeProps(t *testing.T, cli client.Client, name string) map[string]string {
+	t.Helper()
+
+	var node blockstoriov1alpha1.Node
+
+	err := cli.Get(t.Context(), client.ObjectKey{Name: name}, &node)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return node.Spec.Props
+}
+
+func reconcileSpace(t *testing.T, r *controllerpkg.FenceReconciler) {
+	t.Helper()
+
+	_, err := r.Reconcile(t.Context(), reconcile.Request{NamespacedName: client.ObjectKey{Name: "san-a"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// D26, scenario S on the stand: the property of a space goes with the
+// node's last pool of the space, under every namespace, also where the
+// door that removed the pool did not take it, and when the space itself
+// is gone; another space's property and a node with a pool keep theirs.
+func TestTheTopologyKeyGoesWithTheLastPool(t *testing.T) {
+	t.Parallel()
+
+	stale := map[string]string{
+		apiv1.SharedSpaceNodeProp("san-a"):             "true",
+		"Aux/" + apiv1.SharedSpaceKeyDomain + "/san-a": "true",
+		apiv1.SharedSpaceNodeProp("san-b"):             "true",
+	}
+
+	for name, gone := range map[string]bool{"space kept": false, "space gone": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			objs := []client.Object{propNode("n1", nil), propNode("n2", maps.Clone(stale)), propNode("n3", nil)}
+			if !gone {
+				objs = append(objs, &blockstoriov1alpha1.SharedSpace{ObjectMeta: metav1.ObjectMeta{Name: "san-a"}})
+			}
+
+			cli := sharedFixture(t, objs...)
+
+			var before blockstoriov1alpha1.Node
+
+			err := cli.Get(t.Context(), client.ObjectKey{Name: "n3"}, &before)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			reconcileSpace(t, &controllerpkg.FenceReconciler{Client: cli, Store: storek8s.New(cli)})
+
+			var after blockstoriov1alpha1.Node
+
+			err = cli.Get(t.Context(), client.ObjectKey{Name: "n3"}, &after)
+			if err != nil || after.ResourceVersion != before.ResourceVersion {
+				t.Fatalf("a node without the property was written: %v", err)
+			}
+
+			got := nodeProps(t, cli, "n2")
+			if len(got) != 1 || got[apiv1.SharedSpaceNodeProp("san-b")] != "true" {
+				t.Fatalf("n2 has no pool of san-a; props %v", got)
+			}
+
+			if !gone && nodeProps(t, cli, "n1")[apiv1.SharedSpaceNodeProp("san-a")] != "true" {
+				t.Fatalf("n1 has a pool of san-a; props %v", nodeProps(t, cli, "n1"))
+			}
+		})
+	}
+}
+
+// The cache may trail the delete of a pool, whose door removed the
+// property already: the property is written only for a node whose pool a
+// direct read still finds, and removed only from one whose pool a direct
+// read no longer finds.
+func TestTheTopologyKeyFollowsADirectRead(t *testing.T) {
+	t.Parallel()
+
+	space := &blockstoriov1alpha1.SharedSpace{ObjectMeta: metav1.ObjectMeta{Name: "san-a"}}
+	pool := &blockstoriov1alpha1.StoragePool{
+		ObjectMeta: metav1.ObjectMeta{Name: "san.n2"},
+		Spec: blockstoriov1alpha1.StoragePoolSpec{
+			NodeName: "n2", PoolName: "san", ProviderKind: apiv1.StoragePoolKindSharedLVMThin, SharedSpaceID: "san-a",
+		},
+	}
+
+	// The cache still has n2's pool; the API server no longer has it.
+	cached := sharedFixture(t, space, pool, propNode("n2", nil))
+	direct := sharedFixture(t, space.DeepCopy(), propNode("n2", nil))
+	reconcileSpace(t, &controllerpkg.FenceReconciler{Client: cached, Reader: direct, Store: storek8s.New(cached)})
+
+	if _, ok := nodeProps(t, cached, "n2")[apiv1.SharedSpaceNodeProp("san-a")]; ok {
+		t.Fatal("the property was written back for a pool the API server no longer has")
+	}
+
+	// The cache does not have n3's new pool yet; the API server has it.
+	fresh := pool.DeepCopy()
+	fresh.Name, fresh.Spec.NodeName = "san.n3", "n3"
+	props := map[string]string{apiv1.SharedSpaceNodeProp("san-a"): "true"}
+	cached = sharedFixture(t, space.DeepCopy(), propNode("n3", maps.Clone(props)))
+	direct = sharedFixture(t, space.DeepCopy(), fresh, propNode("n3", nil))
+	reconcileSpace(t, &controllerpkg.FenceReconciler{Client: cached, Reader: direct, Store: storek8s.New(cached)})
+
+	if nodeProps(t, cached, "n3")[apiv1.SharedSpaceNodeProp("san-a")] != "true" {
+		t.Fatal("the property was removed from a node whose pool the API server has")
 	}
 }
