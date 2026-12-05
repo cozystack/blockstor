@@ -1,0 +1,198 @@
+/*
+Copyright 2026 Cozystack contributors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package attacher
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"strings"
+
+	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	"github.com/cozystack/blockstor/pkg/qsd/daemon"
+	"github.com/cozystack/blockstor/pkg/sharedlun/attach"
+	"github.com/cozystack/blockstor/pkg/sharedlun/layer"
+	"github.com/cozystack/blockstor/pkg/sharedlun/vg"
+)
+
+// topLV is the LV of a volume's top (docs/shared-lun-snapshots.md S3):
+// spec.top's, <rd>_<n> for a volume without one. With the object gone,
+// it is the LV whose tags name the volume as its top, if this node maps
+// one.
+func topLV(vol *crdv1alpha1.SharedVolume, found bool, sp space, rdName string, vn int32) string {
+	if found && vol.Spec.Top != nil {
+		return vol.Spec.Top.LVName
+	}
+
+	legacy := vg.LVName(rdName, vn)
+	if found {
+		return legacy
+	}
+
+	if lv, ok := sp.lvs[legacy]; ok && lv.Active {
+		return legacy
+	}
+
+	for name, lv := range sp.lvs {
+		owner, number, ok := lv.Owner()
+		if ok && lv.Active && owner == rdName && number == vn && hasTagPrefix(&lv, layer.TagTopPrefix) {
+			return name
+		}
+	}
+
+	return legacy
+}
+
+// topID is the id of the volume's top, empty for a volume without one.
+func topID(vol *crdv1alpha1.SharedVolume) string {
+	if vol.Spec.Top != nil {
+		return vol.Spec.Top.ID
+	}
+
+	return ""
+}
+
+// backing is the volume's chain as the daemon opens it.
+func backing(sp space, vol *crdv1alpha1.SharedVolume) []daemon.Layer {
+	out := make([]daemon.Layer, 0, len(vol.Spec.Chain))
+
+	for _, entry := range vol.Spec.Chain {
+		out = append(out, daemon.Layer{ID: entry.ID, Image: "/dev/" + sp.vgName + "/" + entry.LVName})
+	}
+
+	return out
+}
+
+// mapImage maps the volume's chain, then its top, called name (C5).
+func (a *Attacher) mapImage(ctx context.Context, sp space, vol *crdv1alpha1.SharedVolume, name string) error {
+	err := a.mapChain(ctx, sp, vol)
+	if err != nil {
+		return err
+	}
+
+	err = a.LVM.LVActivate(ctx, sp.vgName, sp.devs, name)
+	if err != nil {
+		return fmt.Errorf("activate %s/%s: %w", sp.vgName, name, err)
+	}
+
+	return nil
+}
+
+// mapChain maps every layer of the volume's chain that this node does not
+// map yet, read-only whatever the LV's permission (S5, C5). It runs after
+// the direct read that let this node map the volume, before the top.
+func (a *Attacher) mapChain(ctx context.Context, sp space, vol *crdv1alpha1.SharedVolume) error {
+	for _, entry := range vol.Spec.Chain {
+		if sp.lvs[entry.LVName].Active {
+			continue
+		}
+
+		err := a.LVM.LVActivateReadOnly(ctx, sp.vgName, sp.devs, entry.LVName)
+		if err != nil {
+			return fmt.Errorf("activate the layer %s/%s read-only: %w", sp.vgName, entry.LVName, err)
+		}
+	}
+
+	return nil
+}
+
+// unmapChain unmaps the layers of the volume's chain that no other
+// volume this node holds lists (S13, C17), on a direct read.
+func (a *Attacher) unmapChain(ctx context.Context, sp space, vol *crdv1alpha1.SharedVolume) error {
+	if vol == nil || len(vol.Spec.Chain) == 0 {
+		return nil
+	}
+
+	needed, err := a.heldLayers(ctx, sp.shared.Name, vol.Name)
+	if err != nil {
+		return err
+	}
+
+	for _, entry := range slices.Backward(vol.Spec.Chain) {
+		if needed[entry.LVName] || !sp.lvs[entry.LVName].Active {
+			continue
+		}
+
+		err = a.LVM.LVDeactivate(ctx, sp.vgName, sp.devs, entry.LVName)
+		if err != nil {
+			return fmt.Errorf("deactivate the layer %s/%s: %w", sp.vgName, entry.LVName, err)
+		}
+	}
+
+	return nil
+}
+
+// heldLayers reads the space's volumes directly and returns the LVs of
+// the chains of those this node holds (attach.nodes or releasing), but
+// for the volume called except.
+func (a *Attacher) heldLayers(ctx context.Context, spaceID, except string) (map[string]bool, error) {
+	var list crdv1alpha1.SharedVolumeList
+
+	err := a.Reader.List(ctx, &list)
+	if err != nil {
+		return nil, fmt.Errorf("list shared volumes: %w", err)
+	}
+
+	out := map[string]bool{}
+
+	for i := range list.Items {
+		held := &list.Items[i]
+		if held.Spec.SharedSpaceID != spaceID || held.Name == except ||
+			(!attach.InNodes(&held.Spec.Attach, a.Node) && !attach.Releasing(&held.Spec.Attach, a.Node)) {
+			continue
+		}
+
+		for _, entry := range held.Spec.Chain {
+			out[entry.LVName] = true
+		}
+	}
+
+	return out, nil
+}
+
+// frozenOrphan reports whether a mapped frozen layer is mapped here with
+// no volume this node holds listing it (C4). ok is false for an LV that
+// is not a frozen layer.
+func (a *Attacher) frozenOrphan(ctx context.Context, logical *vg.LVInfo) (bool, bool, error) {
+	if !hasTagPrefix(logical, layer.TagLayerPrefix) {
+		return false, false, nil
+	}
+
+	var list crdv1alpha1.SharedVolumeList
+
+	err := a.Reader.List(ctx, &list)
+	if err != nil {
+		return false, true, fmt.Errorf("list shared volumes: %w", err)
+	}
+
+	for i := range list.Items {
+		v := &list.Items[i]
+		if !attach.InNodes(&v.Spec.Attach, a.Node) && !attach.Releasing(&v.Spec.Attach, a.Node) {
+			continue
+		}
+
+		if slices.ContainsFunc(v.Spec.Chain, func(e crdv1alpha1.SharedChainEntry) bool { return e.LVName == logical.Name }) {
+			return false, true, nil
+		}
+	}
+
+	return true, true, nil
+}
+
+func hasTagPrefix(lv *vg.LVInfo, prefix string) bool {
+	return slices.ContainsFunc(lv.Tags, func(t string) bool { return strings.HasPrefix(t, prefix) })
+}
