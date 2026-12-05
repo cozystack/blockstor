@@ -314,6 +314,10 @@ func TestSPLostMarksALocalPoolAndIsIdempotent(t *testing.T) {
 		t.Fatalf("%d events, want 1", n)
 	}
 
+	if strings.Contains(rcs[0].Correc, "StorageClass") || strings.Contains(f.events.all()[0].note, "StorageClass") {
+		t.Fatalf("a local pool's answer speaks of storage classes: %q", rcs[0].Correc)
+	}
+
 	// The Event regards the pool's object in the API, UID included, as
 	// every blockstor Event does.
 	if obj, ok := f.events.all()[0].regarding.(*crdv1alpha1.StoragePool); !ok || obj.UID != "uid-n1-lvm" {
@@ -465,6 +469,19 @@ func TestSPLostMarksASharedSpaceAndAllItsPools(t *testing.T) {
 	code, rcs := f.call(t, http.MethodDelete, "n1", "san")
 	if code != http.StatusOK || !strings.Contains(rcs[0].Message, "shared space san-a") {
 		t.Fatalf("answer %d %+v", code, rcs)
+	}
+
+	// A storage class of docs/shared-lun.md D26 names the space, not the
+	// pool: the answer and every Event say it is to be created again.
+	const classes = "allowRemoteVolumeAccess names shared-space.blockstor.org/san-a"
+	if !strings.Contains(rcs[0].Correc, classes) {
+		t.Fatalf("the correction does not name the storage classes: %q", rcs[0].Correc)
+	}
+
+	for _, ev := range f.events.all() {
+		if !strings.Contains(ev.note, classes) || !strings.Contains(ev.note, "probe answers:") {
+			t.Fatalf("event %q", ev.note)
+		}
 	}
 
 	space, err := f.st.SharedSpaces().Get(t.Context(), "san-a")

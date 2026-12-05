@@ -139,7 +139,7 @@ func (s *Server) handleStoragePoolLost(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 
-			s.recordLost(ctx, []apiv1.StoragePool{pool}, lost, reports)
+			s.recordLost(ctx, []apiv1.StoragePool{pool}, lost, reports, "")
 			s.writeLost(ctx, w, []apiv1.StoragePool{pool}, "")
 
 			return
@@ -380,16 +380,25 @@ func (s *Server) markPoolLost(ctx context.Context, pool *apiv1.StoragePool, lost
 }
 
 // recordLost emits the Warning Event StorageLost on each pool, naming
-// the requester and the probe answers, and logs the same (4.5).
-func (s *Server) recordLost(ctx context.Context, pools []apiv1.StoragePool, lost *apiv1.StorageLost, reports []probeReport) {
+// the requester and the probe answers, and for a shared space the storage
+// classes to create again, and logs the same (4.5).
+func (s *Server) recordLost(
+	ctx context.Context, pools []apiv1.StoragePool, lost *apiv1.StorageLost, reports []probeReport, space string,
+) {
 	answers := make([]string, 0, len(reports))
 	for _, report := range reports {
 		answers = append(answers, report.String())
 	}
 
-	note := "storage declared lost by " + lost.Requester + " on " + lost.Pool + "; probe answers: " + strings.Join(answers, " | ")
+	note := "storage declared lost by " + lost.Requester + " on " + lost.Pool
+	if space != "" {
+		note += "; " + spaceClassesNote(space)
+	}
+
 	if len(answers) == 0 {
-		note = "storage declared lost by " + lost.Requester + " on " + lost.Pool + "; no node to probe"
+		note += "; no node to probe"
+	} else {
+		note += "; probe answers: " + strings.Join(answers, " | ")
 	}
 
 	log.FromContext(ctx).WithName("rest").Info("storage pool declared lost", "pool", lost.Pool,
@@ -435,6 +444,14 @@ func crdStoragePoolName(node, pool string) string {
 	return k8s.Name(pool + "." + node)
 }
 
+// spaceClassesNote says which storage classes stop working with a lost
+// space (docs/storage-pool-lost.md 4.2): those that follow
+// docs/shared-lun.md D26 name the space id, not the pool.
+func spaceClassesNote(space string) string {
+	return "a StorageClass whose allowRemoteVolumeAccess names " + apiv1.SharedSpaceKeyDomain + "/" + space +
+		" places nothing once the space's pools are gone: create it again with the new space's id"
+}
+
 // writeLost answers success: the pools marked and the replicas and
 // snapshots whose deletion now completes.
 func (s *Server) writeLost(ctx context.Context, w http.ResponseWriter, pools []apiv1.StoragePool, space string) {
@@ -462,11 +479,16 @@ func (s *Server) writeLost(ctx context.Context, w http.ResponseWriter, pools []a
 		details = "replicas whose deletion now completes without the storage: " + strings.Join(slices.Compact(unblocked), ", ")
 	}
 
+	correction := "delete the replicas and snapshots of the pool (`r d`, `rd d`, `s d`); the pool row goes once it is empty"
+	if space != "" {
+		correction += "; " + spaceClassesNote(space)
+	}
+
 	writeJSON(w, http.StatusOK, []apiv1.APICallRc{{
 		RetCode: maskInfo | apiv1.APICallRcMaskStorPool,
 		Message: what + " declared lost",
 		Details: details,
-		Correc:  "delete the replicas and snapshots of the pool (`r d`, `rd d`, `s d`); the pool row goes once it is empty",
+		Correc:  correction,
 		ObjRefs: map[string]string{objRefNode: pools[0].NodeName, objRefStorPool: pools[0].StoragePoolName},
 	}})
 }

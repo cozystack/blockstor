@@ -92,7 +92,7 @@ func (s *Server) declareSpaceLost(w http.ResponseWriter, r *http.Request, pool *
 		return
 	}
 
-	s.recordLost(ctx, pools, lost, reports)
+	s.recordLost(ctx, pools, lost, reports, space.Name)
 	s.writeLost(ctx, w, pools, space.Name)
 }
 
