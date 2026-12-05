@@ -29,6 +29,7 @@ import (
 	"github.com/cockroachdb/errors"
 
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
+	"github.com/cozystack/blockstor/pkg/sharedlun/take"
 	"github.com/cozystack/blockstor/pkg/validate"
 )
 
@@ -91,9 +92,16 @@ func (s *Server) handleSnapshotCreateMulti(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	if running, mixed := s.sharedRunning(r.Context(), body.Snapshots); running > 1 || running > 0 && mixed {
-		writeError(w, http.StatusNotImplemented, errSharedGroupOnline.Error())
+	running, mixed, sharedRDs := s.sharedRunning(r.Context(), body.Snapshots)
+	if running > 0 && mixed {
+		writeError(w, http.StatusNotImplemented, errSharedGroupOnline.Error()+
+			"; a running qcow2 volume is not cut beside the suspend group of other pools")
 
+		return
+	}
+
+	cut, err := s.sharedCutOf(r.Context(), sharedRDs)
+	if !s.answerSharedCut(w, "", err) {
 		return
 	}
 
@@ -126,7 +134,7 @@ func (s *Server) handleSnapshotCreateMulti(w http.ResponseWriter, r *http.Reques
 	created := make([]snapshotRef, 0, len(body.Snapshots))
 
 	for i := range body.Snapshots {
-		rc := s.createOneFromMulti(r.Context(), &body.Snapshots[i], groupID, groupSize)
+		rc := s.createOneFromMulti(r.Context(), &body.Snapshots[i], groupID, groupSize, cut)
 		if rc.RetCode&apiCallRcError == 0 {
 			created = append(created, snapshotRef{rd: body.Snapshots[i].ResourceName, name: body.Snapshots[i].Name})
 		}
@@ -230,7 +238,7 @@ func (s *Server) multiSharedRefusal(ctx context.Context, entry *multiSnapshotCre
 }
 
 func (s *Server) createOneFromMulti(
-	ctx context.Context, entry *multiSnapshotCreateEntry, groupID string, groupSize int32,
+	ctx context.Context, entry *multiSnapshotCreateEntry, groupID string, groupSize int32, cut *take.Cut,
 ) apiv1.APICallRc {
 	if entry.ResourceName == "" || entry.Name == "" {
 		return apiv1.APICallRc{
@@ -261,7 +269,7 @@ func (s *Server) createOneFromMulti(
 	}
 
 	if space != "" {
-		return s.createSharedFromMulti(ctx, entry, &snap, space)
+		return s.createSharedFromMulti(ctx, entry, &snap, space, cut)
 	}
 
 	if rc, refused := s.multiSharedRefusal(ctx, entry); refused {

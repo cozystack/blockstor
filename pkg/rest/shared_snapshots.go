@@ -58,10 +58,11 @@ func (s *Server) sharedSnapshotSpace(ctx context.Context, rd string) (string, er
 var (
 	errSharedVolumeMissing = errors.New("the shared volume is not created yet")
 	errSharedChainChange   = errors.New("another chain change of the shared volume is pending")
-	// errSharedGroupOnline: the cut would span several running qcow2
-	// volumes, which needs the suspend of S24; answered 501.
-	errSharedGroupOnline = errors.New("a snapshot of several running qcow2 volumes at one instant is not served yet; " +
-		"snapshot them one at a time, or detach all but one")
+	// errSharedGroupOnline: the cut would span running qcow2 volumes
+	// that the suspend of one node cannot hold together (S24); answered
+	// 501.
+	errSharedGroupOnline = errors.New("a snapshot of several running qcow2 volumes at one instant is served only " +
+		"when one node writes them all")
 )
 
 // sharedSnapshotTarget makes snap a shared snapshot when rd is in a
@@ -88,6 +89,12 @@ func (s *Server) sharedSnapshotTarget(
 		return "", nil, false
 	}
 
+	cut, err := s.sharedCutOf(r.Context(), []string{rd})
+	if !s.answerSharedCut(w, rd, err) {
+		return "", nil, false
+	}
+
+	setSharedCut(snap, cut)
 	snap.SharedSpaceID, snap.Nodes = space, nil
 
 	var notes []apiv1.APICallRc
@@ -167,12 +174,6 @@ func (s *Server) refuseSharedSnapshotVolumes(w http.ResponseWriter, r *http.Requ
 		return true
 	}
 
-	if errors.Is(refusal, errSharedGroupOnline) {
-		writeError(w, http.StatusNotImplemented, "snapshot of resource definition '"+rd+"' refused: "+refusal.Error())
-
-		return true
-	}
-
 	if refusal != nil {
 		writeSharedInUse(w, rd, "snapshot of resource definition '"+rd+"' refused: "+refusal.Error())
 
@@ -200,15 +201,13 @@ func splitRefusal(err error) (error, error) {
 }
 
 // sharedSnapshotVolumesRefusal returns, as a volumeRefusalError, why a volume
-// of snap cannot be taken now (FAIL_IN_USE), or errSharedGroupOnline
-// when more than one of them runs; any other error is one of reading.
+// of snap cannot be taken now (FAIL_IN_USE); any other error is one of
+// reading.
 func (s *Server) sharedSnapshotVolumesRefusal(ctx context.Context, rd string, snap *apiv1.Snapshot) error {
 	shared, ok := s.Store.(store.SharedStore)
 	if !ok {
 		return nil
 	}
-
-	running := 0
 
 	for _, vd := range snap.VolumeDefinitions {
 		name := store.SharedVolumeName(rd, vd.VolumeNumber)
@@ -231,25 +230,20 @@ func (s *Server) sharedSnapshotVolumesRefusal(ctx context.Context, rd string, sn
 		if err != nil {
 			return volumeRefusalError{err}
 		}
-
-		if len(vol.Spec.Attach.Nodes) > 0 {
-			running++
-		}
-	}
-
-	if running > 1 {
-		return volumeRefusalError{fmt.Errorf("%w: %d volumes of %s run", errSharedGroupOnline, running, rd)}
 	}
 
 	return nil
 }
 
 // sharedRunning counts the running volumes of the shared entries of a
-// batch; mixed is true when the batch has other entries too, which the
-// suspend group cuts while a running shared volume goes on writing.
-func (s *Server) sharedRunning(ctx context.Context, entries []multiSnapshotCreateEntry) (int, bool) {
+// batch, and returns those entries' definitions; mixed is true when the
+// batch has other entries too, which the suspend group cuts while a
+// running shared volume goes on writing.
+func (s *Server) sharedRunning(ctx context.Context, entries []multiSnapshotCreateEntry) (int, bool, []string) {
 	shared, ok := s.Store.(store.SharedStore)
 	running, mixed := 0, false
+
+	var rds []string
 
 	for i := range entries {
 		space, err := s.sharedSnapshotSpace(ctx, entries[i].ResourceName)
@@ -258,6 +252,8 @@ func (s *Server) sharedRunning(ctx context.Context, entries []multiSnapshotCreat
 
 			continue
 		}
+
+		rds = append(rds, entries[i].ResourceName)
 
 		vols, err := shared.SharedVolumes().List(ctx)
 		if err != nil {
@@ -271,29 +267,21 @@ func (s *Server) sharedRunning(ctx context.Context, entries []multiSnapshotCreat
 		}
 	}
 
-	return running, mixed
+	return running, mixed, rds
 }
 
 // createSharedFromMulti is an entry of a multi-snapshot on a definition
 // in a shared qcow2 pool: a layer on the LUN taken by the controller
-// alone, outside the suspend group of its siblings. The batch runs at
-// most one of its volumes, and none beside other entries
-// (handleSnapshotCreateMulti), so what goes on writing while the group
-// is cut is that one volume, whose own cut is the switch (S24, S41).
+// alone, outside the suspend group of its siblings. The batch runs no
+// qcow2 volume beside other entries (handleSnapshotCreateMulti); its
+// running volumes switch in one cut, recorded on every shared entry
+// (S24, S41).
 func (s *Server) createSharedFromMulti(ctx context.Context, entry *multiSnapshotCreateEntry, snap *apiv1.Snapshot,
-	space string,
+	space string, cut *take.Cut,
 ) apiv1.APICallRc {
 	refusal, err := splitRefusal(s.sharedSnapshotVolumesRefusal(ctx, entry.ResourceName, snap))
 	if err != nil {
 		return multiSnapshotEntryErr(entry, err)
-	}
-
-	if errors.Is(refusal, errSharedGroupOnline) {
-		return apiv1.APICallRc{
-			RetCode: apiCallRcError,
-			Message: entry.ResourceName + "/" + entry.Name + ": " + refusal.Error(),
-			ObjRefs: map[string]string{objRefRscDfn: entry.ResourceName},
-		}
 	}
 
 	if refusal != nil {
@@ -305,6 +293,7 @@ func (s *Server) createSharedFromMulti(ctx context.Context, entry *multiSnapshot
 		}
 	}
 
+	setSharedCut(snap, cut)
 	snap.SharedSpaceID, snap.Nodes = space, nil
 	snap.GroupID, snap.GroupSize = "", 0
 	snap.Snapshots = makeSnapshotPerNode(snap.Name, snap.Nodes, snap.VolumeDefinitions)

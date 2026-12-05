@@ -33,6 +33,10 @@ import (
 	"github.com/cozystack/blockstor/pkg/store"
 )
 
+// CutDeadline is how long after the request a cut may run: as long as
+// the take it belongs to has (the controller's sharedTakeDeadline).
+const CutDeadline = 2 * time.Minute
+
 // Cut is the cut of a group snapshot (docs/shared-lun-snapshots.md
 // S24): the running qcow2 volumes of the group, all written on Node,
 // switch to their new tops under one suspend of their devices. It is

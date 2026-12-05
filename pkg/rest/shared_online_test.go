@@ -4,11 +4,14 @@ package rest
 
 import (
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
+	"github.com/cozystack/blockstor/pkg/sharedlun/take"
 	"github.com/cozystack/blockstor/pkg/store"
 )
 
@@ -24,6 +27,13 @@ func runningOn(nodes ...string) func(*crdv1alpha1.SharedVolume) bool {
 func addRunningVolume(t *testing.T, st *store.InMemory) {
 	t.Helper()
 
+	addVolume(t, st, crdv1alpha1.SharedVolumeAttach{Epoch: 1, Nodes: []string{"n1"}, WriterNode: "n1"})
+}
+
+// addVolume gives pvc-q a second volume, attached as attach says.
+func addVolume(t *testing.T, st *store.InMemory, attach crdv1alpha1.SharedVolumeAttach) {
+	t.Helper()
+
 	err := st.VolumeDefinitions().Create(t.Context(), "pvc-q", &apiv1.VolumeDefinition{VolumeNumber: 1, SizeKib: 1 << 20})
 	if err != nil {
 		t.Fatal(err)
@@ -33,7 +43,7 @@ func addRunningVolume(t *testing.T, st *store.InMemory) {
 	vol.Name = store.SharedVolumeName("pvc-q", 1)
 	vol.Spec = crdv1alpha1.SharedVolumeSpec{
 		SharedSpaceID: "san-a", ResourceDefinition: "pvc-q", Format: crdv1alpha1.SharedVolumeFormatQcow2,
-		VirtualSizeKib: 1 << 20, Attach: crdv1alpha1.SharedVolumeAttach{Epoch: 1, Nodes: []string{"n1"}, WriterNode: "n1"},
+		VirtualSizeKib: 1 << 20, Attach: attach,
 	}
 
 	err = st.SharedVolumes().Create(t.Context(), vol)
@@ -42,27 +52,36 @@ func addRunningVolume(t *testing.T, st *store.InMemory) {
 	}
 }
 
-// 5.2: a snapshot of a qcow2 volume running on one node is served.
+// 5.2: a snapshot of a qcow2 volume running on one node is served; one
+// running volume beside a detached one switches alone, with no cut,
+// whatever cut the request carries (S24).
 func TestSharedSnapshotOfARunningVolume(t *testing.T) {
 	st := seedQcow2Definition(t, runningOn("n1"))
+	addVolume(t, st, crdv1alpha1.SharedVolumeAttach{Epoch: 2})
 
 	base, stop := startServerWithStore(t, st)
 	defer stop()
 
-	code, body := sharedCall(t, http.MethodPost, base+"/v1/resource-definitions/pvc-q/snapshots", `{"name":"s1"}`)
+	forged := `{"name":"s1","annotations":{"` + crdv1alpha1.SnapshotAnnotationSharedCut + `":"{}"}}`
+
+	code, body := sharedCall(t, http.MethodPost, base+"/v1/resource-definitions/pvc-q/snapshots", forged)
 	if code != http.StatusCreated {
 		t.Fatalf("create: %d %s", code, body)
 	}
 
-	if stored, err := st.Snapshots().Get(t.Context(), "pvc-q", "s1"); err != nil || stored.SharedSpaceID != "san-a" {
+	stored, err := st.Snapshots().Get(t.Context(), "pvc-q", "s1")
+	if err != nil || stored.SharedSpaceID != "san-a" {
 		t.Fatalf("stored: %+v, %v", stored, err)
+	}
+
+	if cut, ok := stored.Annotations[crdv1alpha1.SnapshotAnnotationSharedCut]; ok {
+		t.Fatalf("a cut of one volume: %s", cut)
 	}
 }
 
-// S24: a cut across several running qcow2 volumes needs the suspend of
-// a group and answers 501, from a definition, from a clone and from a
-// batch; so does a batch that cuts a running qcow2 volume beside a
-// suspend group. Nothing is written.
+// S24: a snapshot of several qcow2 volumes running on one node is
+// served, from a definition and from a batch, with one cut of them all
+// recorded on the snapshot; a cut the request carries is not kept.
 func TestSharedSnapshotOfSeveralRunningVolumes(t *testing.T) {
 	st := seedQcow2Definition(t, runningOn("n1"))
 	addRunningVolume(t, st)
@@ -70,14 +89,54 @@ func TestSharedSnapshotOfSeveralRunningVolumes(t *testing.T) {
 	base, stop := startServerWithStore(t, st)
 	defer stop()
 
-	code, body := sharedCall(t, http.MethodPost, base+"/v1/resource-definitions/pvc-q/snapshots", `{"name":"s1"}`)
-	if code != http.StatusNotImplemented || !strings.Contains(body, "several running qcow2 volumes") {
+	forged := `{"name":"s1","annotations":{"` + crdv1alpha1.SnapshotAnnotationSharedCut + `":"{}"}}`
+
+	code, body := sharedCall(t, http.MethodPost, base+"/v1/resource-definitions/pvc-q/snapshots", forged)
+	if code != http.StatusCreated {
 		t.Fatalf("definition: %d %s", code, body)
 	}
 
-	code, body = sharedCall(t, http.MethodPost, base+"/v1/resource-definitions/pvc-q/clone", `{"name":"pvc-c"}`)
-	if code != http.StatusNotImplemented || !strings.Contains(body, "several running qcow2 volumes") {
-		t.Fatalf("clone: %d %s", code, body)
+	code, body = sharedCall(t, http.MethodPost, base+"/v1/actions/snapshot/multi",
+		`{"snapshots":[{"resource_name":"pvc-q","name":"m1"}]}`)
+	if !strings.Contains(body, "snapshot created: pvc-q/m1") {
+		t.Fatalf("batch: %d %s", code, body)
+	}
+
+	ids := map[string]bool{}
+
+	for _, name := range []string{"s1", "m1"} {
+		stored, err := st.Snapshots().Get(t.Context(), "pvc-q", name)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		cut, err := take.ParseCut(stored.Annotations[crdv1alpha1.SnapshotAnnotationSharedCut])
+		if err != nil || cut.Node != "n1" || !cut.Deadline.After(time.Now()) ||
+			!slices.Equal(cut.Volumes, []string{store.SharedVolumeName("pvc-q", 0), store.SharedVolumeName("pvc-q", 1)}) {
+			t.Fatalf("%s: the cut %+v, %v", name, cut, err)
+		}
+
+		ids[cut.ID] = true
+	}
+
+	if len(ids) != 2 {
+		t.Fatalf("two snapshots share a cut: %v", ids)
+	}
+}
+
+// S24: volumes running on several nodes cannot be held by the suspend
+// of one, and a running qcow2 volume is not cut beside a suspend group:
+// both answer 501 and write nothing.
+func TestSharedSnapshotOfVolumesOnSeveralNodes(t *testing.T) {
+	st := seedQcow2Definition(t, runningOn("n2"))
+	addRunningVolume(t, st)
+
+	base, stop := startServerWithStore(t, st)
+	defer stop()
+
+	code, body := sharedCall(t, http.MethodPost, base+"/v1/resource-definitions/pvc-q/snapshots", `{"name":"s1"}`)
+	if code != http.StatusNotImplemented || !strings.Contains(body, "one node writes them all") {
+		t.Fatalf("definition: %d %s", code, body)
 	}
 
 	code, body = sharedCall(t, http.MethodPost, base+"/v1/actions/snapshot/multi",
