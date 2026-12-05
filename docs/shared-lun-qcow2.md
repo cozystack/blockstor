@@ -1001,7 +1001,7 @@ Refused on shared pools, as in phase 1. Two ways later: dm-crypt above `/dev/map
 
 ### 13.3 vhost-vdpa for VMs
 
-Section 6.2. Decided on X11's numbers.
+Section 6.2. Decided on X11's numbers. The user-space round trip that vhost-vdpa would remove for VMs is the 75–80 µs per request measured in 2.6; what vhost-vdpa saves is not measured.
 
 ### 13.4 Others
 
