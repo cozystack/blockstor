@@ -36,6 +36,13 @@ type FakeTarget struct {
 	regs map[string]uint64
 	// reserved is set while the type 7 reservation is held.
 	reserved bool
+	// holder is the port LIO records as the reservation's holder: the
+	// one that took it. A REGISTER that changes the holder's key keeps
+	// the reservation and the holder (SPC-4, the REGISTER of a registered
+	// I_T nexus with a matching key); a preempt of the holder's key makes
+	// the issuer the holder; an unregistered holder hands it on while
+	// other registrations remain, as LIO does for all registrants.
+	holder string
 	// ports maps a node to the initiator port it uses now.
 	ports map[string]string
 
@@ -194,7 +201,18 @@ func (t *FakeTarget) Restart() {
 	defer t.mu.Unlock()
 
 	t.regs = map[string]uint64{}
-	t.reserved = false
+	t.reserved, t.holder = false, ""
+}
+
+// Holder reports the key of the port recorded as the reservation's
+// holder.
+func (t *FakeTarget) Holder() (uint64, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	key, ok := t.regs[t.holder]
+
+	return key, ok && t.reserved
 }
 
 // Keys lists the registered keys.
@@ -240,6 +258,26 @@ func (t *FakeTarget) RegisterAs(port string, key uint64) {
 	defer t.mu.Unlock()
 
 	t.regs[port] = key
+}
+
+// unregister removes port's registration; the holder's goes on to
+// another registration, and the last one releases the reservation.
+func (t *FakeTarget) unregister(port string) {
+	delete(t.regs, port)
+
+	if len(t.regs) == 0 {
+		t.reserved, t.holder = false, ""
+
+		return
+	}
+
+	if port == t.holder {
+		for p := range t.regs {
+			t.holder = p
+
+			break
+		}
+	}
 }
 
 func (t *FakeTarget) port(node string) string {
@@ -343,7 +381,7 @@ func (d *fakeDevice) Reserve(key uint64) error {
 		return ErrConflict
 	}
 
-	d.t.reserved = true
+	d.t.reserved, d.t.holder = true, port
 
 	return nil
 }
@@ -360,10 +398,18 @@ func (d *fakeDevice) PreemptAbort(key, victim uint64) error {
 		return ErrConflict
 	}
 
+	holderKey, hasHolder := d.t.regs[d.t.holder]
+
 	for p, k := range d.t.regs {
 		if k == victim {
-			delete(d.t.regs, p)
+			d.t.unregister(p)
 		}
+	}
+
+	// The holder's key preempted: the reservation is established again
+	// for the issuer (SPC-4 5.13.11.4.3; LIO's holder branch).
+	if _, issuer := d.t.regs[port]; issuer && d.t.reserved && hasHolder && holderKey == victim {
+		d.t.holder = port
 	}
 
 	return nil
@@ -382,7 +428,7 @@ func (d *fakeDevice) Clear(key uint64) error {
 	}
 
 	d.t.regs = map[string]uint64{}
-	d.t.reserved = false
+	d.t.reserved, d.t.holder = false, ""
 
 	return nil
 }
@@ -406,7 +452,7 @@ func (d *fakeDevice) ReadReservation() (Reservation, error) {
 		return Reservation{}, err
 	}
 
-	return Reservation{Held: true, Type: TypeWriteExclusiveAllRegistrants}, nil
+	return Reservation{Held: true, Key: d.t.regs[d.t.holder], Type: TypeWriteExclusiveAllRegistrants}, nil
 }
 
 func (d *fakeDevice) Capabilities() (Capabilities, error) {
@@ -459,11 +505,7 @@ func (d *fakeDevice) register(command string, oldKey, newKey uint64) error {
 	case registered && cur != oldKey:
 		return ErrConflict
 	case newKey == 0:
-		delete(d.t.regs, port)
-
-		if len(d.t.regs) == 0 {
-			d.t.reserved = false
-		}
+		d.t.unregister(port)
 	default:
 		d.t.regs[port] = newKey
 	}
@@ -498,7 +540,7 @@ func (d *fakeDevice) replace(command string, newKey uint64) error {
 	}
 
 	if newKey == 0 {
-		delete(d.t.regs, port)
+		d.t.unregister(port)
 	} else {
 		d.t.regs[port] = newKey
 	}

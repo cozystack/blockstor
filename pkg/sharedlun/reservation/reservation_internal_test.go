@@ -55,6 +55,46 @@ func TestKeyLayout(t *testing.T) {
 	}
 }
 
+// SPC-4, the REGISTER of a registered I_T nexus whose reservation key
+// matches: the key changes and the persistent reservation is retained,
+// also on the nexus recorded as its holder. A key rotation relies on it.
+// A PREEMPT naming the holder's key establishes the reservation for the
+// issuer (5.13.11.4.3), as LIO's holder branch does.
+func TestAKeyChangeOfTheHolderKeepsTheReservation(t *testing.T) {
+	t.Parallel()
+
+	target := NewFakeTarget()
+	a, _ := target.Opener("node-a").Open("")
+	b, _ := target.Opener("node-b").Open("")
+	ka1, ka2, kb := Key("node-a", 1), Key("node-a", 2), Key("node-b", 1)
+
+	for _, step := range []error{a.Register(0, ka1), a.Reserve(ka1), b.Register(0, kb)} {
+		if step != nil {
+			t.Fatal(step)
+		}
+	}
+
+	err := a.Register(ka1, ka2)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rsv, err := a.ReadReservation()
+	if holder, ok := target.Holder(); err != nil || !rsv.Held || rsv.Type != TypeWriteExclusiveAllRegistrants ||
+		!ok || holder != ka2 || rsv.Key != ka2 {
+		t.Fatalf("the holder's key change must keep the reservation: %+v %v, holder %x", rsv, err, holder)
+	}
+
+	if !errors.Is(b.Register(ka1, ka2), ErrConflict) {
+		t.Fatal("a register naming another nexus's key must conflict")
+	}
+
+	err = b.PreemptAbort(kb, ka2)
+	if holder, ok := target.Holder(); err != nil || !ok || holder != kb || !target.Reserved() {
+		t.Fatalf("a preempt of the holder's key must make the issuer the holder: %v, holder %x", err, holder)
+	}
+}
+
 // raw answers a PERSISTENT RESERVE IN with a canned response per service
 // action, as a SCSI device would.
 func raw(responses map[byte][]byte, status byte, sense []byte) prinCommand {

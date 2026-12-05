@@ -104,7 +104,7 @@ func (o BlockOpener) Open(path string) (Device, error) {
 	}
 
 	if paths == nil {
-		dev, err := openBlock(path)
+		dev, err := guardOpen(processPathGuard, singleKey(path), func() (*blockDevice, error) { return openBlock(path) })
 		if err != nil {
 			return nil, err
 		}
@@ -124,9 +124,11 @@ func (o BlockOpener) Open(path string) (Device, error) {
 			continue
 		}
 
-		dev, err := openBlock(filepath.Join(orDefault(o.DevDir, "/dev"), name))
+		dev, err := guardOpen(processPathGuard, name, func() (*blockDevice, error) {
+			return openBlock(filepath.Join(orDefault(o.DevDir, "/dev"), name))
+		})
 		if err != nil {
-			continue // a path that went away since sysfs was read
+			continue // a path that went away since sysfs was read, or whose open hangs
 		}
 
 		live = append(live, Path{Name: name, Device: dev})
