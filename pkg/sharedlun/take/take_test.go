@@ -104,7 +104,7 @@ func created(t *testing.T, st *store.InMemory, id string) {
 func step(t *testing.T, st *store.InMemory, plan take.Plan) (take.Result, error) {
 	t.Helper()
 
-	return take.Step(t.Context(), st, noReports, vname, plan) //nolint:wrapcheck // the step's own answer
+	return take.Step(t.Context(), st, noReports, vname, plan, nil) //nolint:wrapcheck // the step's own answer
 }
 
 // noReports are the reports of a volume no node has reported on.

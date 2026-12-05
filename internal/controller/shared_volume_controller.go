@@ -22,6 +22,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -62,6 +63,9 @@ import (
 // removed, it drops the finalizer.
 type SharedVolumeReconciler struct {
 	ctrl.Client
+
+	// Now is the clock; nil means time.Now.
+	Now func() time.Time
 }
 
 // ReconcileResource creates or grows the SharedVolumes of the replica's
@@ -235,8 +239,9 @@ func (r *SharedVolumeReconciler) thinSizes(ctx context.Context, spaceID string, 
 	return initialKib, maxKib, nil
 }
 
-// ReconcileSharedVolume drops the finalizer of a deleted SharedVolume once
-// the coordinator reports its LV removed.
+// ReconcileSharedVolume sweeps a cut past its deadline, and drops the
+// finalizer of a deleted SharedVolume once the coordinator reports its
+// LV removed.
 func (r *SharedVolumeReconciler) ReconcileSharedVolume(ctx context.Context, req reconcile.Request) (reconcile.Result, error) {
 	var vol blockstoriov1alpha1.SharedVolume
 
@@ -245,8 +250,13 @@ func (r *SharedVolumeReconciler) ReconcileSharedVolume(ctx context.Context, req 
 		return reconcile.Result{}, ctrl.IgnoreNotFound(err)
 	}
 
+	cutDue, err := r.sweepCut(ctx, &vol)
+	if err != nil {
+		return reconcile.Result{}, err
+	}
+
 	if vol.DeletionTimestamp.IsZero() || !slices.Contains(vol.Finalizers, blockstoriov1alpha1.SharedVolumeFinalizer) {
-		return reconcile.Result{}, nil
+		return reconcile.Result{RequeueAfter: cutDue}, nil
 	}
 
 	if !meta.IsStatusConditionTrue(vol.Status.Conditions, coordinator.SharedVolumeConditionRemoved) {

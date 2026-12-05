@@ -18,10 +18,12 @@ import (
 type writerReport struct {
 	epoch int64
 	top   string
+	// cut is how the writer says the cut of the volume ended.
+	cut *crdv1alpha1.ResourceSharedCut
 }
 
 func (w *writerReport) reports(context.Context, *crdv1alpha1.SharedVolume) (attach.Reports, error) {
-	shared := &crdv1alpha1.ResourceSharedStatus{ObservedEpoch: w.epoch, State: crdv1alpha1.ResourceSharedStateActive, TopID: w.top}
+	shared := &crdv1alpha1.ResourceSharedStatus{ObservedEpoch: w.epoch, State: crdv1alpha1.ResourceSharedStateActive, TopID: w.top, Cut: w.cut}
 	if w.top != "" {
 		opened := w.epoch
 		shared.ImageOpenEpoch = &opened
@@ -37,7 +39,7 @@ func attached(v *crdv1alpha1.SharedVolume) {
 func onlineStep(t *testing.T, st *store.InMemory, writer *writerReport, plan take.Plan) take.Result {
 	t.Helper()
 
-	res, err := take.Step(t.Context(), st, writer.reports, vname, plan)
+	res, err := take.Step(t.Context(), st, writer.reports, vname, plan, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

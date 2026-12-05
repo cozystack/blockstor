@@ -577,4 +577,15 @@ type SharedAttachment struct {
 	// TopID is the top the growth fields were measured on
 	// (docs/shared-lun-snapshots.md S21).
 	TopID string
+	// Cut is how the cut of the volume's switch ended (S24); nil while
+	// it has not, or the volume has none.
+	Cut *SharedCut
+}
+
+// SharedCut is the writer's word on a cut of a group snapshot, mirroring
+// the CRD's ResourceSharedCut.
+type SharedCut struct {
+	ID      string
+	Result  string
+	Message string
 }

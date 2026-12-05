@@ -289,10 +289,20 @@ func SharedStatus(res *apiv1.Resource, vn int32) *crdv1alpha1.ResourceSharedStat
 			RefreshedSizeKib: report.RefreshedSizeKib, RequestedPhysicalSizeKib: report.RequestedPhysicalSizeKib,
 			ForwardEndpoint: report.ForwardEndpoint, Waiting: report.Waiting,
 			Holder: crdv1alpha1.ResourceSharedHolder(report.Holder), TopID: report.TopID,
+			Cut: sharedCut(report.Cut),
 		}
 	}
 
 	return nil
+}
+
+// sharedCut is the CRD's form of a report's cut.
+func sharedCut(in *apiv1.SharedCut) *crdv1alpha1.ResourceSharedCut {
+	if in == nil {
+		return nil
+	}
+
+	return &crdv1alpha1.ResourceSharedCut{ID: in.ID, Result: crdv1alpha1.ResourceSharedCutResult(in.Result), Message: in.Message}
 }
 
 // Granted is the attach epoch a make-available wrote, or found, per

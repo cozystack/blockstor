@@ -203,7 +203,7 @@ func TestSharedSnapshotTimesOut(t *testing.T) {
 		t.Fatalf("flags %v", snap.Status.Flags)
 	}
 
-	if !strings.Contains(conditionMessages(snap.Status.Conditions), "not created") {
+	if !strings.Contains(conditionMessages(snap.Status.Conditions), "did not complete") {
 		t.Fatalf("the reason is not on record: %+v", snap.Status.Conditions)
 	}
 

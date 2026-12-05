@@ -90,17 +90,23 @@ func (r *SharedSnapshotReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 
 	plans, planned, err := r.plan(ctx, &snap)
 	if err != nil || !planned {
-		return r.fail(ctx, &snap, plans, err)
+		return r.fail(ctx, &snap, plans, nil, err)
 	}
 
-	layers, done, err := r.step(ctx, &snap, plans)
+	cut, err := sharedCut(&snap)
 	if err != nil {
-		return r.fail(ctx, &snap, plans, err)
+		return r.fail(ctx, &snap, plans, nil, err)
+	}
+
+	layers, done, err := r.step(ctx, &snap, plans, cut)
+	if err != nil {
+		return r.fail(ctx, &snap, plans, cut, err)
 	}
 
 	if !done {
 		if r.now().After(snap.CreationTimestamp.Add(sharedTakeDeadline)) {
-			return r.fail(ctx, &snap, plans, fmt.Errorf("%w: the next top was not created in %s", take.ErrFailed, sharedTakeDeadline))
+			return r.fail(ctx, &snap, plans, cut,
+				fmt.Errorf("%w: the take did not complete in %s", take.ErrFailed, sharedTakeDeadline))
 		}
 
 		return ctrl.Result{RequeueAfter: sharedTakePoll}, nil
@@ -108,10 +114,46 @@ func (r *SharedSnapshotReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 
 	err = r.name(ctx, &snap, layers)
 	if err != nil {
-		return r.fail(ctx, &snap, plans, err)
+		return r.fail(ctx, &snap, plans, cut, err)
 	}
 
-	return ctrl.Result{}, r.markSnapshotSuccessful(ctx, &snap)
+	err = r.markSnapshotSuccessful(ctx, &snap)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+
+	// The cut leaves the records once the snapshot holds the take; one
+	// left behind by a crash here is swept past its deadline.
+	return ctrl.Result{}, r.clearCut(ctx, &snap, plans, cut)
+}
+
+// sharedCut is the cut the snapshot's volumes switch in (S24); nil when
+// it records none.
+func sharedCut(snap *blockstoriov1alpha1.Snapshot) (*take.Cut, error) {
+	value, ok := snap.Annotations[blockstoriov1alpha1.SnapshotAnnotationSharedCut]
+	if !ok {
+		return nil, nil //nolint:nilnil // no cut is a nil one
+	}
+
+	return take.ParseCut(value)
+}
+
+// clearCut takes the cut off the records of the snapshot's volumes.
+func (r *SharedSnapshotReconciler) clearCut(ctx context.Context, snap *blockstoriov1alpha1.Snapshot,
+	plans map[int32]take.Plan, cut *take.Cut,
+) error {
+	if cut == nil {
+		return nil
+	}
+
+	for vn := range plans {
+		err := take.ClearCut(ctx, r.Shared, store.SharedVolumeName(snap.Spec.ResourceDefinitionName, vn), cut.ID)
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
 }
 
 // plan returns the plan of every volume of the snapshot, recording the
@@ -178,13 +220,13 @@ func sharedTakeKey(vn int32) string {
 // step runs the next step of every volume's take and returns the layers
 // once every take is done.
 func (r *SharedSnapshotReconciler) step(ctx context.Context, snap *blockstoriov1alpha1.Snapshot,
-	plans map[int32]take.Plan,
+	plans map[int32]take.Plan, cut *take.Cut,
 ) ([]blockstoriov1alpha1.SnapshotSharedLayer, bool, error) {
 	layers := make([]blockstoriov1alpha1.SnapshotSharedLayer, 0, len(plans))
 	done := true
 
 	for _, vn := range slices.Sorted(maps.Keys(plans)) {
-		res, err := take.Step(ctx, r.Shared, r.reports, store.SharedVolumeName(snap.Spec.ResourceDefinitionName, vn), plans[vn])
+		res, err := take.Step(ctx, r.Shared, r.reports, store.SharedVolumeName(snap.Spec.ResourceDefinitionName, vn), plans[vn], cut)
 		if err != nil {
 			return nil, false, fmt.Errorf("volume %d: %w", vn, err)
 		}
@@ -224,10 +266,10 @@ func (r *SharedSnapshotReconciler) name(ctx context.Context, snap *blockstoriov1
 }
 
 // fail records a take that cannot complete as FAILED, after clearing the
-// next tops it asked for; an error that is neither a refusal nor a
-// failure is returned for a retry.
+// next tops it asked for and its cut; an error that is neither a refusal
+// nor a failure is returned for a retry.
 func (r *SharedSnapshotReconciler) fail(ctx context.Context, snap *blockstoriov1alpha1.Snapshot,
-	plans map[int32]take.Plan, cause error,
+	plans map[int32]take.Plan, cut *take.Cut, cause error,
 ) (ctrl.Result, error) {
 	if cause == nil {
 		return ctrl.Result{}, nil
@@ -246,6 +288,11 @@ func (r *SharedSnapshotReconciler) fail(ctx context.Context, snap *blockstoriov1
 		if err != nil {
 			return ctrl.Result{}, err
 		}
+	}
+
+	err := r.clearCut(ctx, snap, plans, cut)
+	if err != nil {
+		return ctrl.Result{}, err
 	}
 
 	return ctrl.Result{}, r.stampSnapshotFailure(ctx, snap, blockstoriov1alpha1.SnapshotStatusFlagFailed,

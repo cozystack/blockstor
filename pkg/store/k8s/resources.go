@@ -1433,6 +1433,15 @@ func (s *resources) dropConnectionProps(ctx context.Context, rdName, node string
 	return nil
 }
 
+// sharedCutFromStatus mirrors a report's cut.
+func sharedCutFromStatus(in *crdv1alpha1.ResourceSharedCut) *apiv1.SharedCut {
+	if in == nil {
+		return nil
+	}
+
+	return &apiv1.SharedCut{ID: in.ID, Result: string(in.Result), Message: in.Message}
+}
+
 // sharedFromStatus mirrors Status.Shared for the attach gate.
 func sharedFromStatus(in []crdv1alpha1.ResourceSharedStatus) []apiv1.SharedAttachment {
 	if len(in) == 0 {
@@ -1448,7 +1457,7 @@ func sharedFromStatus(in []crdv1alpha1.ResourceSharedStatus) []apiv1.SharedAttac
 			ReleasedEpoch: st.ReleasedEpoch, ImageOpenEpoch: st.ImageOpenEpoch,
 			ForwardStoppedEpoch: st.ForwardStoppedEpoch, RefreshedSizeKib: st.RefreshedSizeKib,
 			RequestedPhysicalSizeKib: st.RequestedPhysicalSizeKib, ForwardEndpoint: st.ForwardEndpoint,
-			Waiting: st.Waiting, Holder: string(st.Holder), TopID: st.TopID,
+			Waiting: st.Waiting, Holder: string(st.Holder), TopID: st.TopID, Cut: sharedCutFromStatus(st.Cut),
 		})
 	}
 
