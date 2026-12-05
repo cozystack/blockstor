@@ -34,7 +34,7 @@ func TestProcessReaderSurfacesSenderExitError(t *testing.T) {
 		t.Skip("requires a POSIX shell")
 	}
 
-	cmd := exec.Command("sh", "-c", "printf partial; exit 7")
+	cmd := exec.CommandContext(t.Context(), "sh", "-c", "printf partial; exit 7")
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		t.Fatalf("StdoutPipe: %v", err)
@@ -67,7 +67,7 @@ func TestProcessReaderCleanEOFOnSuccess(t *testing.T) {
 		t.Skip("requires a POSIX shell")
 	}
 
-	cmd := exec.Command("sh", "-c", "printf ok")
+	cmd := exec.CommandContext(t.Context(), "sh", "-c", "printf ok")
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		t.Fatalf("StdoutPipe: %v", err)

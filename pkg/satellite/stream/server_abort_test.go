@@ -89,8 +89,10 @@ func (r *brokenReader) Read(p []byte) (int, error) {
 
 func (*brokenReader) Close() error { return nil }
 
-func snapshotRequest() *http.Request {
-	req := httptest.NewRequest(http.MethodGet, "/snapshot/rd/snap/0", nil)
+func snapshotRequest(t *testing.T) *http.Request {
+	t.Helper()
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/snapshot/rd/snap/0", nil)
 	req.SetPathValue("rd", "rd")
 	req.SetPathValue("snap", "snap")
 	req.SetPathValue("vol", "0")
@@ -107,12 +109,14 @@ func TestHandleSnapshotAbortsOnCopyError(t *testing.T) {
 	w := httptest.NewRecorder()
 
 	defer func() {
-		if r := recover(); r != http.ErrAbortHandler {
+		r := recover()
+		err, _ := r.(error)
+		if !errors.Is(err, http.ErrAbortHandler) {
 			t.Fatalf("expected http.ErrAbortHandler on copy error, got %v", r)
 		}
 	}()
 
-	s.handleSnapshot(w, snapshotRequest())
+	s.handleSnapshot(w, snapshotRequest(t))
 
 	t.Fatal("handleSnapshot returned normally after a copy error")
 }
@@ -123,7 +127,7 @@ func TestHandleSnapshotStreamsCompleteBody(t *testing.T) {
 	s := NewServer(fakePools{provider: &fakeStreamProvider{body: io.NopCloser(strings.NewReader("ok"))}})
 
 	w := httptest.NewRecorder()
-	s.handleSnapshot(w, snapshotRequest())
+	s.handleSnapshot(w, snapshotRequest(t))
 
 	if w.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200", w.Code)
