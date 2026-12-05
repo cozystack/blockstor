@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/cockroachdb/errors"
 
@@ -159,6 +160,11 @@ func (s *Spec) InflightBound(maxRequest int64) int64 {
 // refer to.
 type Layout struct {
 	Root string
+	// TestStallDrain is a fault for tests only: the drain daemon of the
+	// VDUSE device of this name completes no request, as a drain graph
+	// that does not answer. It exists to exercise a removal that cannot
+	// drain on a stand; never set it where volumes matter.
+	TestStallDrain string
 }
 
 // Socket is the QMP socket the supervisor talks to.
@@ -218,6 +224,9 @@ func (s *Spec) Validate(layout Layout) error {
 // with the export parameters of the image daemon it stands in for. The
 // raw node is there because blkdebug arms its rules on the read_aio,
 // write_aio and flush_to_os events, and raw emits those on its child.
+// Under the test-only fault Layout.TestStallDrain the drain daemon of
+// that device injects no error and its null node delays every request
+// by a day instead: requests in flight to it do not complete.
 func (s *Spec) Args(layout Layout) ([]string, error) {
 	err := s.Validate(layout)
 	if err != nil {
@@ -228,7 +237,7 @@ func (s *Spec) Args(layout Layout) ([]string, error) {
 
 	nodes := imageGraph(&full)
 	if full.Kind == KindDrain {
-		nodes = drainGraph(&full)
+		nodes = drainGraph(&full, layout.TestStallDrain != "" && layout.TestStallDrain == full.Name)
 	}
 
 	export, err := json.Marshal(map[string]any{
@@ -286,8 +295,13 @@ func imageGraph(full *Spec) []map[string]any {
 	}
 }
 
-// drainGraph is the null, the error and the raw node of a drain daemon.
-func drainGraph(full *Spec) []map[string]any {
+// stalledLatency is the delay of every request to a drain daemon under
+// the test-only fault: a day, as good as never.
+const stalledLatency = 24 * time.Hour
+
+// drainGraph is the null, the error and the raw node of a drain daemon;
+// stalled is the test-only fault that answers nothing.
+func drainGraph(full *Spec, stalled bool) []map[string]any {
 	fail := func(event, iotype string) map[string]any {
 		rule := map[string]any{"event": event, "errno": eio, "once": false, "immediately": true}
 		if iotype != "" {
@@ -297,14 +311,17 @@ func drainGraph(full *Spec) []map[string]any {
 		return rule
 	}
 
+	null := map[string]any{keyDriver: "null-co", keyNodeName: NodeProtocol, "size": full.Size}
+	rules := []map[string]any{fail("read_aio", ""), fail("write_aio", ""), fail("flush_to_os", "flush")}
+
+	if stalled {
+		null["latency-ns"] = stalledLatency.Nanoseconds()
+		rules = []map[string]any{}
+	}
+
 	return []map[string]any{
-		{keyDriver: "null-co", keyNodeName: NodeProtocol, "size": full.Size},
-		{
-			keyDriver: "blkdebug", keyNodeName: NodeDebug, "image": NodeProtocol,
-			"inject-error": []map[string]any{
-				fail("read_aio", ""), fail("write_aio", ""), fail("flush_to_os", "flush"),
-			},
-		},
+		null,
+		{keyDriver: "blkdebug", keyNodeName: NodeDebug, "image": NodeProtocol, "inject-error": rules},
 		{keyDriver: "raw", keyNodeName: NodeFormat, keyFile: NodeDebug},
 	}
 }
