@@ -1,0 +1,188 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/*
+Copyright 2026 Cozystack contributors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package take
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"slices"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	"github.com/cozystack/blockstor/pkg/sharedlun/layer"
+	"github.com/cozystack/blockstor/pkg/sharedlun/thin"
+	"github.com/cozystack/blockstor/pkg/store"
+)
+
+// LabelRestoredFrom marks a SharedVolume a restore created with the layer
+// it was restored from: a retried restore finds its own volume by it, and
+// the volume controller adopts it instead of creating one.
+const LabelRestoredFrom = "blockstor.org/restored-from"
+
+// ErrRestoreRefused: the restore cannot reference the layer (S22) or the
+// target volume exists and is not this restore's; the call answers
+// FAIL_IN_USE.
+var ErrRestoreRefused = errors.New("shared restore refused")
+
+// Target is the volume a restore creates.
+type Target struct {
+	Definition     string
+	VolumeNumber   int32
+	VirtualSizeKib int64
+}
+
+// Restore creates the SharedVolume of target over the layer named
+// (docs/shared-lun-snapshots.md S10): its chain is the layer's chain
+// followed by the layer, its top a new pristine top. The reference is
+// written first and checked after (S22); a refused check deletes the
+// volume only when this call created it. A retry of the same restore
+// finds the volume it created and checks it again.
+func Restore(ctx context.Context, shared store.SharedStore, from string, target *Target, random io.Reader) error {
+	src, err := shared.SharedLayers().GetDirect(ctx, from)
+	if errors.Is(err, store.ErrNotFound) {
+		return fmt.Errorf("%w: layer %s is gone", ErrRestoreRefused, from)
+	}
+
+	if err != nil {
+		return fmt.Errorf("read layer %s: %w", from, err)
+	}
+
+	chain, err := chainOf(ctx, shared, &src)
+	if err != nil {
+		return err
+	}
+
+	name := store.SharedVolumeName(target.Definition, target.VolumeNumber)
+
+	vol, err := newVolume(ctx, shared, &src, chain, target, random)
+	if err != nil {
+		return err
+	}
+
+	err = shared.SharedVolumes().Create(ctx, vol)
+	created := err == nil
+
+	if errors.Is(err, store.ErrAlreadyExists) {
+		err = ours(ctx, shared, name, from, chain)
+	}
+
+	if err != nil {
+		return fmt.Errorf("create shared volume %s: %w", name, err)
+	}
+
+	err = layer.CheckReferences(ctx, shared, &layer.Check{Chain: chain, Volume: name})
+	if err == nil {
+		return nil
+	}
+
+	refused := fmt.Errorf("%w: %w", ErrRestoreRefused, err)
+	if !created {
+		return refused
+	}
+
+	undoErr := shared.SharedVolumes().Delete(ctx, name)
+	if errors.Is(undoErr, store.ErrNotFound) {
+		undoErr = nil
+	}
+
+	return errors.Join(refused, undoErr)
+}
+
+// chainOf is the chain of a volume restored from src: the layers below
+// src by their backing links, bottom first, then src.
+func chainOf(ctx context.Context, shared store.SharedStore, src *crdv1alpha1.SharedLayer) ([]crdv1alpha1.SharedChainEntry, error) {
+	chain := []crdv1alpha1.SharedChainEntry{{Layer: src.Name, ID: src.Spec.ID, LVName: src.Spec.LVName}}
+	below := src.Spec.Backing
+
+	for below != "" {
+		if len(chain) >= crdv1alpha1.MaxChainEntries {
+			return nil, fmt.Errorf("%w: the chain under %s is longer than %d", ErrRestoreRefused, src.Name, crdv1alpha1.MaxChainEntries)
+		}
+
+		next, err := shared.SharedLayers().GetDirect(ctx, below)
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, fmt.Errorf("%w: layer %s under %s is gone", ErrRestoreRefused, below, src.Name)
+		}
+
+		if err != nil {
+			return nil, fmt.Errorf("read layer %s: %w", below, err)
+		}
+
+		chain = append(chain, crdv1alpha1.SharedChainEntry{Layer: next.Name, ID: next.Spec.ID, LVName: next.Spec.LVName})
+		below = next.Spec.Backing
+	}
+
+	slices.Reverse(chain)
+
+	return chain, nil
+}
+
+func newVolume(ctx context.Context, shared store.SharedStore, src *crdv1alpha1.SharedLayer,
+	chain []crdv1alpha1.SharedChainEntry, target *Target, random io.Reader,
+) (*crdv1alpha1.SharedVolume, error) {
+	space, err := shared.SharedSpaces().Get(ctx, src.Spec.SharedSpaceID)
+	if err != nil {
+		return nil, fmt.Errorf("read shared space %s: %w", src.Spec.SharedSpaceID, err)
+	}
+
+	topID, err := layer.NewID(random)
+	if err != nil {
+		return nil, err //nolint:wrapcheck // the id's own error
+	}
+
+	virtualKib := max(target.VirtualSizeKib, src.Spec.VirtualSizeKib)
+	initialKib, maxKib := thin.Sizes(&space.Spec.Qcow2, space.Status.ExtentSizeKib, virtualKib)
+
+	return &crdv1alpha1.SharedVolume{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       store.SharedVolumeName(target.Definition, target.VolumeNumber),
+			Labels:     map[string]string{LabelRestoredFrom: src.Name},
+			Finalizers: []string{crdv1alpha1.SharedVolumeFinalizer},
+		},
+		Spec: crdv1alpha1.SharedVolumeSpec{
+			SharedSpaceID:      src.Spec.SharedSpaceID,
+			ResourceDefinition: target.Definition,
+			VolumeNumber:       target.VolumeNumber,
+			Format:             crdv1alpha1.SharedVolumeFormatQcow2,
+			VirtualSizeKib:     virtualKib,
+			PhysicalSizeKib:    initialKib,
+			MaxPhysicalSizeKib: maxKib,
+			Top:                &crdv1alpha1.SharedVolumeTop{ID: topID, LVName: layer.LVName(topID), PhysicalSizeKib: initialKib, Pristine: true},
+			Chain:              chain,
+		},
+	}, nil
+}
+
+// ours accepts a volume of that name only when an earlier try of this
+// restore created it.
+func ours(ctx context.Context, shared store.SharedStore, name, from string, chain []crdv1alpha1.SharedChainEntry) error {
+	found, err := shared.SharedVolumes().Get(ctx, name)
+	if err != nil {
+		return fmt.Errorf("read shared volume %s: %w", name, err)
+	}
+
+	if found.Labels[LabelRestoredFrom] != from || !found.DeletionTimestamp.IsZero() || !slices.Equal(found.Spec.Chain, chain) {
+		return fmt.Errorf("%w: shared volume %s exists and is not this restore's", ErrRestoreRefused, name)
+	}
+
+	return nil
+}

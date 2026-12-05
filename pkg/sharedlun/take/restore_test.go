@@ -1,0 +1,148 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/*
+Copyright 2026 Cozystack contributors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package take_test
+
+import (
+	"errors"
+	"testing"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	"github.com/cozystack/blockstor/pkg/sharedlun/layer"
+	"github.com/cozystack/blockstor/pkg/sharedlun/take"
+	"github.com/cozystack/blockstor/pkg/store"
+)
+
+const restored = "pvc-2-00000"
+
+func frozenLayer(t *testing.T, st *store.InMemory, id, backing string, mutate func(*crdv1alpha1.SharedLayer)) {
+	t.Helper()
+
+	item := &crdv1alpha1.SharedLayer{
+		ObjectMeta: metav1.ObjectMeta{Name: layer.ObjectName(space, id)},
+		Spec:       crdv1alpha1.SharedLayerSpec{SharedSpaceID: space, ID: id, LVName: layer.LVName(id), VirtualSizeKib: 1 << 20, Backing: backing},
+	}
+	if mutate != nil {
+		mutate(item)
+	}
+
+	err := st.SharedLayers().Create(t.Context(), item)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = st.SharedLayers().PatchStatus(t.Context(), item.Name, func(s *crdv1alpha1.SharedLayerStatus) {
+		s.Phase = crdv1alpha1.SharedLayerPhaseReady
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func restore(t *testing.T, st *store.InMemory, id string) error {
+	t.Helper()
+
+	return take.Restore(t.Context(), st, layer.ObjectName(space, id), //nolint:wrapcheck // the restore's own answer
+		&take.Target{Definition: "pvc-2", VolumeNumber: 0, VirtualSizeKib: 2 << 20}, ids())
+}
+
+// S10: the restored volume's chain is the layer's chain then the layer,
+// under a new pristine top; a larger size is kept. A retry finds the
+// volume it created.
+func TestRestoreBuildsTheChain(t *testing.T) {
+	t.Parallel()
+
+	st := setup(t, nil)
+	frozenLayer(t, st, idA, "", nil)
+	frozenLayer(t, st, idB, layer.ObjectName(space, idA), nil)
+
+	for range 2 {
+		if err := restore(t, st, idB); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	vol, err := st.SharedVolumes().Get(t.Context(), restored)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if len(vol.Spec.Chain) != 2 || vol.Spec.Chain[0].ID != idA || vol.Spec.Chain[1].ID != idB ||
+		vol.Spec.Top == nil || !vol.Spec.Top.Pristine || vol.Spec.Top.ID != "0a0a0a0a" ||
+		vol.Spec.VirtualSizeKib != 2<<20 || vol.Spec.Format != crdv1alpha1.SharedVolumeFormatQcow2 ||
+		vol.Labels[take.LabelRestoredFrom] != layer.ObjectName(space, idB) {
+		t.Fatalf("%+v", vol)
+	}
+}
+
+// S22: a restore whose layer is being removed is refused and its volume
+// taken back; a volume of that name the restore did not create is left.
+func TestRestoreRefusals(t *testing.T) {
+	t.Parallel()
+
+	st := setup(t, nil)
+	frozenLayer(t, st, idA, "", func(l *crdv1alpha1.SharedLayer) { l.Spec.Removing = true })
+
+	err := restore(t, st, idA)
+	if !errors.Is(err, take.ErrRestoreRefused) {
+		t.Fatalf("a removing layer: %v", err)
+	}
+
+	if _, err := st.SharedVolumes().Get(t.Context(), restored); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("the refused volume stayed: %v", err)
+	}
+
+	err = restore(t, st, "0c0c0c0c")
+	if !errors.Is(err, take.ErrRestoreRefused) {
+		t.Fatalf("a gone layer: %v", err)
+	}
+
+	frozenLayer(t, st, idB, "", nil)
+
+	other := &crdv1alpha1.SharedVolume{ObjectMeta: metav1.ObjectMeta{Name: restored}}
+	other.Spec = crdv1alpha1.SharedVolumeSpec{SharedSpaceID: space, ResourceDefinition: "pvc-2", Format: crdv1alpha1.SharedVolumeFormatQcow2}
+	// Even one with the same chain: only the restore's own label counts.
+	other.Spec.Chain = []crdv1alpha1.SharedChainEntry{{Layer: layer.ObjectName(space, idB), ID: idB, LVName: layer.LVName(idB)}}
+
+	if err := st.SharedVolumes().Create(t.Context(), other); err != nil {
+		t.Fatal(err)
+	}
+
+	err = restore(t, st, idB)
+	if !errors.Is(err, take.ErrRestoreRefused) {
+		t.Fatalf("a foreign volume: %v", err)
+	}
+
+	if _, err := st.SharedVolumes().Get(t.Context(), restored); err != nil {
+		t.Fatalf("a foreign volume was deleted: %v", err)
+	}
+}
+
+// A chain under the layer whose link is gone is refused.
+func TestRestoreOfABrokenChain(t *testing.T) {
+	t.Parallel()
+
+	st := setup(t, nil)
+	frozenLayer(t, st, idB, layer.ObjectName(space, idA), nil)
+
+	if err := restore(t, st, idB); !errors.Is(err, take.ErrRestoreRefused) {
+		t.Fatalf("%v", err)
+	}
+}
