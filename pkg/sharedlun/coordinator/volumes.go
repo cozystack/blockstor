@@ -34,6 +34,7 @@ import (
 
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	"github.com/cozystack/blockstor/pkg/naming"
+	"github.com/cozystack/blockstor/pkg/sharedlun/layer"
 	"github.com/cozystack/blockstor/pkg/sharedlun/thin"
 	"github.com/cozystack/blockstor/pkg/sharedlun/vg"
 )
@@ -83,6 +84,10 @@ func (c *Coordinator) reconcileVolumes(ctx context.Context, space *crdv1alpha1.S
 
 			lacking, err = c.extendVolume(ctx, space, devs, vol, lvs)
 			openKib += lacking
+
+			if err == nil {
+				err = c.createNextTop(ctx, space, devs, vol, lvs)
+			}
 		default:
 			err = c.createVolume(ctx, space, devs, vol, lvs, starved)
 		}
@@ -130,12 +135,12 @@ func (c *Coordinator) createVolume(ctx context.Context, space *crdv1alpha1.Share
 		})
 	}
 
-	final := vg.LVName(vol.Spec.ResourceDefinition, vol.Spec.VolumeNumber)
+	final := topLV(vol)
 	if lv, ok := lvs[final]; ok {
 		return c.finishVolume(ctx, space, devs, vol, &lv)
 	}
 
-	tmp := vg.CreatingLVName(vol.Spec.ResourceDefinition, vol.Spec.VolumeNumber)
+	tmp := creatingLV(final)
 	if lv, ok := lvs[tmp]; ok {
 		removed, err := c.removeLeftover(ctx, space, devs, vol, &lv)
 		if !removed || err != nil {
@@ -143,7 +148,7 @@ func (c *Coordinator) createVolume(ctx context.Context, space *crdv1alpha1.Share
 		}
 	}
 
-	err := c.createLV(ctx, space, devs, vol, tmp)
+	err := c.createLV(ctx, space, devs, vol, tmp, floorKib(vol), crdv1alpha1.SharedVolumeConditionCreated)
 	if err != nil {
 		return err
 	}
@@ -171,15 +176,15 @@ func (c *Coordinator) createVolume(ctx context.Context, space *crdv1alpha1.Share
 	return c.renameVolume(ctx, space, devs, vol, tmp, final)
 }
 
-// createLV is the lvcreate of the create; one that ran and failed is
-// recorded on the volume.
+// createLV is the lvcreate of sizeKib under the name tmp; one that ran
+// and failed is recorded on the volume as condType False.
 func (c *Coordinator) createLV(ctx context.Context, space *crdv1alpha1.SharedSpace, devs []string,
-	vol *crdv1alpha1.SharedVolume, tmp string,
+	vol *crdv1alpha1.SharedVolume, tmp string, sizeKib int64, condType string,
 ) error {
 	var createErr error
 
 	err := c.write(ctx, space, devs, "lvcreate "+tmp, func(ctx context.Context) error {
-		createErr = c.cfg.LVM.LVCreate(ctx, space.Spec.VGName, devs, tmp, vol.Spec.PhysicalSizeKib, []string{vg.TagCreating})
+		createErr = c.cfg.LVM.LVCreate(ctx, space.Spec.VGName, devs, tmp, sizeKib, []string{vg.TagCreating})
 
 		return createErr //nolint:wrapcheck // wrapped with the LV below
 	})
@@ -189,7 +194,7 @@ func (c *Coordinator) createLV(ctx context.Context, space *crdv1alpha1.SharedSpa
 
 	err = fmt.Errorf("lvcreate %s: %w", tmp, err)
 	if createErr != nil {
-		return errors.Join(err, c.createFailed(ctx, space, devs, vol, err))
+		return errors.Join(err, c.createFailed(ctx, space, devs, vol, err, sizeKib, condType))
 	}
 
 	return err
@@ -201,10 +206,10 @@ func (c *Coordinator) createLV(ctx context.Context, space *crdv1alpha1.SharedSpa
 // a Warning Event when the reason or its message changes. The volume's
 // phase stays as it was; the create is tried again on the next pass.
 func (c *Coordinator) createFailed(ctx context.Context, space *crdv1alpha1.SharedSpace, devs []string,
-	vol *crdv1alpha1.SharedVolume, cause error,
+	vol *crdv1alpha1.SharedVolume, cause error, sizeKib int64, condType string,
 ) error {
 	cond := metav1.Condition{
-		Type: crdv1alpha1.SharedVolumeConditionCreated, Status: metav1.ConditionFalse,
+		Type: condType, Status: metav1.ConditionFalse,
 		Reason: "LVCreateFailed", Message: cause.Error(),
 	}
 
@@ -217,10 +222,10 @@ func (c *Coordinator) createFailed(ctx context.Context, space *crdv1alpha1.Share
 		free = info.FreeKib
 	}
 
-	if free < vol.Spec.PhysicalSizeKib {
+	if free < sizeKib {
 		cond.Reason = ReasonInsufficientSpace
 		cond.Message = fmt.Sprintf("the LV needs %d KiB and volume group %s has %d KiB free: %s",
-			vol.Spec.PhysicalSizeKib, space.Spec.VGName, free, cause.Error())
+			sizeKib, space.Spec.VGName, free, cause.Error())
 	}
 
 	if conditionHolds(vol.Status.Conditions, &cond) {
@@ -260,7 +265,7 @@ func (c *Coordinator) tookSpace(vol *crdv1alpha1.SharedVolume, starved []string)
 	}
 
 	c.cfg.Events.Eventf(vol, nil, corev1.EventTypeWarning, EventSpaceTaken, "Create",
-		"created %d KiB while %s wait for room to extend", vol.Spec.PhysicalSizeKib, strings.Join(starved, ", "))
+		"created %d KiB while %s wait for room to extend", floorKib(vol), strings.Join(starved, ", "))
 }
 
 // renameVolume gives the new LV its name and finishes the create.
@@ -336,34 +341,26 @@ func (c *Coordinator) finishVolume(ctx context.Context, space *crdv1alpha1.Share
 		vg.TagVolumePrefix + strconv.Itoa(int(vol.Spec.VolumeNumber)),
 		vg.TagFormatPrefix + string(vol.Spec.Format),
 	}
-
-	var add []string
-
-	for _, tag := range tags {
-		if !info.HasTag(tag) {
-			add = append(add, tag)
-		}
+	if vol.Spec.Top != nil {
+		tags = layer.TopTags(space.Name, vol.Spec.ResourceDefinition, vol.Spec.VolumeNumber, vol.Spec.Top.ID, parentID(vol))
 	}
 
-	var del []string
-	if info.HasTag(vg.TagCreating) {
-		del = []string{vg.TagCreating}
-	}
-
-	if len(add)+len(del) > 0 {
-		err := c.write(ctx, space, devs, "lvchange --addtag/--deltag "+info.Name, func(ctx context.Context) error {
-			return c.cfg.LVM.LVTags(ctx, space.Spec.VGName, devs, info.Name, add, del)
-		})
-		if err != nil {
-			return fmt.Errorf("tag %s: %w", info.Name, err)
-		}
+	err := c.tag(ctx, space, devs, info, tags)
+	if err != nil {
+		return err
 	}
 
 	return c.setVolume(ctx, vol, func(status *crdv1alpha1.SharedVolumeStatus) {
 		status.Phase = crdv1alpha1.SharedVolumePhaseReady
 		status.CreatingNode = ""
-		status.LVUUID = info.UUID
-		status.PhysicalSizeKib = info.SizeKib
+
+		if top := vol.Spec.Top; top != nil {
+			status.Top = &crdv1alpha1.SharedVolumeTopStatus{ID: top.ID, LVUUID: info.UUID, PhysicalSizeKib: info.SizeKib}
+		} else {
+			status.LVUUID = info.UUID
+			status.PhysicalSizeKib = info.SizeKib
+		}
+
 		meta.SetStatusCondition(&status.Conditions, metav1.Condition{
 			Type: crdv1alpha1.SharedVolumeConditionCreated, Status: metav1.ConditionTrue,
 			Reason: "Created", Message: "LV " + space.Spec.VGName + "/" + info.Name,
@@ -417,7 +414,7 @@ const kibShift = 10
 func (c *Coordinator) extendVolume(ctx context.Context, space *crdv1alpha1.SharedSpace, devs []string,
 	vol *crdv1alpha1.SharedVolume, lvs lvSet,
 ) (int64, error) {
-	final := vg.LVName(vol.Spec.ResourceDefinition, vol.Spec.VolumeNumber)
+	final := topLV(vol)
 
 	current, ok := lvs[final]
 	if !ok {
@@ -430,7 +427,7 @@ func (c *Coordinator) extendVolume(ctx context.Context, space *crdv1alpha1.Share
 		})
 	}
 
-	target := vol.Spec.PhysicalSizeKib
+	target := floorKib(vol)
 
 	var image growth
 
@@ -463,6 +460,10 @@ func (c *Coordinator) extendVolume(ctx context.Context, space *crdv1alpha1.Share
 		}
 
 		size = lvs[final].SizeKib
+	}
+
+	if vol.Spec.Top != nil {
+		return 0, c.settleTop(ctx, space, devs, vol, lvs[final], image.allocatedKib)
 	}
 
 	return 0, c.settle(ctx, vol, size, image.allocatedKib)
@@ -610,7 +611,7 @@ func (c *Coordinator) growth(ctx context.Context, vol *crdv1alpha1.SharedVolume)
 		}
 
 		for j := range res.Status.Shared {
-			if shared := &res.Status.Shared[j]; shared.VolumeNumber == vol.Spec.VolumeNumber {
+			if shared := &res.Status.Shared[j]; shared.VolumeNumber == vol.Spec.VolumeNumber && measuredOnTop(vol, shared) {
 				out.requestedKib = max(out.requestedKib, shared.RequestedPhysicalSizeKib)
 				out.allocatedKib = max(out.allocatedKib, shared.AllocatedKib)
 			}
@@ -642,10 +643,7 @@ func (c *Coordinator) removeVolume(ctx context.Context, space *crdv1alpha1.Share
 		})
 	}
 
-	for _, name := range []string{
-		vg.LVName(vol.Spec.ResourceDefinition, vol.Spec.VolumeNumber),
-		vg.CreatingLVName(vol.Spec.ResourceDefinition, vol.Spec.VolumeNumber),
-	} {
+	for _, name := range ownLVs(vol) {
 		lv, ok := lvs[name]
 		if !ok {
 			continue
@@ -681,26 +679,37 @@ func (c *Coordinator) removeVolume(ctx context.Context, space *crdv1alpha1.Share
 func (c *Coordinator) setVolume(ctx context.Context, vol *crdv1alpha1.SharedVolume,
 	mutate func(*crdv1alpha1.SharedVolumeStatus),
 ) error {
-	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		var fresh crdv1alpha1.SharedVolume
+	var fresh crdv1alpha1.SharedVolume
 
-		err := c.cfg.Client.Get(ctx, client.ObjectKey{Name: vol.Name}, &fresh)
+	return updateStatus(ctx, c.cfg.Client, "shared volume", &fresh, vol.Name,
+		func() { mutate(&fresh.Status) }, func() { vol.Status = fresh.Status })
+}
+
+// updateStatus reads the object called name into fresh, applies mutate
+// and writes its status, retrying on conflict; written runs once the
+// write went through. An object that is gone needs no status.
+func updateStatus(ctx context.Context, cli client.Client, kind string, fresh client.Object, name string,
+	mutate, written func(),
+) error {
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		err := cli.Get(ctx, client.ObjectKey{Name: name}, fresh)
 		if err != nil {
 			return err //nolint:wrapcheck // wrapped below
 		}
 
-		mutate(&fresh.Status)
+		mutate()
 
-		err = c.cfg.Client.Status().Update(ctx, &fresh)
-		if err == nil {
-			vol.Status = fresh.Status
-		}
-
-		return err //nolint:wrapcheck // wrapped below
+		return cli.Status().Update(ctx, fresh)
 	})
-	if err != nil && !apierrors.IsNotFound(err) {
-		return fmt.Errorf("update the status of shared volume %s: %w", vol.Name, err)
+	if err == nil {
+		written()
+
+		return nil
 	}
 
-	return nil
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+
+	return fmt.Errorf("update the status of %s %s: %w", kind, name, err)
 }

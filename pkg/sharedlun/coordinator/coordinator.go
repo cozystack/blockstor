@@ -145,6 +145,9 @@ type Coordinator struct {
 	device string
 	// now replaces time.Now in tests.
 	now func() time.Time
+	// orphanSince is when each LV of the phase-3 kind was first found
+	// named by nothing (S31).
+	orphanSince map[string]time.Time
 }
 
 // settle is a verified preempt waiting to be recorded.
@@ -527,6 +530,11 @@ func (c *Coordinator) pass(ctx context.Context) error {
 		"Coordinating", c.cfg.Node+" coordinates this space")
 
 	open, err := c.reconcileVolumes(ctx, &space, devs)
+	if errors.Is(err, ErrMetadataInconsistent) || errors.Is(err, ErrDeadline) {
+		return errors.Join(err, c.capacity(ctx, &space, devs, open))
+	}
+
+	err = errors.Join(err, c.reconcileLayers(ctx, &space, devs))
 
 	return errors.Join(err, c.capacity(ctx, &space, devs, open))
 }

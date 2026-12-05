@@ -311,6 +311,11 @@ const (
 	// because the volume group is full (docs/shared-lun-qcow2.md 7.4).
 	// Absent on a volume whose extension never failed.
 	SharedVolumeConditionExtendFailed = "ExtendFailed"
+	// SharedVolumeConditionNextTopCreated is False with a reason while the
+	// coordinator cannot create spec.nextTop's LV, and True once it did
+	// (docs/shared-lun-snapshots.md S31). The controller fails the
+	// snapshot that asked for it on False.
+	SharedVolumeConditionNextTopCreated = "NextTopCreated"
 )
 
 // SharedVolumeTopStatus is the coordinator's view of a volume's top.

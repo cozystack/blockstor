@@ -70,7 +70,7 @@ func newClient(t *testing.T, objs ...client.Object) client.Client {
 	}
 
 	return fake.NewClientBuilder().WithScheme(scheme).
-		WithStatusSubresource(&crdv1alpha1.SharedSpace{}, &crdv1alpha1.SharedVolume{}).
+		WithStatusSubresource(&crdv1alpha1.SharedSpace{}, &crdv1alpha1.SharedVolume{}, &crdv1alpha1.SharedLayer{}).
 		WithObjects(objs...).Build()
 }
 
@@ -980,7 +980,7 @@ func refusingClient(t *testing.T, refuse *atomic.Bool, objs ...client.Object) cl
 	}
 
 	return fake.NewClientBuilder().WithScheme(scheme).
-		WithStatusSubresource(&crdv1alpha1.SharedSpace{}, &crdv1alpha1.SharedVolume{}).
+		WithStatusSubresource(&crdv1alpha1.SharedSpace{}, &crdv1alpha1.SharedVolume{}, &crdv1alpha1.SharedLayer{}).
 		WithObjects(objs...).
 		WithInterceptorFuncs(interceptor.Funcs{
 			SubResourceUpdate: func(ctx context.Context, cli client.Client, sub string, obj client.Object,
