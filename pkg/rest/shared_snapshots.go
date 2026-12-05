@@ -427,7 +427,8 @@ func (s *Server) showSharedSnapshot(w http.ResponseWriter, r *http.Request, snap
 }
 
 // sharedSpaceNodes returns the nodes with a SHARED_LVM_QCOW2 pool of
-// space that are not fenced, sorted, and the pool of each by node key.
+// space that are not fenced, sorted, and the pool of each by node key;
+// none for a lost space.
 func (s *Server) sharedSpaceNodes(ctx context.Context, space string) ([]string, map[string]string, error) {
 	pools, err := s.Store.StoragePools().List(ctx)
 	if err != nil {
@@ -440,6 +441,12 @@ func (s *Server) sharedSpaceNodes(ctx context.Context, space string) ([]string, 
 		obj, err := shared.SharedSpaces().Get(ctx, space)
 		if err != nil && !errors.Is(err, store.ErrNotFound) {
 			return nil, nil, fmt.Errorf("read shared space %s: %w", space, err)
+		}
+
+		// A lost space's snapshots are on no node: nothing reads its LUN
+		// (docs/shared-lun-snapshots.md, the lost space).
+		if obj.Spec.Lost != nil {
+			return nil, map[string]string{}, nil
 		}
 
 		for _, member := range obj.Spec.Members {

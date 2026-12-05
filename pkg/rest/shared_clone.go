@@ -34,6 +34,20 @@ func (s *Server) cloneSharedSnapshotTarget(
 		return "", true
 	}
 
+	lost, err := s.sharedSpaceLost(ctx, space)
+	if err != nil {
+		writeCloneStoreError(w, src.Name, cloneName, err)
+
+		return "", false
+	}
+
+	if lost != nil {
+		writeCloneRefused(w, http.StatusConflict, src.Name, cloneName,
+			lostSharedRc("clone of resource definition '"+src.Name+"'", space, lost))
+
+		return "", false
+	}
+
 	refusal, err := splitRefusal(s.sharedSnapshotVolumesRefusal(ctx, src.Name, snap))
 	if err != nil {
 		writeCloneStoreError(w, src.Name, cloneName, err)
