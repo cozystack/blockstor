@@ -32,6 +32,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	kubefake "k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
@@ -84,6 +85,9 @@ func newRegWorld(t *testing.T, epoch int64, mutate func(*crdv1alpha1.SharedSpace
 		},
 		Reservations: target.Opener(node),
 		Swept:        &Swept{},
+		// No controller runs here: a pass that found its key lost
+		// gives up on the next epoch at once unless a test plays it.
+		NextEpochWait: time.Millisecond,
 	}}
 }
 
@@ -293,6 +297,140 @@ func TestALostKeyIsReportedNotReplaced(t *testing.T) {
 				t.Fatal("the node must wait for the controller's next epoch")
 			}
 		})
+	}
+}
+
+// E15(d) on the stand: after a re-login the node registered 15-18 s
+// later, the loss seen on one pass and the register made on the next. The
+// pass that finds its key lost now waits for the controller's next epoch
+// and registers under it; without a new epoch in time it leaves it to the
+// next pass, and a register that failed waits out its backoff.
+func TestALostKeyRegistersInTheSamePass(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		bump, failed, earlier bool
+		want                  int64
+	}{
+		"the controller gives the next epoch":  {bump: true, want: 2},
+		"no next epoch in time":                {},
+		"a failed register backs off":          {bump: true, failed: true},
+		"the loss reported by an earlier pass": {bump: true, earlier: true, want: 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			w := newRegWorld(t, 1, nil)
+			w.runner.Swept.Mark("san-a")
+			w.runner.NextEpochWait = 200 * time.Millisecond
+
+			must(t, w.register(t))
+			w.target.Relogin(node)
+
+			// An earlier pass saw the loss and gave up on the next epoch.
+			if tc.earlier {
+				must(t, w.register(t))
+
+				if w.entry(t).Reason != reservation.ReasonRegistrationLost {
+					t.Fatalf("the loss is not reported: %+v", w.entry(t))
+				}
+			}
+
+			if tc.bump {
+				w.runner.NextEpochWait = time.Minute
+			}
+
+			if tc.failed {
+				w.runner.backoff("san-a", true)
+			}
+
+			done := make(chan error, 1)
+			go func() { done <- w.register(t) }()
+
+			// The controller, played here: the next epoch once the
+			// loss is reported (D51).
+			if tc.bump {
+				eventually(t, "the loss is reported", func() bool {
+					return w.entry(t).Reason == reservation.ReasonRegistrationLost
+				})
+
+				// Reported already: the pass must be waiting by now.
+				if tc.earlier {
+					time.Sleep(300 * time.Millisecond)
+				}
+
+				w.setMemberEpoch(t, 2)
+			}
+
+			select {
+			case err := <-done:
+				must(t, err)
+			case <-time.After(30 * time.Second):
+				t.Fatal("the pass did not return")
+			}
+
+			got, ok := w.target.Registered(node)
+			if tc.want == 0 {
+				if ok {
+					t.Fatalf("registered %s, want nothing in this pass", reservation.FormatKey(got))
+				}
+
+				return
+			}
+
+			e := w.entry(t)
+			if !ok || got != reservation.Key(node, tc.want) ||
+				e.State != crdv1alpha1.SharedSpaceNodeRegistered || e.KeyEpoch != tc.want {
+				t.Fatalf("want the key of epoch %d registered in the pass, got %v %s, entry %+v",
+					tc.want, ok, reservation.FormatKey(got), e)
+			}
+		})
+	}
+}
+
+// setMemberEpoch moves node-b's member to epoch, as the controller does.
+func (w *regWorld) setMemberEpoch(t *testing.T, epoch int64) {
+	t.Helper()
+
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var spc crdv1alpha1.SharedSpace
+
+		err := w.cli.Get(t.Context(), client.ObjectKey{Name: "san-a"}, &spc)
+		if err != nil {
+			return fmt.Errorf("get san-a: %w", err)
+		}
+
+		for i := range spc.Spec.Members {
+			if spc.Spec.Members[i].Node == node {
+				spc.Spec.Members[i].KeyEpoch = epoch
+			}
+		}
+
+		return w.cli.Update(t.Context(), &spc)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func must(t *testing.T, err error) {
+	t.Helper()
+
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func eventually(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+
+	deadline := time.Now().Add(10 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out: %s", what)
+		}
+
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 

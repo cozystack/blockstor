@@ -57,6 +57,11 @@ var errNoEntry = errors.New("no reservation member for this node yet")
 // it registered; the key was taken back.
 var errEpochMoved = errors.New("the member changed while this node registered")
 
+// errKeyLost: the check found this node's key of the member's epoch lost
+// and reported it (RegistrationLost); the node registers again only under
+// the controller's next epoch.
+var errKeyLost = errors.New("the reservation key is lost")
+
 // Swept records the spaces whose orphan sweep (D23) finished cleanly since
 // this satellite started. A node registers its key only after that, so it
 // never regains write access while it still maps an LV it may not hold.
@@ -147,24 +152,101 @@ func (r *Runner) register(ctx context.Context, spaceID string) error {
 
 	defer func() { _ = r.reportKind(ctx, spaceID, dev) }()
 
+	return r.registerAtEpoch(ctx, space, dev, member, devs)
+}
+
+// registerAtEpoch checks the key of the member's epoch, or registers it.
+// A key lost under the member's epoch waits for the controller's next
+// epoch, which it gives at once (D51), and the node registers under it in
+// this pass instead of a whole interval later.
+func (r *Runner) registerAtEpoch(ctx context.Context, space *crdv1alpha1.SharedSpace, dev reservation.Device,
+	member crdv1alpha1.SharedSpaceMember, devs []string,
+) error {
 	done, err := r.atEpoch(ctx, space, dev, member, devs)
-	if done || err != nil {
+
+	switch {
+	case errors.Is(err, errKeyLost):
+		space, member, err = r.nextEpoch(ctx, space.Name, member.KeyEpoch)
+		if space == nil || err != nil || member.Fenced {
+			return err
+		}
+	case done || err != nil:
 		return err
 	}
 
+	err = r.admit(ctx, space, dev, member, devs)
+	if errors.Is(err, errKeyLost) {
+		return nil // the next pass waits for the next epoch
+	}
+
+	return err
+}
+
+// admit registers the key of the member's epoch afresh, unless the key
+// collides with another node's, the sweep has not run, or a failed
+// register is waiting out its backoff.
+func (r *Runner) admit(ctx context.Context, space *crdv1alpha1.SharedSpace, dev reservation.Device,
+	member crdv1alpha1.SharedSpaceMember, devs []string,
+) error {
 	if other := collision(space, r.Node, r.hash()); other != "" {
-		return r.writeEntry(ctx, spaceID, member, crdv1alpha1.SharedSpaceNodeUnregistered, ReasonKeyCollision+other)
+		return r.writeEntry(ctx, space.Name, member, crdv1alpha1.SharedSpaceNodeUnregistered, ReasonKeyCollision+other)
 	}
 
-	if !r.Swept.Done(spaceID) {
-		return nil
-	}
-
-	if r.backingOff(spaceID) {
+	if !r.Swept.Done(space.Name) || r.backingOff(space.Name) {
 		return nil
 	}
 
 	return r.registerFresh(ctx, space, dev, member, devs)
+}
+
+// NextEpochWait bounds how long a pass that found its key lost waits for
+// the controller's next epoch before it leaves the registration to the
+// next pass.
+const NextEpochWait = 5 * time.Second
+
+// nextEpochPoll is how often that wait reads the member again.
+//
+//nolint:gochecknoglobals // tunable; tests shorten it
+var nextEpochPoll = 100 * time.Millisecond
+
+// nextEpoch waits, up to NextEpochWait, for this node's member to leave
+// epoch lost: a new epoch or a fence. It answers the space and the member
+// read then, or a nil space when the member did not move in time or is
+// gone.
+func (r *Runner) nextEpoch(ctx context.Context, spaceID string, lost int64) (*crdv1alpha1.SharedSpace,
+	crdv1alpha1.SharedSpaceMember, error,
+) {
+	wait := r.NextEpochWait
+	if wait <= 0 {
+		wait = NextEpochWait
+	}
+
+	deadline := time.Now().Add(wait)
+
+	for {
+		space, member, err := r.ownMember(ctx, spaceID)
+		if errors.Is(err, errNoEntry) {
+			return nil, member, nil
+		}
+
+		if err != nil {
+			return nil, member, err
+		}
+
+		if member.Fenced || member.KeyEpoch != lost {
+			return space, member, nil
+		}
+
+		if !time.Now().Add(nextEpochPoll).Before(deadline) {
+			return nil, member, nil
+		}
+
+		select {
+		case <-ctx.Done():
+			return nil, member, fmt.Errorf("wait for the next epoch of %s: %w", spaceID, ctx.Err())
+		case <-time.After(nextEpochPoll):
+		}
+	}
 }
 
 // RegisterBackoffMax caps the wait between a node's attempts to register
@@ -260,7 +342,7 @@ func (r *Runner) atEpoch(ctx context.Context, space *crdv1alpha1.SharedSpace, de
 	case seen.State == crdv1alpha1.SharedSpaceNodeRegistered:
 		return true, r.check(ctx, space.Name, dev, member, key, devs, nil)
 	case seen.Reason == reservation.ReasonRegistrationLost:
-		return true, nil // the controller gives the next epoch (D44)
+		return true, errKeyLost // the controller gives the next epoch (D44)
 	case seen.State == crdv1alpha1.SharedSpaceNodeUnregistered && reservation.DeviceUnsupported(seen.Reason):
 		return r.backFromRefusal(ctx, space.Name, dev, member, key)
 	}
@@ -590,7 +672,12 @@ func (r *Runner) check(ctx context.Context, spaceID string, dev reservation.Devi
 	r.Log.Info("the reservation key is not registered through this node's device", "space", spaceID,
 		"key", reservation.FormatKey(key))
 
-	return r.writeEntry(ctx, spaceID, member, crdv1alpha1.SharedSpaceNodeUnregistered, reservation.ReasonRegistrationLost)
+	err = r.writeEntry(ctx, spaceID, member, crdv1alpha1.SharedSpaceNodeUnregistered, reservation.ReasonRegistrationLost)
+	if err != nil {
+		return err
+	}
+
+	return errKeyLost
 }
 
 // reportDevice tells, on a space that registers no keys now (not probed

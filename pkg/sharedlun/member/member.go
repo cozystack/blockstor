@@ -278,6 +278,10 @@ type Runner struct {
 	// running then goes on alone, and its space gets no other pass
 	// until it returned.
 	StepWait time.Duration
+	// NextEpochWait bounds how long a pass that found its key lost waits
+	// for the controller's next epoch to register under it; zero is
+	// member.NextEpochWait.
+	NextEpochWait time.Duration
 
 	// keyHash replaces reservation.NodeHash in tests, which cannot find
 	// a real collision of the hash in reasonable time.
