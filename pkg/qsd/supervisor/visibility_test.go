@@ -393,6 +393,73 @@ func TestStrandedRequestsAfterAPodKill(t *testing.T) {
 	}
 }
 
+// inc1: a drain daemon this pod put behind the device for want of the
+// permit may still be failing what the killed image daemon left; a
+// give-up quits it, and answers only once a drain of its own found
+// nothing in flight.
+func TestAGiveUpOverAnUnpermittedDrainWaitsForIt(t *testing.T) {
+	r := newRig(t)
+	r.grant()
+
+	if _, err := r.sup.Put(context.Background(), &r.spec); err != nil {
+		t.Fatal(err)
+	}
+
+	r.w.set(r.w.inflight, "/dev/vdz", 1)
+	r.stop()
+	r.w.lastHandle().die()
+	r.revoke()
+	r.boot()
+
+	// The start found no permit and left a drain daemon serving the
+	// device.
+	eventually(t, "the start's drain", func() bool { return slices.Contains(r.w.callLog(), "attach drain") })
+	never(t, "the drain daemon quit", func() bool { return slices.Contains(r.w.callLog(), "quit drain") })
+
+	r.sup.LogDrainWait = time.Second
+	before := len(r.w.callLog())
+	done := make(chan error, 1)
+
+	go func() {
+		_, err := r.sup.Standby(context.Background(), &r.spec)
+		done <- err
+	}()
+
+	eventually(t, "the give-up's own drain", func() bool {
+		calls := r.w.callLog()[before:]
+		quit := slices.Index(calls, "quit drain")
+
+		return quit >= 0 && slices.Contains(calls[quit:], "attach drain")
+	})
+
+	select {
+	case err := <-done:
+		t.Fatalf("answered with requests in flight: %v; calls %q", err, r.w.callLog()[before:])
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	r.w.set(r.w.inflight, "/dev/vdz", 0)
+
+	var err error
+
+	eventually(t, "the answer", func() bool {
+		select {
+		case err = <-done:
+			return true
+		default:
+			return false
+		}
+	})
+
+	if err != nil {
+		t.Fatalf("standby: %v", err)
+	}
+
+	if calls := r.w.callLog()[before:]; slices.Contains(calls, "attach image") {
+		t.Fatalf("an image daemon started without the permit: %q", calls)
+	}
+}
+
 // inc1: requests that wait on an armed standby device are a member's
 // ask for the image, not what a dead image daemon left: a restart of
 // the pod, a serve refused for want of the permit, and a stand-by again
