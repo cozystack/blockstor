@@ -21,6 +21,8 @@ package daemon
 import (
 	"encoding/json"
 	"path/filepath"
+	"reflect"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -53,6 +55,7 @@ const (
 	keyNodeName  = "node-name"
 	keyFile      = "file"
 	keyDiscard   = "discard"
+	keyBacking   = "backing"
 	discardUnmap = "unmap"
 )
 
@@ -129,7 +132,41 @@ type Spec struct {
 	Queues int `json:"queues,omitempty"`
 	// QueueSize is the depth of each virtqueue; zero means 256.
 	QueueSize int `json:"queueSize,omitempty"`
+	// Backing is the image's frozen layers, bottom to top: each opened
+	// read-only with the one before it as its backing, and the last as
+	// the image's backing (docs/shared-lun-snapshots.md S4). Empty for
+	// an image with no chain. The image's own nodes keep NodeProtocol
+	// and NodeFormat; a layer's are named by its id.
+	Backing []Layer `json:"backing,omitempty"`
 }
+
+// Layer is one frozen layer under an image.
+type Layer struct {
+	// ID names the layer's nodes: proto-<id> and fmt-<id>.
+	ID string `json:"id"`
+	// Image is the layer LV's path.
+	Image string `json:"image"`
+}
+
+// Same reports whether two specs launch the same daemon.
+func (s *Spec) Same(other *Spec) bool {
+	mine, theirs := *s, *other
+	if len(mine.Backing) == 0 {
+		mine.Backing = nil
+	}
+
+	if len(theirs.Backing) == 0 {
+		theirs.Backing = nil
+	}
+
+	return reflect.DeepEqual(mine, theirs)
+}
+
+// LayerProtocol is the protocol node of a frozen layer.
+func LayerProtocol(id string) string { return NodeProtocol + "-" + id }
+
+// LayerFormat is the qcow2 node of a frozen layer.
+func LayerFormat(id string) string { return NodeFormat + "-" + id }
 
 // Drain is the drain daemon that may stand behind spec's device: the
 // same name and export geometry, and no image.
@@ -274,10 +311,37 @@ func (s *Spec) Args(layout Layout) ([]string, error) {
 	), nil
 }
 
-// imageGraph is the protocol and the qcow2 node of an image daemon.
+// imageGraph is the protocol and the qcow2 node of an image daemon,
+// over the read-only nodes of its frozen layers. Every backing is given
+// explicitly, so no node follows the backing link of its header.
 func imageGraph(full *Spec) []map[string]any {
-	return []map[string]any{
-		{
+	nodes := make([]map[string]any, 0, 2*len(full.Backing)+2)
+
+	var backing any
+
+	for _, frozen := range full.Backing {
+		nodes = append(nodes,
+			map[string]any{
+				keyDriver:   full.Driver,
+				keyNodeName: LayerProtocol(frozen.ID),
+				"filename":  frozen.Image,
+				"read-only": true,
+				"cache":     map[string]any{"direct": true, "no-flush": false},
+				"aio":       full.AIO,
+			},
+			map[string]any{
+				keyDriver:   "qcow2",
+				keyNodeName: LayerFormat(frozen.ID),
+				keyFile:     LayerProtocol(frozen.ID),
+				"read-only": true,
+				keyBacking:  backing,
+			},
+		)
+		backing = LayerFormat(frozen.ID)
+	}
+
+	return append(nodes,
+		map[string]any{
 			keyDriver:   full.Driver,
 			keyNodeName: NodeProtocol,
 			"filename":  full.Image,
@@ -285,14 +349,14 @@ func imageGraph(full *Spec) []map[string]any {
 			"aio":       full.AIO,
 			keyDiscard:  discardUnmap,
 		},
-		{
+		map[string]any{
 			keyDriver:   "qcow2",
 			keyNodeName: NodeFormat,
 			keyFile:     NodeProtocol,
-			"backing":   nil,
+			keyBacking:  backing,
 			keyDiscard:  discardUnmap,
 		},
-	}
+	)
 }
 
 // stalledLatency is the delay of every request to a drain daemon under
@@ -362,6 +426,8 @@ func (s *Spec) graphProblems() []string {
 		if !filepath.IsAbs(s.Image) {
 			out = append(out, "image must be an absolute path")
 		}
+
+		out = append(out, backingProblems(s.Backing)...)
 	case KindDrain:
 		if s.Size <= 0 {
 			out = append(out, "a drain daemon needs the virtual size")
@@ -376,6 +442,30 @@ func (s *Spec) graphProblems() []string {
 
 	return out
 }
+
+// backingProblems lists what is wrong with an image's frozen layers.
+func backingProblems(layers []Layer) []string {
+	var out []string
+
+	seen := map[string]bool{}
+
+	for _, frozen := range layers {
+		if !layerID.MatchString(frozen.ID) || seen[frozen.ID] {
+			out = append(out, "layer id "+strconv.Quote(frozen.ID))
+		}
+
+		seen[frozen.ID] = true
+
+		if !filepath.IsAbs(frozen.Image) {
+			out = append(out, "layer image must be an absolute path")
+		}
+	}
+
+	return out
+}
+
+// layerID is a layer's id: 8 hex digits.
+var layerID = regexp.MustCompile(`^[0-9a-f]{8}$`)
 
 // withDefaults fills the zero fields.
 func (s *Spec) withDefaults() Spec {

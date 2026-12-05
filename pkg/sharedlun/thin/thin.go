@@ -88,6 +88,9 @@ type Volume struct {
 	// Allocated is the allocation last reported, in bytes: the seed of
 	// the growth loop after a reboot.
 	Allocated int64
+	// Backing is the image's frozen layers, bottom to top
+	// (docs/shared-lun-snapshots.md S3).
+	Backing []daemon.Layer
 }
 
 // Device is the state of a volume's consumer device on this node.
@@ -170,7 +173,7 @@ func spec(vol *Volume) *supervisor.VolumeSpec {
 	return &supervisor.VolumeSpec{
 		Spec: daemon.Spec{
 			Name: VDUSEName(vol.Definition, vol.Number), Image: vol.Image, Driver: daemon.DriverHostDevice,
-			Size: vol.VirtualBytes,
+			Size: vol.VirtualBytes, Backing: vol.Backing,
 		},
 		DMName:    DMName(vol.Definition, vol.Number),
 		Policy:    vol.Policy,

@@ -29,6 +29,7 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -1027,8 +1028,10 @@ func (v *volume) put(ctx context.Context, spec *VolumeSpec) result {
 func sameServe(a, b *VolumeSpec) bool {
 	x, y := *a, *b
 	x.Allocated, y.Allocated = 0, 0
+	same := a.Same(&b.Spec)
+	x.Spec, y.Spec = daemon.Spec{}, daemon.Spec{}
 
-	return x == y
+	return same && reflect.DeepEqual(x, y)
 }
 
 // converge brings the volume one step towards what was asked for and
