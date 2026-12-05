@@ -320,6 +320,35 @@ func TestAStagedCutSurvivesARestart(t *testing.T) {
 	}
 }
 
+// S24: a cut whose volumes are all staged waits, nothing suspended,
+// until a daemon serves each of them: after a restart the daemons start
+// apart from the puts.
+func TestACutWaitsForTheDaemonsOfItsVolumes(t *testing.T) {
+	r := newRig(t)
+	first, second := r.cutPair()
+
+	r.put(&first)
+
+	r.w.mu.Lock()
+	r.w.failOn = daemon.KindImage
+	r.w.mu.Unlock()
+
+	r.reboot()
+	r.put(&second)
+
+	never(t, "the cut ended", func() bool { return r.cutOf(name).Result != "" })
+
+	if dm := r.w.dm(dmName); dm.suspended {
+		t.Fatal("a device was suspended before every volume was served")
+	}
+
+	r.w.mu.Lock()
+	r.w.failOn = ""
+	r.w.mu.Unlock()
+
+	eventually(t, "the cut taken", func() bool { return r.cutOf(name).Result == supervisor.CutTaken })
+}
+
 // S24: a put of the volume without the cut, as after the controller
 // cleared it, drops the staged switch, which then runs alone; the cut
 // can no longer take.

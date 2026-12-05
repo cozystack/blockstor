@@ -442,7 +442,11 @@ func (s *Supervisor) cutStatus(cutID string) *CutStatus {
 func (s *Supervisor) runCut(ctx context.Context, cancel context.CancelFunc, cutID string) {
 	defer cancel()
 
-	volumes, err := s.suspendCut(ctx, cutID)
+	volumes, err := s.servedCut(ctx, cutID)
+	if err == nil {
+		err = s.suspendCut(ctx, cutID, volumes)
+	}
+
 	if err == nil {
 		err = s.switchCut(ctx, cutID, volumes)
 	}
@@ -461,23 +465,18 @@ func (s *Supervisor) runCut(ctx context.Context, cancel context.CancelFunc, cutI
 	s.endCut(ctx, cutID, CutTaken, "")
 }
 
-// suspendCut records the deadline, then holds every device of the cut
-// for the snapshot.
-func (s *Supervisor) suspendCut(ctx context.Context, cutID string) ([]*volume, error) {
+// servedCut waits, nothing suspended yet, until a daemon serves every
+// volume of the cut: after a restart, or after a daemon died, the
+// daemons start apart from the puts that stage the cut. The cut's
+// expiry bounds the wait (watchCut).
+func (s *Supervisor) servedCut(ctx context.Context, cutID string) ([]*volume, error) {
 	s.cuts.mu.Lock()
-	entry := s.cuts.cuts[cutID]
-	entry.rec.Deadline = s.clock().Now().Add(s.cutHold())
-	rec := entry.rec
+	names := slices.Clone(s.cuts.cuts[cutID].rec.Volumes)
 	s.cuts.mu.Unlock()
 
-	err := s.Store.SaveCut(&rec)
-	if err != nil {
-		return nil, err
-	}
+	volumes := make([]*volume, 0, len(names))
 
-	volumes := make([]*volume, 0, len(rec.Volumes))
-
-	for _, name := range rec.Volumes {
+	for _, name := range names {
 		vol, err := s.volume(name, false)
 		if err != nil {
 			return nil, errors.Wrapf(err, "the volume %s of the cut", name)
@@ -486,14 +485,63 @@ func (s *Supervisor) suspendCut(ctx context.Context, cutID string) ([]*volume, e
 		volumes = append(volumes, vol)
 	}
 
+	// A daemon replaced by another changes no counter, so a poll backs
+	// the wake.
+	ticker := s.clock().NewTicker(s.cutPoll())
+	defer ticker.Stop()
+
+	for {
+		_, wake := s.feed.current()
+
+		if allServed(volumes) {
+			return volumes, nil
+		}
+
+		select {
+		case <-ctx.Done():
+			return nil, errors.Wrap(ErrCutFailed, "the cut ended while its volumes waited for their daemons")
+		case <-wake:
+		case <-ticker.C():
+		}
+	}
+}
+
+func allServed(volumes []*volume) bool {
 	for _, vol := range volumes {
-		err = s.holdForCut(ctx, vol, cutID)
-		if err != nil {
-			return nil, err
+		vol.mu.Lock()
+		handle := vol.snap.handle
+		vol.mu.Unlock()
+
+		if !running(handle) {
+			return false
 		}
 	}
 
-	return volumes, nil
+	return true
+}
+
+// suspendCut records the deadline, then holds every device of the cut
+// for the snapshot.
+func (s *Supervisor) suspendCut(ctx context.Context, cutID string, volumes []*volume) error {
+	s.cuts.mu.Lock()
+	entry := s.cuts.cuts[cutID]
+	entry.rec.Deadline = s.clock().Now().Add(s.cutHold())
+	rec := entry.rec
+	s.cuts.mu.Unlock()
+
+	err := s.Store.SaveCut(&rec)
+	if err != nil {
+		return err
+	}
+
+	for _, vol := range volumes {
+		err = s.holdForCut(ctx, vol, cutID)
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
 }
 
 // holdForCut holds the device of vol for the snapshot: a volume staged
