@@ -32,6 +32,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -43,10 +44,21 @@ import (
 	"github.com/cozystack/blockstor/pkg/qsd/vdpa"
 )
 
-// DefaultStall is how long one observation of a watcher may take
-// before the supervisor counts as hung (QN6): far longer than a QMP
-// call, a device-size read and a suspend take.
+// DefaultStall is how long the supervisor's own work may stop before it
+// counts as hung (QN6): the stall check not having run, or a watcher
+// still observing that long after its daemon was killed. Far longer than
+// a QMP call, a device-size read and a suspend take.
 const DefaultStall = 30 * time.Second
+
+// DefaultDaemonStall is how long a daemon may leave its watcher without
+// an answer before the supervisor kills that daemon alone (QN6): well
+// inside the liveness window, so that a frozen daemon costs its own
+// volume a restart and no other volume anything.
+const DefaultDaemonStall = 10 * time.Second
+
+// stallChecks is how many times the stall check runs within
+// DaemonStall.
+const stallChecks = 5
 
 // DefaultArmPoll is how often the open count of a refusing standby
 // device is read, and DefaultArmAfter how long an opener other than the
@@ -141,6 +153,10 @@ type Supervisor struct {
 	Poll, FastPoll time.Duration
 	// Stall overrides DefaultStall.
 	Stall time.Duration
+	// DaemonStall overrides DefaultDaemonStall.
+	DaemonStall time.Duration
+	// QMPTimeout overrides the watcher's DefaultQMPTimeout.
+	QMPTimeout time.Duration
 	// Log receives what goes wrong in the background; nil discards it.
 	Log *slog.Logger
 	// Owners is the ownership of the volumes among the supervisors of
@@ -208,6 +224,8 @@ type Supervisor struct {
 	volumes  map[string]*volume
 	stopping bool
 	actors   sync.WaitGroup
+	// checkedAt is when the stall check last ran, in Unix nanoseconds.
+	checkedAt atomic.Int64
 }
 
 // Start loads the recorded volumes and brings each up concurrently: an
@@ -233,6 +251,10 @@ func (s *Supervisor) Start(ctx context.Context) error {
 	if s.readsLocks() {
 		go s.watchHolders(ctx)
 	}
+
+	s.checkedAt.Store(time.Now().UnixNano())
+
+	go s.watchStalls(ctx)
 
 	// A retired pod restarted with its daemons gone: the newer pod
 	// takes those volumes over by the revive path.
@@ -425,12 +447,14 @@ func (s *Supervisor) Ready() bool {
 	return true
 }
 
-// Live reports ErrHung when the supervisor no longer does its work
-// (QN6): its state cannot be read within ctx, or an observation of a
-// watcher has been under way for longer than Stall. A hung watcher
-// is the one case where a full LV would fail a write instead of pausing
-// it (7.4); the liveness probe then restarts the container, and the new
-// supervisor revives every volume on its device (5.5).
+// Live reports ErrHung when the supervisor itself no longer does its
+// work (QN6): its state cannot be read within ctx, its stall check has
+// not run for Stall, or a watcher still observes Stall after its daemon
+// was killed. A daemon that does not answer its watcher fails nothing
+// here: the stall check kills that daemon alone (watchStalls). A hung
+// watcher is the one case where a full LV would fail a write instead of
+// pausing it (7.4); the liveness probe then restarts the container, and
+// the new supervisor revives every volume on its device (5.5).
 func (s *Supervisor) Live(ctx context.Context) error {
 	answer := make(chan error, 1)
 
@@ -501,32 +525,73 @@ func (s *Supervisor) retire() error {
 	return nil
 }
 
-// stalled finds a watcher that has stopped observing.
+// stalled finds the supervisor's own work stopped: the stall check not
+// run for Stall, or a watcher that still observes Stall after its daemon
+// was killed.
 func (s *Supervisor) stalled() error {
-	s.mu.Lock()
-	vols := make([]*volume, 0, len(s.volumes))
+	stall := orDefault(s.Stall, DefaultStall)
 
-	for _, vol := range s.volumes {
-		vols = append(vols, vol)
-	}
-	s.mu.Unlock()
-
-	stall := s.Stall
-	if stall <= 0 {
-		stall = DefaultStall
+	checked := s.checkedAt.Load()
+	if since := time.Since(time.Unix(0, checked)); checked != 0 && since > stall+s.daemonStall() {
+		return errors.Wrapf(ErrHung, "the stall check has not run for %s", since.Round(time.Second))
 	}
 
-	for _, vol := range vols {
+	for _, vol := range s.allVolumes() {
 		vol.mu.Lock()
 		w, name := vol.snap.watcher, vol.snap.rec.Spec.Name
 		vol.mu.Unlock()
 
-		if w != nil && w.Stalled(stall) {
-			return errors.Wrapf(ErrHung, "an observation of the watcher of %s has taken over %s", name, stall)
+		if w != nil && w.stuckAfterKill(stall) {
+			return errors.Wrapf(ErrHung, "the watcher of %s still observes %s after its daemon was killed", name, stall)
 		}
 	}
 
 	return nil
+}
+
+// allVolumes are the actors of the supervisor.
+func (s *Supervisor) allVolumes() []*volume {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	vols := make([]*volume, 0, len(s.volumes))
+	for _, vol := range s.volumes {
+		vols = append(vols, vol)
+	}
+
+	return vols
+}
+
+func (s *Supervisor) daemonStall() time.Duration {
+	return orDefault(s.DaemonStall, DefaultDaemonStall)
+}
+
+// watchStalls kills, on its own, each daemon that has left its watcher
+// without an answer for DaemonStall (QN6), a frozen one: what it holds
+// in flight waits for ever, and nothing would suspend its device when
+// the LV runs short. The kill ends it like any crash, so the volume's
+// actor takes the usual path: a new image daemon while the permit
+// exists, and otherwise none until the volume is stopped or killed. No other volume is touched, and the
+// liveness probe is not failed for it.
+func (s *Supervisor) watchStalls(ctx context.Context) {
+	period := max(s.daemonStall()/stallChecks, time.Millisecond)
+
+	ticker := time.NewTicker(period)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+
+		for _, vol := range s.allVolumes() {
+			vol.killIfUnanswered()
+		}
+
+		s.checkedAt.Store(time.Now().UnixNano())
+	}
 }
 
 // volume returns the actor of name, creating one when create is set.
@@ -665,6 +730,9 @@ type Status struct {
 	Holder   Holder `json:"holder,omitempty"`
 	Running  bool   `json:"running"`
 	Restarts int    `json:"restarts"`
+	// StallKills counts the daemons of the volume killed for not
+	// answering their watcher (QN6).
+	StallKills int `json:"stallKills,omitempty"`
 	// DevicePath is the consumer's device once it exists.
 	DevicePath string `json:"devicePath,omitempty"`
 	Disk       string `json:"disk,omitempty"`
@@ -743,6 +811,8 @@ type volume struct {
 	snap    snapshot
 	blocked string
 	lastErr error
+	// stallKills counts the daemons killed for not answering.
+	stallKills int
 }
 
 // snapshot is the actor's state as status reads it.
@@ -1275,13 +1345,14 @@ func (v *volume) startWatcher(ctx context.Context) {
 	}
 
 	w := &Watcher{
-		Policy:   spec.Policy,
-		Monitor:  v.handle.QMP(),
-		LVSize:   func() (int64, error) { return v.sup.Host.DeviceBytes(spec.Image) },
-		Suspend:  v.suspendFunc(spec.DMName, v.handle),
-		Save:     func(st WatchState) error { return v.sup.Store.SaveWatch(spec.Name, &st) },
-		Poll:     v.sup.Poll,
-		FastPoll: v.sup.FastPoll,
+		Policy:     spec.Policy,
+		Monitor:    v.handle.QMP(),
+		LVSize:     func() (int64, error) { return v.sup.Host.DeviceBytes(spec.Image) },
+		Suspend:    v.suspendFunc(spec.DMName, v.handle),
+		Save:       func(st WatchState) error { return v.sup.Store.SaveWatch(spec.Name, &st) },
+		Poll:       v.sup.Poll,
+		FastPoll:   v.sup.FastPoll,
+		QMPTimeout: v.sup.QMPTimeout,
 	}
 	w.Seed(st, spec.Allocated)
 
@@ -1330,6 +1401,29 @@ func (v *volume) stopWatcher() {
 	}
 
 	v.stopW = nil
+}
+
+// killIfUnanswered kills the volume's daemon when it has not answered
+// its watcher for DaemonStall, once per daemon. The kill runs apart, so
+// that one that does not return holds up no other volume.
+func (v *volume) killIfUnanswered() {
+	v.mu.Lock()
+	w, handle, name := v.snap.watcher, v.snap.handle, v.snap.rec.Spec.Name
+	v.mu.Unlock()
+
+	stall := v.sup.daemonStall()
+	if w == nil || handle == nil || !w.Unanswered(stall) || !w.markKilled() {
+		return
+	}
+
+	v.mu.Lock()
+	v.stallKills++
+	kills := v.stallKills
+	v.mu.Unlock()
+
+	v.sup.logInfo("daemon does not answer; killed", "volume", name, "after", stall, "stallKills", kills)
+
+	go v.sup.Daemons.Kill(handle)
 }
 
 // exited handles the end of the running daemon: an image daemon is
@@ -1745,7 +1839,7 @@ func (v *volume) status(ctx context.Context) Status {
 	spec, rec, handle, disk, w := snap.rec.Spec, snap.rec, snap.handle, snap.disk, snap.watcher
 	st := Status{
 		Name: spec.Name, Standby: rec.Standby, Restarts: snap.restarts, Disk: disk,
-		Blocked: v.blocked,
+		Blocked: v.blocked, StallKills: v.stallKills,
 	}
 
 	if v.lastErr != nil {

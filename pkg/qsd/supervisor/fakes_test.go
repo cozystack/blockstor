@@ -80,6 +80,12 @@ type world struct {
 	quitFail daemon.Kind
 	// qmpGate holds every query of the write offsets until it closes.
 	qmpGate chan struct{}
+	// qmpGates holds the queries of one volume's daemons, as a frozen
+	// daemon that does not answer.
+	qmpGates map[string]chan struct{}
+	// qmpHang holds every query until it closes, past the caller's
+	// context: something below the call that nothing ends.
+	qmpHang chan struct{}
 	// doubleOpen lists the volumes a daemon was started on while
 	// another daemon of the same volume still ran.
 	doubleOpen []string
@@ -166,7 +172,7 @@ func (w *world) Attach(_ context.Context, spec *daemon.Spec) (supervisor.Handle,
 
 	h := &fakeHandle{
 		w: w, name: spec.Name, kind: full.Kind, exited: make(chan struct{}), events: make(chan qmp.Event),
-		qmp: &fakeQMP{w: w, disk: w.disks[spec.Name]},
+		qmp: &fakeQMP{w: w, name: spec.Name, disk: w.disks[spec.Name]},
 	}
 	w.handles = append(w.handles, h)
 
@@ -256,6 +262,7 @@ func unwrapHandle(h any) *fakeHandle {
 
 type fakeQMP struct {
 	w         *world
+	name      string
 	disk      string
 	highest   int64
 	threshold []int64
@@ -264,12 +271,20 @@ type fakeQMP struct {
 
 func (q *fakeQMP) QueryNodeStats(ctx context.Context) ([]qmp.BlockStats, error) {
 	q.w.mu.Lock()
-	gate := q.w.qmpGate
+	gate, own, hang := q.w.qmpGate, q.w.qmpGates[q.name], q.w.qmpHang
 	q.w.mu.Unlock()
 
-	if gate != nil {
+	if hang != nil {
+		<-hang
+	}
+
+	for _, g := range []chan struct{}{gate, own} {
+		if g == nil {
+			continue
+		}
+
 		select {
-		case <-gate:
+		case <-g:
 		case <-ctx.Done():
 			return nil, fmt.Errorf("query: %w", ctx.Err())
 		}

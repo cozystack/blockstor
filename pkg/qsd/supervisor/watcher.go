@@ -38,6 +38,11 @@ const (
 	FastPoll    = 250 * time.Millisecond
 )
 
+// DefaultQMPTimeout bounds one QMP call of an observation: a daemon that
+// does not answer within it, a frozen one, fails the observation instead
+// of holding it.
+const DefaultQMPTimeout = 5 * time.Second
+
 // Monitor is the part of a daemon's QMP connection the watcher uses.
 type Monitor interface {
 	QueryNodeStats(ctx context.Context) ([]qmp.BlockStats, error)
@@ -81,6 +86,8 @@ type Watcher struct {
 	Now func() time.Time
 	// Poll and FastPoll override DefaultPoll and FastPoll.
 	Poll, FastPoll time.Duration
+	// QMPTimeout overrides DefaultQMPTimeout.
+	QMPTimeout time.Duration
 
 	mu    sync.Mutex
 	state WatchState
@@ -91,6 +98,13 @@ type Watcher struct {
 	// busySince is when the observation under way began; zero while
 	// none is (QN6).
 	busySince time.Time
+	// silentSince is when the first of the observations in a row whose
+	// QMP call did not return within QMPTimeout began; zero once the
+	// daemon answered.
+	silentSince time.Time
+	// killedAt is when the supervisor killed the daemon for not
+	// answering; zero while it has not.
+	killedAt time.Time
 }
 
 // Seed sets the state the watcher starts from: what the supervisor
@@ -125,6 +139,20 @@ func (w *Watcher) Stalled(after time.Duration) bool {
 	defer w.mu.Unlock()
 
 	return !w.busySince.IsZero() && w.now().Sub(w.busySince) > after
+}
+
+// Unanswered reports whether the daemon has not answered the watcher
+// for longer than after: its QMP calls have timed out since then, or an
+// observation has been under way since then. A daemon in that state,
+// one that is frozen, serves nothing and is killed (QN6).
+func (w *Watcher) Unanswered(after time.Duration) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	now := w.now()
+
+	return !w.silentSince.IsZero() && now.Sub(w.silentSince) > after ||
+		!w.busySince.IsZero() && now.Sub(w.busySince) > after
 }
 
 // Err is the error of the last observation, nil when it succeeded.
@@ -182,7 +210,14 @@ func (w *Watcher) Run(ctx context.Context, events <-chan qmp.Event) error {
 // from an event) and the LV's size; it asks for growth, suspends or
 // releases, and arms the mark that comes next.
 func (w *Watcher) Observe(ctx context.Context, seen int64) error {
-	stats, err := w.Monitor.QueryNodeStats(ctx)
+	start := w.now()
+
+	qctx, cancel := context.WithTimeout(ctx, orDefault(w.QMPTimeout, DefaultQMPTimeout))
+	defer cancel()
+
+	stats, err := w.Monitor.QueryNodeStats(qctx)
+	w.answered(ctx, start, err)
+
 	if err != nil {
 		return errors.Wrap(err, "qsd: poll the highest written offset")
 	}
@@ -227,7 +262,47 @@ func (w *Watcher) Observe(ctx context.Context, seen int64) error {
 		}
 	}
 
-	return w.save(before, w.arm(ctx, now.Highest, size))
+	return w.save(before, w.arm(qctx, now.Highest, size))
+}
+
+// answered records whether the daemon answered a QMP call of the
+// observation that began at start: a call that ran out of QMPTimeout,
+// while the watcher itself was not being stopped, is one it did not.
+func (w *Watcher) answered(ctx context.Context, start time.Time, err error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	switch {
+	case err == nil:
+		w.silentSince = time.Time{}
+	case errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil && w.silentSince.IsZero():
+		w.silentSince = start
+	}
+}
+
+// markKilled records that the daemon was killed for not answering and
+// reports whether this is the first time.
+func (w *Watcher) markKilled() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if !w.killedAt.IsZero() {
+		return false
+	}
+
+	w.killedAt = w.now()
+
+	return true
+}
+
+// stuckAfterKill reports whether an observation is still under way
+// longer than after since the daemon was killed: what holds it is not
+// the daemon, and nothing below the supervisor ends it.
+func (w *Watcher) stuckAfterKill(after time.Duration) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	return !w.killedAt.IsZero() && !w.busySince.IsZero() && w.now().Sub(w.killedAt) > after
 }
 
 // interval is the time to the next poll.
@@ -259,6 +334,11 @@ func (w *Watcher) arm(ctx context.Context, highest, size int64) error {
 
 	err := w.Monitor.SetWriteThreshold(ctx, daemon.NodeProtocol, threshold)
 	if err != nil {
+		// Its deadline is QMPTimeout's: the watcher's own end cancels.
+		if errors.Is(err, context.DeadlineExceeded) && w.silentSince.IsZero() {
+			w.silentSince = w.now()
+		}
+
 		return errors.Wrap(err, "qsd: arm the write threshold")
 	}
 

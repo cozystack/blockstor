@@ -42,6 +42,8 @@ type rig struct {
 	clock *fakeClock
 	// dmTimeout is the supervisor's DMTimeout.
 	dmTimeout time.Duration
+	// daemonStall and qmpTimeout override the supervisor's.
+	daemonStall, qmpTimeout time.Duration
 	// retry overrides the retry period of the actors.
 	retry time.Duration
 	// handoverWait is the HandoverWait of the pods of bootPod.
@@ -84,6 +86,7 @@ func (r *rig) boot() {
 		Locks:      r.w, HolderPoll: 2 * time.Millisecond, HolderScan: r.holderScan,
 		LocklessAfter: 100 * time.Millisecond, HolderConfirm: 10 * time.Millisecond,
 		Clock: r.clock, DMTimeout: r.dmTimeout, Log: r.log,
+		DaemonStall: r.daemonStall, QMPTimeout: r.qmpTimeout,
 	}
 	if sup.HolderScan == 0 {
 		sup.HolderScan = 10 * time.Millisecond
@@ -615,36 +618,154 @@ func TestValidateRefusesASpecItCannotKeepSafe(t *testing.T) {
 // keep sync imported for the fakes' users.
 var _ sync.Locker = (*sync.Mutex)(nil)
 
-// QN6: an observation that does not return makes the supervisor hung,
-// so that the liveness probe restarts it; a watcher waiting for its next
-// poll is not hung.
-func TestLiveFindsAHungWatcher(t *testing.T) {
+// stallRig is a rig whose daemons are killed after 60 ms without an
+// answer to their watcher, each QMP call bounded at 10 ms, and the log
+// it writes.
+func stallRig(t *testing.T) (*rig, *syncBuffer) {
+	t.Helper()
+
+	var logged syncBuffer
+
 	r := newRig(t)
-	r.sup.Stall = 30 * time.Millisecond
+	r.daemonStall, r.qmpTimeout = 60*time.Millisecond, 10*time.Millisecond
+	r.log = slog.New(slog.NewTextHandler(&logged, nil))
+	r.stop()
+	r.sup.Shutdown(context.Background())
+	r.boot()
 	r.grant()
+
+	return r, &logged
+}
+
+// QN6: a daemon that leaves its watcher without an answer, a frozen one,
+// is killed alone once DaemonStall passed, and the volume takes the
+// usual exit path: a new image daemon while the permit exists. The
+// liveness probe holds throughout, and no other volume is touched.
+func TestAStalledDaemonIsKilledAlone(t *testing.T) {
+	r, logged := stallRig(t)
+
+	other := r.spec
+	other.Name, other.DMName = "bsq-other", "bs-other"
+
+	if err := r.perm.Grant(other.Name); err != nil {
+		t.Fatal(err)
+	}
+
+	r.w.mu.Lock()
+	r.w.qmpGates = map[string]chan struct{}{name: make(chan struct{})}
+	r.w.mu.Unlock()
+
+	for _, spec := range []*supervisor.VolumeSpec{&r.spec, &other} {
+		if _, err := r.sup.Put(context.Background(), spec); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	killedOf := func(n string) int {
+		r.w.mu.Lock()
+		defer r.w.mu.Unlock()
+
+		return len(slices.DeleteFunc(slices.Clone(r.w.killed), func(k string) bool { return k != n }))
+	}
+
+	eventually(t, "the frozen daemon killed and started again", func() bool {
+		return killedOf(name) >= 1 && r.status().Running && r.status().StallKills >= 1
+	})
+
+	never(t, "a liveness failure or a kill of the other volume", func() bool {
+		return r.sup.Live(context.Background()) != nil || killedOf(other.Name) != 0
+	})
+
+	if !r.statusOf(other.Name).Running || r.statusOf(other.Name).StallKills != 0 {
+		t.Fatalf("the other volume %+v", r.statusOf(other.Name))
+	}
+
+	if !strings.Contains(logged.String(), "daemon does not answer; killed") {
+		t.Fatalf("no log of the kill: %s", logged.String())
+	}
+
+	// The daemon answers again: no further kill.
+	r.w.mu.Lock()
+	close(r.w.qmpGates[name])
+	r.w.mu.Unlock()
+
+	time.Sleep(100 * time.Millisecond)
+
+	settled := killedOf(name)
+	never(t, "a kill of a daemon that answers", func() bool { return killedOf(name) != settled })
+}
+
+// QN6: each daemon that does not answer is killed once, not on every
+// round of the stall check; with the permit gone nothing restarts, as
+// after any crash, and nothing is killed again.
+func TestAStalledDaemonIsKilledOnce(t *testing.T) {
+	r, _ := stallRig(t)
+
+	r.w.mu.Lock()
+	r.w.qmpGates = map[string]chan struct{}{name: make(chan struct{})}
+	r.w.mu.Unlock()
+
+	t.Cleanup(func() {
+		r.w.mu.Lock()
+		close(r.w.qmpGates[name])
+		r.w.mu.Unlock()
+	})
 
 	if _, err := r.sup.Put(context.Background(), &r.spec); err != nil {
 		t.Fatal(err)
 	}
 
-	time.Sleep(60 * time.Millisecond)
+	r.revoke()
 
-	if err := r.sup.Live(context.Background()); err != nil {
-		t.Fatalf("an idle watcher: %v", err)
-	}
-
-	gate := make(chan struct{})
+	// A kill that takes a while, as one of a process the kernel is slow
+	// to reap: the stall check runs several rounds meanwhile.
 	r.w.mu.Lock()
-	r.w.qmpGate = gate
+	r.w.onKill = func(string) { time.Sleep(100 * time.Millisecond) }
 	r.w.mu.Unlock()
 
-	// The daemon restarts, and the new watcher's first query hangs.
-	r.w.lastHandle().die()
+	eventually(t, "the frozen daemon killed", func() bool { return r.status().StallKills == 1 })
+	never(t, "a second kill", func() bool {
+		r.w.mu.Lock()
+		defer r.w.mu.Unlock()
+
+		return len(r.w.killed) > 1
+	})
+
+	if st := r.status(); st.StallKills != 1 || st.Blocked != "NoPermit" {
+		t.Fatalf("status %+v", st)
+	}
+}
+
+// QN6: a watcher that still observes Stall after its daemon was killed
+// is held by something below the supervisor that no kill ends; that is
+// the supervisor hung, and the liveness probe fails until it returns.
+func TestLiveFailsWhenAWatcherOutlivesItsDaemon(t *testing.T) {
+	r, _ := stallRig(t)
+	r.sup.Stall = 50 * time.Millisecond
+
+	hang := make(chan struct{})
+	r.w.mu.Lock()
+	r.w.qmpHang = hang
+	r.w.mu.Unlock()
+
+	if _, err := r.sup.Put(context.Background(), &r.spec); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.sup.Live(context.Background()); err != nil {
+		t.Fatalf("live before the stall: %v", err)
+	}
+
+	eventually(t, "the daemon killed", func() bool { return r.status().StallKills >= 1 })
 	eventually(t, "the hang found", func() bool {
 		return errors.Is(r.sup.Live(context.Background()), supervisor.ErrHung)
 	})
 
-	close(gate)
+	r.w.mu.Lock()
+	r.w.qmpHang = nil
+	r.w.mu.Unlock()
+	close(hang)
+
 	eventually(t, "live again", func() bool { return r.sup.Live(context.Background()) == nil })
 }
 
