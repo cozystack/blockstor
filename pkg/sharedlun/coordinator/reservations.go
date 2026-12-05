@@ -54,7 +54,18 @@ const (
 	// EventExtendFailed, on a SharedVolume: its LV could not be grown
 	// (docs/shared-lun-qcow2.md 7.4).
 	EventExtendFailed = "ExtendFailed"
+	// EventCreateFailed, on a SharedVolume: its LV could not be
+	// created; the reason InsufficientSpace names the sizes.
+	EventCreateFailed = "CreateFailed"
+	// EventSpaceTaken, on a SharedVolume: its LV was created while a
+	// writer of the space waits for room to extend (QN5: no space is
+	// reserved for writers).
+	EventSpaceTaken = "SpaceTakenFromWriters"
 )
+
+// ReasonInsufficientSpace: a volume's LV does not fit in the free
+// space of its volume group.
+const ReasonInsufficientSpace = "InsufficientSpace"
 
 // Reasons of the Reservations condition.
 const (

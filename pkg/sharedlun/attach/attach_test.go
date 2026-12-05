@@ -21,6 +21,7 @@ package attach_test
 import (
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -264,6 +265,24 @@ func TestMakeAvailableNotReady(t *testing.T) {
 	_, err := attach.MakeAvailable(vol, "b", reports(), attach.Options{})
 	if !errors.Is(err, attach.ErrNotReady) {
 		t.Fatalf("err %v, want ErrNotReady", err)
+	}
+}
+
+// X1: an attach that waits for a volume the coordinator could not
+// create says why.
+func TestMakeAvailableNotReadySaysWhy(t *testing.T) {
+	t.Parallel()
+
+	vol := volume(v1alpha1.SharedVolumeFormatQcow2, v1alpha1.SharedVolumeAttach{})
+	vol.Status.Phase = ""
+	vol.Status.Conditions = []metav1.Condition{{
+		Type: v1alpha1.SharedVolumeConditionCreated, Status: metav1.ConditionFalse, Reason: "InsufficientSpace",
+		Message: "the LV needs 8192 KiB and volume group san_a has 1024 KiB free",
+	}}
+
+	_, err := attach.MakeAvailable(vol, "b", reports(), attach.Options{})
+	if !errors.Is(err, attach.ErrNotReady) || !strings.Contains(err.Error(), "InsufficientSpace: the LV needs 8192 KiB") {
+		t.Fatalf("err %v", err)
 	}
 }
 
