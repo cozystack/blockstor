@@ -223,20 +223,21 @@ func (v *volume) detach(ctx context.Context) error {
 
 // detached ends a removal: a drain daemon started while it waited serves
 // a device that is gone and is stopped; an error of the removal counts
-// only while the device is still there.
+// only while the device is still there. The end of the drain daemon with
+// its device is logged, as its start is.
 func (v *volume) detached(served Handle, err error) error {
 	if v.handle != served {
 		v.sup.Daemons.Kill(v.handle)
 	}
 
-	if err == nil {
-		return nil
+	if err != nil {
+		exists, existsErr := v.sup.Host.VDUSEExists(v.rec.Spec.Name)
+		if existsErr != nil || exists {
+			return err
+		}
 	}
 
-	exists, existsErr := v.sup.Host.VDUSEExists(v.rec.Spec.Name)
-	if existsErr == nil && !exists {
-		return nil
-	}
+	v.sup.logInfo("daemon exited", "volume", v.rec.Spec.Name, "kind", "drain", "during", "removal done")
 
-	return err
+	return nil
 }
