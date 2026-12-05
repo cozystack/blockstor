@@ -777,7 +777,9 @@ func TestMoveWriter(t *testing.T) {
 		{"the wait is from an older epoch", qcow2, cur, reports(waiting(4), gaveUp), false},
 		{"one node", qcow2, v1alpha1.SharedVolumeAttach{Epoch: 5, Nodes: []string{"a"}, WriterNode: "a"}, reports(waiting(5), gaveUp), false},
 		{"raw", v1alpha1.SharedVolumeFormatRaw, v1alpha1.SharedVolumeAttach{Epoch: 5, Nodes: []string{"a", "b"}}, reports(waiting(5), gaveUp), false},
-		{"a probe waits while the source released", qcow2, cur, reports(withHolder(waiting(5), unlocked), withHolder(gaveUp, released)), false},
+		{"inc1: a target waits before its lock, the source gave the image up", qcow2, cur, reports(withHolder(waiting(5), unlocked), withHolder(gaveUp, released)), true},
+		{"inc1: the same after a restart of the source's pod", qcow2, cur, reports(withHolder(waiting(5), noLocks), withHolder(gaveUp, unlocked)), true},
+		{"a waiting target never moves a writer whose QEMU locked again", qcow2, cur, reports(withHolder(waiting(5), unlocked), withHolder(gaveUp, locked)), false},
 		{"the target's QEMU locked", qcow2, cur, reports(withHolder(waiting(5), locked), withHolder(gaveUp, released)), true},
 		{"the writer's QEMU is gone", qcow2, cur, reports(withHolder(waiting(5), unlocked), withHolder(gaveUp, noHolder)), true},
 	}

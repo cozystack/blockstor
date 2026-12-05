@@ -4,6 +4,7 @@ package supervisor
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"time"
 
@@ -82,6 +83,21 @@ const (
 	DefaultHolderConfirm = 60 * time.Millisecond
 )
 
+// HolderHistory is what the holders of a device did that their locks
+// of the moment do not show: a write lock they dropped (a migration
+// source after its inactivation is WriteReleased, not Unlocked) and any
+// lock at all (a holder that took one is never taken for locking=off).
+// It is kept in the state directory, so that a restarted pod reads the
+// same state for the same processes (inc1); it applies only while one
+// of PIDs still holds the device with the same device number.
+type HolderHistory struct {
+	Rdev     uint64    `json:"rdev"`
+	PIDs     []int     `json:"pids"`
+	Since    time.Time `json:"since"`
+	AnyLock  bool      `json:"anyLock"`
+	HadWrite bool      `json:"hadWrite"`
+}
+
 // holderTrack is the history of one device's holders: the state needs
 // more than the locks of the moment.
 type holderTrack struct {
@@ -93,6 +109,10 @@ type holderTrack struct {
 	anyLock  bool
 	hadWrite bool
 	state    Holder
+	// recorded is the history read back at the start of the pod, until
+	// the first holders are seen; saved is the history last written.
+	recorded *HolderHistory
+	saved    *HolderHistory
 	// leaving is when the state first read as something other than
 	// WriteLocked while WriteLocked is published.
 	leaving time.Time
@@ -111,6 +131,8 @@ func (h *holderTrack) classify(now time.Time, fds []holders.FD, unknown bool, lo
 	if len(fds) == 0 {
 		return HolderNone
 	}
+
+	h.resume(fds)
 
 	if h.since.IsZero() {
 		h.since = now
@@ -135,6 +157,43 @@ func (h *holderTrack) classify(now time.Time, fds []holders.FD, unknown bool, lo
 	default:
 		return HolderUnlocked
 	}
+}
+
+// resume takes the recorded history over when one of its processes
+// still holds the device: the same QEMU, seen by a restarted pod.
+func (h *holderTrack) resume(fds []holders.FD) {
+	rec := h.recorded
+	if rec == nil {
+		return
+	}
+
+	h.recorded = nil
+
+	if rec.Rdev != h.rdev || !slices.ContainsFunc(fds, func(fd holders.FD) bool { return slices.Contains(rec.PIDs, fd.PID) }) {
+		return
+	}
+
+	h.since, h.anyLock, h.hadWrite = rec.Since, rec.AnyLock, rec.HadWrite
+}
+
+// history is the history to keep for the track, nil when there is none
+// worth keeping.
+func (h *holderTrack) history() *HolderHistory {
+	if !h.anyLock && !h.hadWrite {
+		return nil
+	}
+
+	pids := []int{}
+
+	for i := range h.fds {
+		if !slices.Contains(pids, h.fds[i].PID) {
+			pids = append(pids, h.fds[i].PID)
+		}
+	}
+
+	slices.Sort(pids)
+
+	return &HolderHistory{Rdev: h.rdev, PIDs: pids, Since: h.since, AnyLock: h.anyLock, HadWrite: h.hadWrite}
 }
 
 // observe folds the holders of now into the track and returns the state
@@ -425,7 +484,8 @@ func (s *Supervisor) trackDevice(watch *holderWatch, name string, dev device) bo
 	track := watch.tracks[name]
 	full := false
 
-	if track == nil {
+	fresh := track == nil
+	if fresh {
 		track = &holderTrack{}
 		watch.tracks[name] = track
 		full = true
@@ -437,8 +497,15 @@ func (s *Supervisor) trackDevice(watch *holderWatch, name string, dev device) bo
 	}
 
 	if track.rdev != rdev || track.dmName != dev.dmName {
-		*track = holderTrack{rdev: rdev, dmName: dev.dmName, state: track.state}
+		*track = holderTrack{rdev: rdev, dmName: dev.dmName, state: track.state, saved: track.saved}
 		full = true
+	}
+
+	if fresh {
+		// What the file says until the holders are seen; saved too, so
+		// that a history that no longer applies is rewritten or removed.
+		track.recorded = s.recordedHolders(name)
+		track.saved = track.recorded
 	}
 
 	if open := s.marks.openCount(dev.dmName); open != track.open {
@@ -447,6 +514,55 @@ func (s *Supervisor) trackDevice(watch *holderWatch, name string, dev device) bo
 	}
 
 	return full
+}
+
+// recordedHolders reads the holders' history of name kept by an earlier
+// pod; one that cannot be read is none.
+func (s *Supervisor) recordedHolders(name string) *HolderHistory {
+	hist, ok, err := s.Store.Holders(name)
+	if err != nil {
+		s.logf("read the holders' history", "volume", name, "err", err)
+
+		return nil
+	}
+
+	if !ok {
+		return nil
+	}
+
+	return &hist
+}
+
+// keepHistory writes the track's history when it changed, so that a
+// restarted pod reads the same state for the same holders.
+func (s *Supervisor) keepHistory(name string, track *holderTrack) {
+	// A walk that failed says nothing about the history.
+	if track.state == HolderUnknown {
+		return
+	}
+
+	next := track.history()
+	if sameHistory(next, track.saved) {
+		return
+	}
+
+	err := s.Store.SaveHolders(name, next)
+	if err != nil {
+		s.logf("keep the holders' history", "volume", name, "err", err)
+
+		return
+	}
+
+	track.saved = next
+}
+
+func sameHistory(next, saved *HolderHistory) bool {
+	if next == nil || saved == nil {
+		return next == saved
+	}
+
+	return next.Rdev == saved.Rdev && slices.Equal(next.PIDs, saved.PIDs) && next.Since.Equal(saved.Since) &&
+		next.AnyLock == saved.AnyLock && next.HadWrite == saved.HadWrite
 }
 
 // scan walks every process and fills fresh. A walk that fails makes
@@ -493,6 +609,10 @@ func (s *Supervisor) publish(now time.Time, watch *holderWatch, fresh map[string
 		if invisible {
 			*track = holderTrack{rdev: track.rdev, dmName: track.dmName, open: track.open}
 			state = ""
+		}
+
+		if !invisible {
+			s.keepHistory(name, track)
 		}
 
 		s.setUnknown(name, state == HolderUnknown)

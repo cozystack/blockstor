@@ -210,20 +210,19 @@ func TestSharedQcow2WriterMovesOnlyAfterTheGiveUp(t *testing.T) {
 	})
 
 	// QN8, through the API server's validation of the holder state: a
-	// probe waits on worker-2 while worker-1's QEMU has released its
-	// write lock (inside a migration's switchover window) and has given
-	// the image up; the writer does not move for the probe. It moves
-	// once worker-2's QEMU takes the write lock.
-	e.takeoverReport(t, w1, takeoverReport{epoch: 4, holder: blockstoriov1alpha1.ResourceSharedHolderWriteReleased})
+	// request waits on worker-2 while worker-1's QEMU, which gave the
+	// image up, has the write lock again (a cancelled migration); the
+	// writer does not move. Once worker-1's QEMU released the lock and
+	// worker-1 stands by with the image closed, the request asks for it
+	// whatever the holders say, before worker-2's QEMU locks (inc1).
+	e.takeoverReport(t, w1, takeoverReport{epoch: 4, holder: blockstoriov1alpha1.ResourceSharedHolderWriteLocked})
 	e.takeoverReport(t, w2, takeoverReport{
 		epoch: 4, waiting: true, holder: blockstoriov1alpha1.ResourceSharedHolderUnlocked,
 	})
-	stays("a probe waits on the target", w1, 4)
+	stays("the writer's QEMU locked again", w1, 4)
 
-	e.takeoverReport(t, w2, takeoverReport{
-		epoch: 4, waiting: true, holder: blockstoriov1alpha1.ResourceSharedHolderWriteLocked,
-	})
-	attachEventually(t, attachWithin, "the writer moves to the QEMU that locked", func() bool {
+	e.takeoverReport(t, w1, takeoverReport{epoch: 4, holder: blockstoriov1alpha1.ResourceSharedHolderWriteReleased})
+	attachEventually(t, attachWithin, "the writer moves to the target that waits", func() bool {
 		cur := e.takeoverAttach(t)
 
 		return cur.WriterNode == w2 && cur.Epoch == 5

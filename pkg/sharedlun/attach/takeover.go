@@ -19,7 +19,10 @@ import (
 //     the source after its inactivation, a quarter of a second before
 //     the switchover (X9, F5);
 //   - a writer that gave the image up takes it back only when its own
-//     holder has the write lock again (a cancelled migration).
+//     holder has the write lock again (a cancelled migration);
+//   - once the writer reports the image closed, requests that wait on
+//     the other member ask for it whatever the holders say: the
+//     switchover window ends there, and nothing is taken from anybody.
 //
 // Where the locks say nothing the requests alone decide, as before: no
 // holder on the writer's device, a writer's holder without any lock
@@ -75,8 +78,22 @@ func TakeoverAsked(vol *v1alpha1.SharedVolume, node string, writerHolder v1alpha
 		return false
 	}
 
+	writer, _ := reports.Lookup(node)
+
 	return rep.Shared.Holder == "" || rep.Shared.Holder == v1alpha1.ResourceSharedHolderWriteLocked ||
-		lockless(writerHolder)
+		lockless(writerHolder) || closedAt(writer.Shared, vol.Spec.Attach.Epoch)
+}
+
+// closedAt reports whether a member's report says that it gave the image
+// up at epoch: Active there with the image closed. Requests that wait
+// on the other member then take nothing from anybody, so they ask for
+// the image whatever the holders say. Without that, a target whose
+// requests wait before its QEMU takes the write lock hangs with the
+// source that gave the image up at its inactivation: neither asks, and
+// nothing bounds the switchover window (inc1).
+func closedAt(rep *v1alpha1.ResourceSharedStatus, epoch int64) bool {
+	return rep != nil && rep.ObservedEpoch == epoch && rep.State == v1alpha1.ResourceSharedStateActive &&
+		rep.ImageOpenEpoch == nil
 }
 
 // GivesUp reports whether node, the writer of a qcow2 volume whose own

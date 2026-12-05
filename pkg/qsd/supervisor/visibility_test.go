@@ -308,6 +308,126 @@ func TestGiveUpAfterAKillDrainsTheLog(t *testing.T) {
 	}
 }
 
+// inc1: a pod killed while its image daemon had requests in flight
+// leaves them in the reconnect log, and the next daemon on the device
+// would resubmit them. The new pod, without the permit, fails them with
+// a drain daemon, at its start and before it answers a give-up, instead
+// of letting a later image daemon write them after the other node did.
+func TestStrandedRequestsAfterAPodKill(t *testing.T) {
+	for _, standby := range []bool{false, true} {
+		t.Run(map[bool]string{false: "at the start", true: "at the give-up"}[standby], func(t *testing.T) {
+			r := newRig(t)
+			r.grant()
+
+			if _, err := r.sup.Put(context.Background(), &r.spec); err != nil {
+				t.Fatal(err)
+			}
+
+			// SIGKILL of the pod: the daemon dies with requests in
+			// flight, nothing quits.
+			r.w.set(r.w.inflight, "/dev/vdz", 1)
+			r.stop()
+			r.w.lastHandle().die()
+			r.revoke()
+
+			if standby {
+				r.w.mu.Lock()
+				r.w.failOn = daemon.KindDrain
+				r.w.mu.Unlock()
+			}
+
+			r.boot()
+
+			if !standby {
+				eventually(t, "the drain daemon", func() bool { return slices.Contains(r.w.callLog(), "attach drain") })
+
+				return
+			}
+
+			// The start's drain failed; the give-up drains again.
+			eventually(t, "the start's drain", func() bool { return slices.Contains(r.w.callLog(), "attach drain") })
+			r.w.mu.Lock()
+			r.w.failOn = ""
+			r.w.mu.Unlock()
+
+			r.sup.LogDrainWait = time.Second
+			before := len(r.w.callLog())
+			done := make(chan error, 1)
+
+			go func() {
+				_, err := r.sup.Standby(context.Background(), &r.spec)
+				done <- err
+			}()
+
+			eventually(t, "the give-up's drain", func() bool {
+				return slices.Contains(r.w.callLog()[before:], "attach drain")
+			})
+
+			select {
+			case err := <-done:
+				t.Fatalf("answered with requests in flight: %v", err)
+			case <-time.After(20 * time.Millisecond):
+			}
+
+			r.w.set(r.w.inflight, "/dev/vdz", 0)
+
+			var err error
+
+			eventually(t, "the answer", func() bool {
+				select {
+				case err = <-done:
+					return true
+				default:
+					return false
+				}
+			})
+
+			if err != nil {
+				t.Fatalf("standby: %v", err)
+			}
+
+			if image := slices.Index(r.w.callLog()[before:], "attach image"); image >= 0 {
+				t.Fatalf("an image daemon started without the permit: %v", r.w.callLog()[before:])
+			}
+		})
+	}
+}
+
+// inc1: requests that wait on an armed standby device are a member's
+// ask for the image, not what a dead image daemon left: a restart of
+// the pod, a serve refused for want of the permit, and a stand-by again
+// leave them waiting, and no drain daemon fails them.
+func TestWaitingOnAStandbyAreNotStranded(t *testing.T) {
+	r := newRig(t)
+	r.armAtStart = true
+	r.stop()
+	r.sup.Shutdown(context.Background())
+	r.boot()
+	r.standby()
+
+	r.w.set(r.w.inflight, "/dev/vdz", 2)
+	r.w.setOpen(dmName, 1)
+
+	r.stop()
+	r.boot()
+
+	before := len(r.w.callLog())
+
+	if _, err := r.sup.Put(context.Background(), &r.spec); err == nil {
+		t.Fatal("served without a permit")
+	}
+
+	r.standby()
+
+	never(t, "a drain daemon on the waiting requests", func() bool {
+		return slices.Contains(r.w.callLog()[before:], "attach drain")
+	})
+
+	if st := r.status(); !st.Waiting || st.Standby != supervisor.StandbyArmed {
+		t.Fatalf("status = %+v", st)
+	}
+}
+
 // m7: without debugfs, flushes are not counted, and the pod says so.
 func TestNoDebugfsIsReported(t *testing.T) {
 	r := newRig(t)

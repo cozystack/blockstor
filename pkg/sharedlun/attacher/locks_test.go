@@ -22,6 +22,7 @@ const (
 	unlocked      = crdv1alpha1.ResourceSharedHolderUnlocked
 	noHolder      = crdv1alpha1.ResourceSharedHolderNone
 	unknownHolder = crdv1alpha1.ResourceSharedHolderUnknown
+	noLocks       = crdv1alpha1.ResourceSharedHolderNoLocks
 )
 
 // pair is a two-node qcow2 volume: self (A) the writer, serving, and
@@ -319,6 +320,65 @@ func TestStuckProbeIsDrained(t *testing.T) {
 
 			if rep := sharedOf(p.e.replica(t, other)); rep.Waiting == tc.drained {
 				t.Fatalf("B's report %+v after drained=%v", rep, tc.drained)
+			}
+		})
+	}
+}
+
+// inc1: the target's requests wait before its QEMU takes the write
+// lock, after the source gave the image up at its inactivation. They
+// ask for the image and get it, also when the source's pod restarted
+// and lost the source's lock history, and they are never failed while
+// the writer stands by with the image closed.
+func TestTargetThatWaitsBeforeItsLock(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now()
+
+	for _, tc := range []struct {
+		name         string
+		holder       crdv1alpha1.ResourceSharedHolder
+		writerHolder crdv1alpha1.ResourceSharedHolder
+		waited       time.Duration
+	}{
+		{"right after the inactivation", unlocked, writeReleased, 0},
+		{"after a restart of the source's pod", noLocks, unlocked, 17 * time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			p := newPair(t)
+			p.attB.Now = func() time.Time { return now }
+
+			p.fb.holder = unlocked
+			p.syncB(t)
+
+			// The source's inactivation gives the image up.
+			p.fa.holder = writeReleased
+			p.syncA(t)
+
+			if p.imageA(t) != nil {
+				t.Fatal("the source kept the image after its inactivation")
+			}
+
+			p.fa.holder = tc.writerHolder
+			p.syncA(t)
+
+			p.fb.holder, p.fb.waiting, p.fb.waitingSince = tc.holder, true, now.Add(-tc.waited)
+			p.syncB(t)
+
+			if p.fb.refused > 0 {
+				t.Fatal("the target's requests were failed while the source stood by with the image closed")
+			}
+
+			if !p.move(t) {
+				t.Fatal("the writer did not move to the target that waits")
+			}
+
+			p.syncB(t)
+
+			if open := p.imageB(t); open == nil || *open != 4 {
+				t.Fatalf("the target has no image: %+v", sharedOf(p.e.replica(t, other)))
 			}
 		})
 	}
