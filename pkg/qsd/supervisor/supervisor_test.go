@@ -42,6 +42,8 @@ type rig struct {
 	clock *fakeClock
 	// dmTimeout is the supervisor's DMTimeout.
 	dmTimeout time.Duration
+	// retry overrides the retry period of the actors.
+	retry time.Duration
 	// handoverWait is the HandoverWait of the pods of bootPod.
 	handoverWait time.Duration
 	// log, when set, is the supervisor's Log.
@@ -93,6 +95,10 @@ func (r *rig) boot() {
 
 	if r.lockless != 0 {
 		sup.LocklessAfter = r.lockless
+	}
+
+	if r.retry != 0 {
+		sup.Retry = r.retry
 	}
 	r.sup = sup
 

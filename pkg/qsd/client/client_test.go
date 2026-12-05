@@ -406,7 +406,8 @@ func TestPutListStop(t *testing.T) {
 		t.Fatalf("still listed: %+v", list)
 	}
 
-	want := []string{"attach image", "dm create", "dm remove", "detach"}
+	// The device goes behind a drain daemon, never the image one (X8).
+	want := []string{"attach image", "dm create", "dm remove", "quit", "attach drain", "detach"}
 	if got := r.node.seen(); !slices.Equal(got, want) {
 		t.Fatalf("events %v, want %v", got, want)
 	}

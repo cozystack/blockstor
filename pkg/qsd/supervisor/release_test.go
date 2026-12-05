@@ -45,6 +45,9 @@ func startedStop(t *testing.T, inflight int64, bound time.Duration) (*rig, func(
 
 	r := newRig(t)
 	r.dmTimeout = bound
+	// The stop alone acts: no retry restarts the volume or rewrites
+	// its status meanwhile.
+	r.retry = time.Hour
 	r.stop()
 	r.sup.Shutdown(context.Background())
 	r.boot()
