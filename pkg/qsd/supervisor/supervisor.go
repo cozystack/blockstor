@@ -622,6 +622,13 @@ func (s *Supervisor) logChange(msg string, args ...any) {
 	}
 }
 
+// logInfo logs an event of a daemon's life, such as its exit or start.
+func (s *Supervisor) logInfo(msg string, args ...any) {
+	if s.Log != nil {
+		s.Log.Info(msg, args...)
+	}
+}
+
 // logf logs a background problem; one that repeats unchanged is logged
 // once per LogRepeat, with the count of the times it was held back.
 func (s *Supervisor) logf(msg string, args ...any) {
@@ -849,7 +856,7 @@ func (v *volume) handleRequest(ctx context.Context, req *request) result {
 	case opPut:
 		return v.put(ctx, req.spec)
 	case opStop:
-		return result{err: v.stop(ctx)}
+		return result{err: v.note(v.stop(ctx))}
 	case opKill:
 		return result{err: v.kill(ctx)}
 	case opShutdown:
@@ -1033,6 +1040,7 @@ func (v *volume) startImage(ctx context.Context) error {
 	}
 
 	v.handle, v.disk, v.ready, v.started = handle, disk, false, time.Now()
+	v.sup.logInfo("daemon started", "volume", name, "kind", "image", "restarts", v.restarts)
 
 	return nil
 }
@@ -1360,6 +1368,14 @@ func (v *volume) stopWatcher() {
 // still exists (5.4); one that died within the retry interval of its
 // start waits for the next retry.
 func (v *volume) exited(ctx context.Context) {
+	kind := "image"
+	if isDrain(v.handle) {
+		kind = "drain"
+	}
+
+	v.sup.logInfo("daemon exited", "volume", v.rec.Spec.Name, "kind", kind, "restarts", v.restarts+1,
+		"teardown", v.rec.Teardown)
+
 	v.stopWatcher()
 	v.handle, v.ready = nil, false
 	v.restarts++
@@ -1423,31 +1439,6 @@ func (v *volume) stop(ctx context.Context) error {
 	}
 
 	return v.forget()
-}
-
-// release takes the kernel device down: through the running daemon, or
-// through a drain daemon when none runs.
-func (v *volume) release(ctx context.Context) error {
-	if v.handle == nil {
-		exists, err := v.sup.Host.VDUSEExists(v.rec.Spec.Name)
-		if err != nil || !exists {
-			return errors.WithStack(err)
-		}
-
-		err = v.startDrain(ctx)
-		if err != nil {
-			return err
-		}
-	}
-
-	err := v.sup.Daemons.Detach(ctx, v.handle)
-	if err != nil {
-		return errors.Wrapf(err, "qsd: tear down %s", v.rec.Spec.Name)
-	}
-
-	v.handle, v.ready = nil, false
-
-	return nil
 }
 
 func (v *volume) forget() error {
@@ -1533,6 +1524,7 @@ func (v *volume) startDrain(ctx context.Context) error {
 	}
 
 	v.handle, v.disk = drainHandle{handle}, disk
+	v.sup.logInfo("daemon started", "volume", drain.Name, "kind", "drain")
 
 	return nil
 }
@@ -1740,6 +1732,8 @@ func (v *volume) note(err error) error {
 		v.blocked = "HandoverStuck"
 	case errors.Is(err, ErrDMStuck):
 		v.blocked = "DeviceStuck"
+	case errors.Is(err, ErrNotDrained):
+		v.blocked = "Draining"
 	case errors.Is(err, ErrHeldByPeer):
 		v.blocked = "HeldByPeer"
 	}

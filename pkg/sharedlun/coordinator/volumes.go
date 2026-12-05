@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -66,6 +67,8 @@ func (c *Coordinator) reconcileVolumes(ctx context.Context, space *crdv1alpha1.S
 		openKib int64
 	)
 
+	starved := starvedWriters(list.Items, space.Name)
+
 	for i := range list.Items {
 		vol := &list.Items[i]
 		if vol.Spec.SharedSpaceID != space.Name {
@@ -81,7 +84,7 @@ func (c *Coordinator) reconcileVolumes(ctx context.Context, space *crdv1alpha1.S
 			lacking, err = c.extendVolume(ctx, space, devs, vol, lvs)
 			openKib += lacking
 		default:
-			err = c.createVolume(ctx, space, devs, vol, lvs)
+			err = c.createVolume(ctx, space, devs, vol, lvs, starved)
 		}
 
 		if err != nil {
@@ -115,7 +118,7 @@ func (c *Coordinator) lvs(ctx context.Context, space *crdv1alpha1.SharedSpace, d
 // write is acknowledged is the LV mapped here, wiped, and unmapped again;
 // creatingNode is cleared, the LV renamed and tagged, the volume Ready.
 func (c *Coordinator) createVolume(ctx context.Context, space *crdv1alpha1.SharedSpace, devs []string,
-	vol *crdv1alpha1.SharedVolume, lvs lvSet,
+	vol *crdv1alpha1.SharedVolume, lvs lvSet, starved []string,
 ) error {
 	if vol.Spec.Format == crdv1alpha1.SharedVolumeFormatQcow2 && c.cfg.Images == nil {
 		return c.setVolume(ctx, vol, func(status *crdv1alpha1.SharedVolumeStatus) {
@@ -140,12 +143,12 @@ func (c *Coordinator) createVolume(ctx context.Context, space *crdv1alpha1.Share
 		}
 	}
 
-	err := c.write(ctx, space, devs, "lvcreate "+tmp, func(ctx context.Context) error {
-		return c.cfg.LVM.LVCreate(ctx, space.Spec.VGName, devs, tmp, vol.Spec.PhysicalSizeKib, []string{vg.TagCreating})
-	})
+	err := c.createLV(ctx, space, devs, vol, tmp)
 	if err != nil {
-		return fmt.Errorf("lvcreate %s: %w", tmp, err)
+		return err
 	}
+
+	c.tookSpace(vol, starved)
 
 	err = c.setVolume(ctx, vol, func(status *crdv1alpha1.SharedVolumeStatus) {
 		status.Phase = crdv1alpha1.SharedVolumePhaseCreating
@@ -166,6 +169,98 @@ func (c *Coordinator) createVolume(ctx context.Context, space *crdv1alpha1.Share
 	}
 
 	return c.renameVolume(ctx, space, devs, vol, tmp, final)
+}
+
+// createLV is the lvcreate of the create; one that ran and failed is
+// recorded on the volume.
+func (c *Coordinator) createLV(ctx context.Context, space *crdv1alpha1.SharedSpace, devs []string,
+	vol *crdv1alpha1.SharedVolume, tmp string,
+) error {
+	var createErr error
+
+	err := c.write(ctx, space, devs, "lvcreate "+tmp, func(ctx context.Context) error {
+		createErr = c.cfg.LVM.LVCreate(ctx, space.Spec.VGName, devs, tmp, vol.Spec.PhysicalSizeKib, []string{vg.TagCreating})
+
+		return createErr //nolint:wrapcheck // wrapped with the LV below
+	})
+	if err == nil {
+		return nil
+	}
+
+	err = fmt.Errorf("lvcreate %s: %w", tmp, err)
+	if createErr != nil {
+		return errors.Join(err, c.createFailed(ctx, space, devs, vol, err))
+	}
+
+	return err
+}
+
+// createFailed records why the LV of vol could not be created: the
+// Created condition False with the reason, InsufficientSpace with the
+// sizes when the volume group has less free space than the LV needs, and
+// a Warning Event when the reason or its message changes. The volume's
+// phase stays as it was; the create is tried again on the next pass.
+func (c *Coordinator) createFailed(ctx context.Context, space *crdv1alpha1.SharedSpace, devs []string,
+	vol *crdv1alpha1.SharedVolume, cause error,
+) error {
+	cond := metav1.Condition{
+		Type: crdv1alpha1.SharedVolumeConditionCreated, Status: metav1.ConditionFalse,
+		Reason: "LVCreateFailed", Message: cause.Error(),
+	}
+
+	// The free space as the volume group has it now; the recorded one
+	// is of the last pass.
+	free := space.Status.FreeCapacity
+
+	info, err := c.cfg.LVM.ReadVG(ctx, space.Spec.VGName, devs)
+	if err == nil {
+		free = info.FreeKib
+	}
+
+	if free < vol.Spec.PhysicalSizeKib {
+		cond.Reason = ReasonInsufficientSpace
+		cond.Message = fmt.Sprintf("the LV needs %d KiB and volume group %s has %d KiB free: %s",
+			vol.Spec.PhysicalSizeKib, space.Spec.VGName, free, cause.Error())
+	}
+
+	if conditionHolds(vol.Status.Conditions, &cond) {
+		return nil
+	}
+
+	if c.cfg.Events != nil {
+		c.cfg.Events.Eventf(vol, nil, corev1.EventTypeWarning, EventCreateFailed, "Create", "%s: %s", cond.Reason, cond.Message)
+	}
+
+	return c.setVolume(ctx, vol, func(status *crdv1alpha1.SharedVolumeStatus) {
+		meta.SetStatusCondition(&status.Conditions, cond)
+	})
+}
+
+// starvedWriters names the volumes of the space whose LV could not be
+// extended: their writers wait for room (7.4).
+func starvedWriters(vols []crdv1alpha1.SharedVolume, spaceID string) []string {
+	var out []string
+
+	for i := range vols {
+		if vols[i].Spec.SharedSpaceID == spaceID &&
+			meta.IsStatusConditionTrue(vols[i].Status.Conditions, crdv1alpha1.SharedVolumeConditionExtendFailed) {
+			out = append(out, vols[i].Name)
+		}
+	}
+
+	return out
+}
+
+// tookSpace records a Warning Event on a volume whose LV was created
+// while writers of the space wait for room: no space is reserved for
+// them (QN5), so the create may take what they wait for.
+func (c *Coordinator) tookSpace(vol *crdv1alpha1.SharedVolume, starved []string) {
+	if len(starved) == 0 || c.cfg.Events == nil {
+		return
+	}
+
+	c.cfg.Events.Eventf(vol, nil, corev1.EventTypeWarning, EventSpaceTaken, "Create",
+		"created %d KiB while %s wait for room to extend", vol.Spec.PhysicalSizeKib, strings.Join(starved, ", "))
 }
 
 // renameVolume gives the new LV its name and finishes the create.

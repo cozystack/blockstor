@@ -31,6 +31,9 @@ import (
 	"slices"
 	"strings"
 
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
 	"github.com/cozystack/blockstor/api/v1alpha1"
 	"github.com/cozystack/blockstor/pkg/naming"
 	"github.com/cozystack/blockstor/pkg/sharedlun/reservation"
@@ -122,6 +125,17 @@ type Options struct {
 	SecondConsumerQcow2 bool
 }
 
+// notCreated is why the volume's LV is not created yet, as the
+// coordinator recorded it, for the error of an attach that waits.
+func notCreated(vol *v1alpha1.SharedVolume) string {
+	cond := meta.FindStatusCondition(vol.Status.Conditions, v1alpha1.SharedVolumeConditionCreated)
+	if cond == nil || cond.Status != metav1.ConditionFalse {
+		return ""
+	}
+
+	return fmt.Sprintf(" (%s: %s)", cond.Reason, cond.Message)
+}
+
 // Change is the outcome of a call: the attach value to write, and
 // whether it differs from the current one.
 type Change struct {
@@ -136,7 +150,7 @@ func MakeAvailable(vol *v1alpha1.SharedVolume, node string, reports Reports, opt
 	same := Change{Attach: *cur.DeepCopy()}
 
 	if vol.Status.Phase != v1alpha1.SharedVolumePhaseReady || !vol.DeletionTimestamp.IsZero() {
-		return same, fmt.Errorf("%w: shared volume %s is %q", ErrNotReady, vol.Name, vol.Status.Phase)
+		return same, fmt.Errorf("%w: shared volume %s is %q%s", ErrNotReady, vol.Name, vol.Status.Phase, notCreated(vol))
 	}
 
 	err := blockedByUnfenced(cur, node, reports)

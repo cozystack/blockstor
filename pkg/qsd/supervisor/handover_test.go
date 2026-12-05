@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -433,7 +434,9 @@ func TestHandOverRereadsTheRecord(t *testing.T) {
 	eventually(t, "the other volume on the new pod", func() bool { return next.sup.Ready() && running(next, other.Name) })
 	never(t, "the stopped volume served again", func() bool { return running(next, name) })
 
-	if got := len(r.w.attachedKinds()); got != 3 {
-		t.Fatalf("%d daemons started, want the two of the old pod and one", got)
+	// The stop removes the device behind a drain daemon (X8).
+	images := slices.DeleteFunc(r.w.attachedKinds(), func(k daemon.Kind) bool { return k == daemon.KindDrain })
+	if got := len(images); got != 3 {
+		t.Fatalf("%d image daemons started, want the two of the old pod and one", got)
 	}
 }

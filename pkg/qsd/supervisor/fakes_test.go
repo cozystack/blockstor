@@ -72,6 +72,9 @@ type world struct {
 	failOn   daemon.Kind
 	onKill   func(name string)
 	quitGate chan struct{}
+	// detachGate, when set, holds every Detach after it is logged, as
+	// a `vdpa dev del` that waits for requests in flight.
+	detachGate chan struct{}
 	// quitFail makes a quit of daemons of this kind fail, as one that
 	// does not stop within the timeout.
 	quitFail daemon.Kind
@@ -177,6 +180,14 @@ func (w *world) Detach(_ context.Context, handle supervisor.Handle) error {
 
 	w.mu.Lock()
 	w.log("detach " + string(fh.kind))
+	gate := w.detachGate
+	w.mu.Unlock()
+
+	if gate != nil {
+		<-gate
+	}
+
+	w.mu.Lock()
 	w.detached = append(w.detached, fh.name)
 	delete(w.vduse, fh.name)
 	delete(w.disks, fh.name)
