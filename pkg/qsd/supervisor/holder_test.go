@@ -62,6 +62,48 @@ func TestHolderFollowsQEMULocks(t *testing.T) {
 	waitHolder(t, r, seq, supervisor.HolderNone)
 }
 
+// inc1: a restart of the pod keeps what the holders did. A migration
+// source that dropped its write lock stays WriteReleased for the same
+// process, and is never taken for locking=off; a process that holds the
+// device after the restart and is not the one recorded gets no history.
+func TestHolderHistorySurvivesARestart(t *testing.T) {
+	r := newRig(t)
+	r.standby()
+
+	seq := waitHolder(t, r, 0, supervisor.HolderNone)
+
+	r.w.setHolders(qemu(100, true))
+	seq = waitHolder(t, r, seq, supervisor.HolderWriteLocked)
+
+	r.w.setHolders(qemu(100, false))
+	waitHolder(t, r, seq, supervisor.HolderWriteReleased)
+
+	r.stop()
+	r.boot()
+
+	eventually(t, "the source still released", func() bool { return r.status().Holder == supervisor.HolderWriteReleased })
+	r.advance(200 * time.Millisecond)
+	never(t, "the source read as another state", func() bool { return r.status().Holder != supervisor.HolderWriteReleased })
+
+	// Another process holds the device when the next pod starts.
+	r.stop()
+	r.w.setHolders(qemu(200, false))
+	r.boot()
+
+	eventually(t, "a new holder without history", func() bool { return r.status().Holder == supervisor.HolderUnlocked })
+	eventually(t, "its locks say nothing", func() bool { return r.status().Holder == supervisor.HolderNoLocks })
+
+	// Nothing holds the device: the history is forgotten, and the same
+	// process number later is a new holder.
+	r.w.setHolders()
+	eventually(t, "no holder", func() bool { return r.status().Holder == supervisor.HolderNone })
+	r.stop()
+	r.w.setHolders(qemu(100, false))
+	r.boot()
+
+	eventually(t, "no history after the holder left", func() bool { return r.status().Holder == supervisor.HolderUnlocked })
+}
+
 // A holder that never takes a lock is QEMU with locking=off or a
 // consumer that is not QEMU: after LocklessAfter the locks say nothing.
 // One that held a lock once is never taken for that.

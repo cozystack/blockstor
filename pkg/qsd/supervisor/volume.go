@@ -36,6 +36,7 @@ const MapperDir = "/dev/mapper/"
 const (
 	desiredDir = "desired"
 	watchDir   = "watch"
+	holderDir  = "holders"
 	dirMode    = 0o700
 	fileMode   = 0o600
 	// maxDMName is the longest device-mapper name the kernel takes,
@@ -217,9 +218,10 @@ func (s Store) Get(name string) (Record, bool, error) {
 	return rec, rec.Spec.Name == name, nil
 }
 
-// Remove forgets name: its spec and its watch state.
+// Remove forgets name: its spec, its watch state and its holders'
+// history.
 func (s Store) Remove(name string) error {
-	for _, path := range []string{s.path(desiredDir, name), s.path(watchDir, name)} {
+	for _, path := range []string{s.path(desiredDir, name), s.path(watchDir, name), s.path(holderDir, name)} {
 		err := os.Remove(path)
 		if err != nil && !os.IsNotExist(err) {
 			return errors.Wrapf(err, "qsd: forget %s", name)
@@ -245,6 +247,37 @@ func (s Store) Watch(name string) (WatchState, error) {
 // SaveWatch records the watch state of name.
 func (s Store) SaveWatch(name string, st *WatchState) error {
 	return writeJSON(s.path(watchDir, name), st)
+}
+
+// Holders returns the recorded holders' history of name, and false when
+// there is none.
+func (s Store) Holders(name string) (HolderHistory, bool, error) {
+	var hist HolderHistory
+
+	err := readJSON(s.path(holderDir, name), &hist)
+	if os.IsNotExist(errors.UnwrapAll(err)) {
+		return HolderHistory{}, false, nil
+	}
+
+	if err != nil {
+		return HolderHistory{}, false, err
+	}
+
+	return hist, true, nil
+}
+
+// SaveHolders records the holders' history of name; nil forgets it.
+func (s Store) SaveHolders(name string, hist *HolderHistory) error {
+	if hist == nil {
+		err := os.Remove(s.path(holderDir, name))
+		if err != nil && !os.IsNotExist(err) {
+			return errors.Wrapf(err, "qsd: forget the holders of %s", name)
+		}
+
+		return nil
+	}
+
+	return writeJSON(s.path(holderDir, name), hist)
 }
 
 func (s Store) path(dir, name string) string { return filepath.Join(s.Root, dir, name+".json") }
