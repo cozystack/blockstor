@@ -20,7 +20,9 @@ package controllers_test
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -32,6 +34,7 @@ import (
 	blockstoriov1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/satellite/controllers"
+	"github.com/cozystack/blockstor/pkg/sharedlun/member"
 	"github.com/cozystack/blockstor/pkg/sharedlun/vg"
 	"github.com/cozystack/blockstor/pkg/storage"
 )
@@ -122,5 +125,118 @@ func TestSharedPoolChecksTheVolumeGroup(t *testing.T) {
 				t.Fatalf("the pool check wrote %v", lvm.Writes())
 			}
 		})
+	}
+}
+
+// hangingVGS is an LVM whose vgs does not return until released, as one
+// on a LUN that stopped answering or behind the LVM lock of a hung
+// command of the space's pass.
+type hangingVGS struct {
+	*vg.Fake
+
+	release chan struct{}
+	calls   atomic.Int32
+}
+
+func (h *hangingVGS) ReadVG(ctx context.Context, vgName string, devs []string) (vg.Info, error) {
+	h.calls.Add(1)
+	<-h.release
+
+	return h.Fake.ReadVG(ctx, vgName, devs) //nolint:wrapcheck // the fake's own error
+}
+
+// Scenario S on the stand: a check of a shared pool whose vgs hangs holds
+// the pool pass for SharedCheckWait only, so the pool worker gets to its
+// next work (the answer to a probe of the pool among it); the condition
+// says Unknown with NoAnswer, the last capacity is kept, no second vgs is
+// started while the first hangs, and the pool reports again once it
+// returned.
+func TestAHangingSharedPoolCheckHoldsThePoolPassForItsWaitOnly(t *testing.T) {
+	t.Parallel()
+
+	pool := &blockstoriov1alpha1.StoragePool{
+		ObjectMeta: metav1.ObjectMeta{Name: "san.n1", Finalizers: []string{controllers.StoragePoolFinalizer}},
+		Spec: blockstoriov1alpha1.StoragePoolSpec{
+			NodeName: "n1", PoolName: "san", ProviderKind: apiv1.StoragePoolKindSharedLVM, SharedSpaceID: "san-a",
+			Props: map[string]string{"StorDriver/LvmVg": "san_a"},
+		},
+		Status: blockstoriov1alpha1.StoragePoolStatus{TotalCapacity: 77, FreeCapacity: 7},
+	}
+	space := &blockstoriov1alpha1.SharedSpace{
+		ObjectMeta: metav1.ObjectMeta{Name: "san-a"},
+		Spec:       blockstoriov1alpha1.SharedSpaceSpec{VGName: "san_a"},
+		Status:     blockstoriov1alpha1.SharedSpaceStatus{VGUUID: "vg-uuid", PVUUIDs: []string{"pv-uuid"}},
+	}
+
+	cli := fake.NewClientBuilder().WithScheme(newStoragePoolScheme(t)).
+		WithStatusSubresource(&blockstoriov1alpha1.StoragePool{}).WithObjects(pool, space).Build()
+
+	lvm := &hangingVGS{Fake: vg.NewFake(), release: make(chan struct{})}
+	lvm.VGName, lvm.UUID, lvm.SizeKib = "san_a", "vg-uuid", 1<<20
+
+	const wait = 200 * time.Millisecond
+
+	reconciler := &controllers.StoragePoolReconciler{Client: cli, Config: controllers.Config{
+		NodeName: "n1", Apply: newSatelliteReconcilerForTests(), Exec: storage.NewFakeExec(),
+		SharedLVM: lvm, SharedDevices: lunDevices{"pv-uuid": "/dev/sdb"}, SharedCheckWait: wait,
+	}}
+
+	pass := func() blockstoriov1alpha1.StoragePool {
+		t.Helper()
+
+		start := time.Now()
+
+		_, err := reconciler.Reconcile(t.Context(), ctrl.Request{NamespacedName: types.NamespacedName{Name: "san.n1"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if took := time.Since(start); took > wait+2*time.Second {
+			t.Fatalf("the pool pass took %v with a wait of %v", took, wait)
+		}
+
+		var got blockstoriov1alpha1.StoragePool
+		_ = cli.Get(t.Context(), client.ObjectKey{Name: "san.n1"}, &got)
+
+		return got
+	}
+
+	for range 2 {
+		got := pass()
+
+		cond := meta.FindStatusCondition(got.Status.Conditions, controllers.StoragePoolConditionVolumeGroup)
+		if cond == nil || cond.Status != metav1.ConditionUnknown || cond.Reason != member.ReasonNoAnswer ||
+			got.Status.TotalCapacity != 77 || got.Status.FreeCapacity != 7 || got.Status.PoolMissing {
+			t.Fatalf("status %+v", got.Status)
+		}
+	}
+
+	if n := lvm.calls.Load(); n != 1 {
+		t.Fatalf("%d vgs started while the first hangs", n)
+	}
+
+	close(lvm.release)
+
+	deadline := time.Now().Add(5 * time.Second)
+
+	for {
+		got := pass()
+
+		cond := meta.FindStatusCondition(got.Status.Conditions, controllers.StoragePoolConditionVolumeGroup)
+		if cond != nil && cond.Reason == "Matches" && got.Status.TotalCapacity == 1<<20 {
+			break
+		}
+
+		if time.Now().After(deadline) {
+			t.Fatalf("the pool did not report again: %+v", got.Status)
+		}
+	}
+
+	// A check that returned is not answered again: the next pass checks
+	// anew.
+	lvm.SizeKib = 1 << 21
+
+	if got := pass(); got.Status.TotalCapacity != 1<<21 {
+		t.Fatalf("the next pass did not check again: %+v", got.Status)
 	}
 }

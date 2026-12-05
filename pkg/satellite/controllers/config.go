@@ -166,6 +166,10 @@ type Config struct {
 	// SharedDevices finds a shared space's PVs on this node. Production
 	// wires vg.SysfsDevices over Exec.
 	SharedDevices member.Devices
+
+	// SharedCheckWait bounds the pool pass's check of a shared pool
+	// (member.PoolChecks); zero means member.CheckPoolWait. Tests set it.
+	SharedCheckWait time.Duration
 }
 
 // DefaultResourceWorkers is how many local Resources the satellite applies
