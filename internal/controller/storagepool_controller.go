@@ -98,6 +98,19 @@ func (r *StoragePoolReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return ctrl.Result{}, err
 	}
 
+	// A shared pool's row also waits for the space's snapshots and
+	// layers, which no replica holds, so the record of the loss stays
+	// while they name the space (docs/shared-lun-snapshots.md, the lost
+	// space).
+	if pool.Spec.SharedSpaceID != "" {
+		more, err := spaceDependants(ctx, r.Client, pool.Spec.SharedSpaceID, false)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+
+		left = append(left, more...)
+	}
+
 	if len(left) > 0 {
 		return ctrl.Result{RequeueAfter: lostPoolRecheck}, nil
 	}
@@ -147,8 +160,37 @@ func (r *StoragePoolReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&blockstoriov1alpha1.Resource{},
 			handler.EnqueueRequestsFromMapFunc(poolOfReplica),
 			builder.WithPredicates(deletesOnly)).
+		Watches(&blockstoriov1alpha1.SharedLayer{},
+			handler.EnqueueRequestsFromMapFunc(r.poolsOfLayer),
+			builder.WithPredicates(deletesOnly)).
 		Named("storagepool").
 		Complete(r)
+}
+
+// poolsOfLayer maps a layer to the pools of its space, whose rows wait
+// for it when the space is lost.
+func (r *StoragePoolReconciler) poolsOfLayer(ctx context.Context, obj client.Object) []reconcile.Request {
+	item, ok := obj.(*blockstoriov1alpha1.SharedLayer)
+	if !ok {
+		return nil
+	}
+
+	var pools blockstoriov1alpha1.StoragePoolList
+
+	err := r.List(ctx, &pools)
+	if err != nil {
+		return nil
+	}
+
+	var out []reconcile.Request
+
+	for i := range pools.Items {
+		if pools.Items[i].Spec.SharedSpaceID == item.Spec.SharedSpaceID {
+			out = append(out, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&pools.Items[i])})
+		}
+	}
+
+	return out
 }
 
 // poolOfReplica maps a replica to the object name of its pool.

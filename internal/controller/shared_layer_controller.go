@@ -57,8 +57,13 @@ func (r *SharedLayerReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
+	space, lost, err := lostSpace(ctx, r.Client, item.Spec.SharedSpaceID)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+
 	if !item.DeletionTimestamp.IsZero() {
-		return ctrl.Result{}, r.release(ctx, &item)
+		return r.release(ctx, &item, space, lost)
 	}
 
 	graph, err := r.graph(ctx)
@@ -73,8 +78,8 @@ func (r *SharedLayerReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 
 	// A pass over the cache only proposes a removal; TryRemove decides on
 	// direct reads. A layer that is not Ready yet belongs to a take in
-	// progress.
-	if item.Status.Phase != blockstoriov1alpha1.SharedLayerPhaseReady || graph.Referenced(item.Name) {
+	// progress, except in a lost space, where no take completes.
+	if !lost && item.Status.Phase != blockstoriov1alpha1.SharedLayerPhaseReady || graph.Referenced(item.Name) {
 		return ctrl.Result{}, nil
 	}
 
@@ -146,13 +151,33 @@ func (r *SharedLayerReconciler) remove(ctx context.Context, name string) error {
 }
 
 // release drops the finalizer of a deleted layer once the coordinator
-// reports its LV removed.
-func (r *SharedLayerReconciler) release(ctx context.Context, item *blockstoriov1alpha1.SharedLayer) error {
-	if !slices.Contains(item.Finalizers, blockstoriov1alpha1.SharedLayerFinalizer) ||
-		!meta.IsStatusConditionTrue(item.Status.Conditions, coordinator.SharedLayerConditionRemoved) {
-		return nil
+// reports its LV removed, or in a lost space, where nothing removes it,
+// once no node lists a device of it.
+func (r *SharedLayerReconciler) release(ctx context.Context, item *blockstoriov1alpha1.SharedLayer,
+	space *blockstoriov1alpha1.SharedSpace, lost bool,
+) (ctrl.Result, error) {
+	if !slices.Contains(item.Finalizers, blockstoriov1alpha1.SharedLayerFinalizer) {
+		return ctrl.Result{}, nil
 	}
 
+	if !meta.IsStatusConditionTrue(item.Status.Conditions, coordinator.SharedLayerConditionRemoved) {
+		if !lost {
+			return ctrl.Result{}, nil
+		}
+
+		released, err := r.releaseLost(ctx, item, space)
+		if err != nil || released {
+			return ctrl.Result{}, err
+		}
+
+		return ctrl.Result{RequeueAfter: lostLayerRecheck}, nil
+	}
+
+	return ctrl.Result{}, r.dropFinalizer(ctx, item)
+}
+
+// dropFinalizer removes the layer's finalizer.
+func (r *SharedLayerReconciler) dropFinalizer(ctx context.Context, item *blockstoriov1alpha1.SharedLayer) error {
 	controllerutil.RemoveFinalizer(item, blockstoriov1alpha1.SharedLayerFinalizer)
 
 	err := r.Update(ctx, item)

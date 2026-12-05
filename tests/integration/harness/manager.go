@@ -258,6 +258,16 @@ func wireSharedReconcilers(mgr manager.Manager, store *storek8s.Store) error {
 		return fmt.Errorf("shared-attach: %w", err)
 	}
 
+	err = (&controller.SharedLayerReconciler{Client: mgr.GetClient(), Shared: store}).SetupWithManager(mgr)
+	if err != nil {
+		return fmt.Errorf("shared-layer: %w", err)
+	}
+
+	err = (&controller.SharedSpaceLostReconciler{Client: mgr.GetClient()}).SetupWithManager(mgr)
+	if err != nil {
+		return fmt.Errorf("shared-space-lost: %w", err)
+	}
+
 	return nil
 }
 

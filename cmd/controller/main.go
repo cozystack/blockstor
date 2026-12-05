@@ -408,6 +408,12 @@ func setupSharedVolumes(mgr ctrl.Manager, st store.Store) {
 		setupLog.Error(err, "Failed to create controller", "controller", "shared-layer")
 		os.Exit(1)
 	}
+
+	err = (&controller.SharedSpaceLostReconciler{Client: mgr.GetClient()}).SetupWithManager(mgr)
+	if err != nil {
+		setupLog.Error(err, "Failed to create controller", "controller", "shared-space-lost")
+		os.Exit(1)
+	}
 }
 
 func resolveControllerNamespace(flagValue string) string {

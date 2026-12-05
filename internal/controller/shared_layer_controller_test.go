@@ -48,7 +48,8 @@ func layerClient(t *testing.T, objs ...client.Object) client.Client {
 	t.Helper()
 
 	return fake.NewClientBuilder().WithScheme(newScheme(t)).
-		WithStatusSubresource(&blockstoriov1alpha1.SharedVolume{}, &blockstoriov1alpha1.SharedLayer{}, &blockstoriov1alpha1.Snapshot{}).
+		WithStatusSubresource(&blockstoriov1alpha1.SharedVolume{}, &blockstoriov1alpha1.SharedLayer{}, &blockstoriov1alpha1.Snapshot{},
+			&blockstoriov1alpha1.SharedSpace{}).
 		WithObjects(objs...).Build()
 }
 
