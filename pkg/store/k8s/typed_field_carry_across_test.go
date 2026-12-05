@@ -251,11 +251,15 @@ var classifications = map[string]specClassification{ //nolint:gochecknoglobals /
 		// AbortReason is the controller's record of an aborted take,
 		// with no wire counterpart; dropping it would let the
 		// orchestration freeze I/O again for a take that is over.
+		// SharedLayers are the frozen layers a shared snapshot names,
+		// written by the controller with no wire counterpart; dropping
+		// them takes a direct dependant from the layers (S14, S22).
 		mustCarryAcross: map[string]bool{
 			"SuspendIO":    true,
 			"TakeSnapshot": true,
 			"LUKSKeys":     true,
 			"AbortReason":  true,
+			"SharedLayers": true,
 		},
 	},
 	"PhysicalDeviceSpec": {
@@ -489,6 +493,13 @@ var objectMetaWriteAllowList = []objectMetaWriteAllowListEntry{
 		// destructive).
 		file:          "physicaldevices.go",
 		lineSubstring: "existing.Labels[crdv1alpha1.PhysicalDeviceLabelNode] = dev.NodeName",
+	},
+	{
+		// The finalizer of a SharedLayer, added at Create to a copy of
+		// the caller's object before it exists: additive, and there is
+		// no stored ObjectMeta to clobber.
+		file:          "shared_layer.go",
+		lineSubstring: "obj.Finalizers = append(obj.Finalizers, crdv1alpha1.SharedLayerFinalizer)",
 	},
 }
 

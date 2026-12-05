@@ -67,6 +67,51 @@ type SharedVolumeStore interface {
 	// CRD enforces in CEL. It returns the volume as written, or as read
 	// when nothing changed. An error from decide is returned as is.
 	UpdateAttach(ctx context.Context, name string, decide AttachDecision) (crdv1alpha1.SharedVolume, error)
+	// ListDirect lists the volumes from the API server, past any cache:
+	// for the reads of docs/shared-lun-snapshots.md S22.
+	ListDirect(ctx context.Context) ([]crdv1alpha1.SharedVolume, error)
+	// UpdateChain writes the top, chain, merge and attach values decide
+	// returns for a fresh copy of the volume, as UpdateAttach does, checked
+	// against the rules of S3 and of 6.1 the CRD enforces in CEL.
+	UpdateChain(ctx context.Context, name string, decide ChainDecision) (crdv1alpha1.SharedVolume, error)
+}
+
+// ChainWrite is what UpdateChain writes: the fields under the attach
+// epoch.
+type ChainWrite struct {
+	Top    *crdv1alpha1.SharedVolumeTop
+	Chain  []crdv1alpha1.SharedChainEntry
+	Merge  *crdv1alpha1.SharedVolumeMerge
+	Attach crdv1alpha1.SharedVolumeAttach
+}
+
+// ChainDecision is a write to the fields under the attach epoch: the new
+// values and whether they differ from vol's.
+type ChainDecision func(vol *crdv1alpha1.SharedVolume) (ChainWrite, bool, error)
+
+// ChainOf returns the fields of vol that UpdateChain writes.
+func ChainOf(vol *crdv1alpha1.SharedVolume) ChainWrite {
+	return ChainWrite{Top: vol.Spec.Top, Chain: vol.Spec.Chain, Merge: vol.Spec.Merge, Attach: vol.Spec.Attach}
+}
+
+// CheckChainWrite is the in-process copy of the CEL rules on a write of
+// UpdateChain: the attach rules of 6.1 and the chain rules of S3. It
+// returns vol with next applied.
+func CheckChainWrite(vol *crdv1alpha1.SharedVolume, next *ChainWrite) (crdv1alpha1.SharedVolume, error) {
+	out := *vol.DeepCopy()
+	out.Spec.Top, out.Spec.Chain, out.Spec.Merge, out.Spec.Attach = next.Top, next.Chain, next.Merge, next.Attach
+
+	err := CheckAttachWrite(vol, &next.Attach)
+	if err != nil {
+		return out, err
+	}
+
+	err = validate.SharedVolumeChainChange(&vol.Spec, &out.Spec)
+	if err != nil {
+		return out, fmt.Errorf("%w: shared volume %s: %w", ErrSharedAttachRefused, vol.Name, err)
+	}
+
+	return out, nil
 }
 
 // AttachDecision is the write to SharedVolume.spec.attach a door makes:
@@ -93,6 +138,8 @@ func CheckAttachWrite(vol *crdv1alpha1.SharedVolume, next *crdv1alpha1.SharedVol
 type SharedStore interface {
 	SharedSpaces() SharedSpaceStore
 	SharedVolumes() SharedVolumeStore
+	SharedLayers() SharedLayerStore
+	SnapshotLayers() SnapshotLayerStore
 }
 
 // SharedVolumeName is the object name of a definition's volume:
@@ -447,6 +494,36 @@ func (s *inMemorySharedVolumes) UpdateAttach(_ context.Context, name string, dec
 	s.m[name] = vol
 
 	return *vol.DeepCopy(), nil
+}
+
+// ListDirect implements SharedVolumeStore; the in-memory store has no
+// cache.
+func (s *inMemorySharedVolumes) ListDirect(ctx context.Context) ([]crdv1alpha1.SharedVolume, error) {
+	return s.List(ctx)
+}
+
+func (s *inMemorySharedVolumes) UpdateChain(_ context.Context, name string, decide ChainDecision) (crdv1alpha1.SharedVolume, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	vol, ok := s.m[name]
+	if !ok {
+		return crdv1alpha1.SharedVolume{}, fmt.Errorf("shared volume %q: %w", name, ErrNotFound)
+	}
+
+	next, changed, err := decide(vol.DeepCopy())
+	if err != nil || !changed {
+		return *vol.DeepCopy(), err
+	}
+
+	written, err := CheckChainWrite(&vol, &next)
+	if err != nil {
+		return *vol.DeepCopy(), err
+	}
+
+	s.m[name] = written
+
+	return *written.DeepCopy(), nil
 }
 
 // SharedSpaces implements SharedStore.

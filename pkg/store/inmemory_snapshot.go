@@ -41,6 +41,10 @@ func snapshotKey(rd, snap string) snapKey { return snapKey(naming.Key(rd + "." +
 type inMemorySnapshots struct {
 	mu sync.RWMutex
 	m  map[snapKey]apiv1.Snapshot
+	// sharedLayers are the layers a snapshot of a shared qcow2 volume
+	// names (SharedLayerStore.SetSnapshotLayers); they go with the
+	// snapshot, as they are part of the Snapshot object in the k8s store.
+	sharedLayers map[snapKey][]SnapshotLayerRef
 }
 
 func (s *inMemorySnapshots) List(_ context.Context) ([]apiv1.Snapshot, error) {
@@ -181,12 +185,13 @@ func (s *inMemorySnapshots) Delete(_ context.Context, rdName, snapName string) e
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	k := snapshotKey(rdName, snapName)
-	if _, exists := s.m[k]; !exists {
+	key := snapshotKey(rdName, snapName)
+	if _, exists := s.m[key]; !exists {
 		return errors.Wrapf(ErrNotFound, "snapshot %q on resource definition %q", snapName, rdName)
 	}
 
-	delete(s.m, k)
+	delete(s.m, key)
+	delete(s.sharedLayers, key)
 
 	return nil
 }

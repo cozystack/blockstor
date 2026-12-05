@@ -240,6 +240,9 @@ func (s *snapshots) Update(ctx context.Context, in *apiv1.Snapshot) error {
 		// The controller's record of an aborted take: lost, the next
 		// pass could freeze I/O again for a take that is over.
 		preservedAbortReason := existing.Spec.AbortReason
+		// The frozen layers of a shared snapshot: lost, the layers lose a
+		// direct dependant and S22 may remove what the snapshot reads.
+		preservedSharedLayers := existing.Spec.SharedLayers
 
 		existing.Spec = wireToCRDSnapshotSpec(in)
 		existing.Spec.LUKSKeys = preservedLUKSKeys
@@ -249,6 +252,7 @@ func (s *snapshots) Update(ctx context.Context, in *apiv1.Snapshot) error {
 		existing.Spec.GroupSize = preservedGroupSize
 		existing.Spec.ResourceDefinitionName = preservedRD
 		existing.Spec.AbortReason = preservedAbortReason
+		existing.Spec.SharedLayers = preservedSharedLayers
 		mergeUserAnnotationsInto(&existing.ObjectMeta, withoutCallerNameAnnotations(in.Annotations), AnnotationLinstorRDName)
 
 		return s.c.Update(ctx, &existing)

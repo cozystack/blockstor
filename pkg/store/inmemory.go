@@ -46,6 +46,7 @@ type InMemory struct {
 	storagePoolDefinitions *inMemoryStoragePoolDefinitions
 	sharedSpaces           *inMemorySharedSpaces
 	sharedVolumes          *inMemorySharedVolumes
+	sharedLayers           *inMemorySharedLayers
 }
 
 // NewInMemory constructs an InMemory store with empty per-resource maps.
@@ -54,6 +55,8 @@ func NewInMemory() *InMemory {
 	rds := &inMemoryResourceDefinitions{m: map[string]apiv1.ResourceDefinition{}, replicas: resources}
 	resources.rds = rds
 
+	snapshots := &inMemorySnapshots{m: map[snapKey]apiv1.Snapshot{}, sharedLayers: map[snapKey][]SnapshotLayerRef{}}
+
 	return &InMemory{
 		nodes:                  &inMemoryNodes{m: map[string]apiv1.Node{}},
 		storagePools:           &inMemoryStoragePools{m: map[spKey]apiv1.StoragePool{}},
@@ -61,12 +64,13 @@ func NewInMemory() *InMemory {
 		resourceDefinitions:    rds,
 		resources:              resources,
 		volumeDefinitions:      &inMemoryVolumeDefinitions{m: map[vdKey]apiv1.VolumeDefinition{}},
-		snapshots:              &inMemorySnapshots{m: map[snapKey]apiv1.Snapshot{}},
+		snapshots:              snapshots,
 		physicalDevices:        &inMemoryPhysicalDevices{m: map[string]apiv1.PhysicalDevice{}},
 		controllerProps:        &inMemoryControllerProps{props: map[string]string{}},
 		storagePoolDefinitions: &inMemoryStoragePoolDefinitions{m: map[string]StoragePoolDefinition{}},
 		sharedSpaces:           &inMemorySharedSpaces{m: map[string]crdv1alpha1.SharedSpace{}},
 		sharedVolumes:          &inMemorySharedVolumes{m: map[string]crdv1alpha1.SharedVolume{}},
+		sharedLayers:           &inMemorySharedLayers{m: map[string]crdv1alpha1.SharedLayer{}},
 	}
 }
 
