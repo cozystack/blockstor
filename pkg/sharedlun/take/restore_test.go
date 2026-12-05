@@ -60,7 +60,10 @@ func restore(t *testing.T, st *store.InMemory, id string) error {
 	t.Helper()
 
 	return take.Restore(t.Context(), st, layer.ObjectName(space, id), //nolint:wrapcheck // the restore's own answer
-		&take.Target{Definition: "pvc-2", VolumeNumber: 0, VirtualSizeKib: 2 << 20}, ids())
+		&take.Target{
+			Definition: "pvc-2", VolumeNumber: 0, VirtualSizeKib: 2 << 20,
+			Owner: &metav1.OwnerReference{APIVersion: "blockstor.org/v1alpha1", Kind: "ResourceDefinition", Name: "pvc-2", UID: "uid-2"},
+		}, ids())
 }
 
 // S10: the restored volume's chain is the layer's chain then the layer,
@@ -87,7 +90,8 @@ func TestRestoreBuildsTheChain(t *testing.T) {
 	if len(vol.Spec.Chain) != 2 || vol.Spec.Chain[0].ID != idA || vol.Spec.Chain[1].ID != idB ||
 		vol.Spec.Top == nil || !vol.Spec.Top.Pristine || vol.Spec.Top.ID != "0a0a0a0a" ||
 		vol.Spec.VirtualSizeKib != 2<<20 || vol.Spec.Format != crdv1alpha1.SharedVolumeFormatQcow2 ||
-		vol.Labels[take.LabelRestoredFrom] != layer.ObjectName(space, idB) {
+		vol.Labels[take.LabelRestoredFrom] != layer.ObjectName(space, idB) ||
+		len(vol.OwnerReferences) != 1 || vol.OwnerReferences[0].UID != "uid-2" {
 		t.Fatalf("%+v", vol)
 	}
 }

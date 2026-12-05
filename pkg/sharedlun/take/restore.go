@@ -43,11 +43,13 @@ const LabelRestoredFrom = "blockstor.org/restored-from"
 // FAIL_IN_USE.
 var ErrRestoreRefused = errors.New("shared restore refused")
 
-// Target is the volume a restore creates.
+// Target is the volume a restore creates. Owner, when set, is the
+// definition the volume goes with: its deletion takes the volume.
 type Target struct {
 	Definition     string
 	VolumeNumber   int32
 	VirtualSizeKib int64
+	Owner          *metav1.OwnerReference
 }
 
 // Restore creates the SharedVolume of target over the layer named
@@ -152,11 +154,17 @@ func newVolume(ctx context.Context, shared store.SharedStore, src *crdv1alpha1.S
 	virtualKib := max(target.VirtualSizeKib, src.Spec.VirtualSizeKib)
 	initialKib, maxKib := thin.Sizes(&space.Spec.Qcow2, space.Status.ExtentSizeKib, virtualKib)
 
+	var owners []metav1.OwnerReference
+	if target.Owner != nil {
+		owners = []metav1.OwnerReference{*target.Owner}
+	}
+
 	return &crdv1alpha1.SharedVolume{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:       store.SharedVolumeName(target.Definition, target.VolumeNumber),
-			Labels:     map[string]string{LabelRestoredFrom: src.Name},
-			Finalizers: []string{crdv1alpha1.SharedVolumeFinalizer},
+			Name:            store.SharedVolumeName(target.Definition, target.VolumeNumber),
+			Labels:          map[string]string{LabelRestoredFrom: src.Name},
+			Finalizers:      []string{crdv1alpha1.SharedVolumeFinalizer},
+			OwnerReferences: owners,
 		},
 		Spec: crdv1alpha1.SharedVolumeSpec{
 			SharedSpaceID:      src.Spec.SharedSpaceID,

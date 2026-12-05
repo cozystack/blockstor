@@ -60,7 +60,7 @@ type Plan struct {
 // crypto/rand). A volume attached anywhere is refused: online snapshots
 // are not served yet.
 func NewPlan(vol *crdv1alpha1.SharedVolume, random io.Reader) (Plan, error) {
-	err := takeable(vol)
+	err := Takeable(vol)
 	if err != nil {
 		return Plan{}, err
 	}
@@ -106,8 +106,9 @@ func ParsePlan(value string) (Plan, bool) {
 	return Plan{Frozen: frozen, Next: next}, true
 }
 
-// takeable refuses a volume the offline take cannot serve.
-func takeable(vol *crdv1alpha1.SharedVolume) error {
+// Takeable refuses a volume the offline take cannot serve: one not in
+// qcow2, being deleted, attached anywhere (S35) or with a merge (S23).
+func Takeable(vol *crdv1alpha1.SharedVolume) error {
 	switch {
 	case vol.Spec.Format != crdv1alpha1.SharedVolumeFormatQcow2:
 		return fmt.Errorf("%w: shared volume %s is not qcow2", ErrFailed, vol.Name)
@@ -154,7 +155,7 @@ func Step(ctx context.Context, shared store.SharedStore, name string, plan Plan)
 		return Result{}, fmt.Errorf("%w: the top of %s is no longer %s", ErrFailed, name, plan.Frozen)
 	}
 
-	err = takeable(&vol)
+	err = Takeable(&vol)
 	if err != nil {
 		return Result{}, err
 	}
@@ -234,7 +235,7 @@ func askNextTop(ctx context.Context, shared store.SharedStore, vol *crdv1alpha1.
 			return next, false, nil
 		}
 
-		err := takeable(fresh)
+		err := Takeable(fresh)
 		if err != nil {
 			return next, false, err
 		}
@@ -348,7 +349,7 @@ func switchTop(ctx context.Context, shared store.SharedStore, name string, plan 
 			return next, false, fmt.Errorf("%w: the next top of %s is gone", ErrFailed, name)
 		}
 
-		err := takeable(fresh)
+		err := Takeable(fresh)
 		if err != nil {
 			return next, false, err
 		}
