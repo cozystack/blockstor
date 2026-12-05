@@ -230,7 +230,11 @@ func TestGrowthStatePerTop(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	r.w.lastHandle().qmp.highest = 0
+	q := r.w.lastHandle().qmp
+
+	r.w.mu.Lock()
+	q.highest = 0
+	r.w.mu.Unlock()
 
 	if _, err := r.sup.Put(context.Background(), &next); err != nil {
 		t.Fatal(err)

@@ -84,11 +84,36 @@ func (q *fakeQMP) BlockdevAdd(_ context.Context, opts any) error {
 	return nil
 }
 
+// switchSeen is a switch of a daemon and the devices suspended at it.
+type switchSeen struct {
+	volume    string
+	suspended []string
+}
+
 func (q *fakeQMP) BlockdevSnapshot(_ context.Context, node, overlay string) error {
+	q.w.mu.Lock()
+	gate := q.w.switchGates[q.name]
+	q.w.mu.Unlock()
+
+	if gate != nil {
+		<-gate
+	}
+
 	q.w.mu.Lock()
 	defer q.w.mu.Unlock()
 
 	q.w.log("blockdev-snapshot " + node + " " + overlay)
+
+	var suspended []string
+
+	for dmName, dev := range q.w.dms {
+		if dev.suspended {
+			suspended = append(suspended, dmName)
+		}
+	}
+
+	sort.Strings(suspended)
+	q.w.switches = append(q.w.switches, switchSeen{volume: q.name, suspended: suspended})
 
 	top, over := q.nodes[node], q.nodes[overlay]
 	if q.w.faults.snapshotFails || top == nil || over == nil || over.backing != "" || q.export != node {

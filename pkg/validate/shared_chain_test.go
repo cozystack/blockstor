@@ -272,8 +272,10 @@ func TestSharedVolumeCut(t *testing.T) {
 	const a, b, c = "0000000a", "0000000b", "0000000c"
 
 	cut := &v1alpha1.SharedVolumeCut{ID: "0123abcd", Node: "n1", Volumes: []string{"v1", "v2"}}
-	running := v1alpha1.SharedVolumeSpec{Format: v1alpha1.SharedVolumeFormatQcow2, Top: top(b, 4096, false), Chain: chain(a),
-		Attach: at(5, "n1")}
+	running := v1alpha1.SharedVolumeSpec{
+		Format: v1alpha1.SharedVolumeFormatQcow2, Top: top(b, 4096, false), Chain: chain(a),
+		Attach: at(5, "n1"),
+	}
 
 	switched := running
 	switched.Top, switched.Chain, switched.Attach, switched.Cut = top(c, 4096, false), chain(a, b), at(6, "n1"), cut

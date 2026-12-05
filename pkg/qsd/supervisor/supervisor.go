@@ -208,6 +208,8 @@ type Supervisor struct {
 	DMTimeout time.Duration
 	// HandoverWait overrides DefaultHandoverWait.
 	HandoverWait time.Duration
+	// CutHold and CutPoll override DefaultCutHold and DefaultCutPoll.
+	CutHold, CutPoll time.Duration
 
 	// repeats holds back log lines that repeat unchanged.
 	repeats repeats
@@ -223,7 +225,11 @@ type Supervisor struct {
 
 	// handing are the handovers this supervisor asked for: one at a
 	// time, so that each volume pauses alone, and bounded.
-	handing  handovers
+	handing handovers
+	// cuts are the cuts of group snapshots (docs/shared-lun-snapshots.md
+	// S24); holds the suspend reasons of the consumers' devices.
+	cuts     cutBook
+	holds    deviceHolds
 	mu       sync.Mutex
 	retired  bool
 	ctx      context.Context //nolint:containedctx // the life of the volumes' actors
@@ -243,6 +249,11 @@ func (s *Supervisor) Start(ctx context.Context) error {
 	s.changed()
 
 	records, err := s.Store.Load()
+	if err != nil {
+		return err
+	}
+
+	err = s.loadCuts(records)
 	if err != nil {
 		return err
 	}
@@ -271,6 +282,8 @@ func (s *Supervisor) Start(ctx context.Context) error {
 	for i := range records {
 		s.spawn(&records[i]).post(request{op: opConverge})
 	}
+
+	s.startCuts(ctx)
 
 	return nil
 }
@@ -765,6 +778,9 @@ type Status struct {
 	// status of this version carries it (docs/shared-lun-snapshots.md
 	// S23).
 	Graph *Graph `json:"graph,omitempty"`
+	// Cut is the cut of the volume's switch, staged or recorded
+	// (docs/shared-lun-snapshots.md S24); nil when it has none.
+	Cut *CutStatus `json:"cut,omitempty"`
 }
 
 type op int
@@ -780,12 +796,16 @@ const (
 	opArm
 	opDisarm
 	opRefuse
+	opCutCommit
+	opCutEnded
 )
 
 type request struct {
 	op    op
 	spec  *VolumeSpec
 	reply chan result
+	// cut is the cut of opCutCommit and opCutEnded.
+	cut string
 }
 
 type result struct {
@@ -960,6 +980,10 @@ func (v *volume) handleRequest(ctx context.Context, req *request) result {
 		return result{err: v.disarm(ctx)}
 	case opRefuse:
 		return result{err: v.refuse(ctx)}
+	case opCutCommit:
+		return result{err: v.commitCut(ctx, req.cut)}
+	case opCutEnded:
+		return result{err: v.note(v.cutEnded(ctx, req.cut))}
 	}
 
 	return result{}
@@ -985,12 +1009,15 @@ func (v *volume) put(ctx context.Context, spec *VolumeSpec) result {
 		return result{err: v.note(err)}
 	}
 
-	if v.rec.Teardown {
-		return result{err: ErrTearingDown}
+	err = v.refusePut(spec)
+	if err != nil {
+		return result{err: err}
 	}
 
-	if v.known && spec.Size < v.rec.Spec.Size {
-		return result{err: errors.Wrapf(ErrShrink, "%d to %d", v.rec.Spec.Size, spec.Size)}
+	// A switch into a cut waits, staged, for the cut (S24).
+	staged, err := v.stageCut(ctx, spec)
+	if err != nil || staged {
+		return result{path: v.rec.Spec.DevicePath(), err: err}
 	}
 
 	next := Record{Spec: *spec}
@@ -1042,18 +1069,33 @@ func (v *volume) put(ctx context.Context, spec *VolumeSpec) result {
 	return result{path: v.rec.Spec.DevicePath()}
 }
 
+// refusePut refuses a put on a volume being torn down, and a smaller
+// virtual size.
+func (v *volume) refusePut(spec *VolumeSpec) error {
+	if v.rec.Teardown {
+		return ErrTearingDown
+	}
+
+	if v.known && spec.Size < v.rec.Spec.Size {
+		return errors.Wrapf(ErrShrink, "%d to %d", v.rec.Spec.Size, spec.Size)
+	}
+
+	return nil
+}
+
 // sameServe reports whether two specs serve the volume alike. The
 // allocation is only the seed of a growth loop that starts, and the
 // satellite sends a new one with nearly every request: a loop that runs
 // keeps its own state, and restarting it for that would only lose the
 // observation under way.
 func sameServe(a, b *VolumeSpec) bool {
-	x, y := *a, *b
-	x.Allocated, y.Allocated = 0, 0
+	left, right := *a, *b
+	left.Allocated, right.Allocated = 0, 0
+	left.Cut, right.Cut = nil, nil
 	same := a.Same(&b.Spec)
-	x.Spec, y.Spec = daemon.Spec{}, daemon.Spec{}
+	left.Spec, right.Spec = daemon.Spec{}, daemon.Spec{}
 
-	return same && reflect.DeepEqual(x, y)
+	return same && reflect.DeepEqual(left, right)
 }
 
 // converge brings the volume one step towards what was asked for and
@@ -1324,7 +1366,7 @@ func (v *volume) prepare(ctx context.Context) error {
 		return err
 	}
 
-	err = v.mapConsumer(ctx, st.Suspended)
+	err = v.mapConsumer(ctx, st.Suspended || v.sup.holds.snapshotHeld(spec.DMName))
 	if err != nil {
 		return err
 	}
@@ -1462,8 +1504,14 @@ func running(handle Handle) bool {
 
 // syncSuspend makes the device's state the recorded one: a suspend
 // survives the daemon and the supervisor in the kernel, and a device
-// that was recorded as held stays held (5.4).
-func (v *volume) syncSuspend(ctx context.Context, held bool) error {
+// that was recorded as held for growth stays held (5.4), as does one a
+// cut holds (S24).
+func (v *volume) syncSuspend(ctx context.Context, growth bool) error {
+	return v.sup.holds.sync(v.rec.Spec.DMName, growth, func(held bool) error { return v.applySuspend(ctx, held) })
+}
+
+// applySuspend suspends or resumes the device to match held.
+func (v *volume) applySuspend(ctx context.Context, held bool) error {
 	info, err := v.dm().Info(ctx, v.rec.Spec.DMName)
 	if err != nil {
 		return errors.WithStack(err)
@@ -1532,15 +1580,11 @@ func (v *volume) startWatcher(ctx context.Context) {
 // instead of waiting for ever (Q5).
 func (v *volume) suspendFunc(dmName string, handle Handle) func(context.Context, bool) error {
 	return func(ctx context.Context, hold bool) error {
-		if hold {
-			if !running(handle) {
-				return errors.Wrapf(ErrUnserved, "%s: no hold", dmName)
-			}
-
-			return errors.WithStack(v.sup.servedBy(handle).Suspend(ctx, dmName))
+		if hold && !running(handle) {
+			return errors.Wrapf(ErrUnserved, "%s: no hold", dmName)
 		}
 
-		return errors.WithStack(v.sup.servedBy(handle).Resume(ctx, dmName))
+		return v.sup.holds.set(ctx, v.sup.servedBy(handle), dmName, holdGrowth, hold)
 	}
 }
 
@@ -1641,6 +1685,8 @@ func (v *volume) stop(ctx context.Context) error {
 				return errors.WithStack(err)
 			}
 		}
+
+		v.sup.holds.forget(spec.DMName)
 
 		err = v.dm().Remove(ctx, spec.DMName)
 		if err != nil {
@@ -2000,8 +2046,7 @@ func (v *volume) status(ctx context.Context) Status {
 	}
 	v.mu.Unlock()
 
-	st.Kind = rec.kind()
-	st.Graph = orNoGraph(snap.graph)
+	st.Kind, st.Graph, st.Cut = rec.kind(), orNoGraph(snap.graph), v.sup.cutOfRecord(&rec)
 
 	if handle != nil {
 		select {

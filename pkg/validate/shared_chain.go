@@ -50,12 +50,7 @@ func SharedVolumeChain(spec *v1alpha1.SharedVolumeSpec) error {
 		return fmt.Errorf("%w: merge needs a top", ErrSharedChain)
 	}
 
-	err := nextTop(spec)
-	if err != nil {
-		return err
-	}
-
-	err = cut(spec)
+	err := pending(spec)
 	if err != nil {
 		return err
 	}
@@ -92,6 +87,16 @@ func nextTop(spec *v1alpha1.SharedVolumeSpec) error {
 	}
 
 	return nil
+}
+
+// pending checks what waits for a take: nextTop and cut.
+func pending(spec *v1alpha1.SharedVolumeSpec) error {
+	err := nextTop(spec)
+	if err != nil {
+		return err
+	}
+
+	return cut(spec)
 }
 
 // cut: qcow2 only, of two to MaxCutVolumes volumes (S24, S44).

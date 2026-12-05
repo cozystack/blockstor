@@ -69,6 +69,9 @@ type VolumeSpec struct {
 	// the watcher's seed after a reboot, and the base of the start rule
 	// for a device with requests waiting (7.4, 9.2).
 	Allocated int64 `json:"allocated,omitempty"`
+	// Cut puts the switch to this spec's top into a cut of a group
+	// snapshot (docs/shared-lun-snapshots.md S24); nil switches alone.
+	Cut *CutSpec `json:"cut,omitempty"`
 }
 
 // DevicePath is the consumer's device.
@@ -110,6 +113,13 @@ func (v *VolumeSpec) Validate(layout daemon.Layout) error {
 	err = v.Policy.Validate()
 	if err != nil {
 		return err
+	}
+
+	if v.Cut != nil {
+		err = v.Cut.validate(v.Name)
+		if err != nil {
+			return err
+		}
 	}
 
 	_, err = v.requestLimitKiB()
@@ -158,6 +168,9 @@ type Record struct {
 	// that restarts then finds a volume to tear down behind a drain
 	// daemon, not one to serve (5.3, 8.4).
 	Teardown bool `json:"teardown,omitempty"`
+	// Staged is a switch into a cut that waits for the cut, the record
+	// running meanwhile (docs/shared-lun-snapshots.md S24).
+	Staged *VolumeSpec `json:"staged,omitempty"`
 }
 
 // kind is the volume's kind as the status shows it.

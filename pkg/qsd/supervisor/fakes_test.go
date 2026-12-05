@@ -91,6 +91,11 @@ type world struct {
 	doubleOpen []string
 	// faults are the failures of a daemon's switch to a new top.
 	faults graphFaults
+	// switches are the switches of daemons to a new top, with the
+	// devices suspended at each.
+	switches []switchSeen
+	// switchGates hold the switch of a volume's daemon until they close.
+	switchGates map[string]chan struct{}
 
 	calls []string
 }
