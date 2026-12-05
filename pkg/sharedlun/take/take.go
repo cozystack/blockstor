@@ -1,0 +1,397 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/*
+Copyright 2026 Cozystack contributors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+// Package take is the offline snapshot of a shared qcow2 volume
+// (docs/shared-lun-snapshots.md 5.1): the volume's old top becomes a
+// frozen layer under a new, empty top. The take is a sequence of steps,
+// each safe to repeat, keyed by a plan decided once and recorded on the
+// Snapshot before the first write (S33).
+package take
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	"github.com/cozystack/blockstor/pkg/sharedlun/layer"
+	"github.com/cozystack/blockstor/pkg/sharedlun/thin"
+	"github.com/cozystack/blockstor/pkg/sharedlun/vg"
+	"github.com/cozystack/blockstor/pkg/store"
+)
+
+// ErrFailed: the take of a volume cannot complete; the snapshot fails.
+// The volume's record is left as it is.
+var ErrFailed = errors.New("shared snapshot failed")
+
+// ErrInUse: the volume is attached, or another chain change of it is
+// pending; the call answers FAIL_IN_USE (S7, S23).
+var ErrInUse = errors.New("shared volume in use")
+
+// Plan is what a take of one volume does, decided once. Frozen is the id
+// of the layer the snapshot names: the volume's top that is frozen, or,
+// when Next is empty, the layer under a pristine top (S9).
+type Plan struct {
+	Frozen string
+	Next   string
+}
+
+// NewPlan decides the take of vol, with ids read from random (nil:
+// crypto/rand). A volume attached anywhere is refused: online snapshots
+// are not served yet.
+func NewPlan(vol *crdv1alpha1.SharedVolume, random io.Reader) (Plan, error) {
+	err := takeable(vol)
+	if err != nil {
+		return Plan{}, err
+	}
+
+	top := vol.Spec.Top
+	if n := len(vol.Spec.Chain); top != nil && top.Pristine && n > 0 {
+		return Plan{Frozen: vol.Spec.Chain[n-1].ID}, nil
+	}
+
+	frozen := ""
+	if top != nil {
+		frozen = top.ID
+	}
+
+	for frozen == "" {
+		frozen, err = layer.NewID(random)
+		if err != nil {
+			return Plan{}, err //nolint:wrapcheck // the id's own error
+		}
+	}
+
+	next := frozen
+	for next == frozen {
+		next, err = layer.NewID(random)
+		if err != nil {
+			return Plan{}, err //nolint:wrapcheck // the id's own error
+		}
+	}
+
+	return Plan{Frozen: frozen, Next: next}, nil
+}
+
+// String is the plan as recorded: "<frozen>:<next>".
+func (p Plan) String() string { return p.Frozen + ":" + p.Next }
+
+// ParsePlan reads a recorded plan.
+func ParsePlan(value string) (Plan, bool) {
+	frozen, next, ok := strings.Cut(value, ":")
+	if !ok || frozen == "" {
+		return Plan{}, false
+	}
+
+	return Plan{Frozen: frozen, Next: next}, true
+}
+
+// takeable refuses a volume the offline take cannot serve.
+func takeable(vol *crdv1alpha1.SharedVolume) error {
+	switch {
+	case vol.Spec.Format != crdv1alpha1.SharedVolumeFormatQcow2:
+		return fmt.Errorf("%w: shared volume %s is not qcow2", ErrFailed, vol.Name)
+	case !vol.DeletionTimestamp.IsZero():
+		return fmt.Errorf("%w: shared volume %s is being deleted", ErrFailed, vol.Name)
+	case len(vol.Spec.Attach.Nodes) > 0:
+		return fmt.Errorf("%w: shared volume %s is attached; online snapshots of qcow2 volumes are not served yet, "+
+			"detach the volume", ErrInUse, vol.Name)
+	case vol.Spec.Merge != nil:
+		return fmt.Errorf("%w: shared volume %s has a merge in progress", ErrInUse, vol.Name)
+	}
+
+	return nil
+}
+
+// Result is where a step left the take: Layer is the layer the snapshot
+// names once Done.
+type Result struct {
+	Layer string
+	Done  bool
+}
+
+// Step runs the next step of plan on the volume name. It returns Done
+// with the layer once the volume's record holds it, not Done while a
+// step waits for the coordinator, and an error wrapping ErrFailed or
+// ErrInUse when the take cannot complete.
+func Step(ctx context.Context, shared store.SharedStore, name string, plan Plan) (Result, error) {
+	vol, err := shared.SharedVolumes().Get(ctx, name)
+	if err != nil {
+		return Result{}, fmt.Errorf("read shared volume %s: %w", name, err)
+	}
+
+	frozen := layer.ObjectName(vol.Spec.SharedSpaceID, plan.Frozen)
+
+	if plan.Next == "" {
+		return named(&vol, plan, frozen)
+	}
+
+	if vol.Spec.Top != nil && vol.Spec.Top.ID == plan.Next {
+		return frozenDone(ctx, shared, &vol, plan, frozen)
+	}
+
+	if topID(&vol) != "" && topID(&vol) != plan.Frozen {
+		return Result{}, fmt.Errorf("%w: the top of %s is no longer %s", ErrFailed, name, plan.Frozen)
+	}
+
+	err = takeable(&vol)
+	if err != nil {
+		return Result{}, err
+	}
+
+	ready, err := nextTopReady(ctx, shared, &vol, plan)
+	if err != nil || !ready {
+		return Result{}, err
+	}
+
+	err = createLayer(ctx, shared, &vol, plan, frozen)
+	if err != nil {
+		return Result{}, err
+	}
+
+	return switchTop(ctx, shared, name, plan, frozen)
+}
+
+// named serves a pristine top: the snapshot names the layer under it.
+func named(vol *crdv1alpha1.SharedVolume, plan Plan, frozen string) (Result, error) {
+	n := len(vol.Spec.Chain)
+	if n == 0 || vol.Spec.Chain[n-1].ID != plan.Frozen {
+		return Result{}, fmt.Errorf("%w: %s no longer lies under the top of %s", ErrFailed, plan.Frozen, vol.Name)
+	}
+
+	return Result{Layer: frozen, Done: true}, nil
+}
+
+// topID is the id of the volume's top, empty for a volume older than
+// this phase.
+func topID(vol *crdv1alpha1.SharedVolume) string {
+	if vol.Spec.Top == nil {
+		return ""
+	}
+
+	return vol.Spec.Top.ID
+}
+
+// nextTopReady asks for the next top and reports whether the coordinator
+// created it.
+func nextTopReady(ctx context.Context, shared store.SharedStore, vol *crdv1alpha1.SharedVolume, plan Plan) (bool, error) {
+	next := vol.Spec.NextTop
+	if next == nil {
+		return false, askNextTop(ctx, shared, vol, plan)
+	}
+
+	if next.ID != plan.Next {
+		return false, fmt.Errorf("%w: another chain change of %s is pending", ErrInUse, vol.Name)
+	}
+
+	cond := apimeta.FindStatusCondition(vol.Status.Conditions, crdv1alpha1.SharedVolumeConditionNextTopCreated)
+	if cond != nil && cond.Status == metav1.ConditionFalse && cond.ObservedGeneration == vol.Generation {
+		clearErr := Abandon(ctx, shared, vol.Name, plan)
+
+		return false, errors.Join(fmt.Errorf("%w: the next top of %s was not created: %s", ErrFailed, vol.Name, cond.Message), clearErr)
+	}
+
+	created := vol.Status.NextTop
+	if created == nil || created.ID != plan.Next || created.LVUUID == "" {
+		return false, nil
+	}
+
+	return true, nil
+}
+
+func askNextTop(ctx context.Context, shared store.SharedStore, vol *crdv1alpha1.SharedVolume, plan Plan) error {
+	space, err := shared.SharedSpaces().Get(ctx, vol.Spec.SharedSpaceID)
+	if err != nil {
+		return fmt.Errorf("read shared space %s: %w", vol.Spec.SharedSpaceID, err)
+	}
+
+	initialKib, _ := thin.Sizes(&space.Spec.Qcow2, space.Status.ExtentSizeKib, vol.Spec.VirtualSizeKib)
+	want := &crdv1alpha1.SharedVolumeTop{ID: plan.Next, LVName: layer.LVName(plan.Next), PhysicalSizeKib: initialKib}
+
+	_, err = shared.SharedVolumes().UpdateChain(ctx, vol.Name, func(fresh *crdv1alpha1.SharedVolume) (store.ChainWrite, bool, error) {
+		next := store.ChainOf(fresh)
+		if fresh.Spec.NextTop != nil {
+			return next, false, nil
+		}
+
+		err := takeable(fresh)
+		if err != nil {
+			return next, false, err
+		}
+
+		next.NextTop = want
+
+		return next, true, nil
+	})
+	if err != nil {
+		return fmt.Errorf("ask for the next top of %s: %w", vol.Name, err)
+	}
+
+	return nil
+}
+
+// Abandon clears the next top of plan when the volume's record does not
+// use it yet (S31); the coordinator then removes its LV.
+func Abandon(ctx context.Context, shared store.SharedStore, name string, plan Plan) error {
+	if plan.Next == "" {
+		return nil
+	}
+
+	_, err := shared.SharedVolumes().UpdateChain(ctx, name, func(fresh *crdv1alpha1.SharedVolume) (store.ChainWrite, bool, error) {
+		next := store.ChainOf(fresh)
+		if fresh.Spec.NextTop == nil || fresh.Spec.NextTop.ID != plan.Next {
+			return next, false, nil
+		}
+
+		next.NextTop = nil
+
+		return next, true, nil
+	})
+	if errors.Is(err, store.ErrNotFound) {
+		return nil
+	}
+
+	if err != nil {
+		return fmt.Errorf("clear the next top of %s: %w", name, err)
+	}
+
+	return nil
+}
+
+// createLayer creates the SharedLayer of the top that is frozen, with no
+// phase: nothing references it until the volume's write.
+func createLayer(ctx context.Context, shared store.SharedStore, vol *crdv1alpha1.SharedVolume, plan Plan, frozen string) error {
+	want := crdv1alpha1.SharedLayerSpec{
+		SharedSpaceID:  vol.Spec.SharedSpaceID,
+		ID:             plan.Frozen,
+		LVName:         frozenLV(vol),
+		VirtualSizeKib: vol.Spec.VirtualSizeKib,
+		Backing:        backing(vol),
+		Origin:         &crdv1alpha1.SharedLayerOrigin{ResourceDefinition: vol.Spec.ResourceDefinition, VolumeNumber: vol.Spec.VolumeNumber},
+	}
+
+	err := shared.SharedLayers().Create(ctx, &crdv1alpha1.SharedLayer{
+		ObjectMeta: metav1.ObjectMeta{Name: frozen, Finalizers: []string{crdv1alpha1.SharedLayerFinalizer}},
+		Spec:       want,
+	})
+	if err == nil {
+		return nil
+	}
+
+	if !errors.Is(err, store.ErrAlreadyExists) {
+		return fmt.Errorf("create layer %s: %w", frozen, err)
+	}
+
+	found, err := shared.SharedLayers().GetDirect(ctx, frozen)
+	if err != nil {
+		return fmt.Errorf("read layer %s: %w", frozen, err)
+	}
+
+	if found.Spec.ID != want.ID || found.Spec.LVName != want.LVName || found.Spec.Backing != want.Backing ||
+		found.Spec.Removing || found.DeletionTimestamp != nil {
+		return fmt.Errorf("%w: layer %s exists and is not the top of %s", ErrFailed, frozen, vol.Name)
+	}
+
+	return nil
+}
+
+// frozenLV is the LV of the top: its own, or the volume's LV for a volume
+// older than this phase.
+func frozenLV(vol *crdv1alpha1.SharedVolume) string {
+	if vol.Spec.Top != nil {
+		return vol.Spec.Top.LVName
+	}
+
+	return vg.LVName(vol.Spec.ResourceDefinition, vol.Spec.VolumeNumber)
+}
+
+// backing is the layer under the top, empty for an empty chain.
+func backing(vol *crdv1alpha1.SharedVolume) string {
+	if n := len(vol.Spec.Chain); n > 0 {
+		return vol.Spec.Chain[n-1].Layer
+	}
+
+	return ""
+}
+
+// switchTop is the volume's write of 5.1, step 2: the old top joins the
+// chain, the next top becomes the top, pristine, at epoch +1; then the
+// check of S22.
+func switchTop(ctx context.Context, shared store.SharedStore, name string, plan Plan, frozen string) (Result, error) {
+	written, err := shared.SharedVolumes().UpdateChain(ctx, name, func(fresh *crdv1alpha1.SharedVolume) (store.ChainWrite, bool, error) {
+		next := store.ChainOf(fresh)
+		if topID(fresh) != "" && topID(fresh) != plan.Frozen {
+			return next, false, fmt.Errorf("%w: the top of %s is no longer %s", ErrFailed, name, plan.Frozen)
+		}
+
+		if fresh.Spec.NextTop == nil || fresh.Spec.NextTop.ID != plan.Next {
+			return next, false, fmt.Errorf("%w: the next top of %s is gone", ErrFailed, name)
+		}
+
+		err := takeable(fresh)
+		if err != nil {
+			return next, false, err
+		}
+
+		top := *fresh.Spec.NextTop
+		top.Pristine = true
+
+		next.Chain = append(append([]crdv1alpha1.SharedChainEntry{}, fresh.Spec.Chain...),
+			crdv1alpha1.SharedChainEntry{Layer: frozen, ID: plan.Frozen, LVName: frozenLV(fresh)})
+		next.Top, next.NextTop = &top, nil
+		next.Attach = *fresh.Spec.Attach.DeepCopy()
+		next.Attach.Epoch++
+
+		return next, true, nil
+	})
+	if err != nil {
+		return Result{}, fmt.Errorf("switch the top of %s: %w", name, err)
+	}
+
+	return frozenDone(ctx, shared, &written, plan, frozen)
+}
+
+// frozenDone finishes a take whose write is done: the check of S22, then
+// the layer Ready, since no writer holds it (5.1, step 3).
+func frozenDone(ctx context.Context, shared store.SharedStore, vol *crdv1alpha1.SharedVolume, plan Plan, frozen string) (Result, error) {
+	n := len(vol.Spec.Chain)
+	if n == 0 || vol.Spec.Chain[n-1].ID != plan.Frozen {
+		return Result{}, fmt.Errorf("%w: %s is not under the top of %s", ErrFailed, plan.Frozen, vol.Name)
+	}
+
+	err := layer.CheckReferences(ctx, shared, &layer.Check{Chain: vol.Spec.Chain, Volume: vol.Name, Freezing: []string{frozen}})
+	if err != nil {
+		return Result{}, fmt.Errorf("%w: %w", ErrFailed, err)
+	}
+
+	err = shared.SharedLayers().PatchStatus(ctx, frozen, func(status *crdv1alpha1.SharedLayerStatus) {
+		if status.Phase == "" || status.Phase == crdv1alpha1.SharedLayerPhaseFreezing {
+			status.Phase = crdv1alpha1.SharedLayerPhaseReady
+		}
+	})
+	if err != nil {
+		return Result{}, fmt.Errorf("mark layer %s Ready: %w", frozen, err)
+	}
+
+	return Result{Layer: frozen, Done: true}, nil
+}
