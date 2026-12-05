@@ -156,23 +156,40 @@ func writeVolumeRestoreFailed(w http.ResponseWriter, target, snapName string, er
 // a merge or another chain change pending (S23). It answers FAIL_IN_USE,
 // which linstor-csi retries.
 func (s *Server) refuseSharedSnapshotVolumes(w http.ResponseWriter, r *http.Request, rd string, snap *apiv1.Snapshot) bool {
+	refusal, err := s.sharedSnapshotVolumesRefusal(r.Context(), rd, snap)
+	if err != nil {
+		writeStoreError(w, err)
+
+		return true
+	}
+
+	if refusal != nil {
+		writeSharedInUse(w, rd, "snapshot of resource definition '"+rd+"' refused: "+refusal.Error())
+
+		return true
+	}
+
+	return false
+}
+
+// sharedSnapshotVolumesRefusal returns why a volume of snap cannot be
+// taken now (FAIL_IN_USE), or the error of reading it.
+func (s *Server) sharedSnapshotVolumesRefusal(ctx context.Context, rd string, snap *apiv1.Snapshot) (error, error) {
 	shared, ok := s.Store.(store.SharedStore)
 	if !ok {
-		return false
+		return nil, nil
 	}
 
 	for _, vd := range snap.VolumeDefinitions {
 		name := store.SharedVolumeName(rd, vd.VolumeNumber)
 
-		vol, err := shared.SharedVolumes().Get(r.Context(), name)
+		vol, err := shared.SharedVolumes().Get(ctx, name)
 
 		switch {
 		case errors.Is(err, store.ErrNotFound):
 			err = fmt.Errorf("%w: %s", errSharedVolumeMissing, name)
 		case err != nil:
-			writeStoreError(w, err)
-
-			return true
+			return nil, fmt.Errorf("read shared volume %s: %w", name, err)
 		default:
 			err = take.Takeable(&vol)
 		}
@@ -182,13 +199,48 @@ func (s *Server) refuseSharedSnapshotVolumes(w http.ResponseWriter, r *http.Requ
 		}
 
 		if err != nil {
-			writeSharedInUse(w, rd, "snapshot of resource definition '"+rd+"' refused: "+err.Error())
-
-			return true
+			return err, nil
 		}
 	}
 
-	return false
+	return nil, nil
+}
+
+// createSharedFromMulti is an entry of a multi-snapshot on a definition
+// in a shared qcow2 pool: a layer on the LUN taken by the controller
+// alone, outside the suspend group of its siblings. Its volumes are
+// detached (or the entry is refused FAIL_IN_USE), so it changes nothing
+// while the group is cut and the cut stays consistent (S24).
+func (s *Server) createSharedFromMulti(ctx context.Context, entry *multiSnapshotCreateEntry, snap *apiv1.Snapshot,
+	space string,
+) apiv1.APICallRc {
+	refusal, err := s.sharedSnapshotVolumesRefusal(ctx, entry.ResourceName, snap)
+	if err != nil {
+		return multiSnapshotEntryErr(entry, err)
+	}
+
+	if refusal != nil {
+		return apiv1.APICallRc{
+			RetCode: apiCallRcError | apiCallRcFailInUse,
+			Message: entry.ResourceName + "/" + entry.Name + ": " + refusal.Error(),
+			Cause:   causeInUse,
+			ObjRefs: map[string]string{objRefRscDfn: entry.ResourceName},
+		}
+	}
+
+	snap.SharedSpaceID, snap.Nodes = space, nil
+	snap.GroupID, snap.GroupSize = "", 0
+	snap.Snapshots = makeSnapshotPerNode(snap.Name, snap.Nodes, snap.VolumeDefinitions)
+
+	err = s.Store.Snapshots().Create(ctx, snap)
+	if err != nil {
+		return multiSnapshotEntryErr(entry, err)
+	}
+
+	return apiv1.APICallRc{
+		RetCode: maskInfo,
+		Message: "snapshot created: " + entry.ResourceName + "/" + entry.Name,
+	}
 }
 
 // writeSharedInUse answers FAIL_IN_USE, which linstor-csi retries.

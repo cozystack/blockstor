@@ -213,6 +213,58 @@ func TestSharedSnapshotCreateRefusals(t *testing.T) {
 	}
 }
 
+// S24, 13.1: a multi-snapshot of a definition in a shared qcow2 pool is
+// a shared snapshot taken outside the suspend group, with its node list
+// ignored; an attached volume refuses its entry FAIL_IN_USE and writes
+// nothing.
+func TestSharedMultiSnapshot(t *testing.T) {
+	st := seedQcow2Definition(t, nil)
+
+	base, stop := startServerWithStore(t, st)
+	defer stop()
+
+	_, body := sharedCall(t, http.MethodPost, base+"/v1/actions/snapshot/multi",
+		`{"snapshots":[{"resource_name":"pvc-q","name":"m1","nodes":["n1"]}]}`)
+	if !strings.Contains(body, "snapshot created: pvc-q/m1") {
+		t.Fatalf("create: %s", body)
+	}
+
+	stored, err := st.Snapshots().Get(t.Context(), "pvc-q", "m1")
+	if err != nil || stored.SharedSpaceID != "san-a" || len(stored.Nodes) != 0 || stored.GroupID != "" ||
+		stored.GroupSize != 0 {
+		t.Fatalf("stored: %+v, %v", stored, err)
+	}
+
+	// The suspend group of a mixed batch assembles without the shared
+	// entries.
+	srv := &Server{Store: st}
+	if n := srv.sharedMultiEntries(t.Context(), []multiSnapshotCreateEntry{{ResourceName: "pvc-q"}, {ResourceName: "other"}}); n != 1 {
+		t.Fatalf("shared entries: %d", n)
+	}
+
+	attached := seedQcow2Definition(t, func(v *crdv1alpha1.SharedVolume) bool {
+		v.Spec.Attach.Nodes = []string{"n1"}
+
+		return true
+	})
+
+	base2, stop2 := startServerWithStore(t, attached)
+	defer stop2()
+
+	_, body = sharedCall(t, http.MethodPost, base2+"/v1/actions/snapshot/multi",
+		`{"snapshots":[{"resource_name":"pvc-q","name":"m1"}]}`)
+
+	var rcs []apiv1.APICallRc
+	if json.Unmarshal([]byte(body), &rcs) != nil || len(rcs) == 0 ||
+		rcs[0].RetCode&apiCallRcFailInUse != apiCallRcFailInUse || !strings.Contains(rcs[0].Message, "detach the volume") {
+		t.Fatalf("attached: %s", body)
+	}
+
+	if _, err := attached.Snapshots().Get(t.Context(), "pvc-q", "m1"); err == nil {
+		t.Fatal("a refused entry was written")
+	}
+}
+
 // seedTakenSnapshot adds a taken snapshot s1 of pvc-q naming a Ready
 // layer, and returns the layer's name.
 func seedTakenSnapshot(t *testing.T, st *store.InMemory, removing bool) string {

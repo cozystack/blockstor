@@ -115,7 +115,7 @@ func (s *Server) handleSnapshotCreateMulti(w http.ResponseWriter, r *http.Reques
 	// has a handful of RDs; the clamp only matters for a pathological
 	// request and a saturated denominator still gates correctly (the
 	// controller never sees more siblings than were created).
-	groupSize := clampInt32(len(body.Snapshots))
+	groupSize := clampInt32(len(body.Snapshots) - s.sharedMultiEntries(r.Context(), body.Snapshots))
 
 	created := make([]snapshotRef, 0, len(body.Snapshots))
 
@@ -140,6 +140,23 @@ func (s *Server) handleSnapshotCreateMulti(w http.ResponseWriter, r *http.Reques
 	}
 
 	writeSnapshotCreateAnswer(w, results, failures)
+}
+
+// sharedMultiEntries counts the entries of a batch on definitions in a
+// shared qcow2 pool: they are taken outside the suspend group, so the
+// group assembles without them. An entry whose pool cannot be read
+// counts in the group; it fails on its own create.
+func (s *Server) sharedMultiEntries(ctx context.Context, entries []multiSnapshotCreateEntry) int {
+	count := 0
+
+	for i := range entries {
+		space, err := s.sharedSnapshotSpace(ctx, entries[i].ResourceName)
+		if err == nil && space != "" {
+			count++
+		}
+	}
+
+	return count
 }
 
 // clampInt32 narrows a non-negative count to int32, saturating at
@@ -211,6 +228,15 @@ func (s *Server) createOneFromMulti(
 	err := s.hydrateSnapshotFromRD(ctx, &snap, entry.ResourceName)
 	if err != nil {
 		return multiSnapshotEntryErr(entry, err)
+	}
+
+	space, err := s.sharedSnapshotSpace(ctx, entry.ResourceName)
+	if err != nil {
+		return multiSnapshotEntryErr(entry, err)
+	}
+
+	if space != "" {
+		return s.createSharedFromMulti(ctx, entry, &snap, space)
 	}
 
 	sharedErr := s.sharedSnapshotRefusal(ctx, entry.ResourceName)
