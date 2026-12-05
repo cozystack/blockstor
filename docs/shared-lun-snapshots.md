@@ -546,7 +546,7 @@ Phase 3 cannot be added on top of phases 1 and 2 as they stand; these are the ch
 
 ## 16. What is not verified
 
-Each is a run on the stand, on the iSCSI LUN of phases 1 and 2, before the stage it gates (section 18). None has run.
+Each is a run on the stand, on the iSCSI LUN of phases 1 and 2, before the stage it gates (section 18). None has run. The programs for Z2 and Z9 are tests in `tests/poc/sharedlunsnap` behind the build tag `snappoc`; the package comment says how to build and run them on a node, and each logs what it observed step by step.
 
 | # | Question | Rests on today | If the answer is no |
 |---|---|---|---|
@@ -627,6 +627,12 @@ Decisions marked "owner" were taken by the owner.
 | S23 | Chain changes against jobs and reports | one chain change at a time per volume; a snapshot cancels the volume's merge first; `observedEpoch` means the live graph equals the record; a failed switch converges by quit and revive; merges recorded by layer ids |
 | S24 | Group snapshots | served on one writer node; new tops created and chains recorded before the suspend, only the switches under it, with a supervisor-kept deadline; across nodes 501 |
 | S25 | Merge exclusion | a record on every touched layer, taken by compare-and-swap, then every precondition checked again on a direct read, and only then the volume's `spec.merge` that starts the job; `writeGeneration` raised whenever a base record goes; a `HolderPending` hold after a cancel for a restore; a join cancels and grants in one flow; cleared only on the named writer's report, its release or its fence, and only after the base's growth is closed; the job runs only in the volume's current writer, in a daemon that opened the base at its current `writeGeneration`; a lost fence enforcement cancels it |
+| S26 | Tag spelling | the tags of S4 take phase 2's prefix form, `blockstor_space:`, `blockstor_layer:`, `blockstor_top:`, `blockstor_parent:`, beside phase 2's `blockstor_rd:`, `blockstor_vol:` and `blockstor_fmt:`, which a top keeps; one scheme on a VG, read by one parser |
+| S27 | What the read-only list matches | the LV's name, `<vg>/<lv>`, not its layer tag: a node may activate a layer the record froze before the coordinator wrote its tags (5.1, step 3), and the list must already cover it |
+| S28 | Bounds of the API | `spec.chain` holds at most 64 entries (`MaxChainEntries`), a bound for the CEL cost, not a depth limit: S17's depth of 8 stays a condition; layer and top ids are 8 characters long in the schema for the same reason; `status.shared[].layers[]` holds at most 4, `Snapshot.spec.sharedLayers` at most 128 |
+| S29 | The chain the reference check accepts | the whole chain from the bottom: the bottom entry's `backing` is empty, and each entry's `id` and `lvName` match its layer; a volume never lists a suffix of a chain |
+| S30 | A snapshot's own layer in the check of S22 | the reference check of the write that froze a layer accepts that layer while it is `Freezing` (or has no phase yet); every other layer must be `Ready`. 5.1 writes `sharedLayers` before the coordinator marks the layer `Ready`, so the check cannot ask the snapshot's own layer to be `Ready` |
+| S31 | How the controller asks for a new top (5.1, 5.2) | `SharedVolume.spec.nextTop {id, lvName, physicalSizeKib}`, written by the controller outside the epoch, one at a time per volume (S23); the coordinator creates and formats `bsl_<id>` as 8.1 of phase 2 does, with the top tags, and reports `status.nextTop {id, lvUUID}`; the controller then writes `chain` and `top` in one update at epoch +1 and clears `nextTop` in it. A create that fails fails the snapshot with the volume's record unchanged; the controller clears `nextTop` on failure, on an abandoned take after a bounded wait, and when the volume is deleted. The coordinator removes a `bsl_` LV only after a direct read shows that no top, `nextTop` or layer names it, and only once it is older than a grace period, so the sweep never races a create in flight |
 
 S16 and S18 are in section 21.
 
