@@ -1,0 +1,196 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/*
+Copyright 2026 Cozystack contributors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+
+	blockstoriov1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	"github.com/cozystack/blockstor/pkg/sharedlun/coordinator"
+	"github.com/cozystack/blockstor/pkg/sharedlun/layer"
+	"github.com/cozystack/blockstor/pkg/store"
+)
+
+// SharedLayerReconciler keeps a layer's dependants and its Hidden
+// condition, removes a layer nothing references (docs/shared-lun-
+// snapshots.md S14, S22), and drops its finalizer once the coordinator
+// removed its LV.
+type SharedLayerReconciler struct {
+	client.Client
+
+	Shared store.SharedStore
+}
+
+// Reconcile implements reconcile.Reconciler for SharedLayers.
+func (r *SharedLayerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	var item blockstoriov1alpha1.SharedLayer
+
+	err := r.Get(ctx, req.NamespacedName, &item)
+	if err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+
+	if !item.DeletionTimestamp.IsZero() {
+		return ctrl.Result{}, r.release(ctx, &item)
+	}
+
+	graph, err := r.graph(ctx)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+
+	err = r.report(ctx, &item, graph)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+
+	// A pass over the cache only proposes a removal; TryRemove decides on
+	// direct reads. A layer that is not Ready yet belongs to a take in
+	// progress.
+	if item.Status.Phase != blockstoriov1alpha1.SharedLayerPhaseReady || graph.Referenced(item.Name) {
+		return ctrl.Result{}, nil
+	}
+
+	return ctrl.Result{}, r.remove(ctx, item.Name)
+}
+
+func (r *SharedLayerReconciler) graph(ctx context.Context) (*layer.Graph, error) {
+	vols, err := r.Shared.SharedVolumes().List(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list shared volumes: %w", err)
+	}
+
+	layers, err := r.Shared.SharedLayers().List(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list shared layers: %w", err)
+	}
+
+	snaps, err := r.Shared.SnapshotLayers().List(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list snapshot layers: %w", err)
+	}
+
+	return layer.Build(vols, layers, snaps), nil
+}
+
+// report writes the layer's dependants and Hidden condition, for display.
+func (r *SharedLayerReconciler) report(ctx context.Context, item *blockstoriov1alpha1.SharedLayer, graph *layer.Graph) error {
+	deps := graph.Dependants(item.Name)
+	hidden := metav1.ConditionFalse
+
+	if graph.Hidden(item.Name) {
+		hidden = metav1.ConditionTrue
+	}
+
+	cond := meta.FindStatusCondition(item.Status.Conditions, blockstoriov1alpha1.SharedLayerConditionHidden)
+	if item.Status.Dependants == deps && cond != nil && cond.Status == hidden {
+		return nil
+	}
+
+	err := r.Shared.SharedLayers().PatchStatus(ctx, item.Name, func(status *blockstoriov1alpha1.SharedLayerStatus) {
+		status.Dependants = deps
+		meta.SetStatusCondition(&status.Conditions, metav1.Condition{
+			Type: blockstoriov1alpha1.SharedLayerConditionHidden, Status: hidden,
+			Reason: "Snapshots", Message: fmt.Sprintf("%d snapshots name the layer", deps.Snapshots),
+		})
+	})
+	if err != nil {
+		return fmt.Errorf("report the dependants of %s: %w", item.Name, err)
+	}
+
+	return nil
+}
+
+// remove runs the two phases of S22 and asks for the layer's deletion
+// once the removal is confirmed; the coordinator removes the LV when
+// releasing is empty.
+func (r *SharedLayerReconciler) remove(ctx context.Context, name string) error {
+	removal, err := layer.TryRemove(ctx, r.Shared, name)
+	if err != nil || removal != layer.Confirmed {
+		return err
+	}
+
+	err = r.Shared.SharedLayers().Delete(ctx, name)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return fmt.Errorf("delete layer %s: %w", name, err)
+	}
+
+	return nil
+}
+
+// release drops the finalizer of a deleted layer once the coordinator
+// reports its LV removed.
+func (r *SharedLayerReconciler) release(ctx context.Context, item *blockstoriov1alpha1.SharedLayer) error {
+	if !slices.Contains(item.Finalizers, blockstoriov1alpha1.SharedLayerFinalizer) ||
+		!meta.IsStatusConditionTrue(item.Status.Conditions, coordinator.SharedLayerConditionRemoved) {
+		return nil
+	}
+
+	controllerutil.RemoveFinalizer(item, blockstoriov1alpha1.SharedLayerFinalizer)
+
+	err := r.Update(ctx, item)
+	if err != nil {
+		return fmt.Errorf("drop the finalizer of %s: %w", item.Name, err)
+	}
+
+	return nil
+}
+
+// SetupWithManager registers the loop: a layer, and every layer on a
+// change of a volume or a snapshot, which may drop a reference.
+func (r *SharedLayerReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	err := ctrl.NewControllerManagedBy(mgr).
+		For(&blockstoriov1alpha1.SharedLayer{}).
+		Watches(&blockstoriov1alpha1.SharedVolume{}, handler.EnqueueRequestsFromMapFunc(r.allLayers)).
+		Watches(&blockstoriov1alpha1.Snapshot{}, handler.EnqueueRequestsFromMapFunc(r.allLayers)).
+		Named("shared-layer").
+		Complete(r)
+	if err != nil {
+		return fmt.Errorf("set up shared-layer: %w", err)
+	}
+
+	return nil
+}
+
+func (r *SharedLayerReconciler) allLayers(ctx context.Context, _ client.Object) []reconcile.Request {
+	var list blockstoriov1alpha1.SharedLayerList
+
+	err := r.List(ctx, &list)
+	if err != nil {
+		return nil
+	}
+
+	out := make([]reconcile.Request, 0, len(list.Items))
+	for i := range list.Items {
+		out = append(out, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&list.Items[i])})
+	}
+
+	return out
+}

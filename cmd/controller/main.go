@@ -400,6 +400,12 @@ func setupSharedVolumes(mgr ctrl.Manager, st store.Store) {
 		setupLog.Error(err, "Failed to create controller", "controller", "shared-snapshot")
 		os.Exit(1)
 	}
+
+	err = (&controller.SharedLayerReconciler{Client: mgr.GetClient(), Shared: shared}).SetupWithManager(mgr)
+	if err != nil {
+		setupLog.Error(err, "Failed to create controller", "controller", "shared-layer")
+		os.Exit(1)
+	}
 }
 
 func resolveControllerNamespace(flagValue string) string {
