@@ -201,3 +201,25 @@ func TestCheckGrant(t *testing.T) {
 		t.Fatal("a chain through an unknown layer was granted")
 	}
 }
+
+// S34: a layer whose id is a volume's top or next top is referenced, so a
+// layer object left by a take that stopped early never takes the LV.
+func TestGraphCountsTopsAndNextTops(t *testing.T) {
+	t.Parallel()
+
+	vol := volume("vm-a-0000", "0000000a")
+	vol.Spec.Top = &crdv1alpha1.SharedVolumeTop{ID: "0000000b", LVName: "bsl_0000000b"}
+	vol.Spec.NextTop = &crdv1alpha1.SharedVolumeTop{ID: "0000000c", LVName: "bsl_0000000c"}
+
+	g := layer.Build([]crdv1alpha1.SharedVolume{vol}, nil, nil)
+
+	for _, id := range []string{"0000000b", "0000000c"} {
+		if !g.Referenced(layer.ObjectName(space, id)) {
+			t.Errorf("%s is not referenced", id)
+		}
+	}
+
+	if g.Referenced(layer.ObjectName(space, "0000000d")) {
+		t.Error("an unknown layer is referenced")
+	}
+}

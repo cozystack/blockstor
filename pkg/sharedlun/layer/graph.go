@@ -30,15 +30,29 @@ import (
 type Graph struct {
 	direct  map[string]*crdv1alpha1.SharedLayerDependants
 	holders map[string][]string
+	// live are the layer names of every volume's top and next top: a
+	// layer object left by a take that stopped before the volume's write
+	// names an LV that is still a top.
+	live map[string]bool
 }
 
 // Build computes the references of every layer named by vols, layers and
 // snaps.
 func Build(vols []crdv1alpha1.SharedVolume, layers []crdv1alpha1.SharedLayer, snaps []store.SnapshotLayerRef) *Graph {
-	graph := &Graph{direct: map[string]*crdv1alpha1.SharedLayerDependants{}, holders: map[string][]string{}}
+	graph := &Graph{
+		direct: map[string]*crdv1alpha1.SharedLayerDependants{}, holders: map[string][]string{}, live: map[string]bool{},
+	}
 
 	for i := range vols {
 		vol := &vols[i]
+		if vol.Spec.Top != nil {
+			graph.live[ObjectName(vol.Spec.SharedSpaceID, vol.Spec.Top.ID)] = true
+		}
+
+		if vol.Spec.NextTop != nil {
+			graph.live[ObjectName(vol.Spec.SharedSpaceID, vol.Spec.NextTop.ID)] = true
+		}
+
 		for j, entry := range vol.Spec.Chain {
 			graph.hold(entry.Layer, vol.Name)
 
@@ -87,12 +101,13 @@ func (g *Graph) Hidden(name string) bool {
 	return g.Dependants(name).Snapshots == 0
 }
 
-// Referenced reports whether anything depends on or holds the layer: a
-// layer that is referenced is never removed (rule 2).
+// Referenced reports whether anything depends on or holds the layer, or
+// whether its id is a volume's top or next top: a layer that is
+// referenced is never removed (rule 2).
 func (g *Graph) Referenced(name string) bool {
 	deps := g.Dependants(name)
 
-	return deps.Volumes > 0 || deps.Layers > 0 || deps.Snapshots > 0 || len(g.holders[name]) > 0
+	return deps.Volumes > 0 || deps.Layers > 0 || deps.Snapshots > 0 || len(g.holders[name]) > 0 || g.live[name]
 }
 
 func (g *Graph) deps(name string) *crdv1alpha1.SharedLayerDependants {
