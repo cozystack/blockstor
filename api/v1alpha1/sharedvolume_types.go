@@ -213,6 +213,8 @@ const MaxChainDepth = 8
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.top) || (has(self.top) && (self.top.id == oldSelf.top.id || (has(self.chain) && self.chain[self.chain.size() - 1].id == oldSelf.top.id)))",message="top.id changes only together with the old top appended to the chain"
 // +kubebuilder:validation:XValidation:rule="(has(self.top) == has(oldSelf.top) && (!has(self.top) || self.top.id == oldSelf.top.id) && (has(self.chain) == has(oldSelf.chain) && (!has(self.chain) || self.chain == oldSelf.chain))) || ((!has(self.attach.nodes) || self.attach.nodes.size() < 2) && (!has(oldSelf.attach.nodes) || oldSelf.attach.nodes.size() < 2))",message="top and chain do not change while two nodes are attached"
 // +kubebuilder:validation:XValidation:rule="!has(self.top) || !has(oldSelf.top) || self.top.id != oldSelf.top.id || self.top.physicalSizeKib >= oldSelf.top.physicalSizeKib",message="top.physicalSizeKib never decreases while top.id is unchanged"
+// +kubebuilder:validation:XValidation:rule="self.format == 'qcow2' || !has(self.cut)",message="cut is set only for qcow2 volumes"
+// +kubebuilder:validation:XValidation:rule="!has(self.cut) || (has(oldSelf.cut) && self.cut == oldSelf.cut) || (has(self.top) && (!has(oldSelf.top) || self.top.id != oldSelf.top.id))",message="cut is set only together with a new top"
 type SharedVolumeSpec struct {
 	// sharedSpaceID names the SharedSpace the LV lives in.
 	// +kubebuilder:validation:MinLength=1
@@ -283,6 +285,49 @@ type SharedVolumeSpec struct {
 	// that makes it the top, which clears it. One at a time.
 	// +optional
 	NextTop *SharedVolumeTop `json:"nextTop,omitempty"`
+
+	// cut is, for qcow2, the group snapshot the switch to the current top
+	// belongs to (docs/shared-lun-snapshots.md S24, S44): the writer node
+	// switches every running volume of the cut under one suspend. Written
+	// only together with a new top; cleared when the snapshot ends or the
+	// deadline passes. It is not under the epoch.
+	// +optional
+	Cut *SharedVolumeCut `json:"cut,omitempty"`
+}
+
+// MaxCutVolumes is the most volumes one cut holds.
+const MaxCutVolumes = 64
+
+// SharedVolumeCut is a cut of a group snapshot, one instant across
+// several running volumes of one writer node (S24).
+type SharedVolumeCut struct {
+	// id names the cut; it is the same on every volume of it.
+	// +kubebuilder:validation:Pattern=`^[0-9a-f]{8,32}$`
+	// +kubebuilder:validation:MaxLength=32
+	// +required
+	ID string `json:"id"`
+
+	// node is the node every volume of the cut wrote on when the
+	// snapshot was asked for.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +required
+	Node string `json:"node"`
+
+	// volumes are the SharedVolumes of the cut, sorted. Each carries the
+	// cut once its switch is recorded; the writer runs the cut once all
+	// do.
+	// +kubebuilder:validation:MinItems=2
+	// +kubebuilder:validation:MaxItems=64
+	// +kubebuilder:validation:items:MaxLength=253
+	// +listType=atomic
+	// +required
+	Volumes []string `json:"volumes"`
+
+	// deadline: a cut that has not run by then does not run; each of its
+	// volumes switches alone and the snapshot fails.
+	// +required
+	Deadline metav1.Time `json:"deadline"`
 }
 
 // SharedVolumeFinalizer holds a SharedVolume until its coordinator has

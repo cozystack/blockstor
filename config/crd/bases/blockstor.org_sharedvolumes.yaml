@@ -197,6 +197,51 @@ spec:
                 maxItems: 64
                 type: array
                 x-kubernetes-list-type: atomic
+              cut:
+                description: |-
+                  cut is, for qcow2, the group snapshot the switch to the current top
+                  belongs to (docs/shared-lun-snapshots.md S24, S44): the writer node
+                  switches every running volume of the cut under one suspend. Written
+                  only together with a new top; cleared when the snapshot ends or the
+                  deadline passes. It is not under the epoch.
+                properties:
+                  deadline:
+                    description: |-
+                      deadline: a cut that has not run by then does not run; each of its
+                      volumes switches alone and the snapshot fails.
+                    format: date-time
+                    type: string
+                  id:
+                    description: id names the cut; it is the same on every volume
+                      of it.
+                    maxLength: 32
+                    pattern: ^[0-9a-f]{8,32}$
+                    type: string
+                  node:
+                    description: |-
+                      node is the node every volume of the cut wrote on when the
+                      snapshot was asked for.
+                    maxLength: 253
+                    minLength: 1
+                    type: string
+                  volumes:
+                    description: |-
+                      volumes are the SharedVolumes of the cut, sorted. Each carries the
+                      cut once its switch is recorded; the writer runs the cut once all
+                      do.
+                    items:
+                      maxLength: 253
+                      type: string
+                    maxItems: 64
+                    minItems: 2
+                    type: array
+                    x-kubernetes-list-type: atomic
+                required:
+                - deadline
+                - id
+                - node
+                - volumes
+                type: object
               format:
                 description: format is raw (thick) or qcow2 (thin).
                 enum:
@@ -412,6 +457,11 @@ spec:
             - message: top.physicalSizeKib never decreases while top.id is unchanged
               rule: '!has(self.top) || !has(oldSelf.top) || self.top.id != oldSelf.top.id
                 || self.top.physicalSizeKib >= oldSelf.top.physicalSizeKib'
+            - message: cut is set only for qcow2 volumes
+              rule: self.format == 'qcow2' || !has(self.cut)
+            - message: cut is set only together with a new top
+              rule: '!has(self.cut) || (has(oldSelf.cut) && self.cut == oldSelf.cut)
+                || (has(self.top) && (!has(oldSelf.top) || self.top.id != oldSelf.top.id))'
           status:
             description: status defines the observed state of SharedVolume
             properties:

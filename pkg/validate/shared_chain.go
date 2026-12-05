@@ -55,6 +55,11 @@ func SharedVolumeChain(spec *v1alpha1.SharedVolumeSpec) error {
 		return err
 	}
 
+	err = cut(spec)
+	if err != nil {
+		return err
+	}
+
 	seen := make(map[string]bool, len(spec.Chain))
 	for _, entry := range spec.Chain {
 		if seen[entry.ID] {
@@ -89,6 +94,20 @@ func nextTop(spec *v1alpha1.SharedVolumeSpec) error {
 	return nil
 }
 
+// cut: qcow2 only, of two to MaxCutVolumes volumes (S24, S44).
+func cut(spec *v1alpha1.SharedVolumeSpec) error {
+	switch {
+	case spec.Cut == nil:
+		return nil
+	case spec.Format != v1alpha1.SharedVolumeFormatQcow2:
+		return fmt.Errorf("%w: cut is set only for qcow2 volumes", ErrSharedChain)
+	case len(spec.Cut.Volumes) < 2 || len(spec.Cut.Volumes) > v1alpha1.MaxCutVolumes:
+		return fmt.Errorf("%w: a cut has 2 to %d volumes, not %d", ErrSharedChain, v1alpha1.MaxCutVolumes, len(spec.Cut.Volumes))
+	}
+
+	return nil
+}
+
 // SharedVolumeChainChange checks a change of a SharedVolume's top, chain
 // and merge (S3): epoch +1 on every change; the chain grows only by the
 // old top under a new top and shrinks by one entry at a time; neither
@@ -104,6 +123,10 @@ func SharedVolumeChainChange(old, next *v1alpha1.SharedVolumeSpec) error {
 
 	if changed && next.Attach.Epoch != old.Attach.Epoch+1 {
 		return fmt.Errorf("%w: every change of top, chain or merge sets attach.epoch to the old epoch plus one", ErrSharedChain)
+	}
+
+	if next.Cut != nil && !sameCut(old.Cut, next.Cut) && sameTopID(old.Top, next.Top) {
+		return fmt.Errorf("%w: cut is set only together with a new top", ErrSharedChain)
 	}
 
 	if !chainSame && !chainAppended(old, next) && !chainShortened(old, next) {
@@ -149,6 +172,14 @@ func sameTop(a, b *v1alpha1.SharedVolumeTop) bool {
 	}
 
 	return a.ID == b.ID && a.LVName == b.LVName && a.Pristine == b.Pristine
+}
+
+func sameCut(a, b *v1alpha1.SharedVolumeCut) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+
+	return a.ID == b.ID && a.Node == b.Node && slices.Equal(a.Volumes, b.Volumes) && a.Deadline.Equal(&b.Deadline)
 }
 
 func sameChain(a, b []v1alpha1.SharedChainEntry) bool {

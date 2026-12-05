@@ -263,3 +263,54 @@ func TestSharedVolumeNextTop(t *testing.T) {
 		}
 	}
 }
+
+// S44: a cut is a qcow2 volume's, of two volumes or more, and is set
+// only together with a new top; it is cleared at any time.
+func TestSharedVolumeCut(t *testing.T) {
+	t.Parallel()
+
+	const a, b, c = "0000000a", "0000000b", "0000000c"
+
+	cut := &v1alpha1.SharedVolumeCut{ID: "0123abcd", Node: "n1", Volumes: []string{"v1", "v2"}}
+	running := v1alpha1.SharedVolumeSpec{Format: v1alpha1.SharedVolumeFormatQcow2, Top: top(b, 4096, false), Chain: chain(a),
+		Attach: at(5, "n1")}
+
+	switched := running
+	switched.Top, switched.Chain, switched.Attach, switched.Cut = top(c, 4096, false), chain(a, b), at(6, "n1"), cut
+
+	if err := validate.SharedVolumeChainChange(&running, &switched); err != nil {
+		t.Fatalf("a cut with a new top: %v", err)
+	}
+
+	alone := running
+	alone.Cut = cut
+
+	err := validate.SharedVolumeChainChange(&running, &alone)
+	if !errors.Is(err, validate.ErrSharedChain) || !strings.Contains(err.Error(), "only together with a new top") {
+		t.Fatalf("err = %v; want the cut refused without a new top", err)
+	}
+
+	other := switched
+	other.Cut = &v1alpha1.SharedVolumeCut{ID: "0123abce", Node: "n1", Volumes: []string{"v1", "v2"}}
+
+	err = validate.SharedVolumeChainChange(&switched, &other)
+	if !errors.Is(err, validate.ErrSharedChain) || !strings.Contains(err.Error(), "only together with a new top") {
+		t.Fatalf("err = %v; want another cut refused on the same top", err)
+	}
+
+	cleared := switched
+	cleared.Cut = nil
+
+	if err := validate.SharedVolumeChainChange(&switched, &cleared); err != nil {
+		t.Fatalf("a cut cleared: %v", err)
+	}
+
+	for name, spec := range map[string]v1alpha1.SharedVolumeSpec{
+		"raw": {Format: v1alpha1.SharedVolumeFormatRaw, Cut: cut},
+		"one": {Format: v1alpha1.SharedVolumeFormatQcow2, Cut: &v1alpha1.SharedVolumeCut{ID: "0123abcd", Volumes: []string{"v1"}}},
+	} {
+		if err := validate.SharedVolumeChain(&spec); !errors.Is(err, validate.ErrSharedChain) {
+			t.Errorf("%s: err = %v; want a refusal", name, err)
+		}
+	}
+}

@@ -554,6 +554,42 @@ type ResourceSharedStatus struct {
 	// +listMapKey=id
 	// +optional
 	Layers []ResourceSharedLayerStatus `json:"layers,omitempty"`
+
+	// cut is, for the qcow2 writer, the end of the cut of the volume's
+	// spec.cut (docs/shared-lun-snapshots.md S24, S44).
+	// +optional
+	Cut *ResourceSharedCut `json:"cut,omitempty"`
+}
+
+// ResourceSharedCutResult is how a cut of a group snapshot ended.
+// +kubebuilder:validation:Enum=Taken;Failed
+type ResourceSharedCutResult string
+
+const (
+	// ResourceSharedCutTaken: every volume of the cut switched while all
+	// were suspended, and each reads back the recorded graph.
+	ResourceSharedCutTaken ResourceSharedCutResult = "Taken"
+	// ResourceSharedCutFailed: the cut did not run, or its deadline
+	// passed before every volume switched.
+	ResourceSharedCutFailed ResourceSharedCutResult = "Failed"
+)
+
+// ResourceSharedCut is the writer's report of a cut.
+type ResourceSharedCut struct {
+	// id is the cut's id, spec.cut.id.
+	// +kubebuilder:validation:Pattern=`^[0-9a-f]{8,32}$`
+	// +kubebuilder:validation:MaxLength=32
+	// +required
+	ID string `json:"id"`
+
+	// result is how the cut ended.
+	// +required
+	Result ResourceSharedCutResult `json:"result"`
+
+	// message says why a cut failed.
+	// +kubebuilder:validation:MaxLength=1024
+	// +optional
+	Message string `json:"message,omitempty"`
 }
 
 // ResourceSharedLayerStatus is the growth of one frozen layer a writer

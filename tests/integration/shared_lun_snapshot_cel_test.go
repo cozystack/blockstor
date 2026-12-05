@@ -451,6 +451,50 @@ func TestSharedVolumeNextTopCEL(t *testing.T) {
 	expectRefusal(t, env.Client.Create(ctx, raw), "nextTop is set only for qcow2")
 }
 
+// S44: a cut is written only with a new top, and only on qcow2; it is
+// cleared without an epoch.
+func TestSharedVolumeCutCEL(t *testing.T) {
+	env := harness.Start(t)
+	ctx := context.Background()
+
+	cut := &blockstoriov1alpha1.SharedVolumeCut{
+		ID: "0123abcd", Node: "node-a", Volumes: []string{"cut-a", "cut-b"}, Deadline: metav1.Now(),
+	}
+
+	sv := newSharedVolume("cut", blockstoriov1alpha1.SharedVolumeFormatQcow2, epochAt(5, "node-a"))
+	setChainState(sv, chainState{top: celTop(lB, 4096, false), chain: celChain(lA), attach: epochAt(5, "node-a")})
+
+	if err := env.Client.Create(ctx, sv); err != nil {
+		t.Fatal(err)
+	}
+
+	sv.Spec.Cut = cut.DeepCopy()
+	expectRefusal(t, env.Client.Update(ctx, sv), "cut is set only together with a new top")
+
+	setChainState(sv, chainState{top: celTop(lC, 4096, false), chain: celChain(lA, lB), attach: epochAt(6, "node-a")})
+
+	if err := env.Client.Update(ctx, sv); err != nil {
+		t.Fatalf("a cut with a new top: %v", err)
+	}
+
+	sv.Spec.Cut.ID = "0123abce"
+	expectRefusal(t, env.Client.Update(ctx, sv), "cut is set only together with a new top")
+
+	sv.Spec.Cut = nil
+	if err := env.Client.Update(ctx, sv); err != nil {
+		t.Fatalf("a cut cleared without an epoch: %v", err)
+	}
+
+	raw := newSharedVolume("cut-raw", blockstoriov1alpha1.SharedVolumeFormatRaw, blockstoriov1alpha1.SharedVolumeAttach{Epoch: 1})
+	raw.Spec.Cut = cut.DeepCopy()
+	expectRefusal(t, env.Client.Create(ctx, raw), "cut is set only for qcow2")
+
+	one := newSharedVolume("cut-one", blockstoriov1alpha1.SharedVolumeFormatQcow2, blockstoriov1alpha1.SharedVolumeAttach{Epoch: 1})
+	one.Spec.Cut = cut.DeepCopy()
+	one.Spec.Cut.Volumes = []string{"cut-one"}
+	expectRefusal(t, env.Client.Create(ctx, one), "volumes")
+}
+
 // docs/shared-lun-snapshots.md S9: the grant that clears a pristine top
 // is one write under the next epoch, which the API server takes.
 func TestSharedVolumeGrantClearsPristine(t *testing.T) {

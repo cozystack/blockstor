@@ -278,6 +278,11 @@ const SnapshotLabelSharedSpace = "blockstor.org/shared-space"
 // write (S33).
 const SnapshotAnnotationSharedTakePrefix = "blockstor.org/shared-take-"
 
+// SnapshotAnnotationSharedCut is the cut of a snapshot whose volumes run
+// on one node, more than one of them (S24, S44): a SharedVolumeCut in
+// JSON without its deadline, the same on every snapshot of a batch.
+const SnapshotAnnotationSharedCut = "blockstor.org/shared-cut"
+
 // SnapshotStatusFlagFailed is stamped on Status.Flags by the
 // satellite reconciler when CreateSnapshot returned a terminal
 // error (e.g. parent volume missing, unknown resource, source

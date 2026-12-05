@@ -874,6 +874,30 @@ spec:
                       format: int64
                       minimum: 0
                       type: integer
+                    cut:
+                      description: |-
+                        cut is, for the qcow2 writer, the end of the cut of the volume's
+                        spec.cut (docs/shared-lun-snapshots.md S24, S44).
+                      properties:
+                        id:
+                          description: id is the cut's id, spec.cut.id.
+                          maxLength: 32
+                          pattern: ^[0-9a-f]{8,32}$
+                          type: string
+                        message:
+                          description: message says why a cut failed.
+                          maxLength: 1024
+                          type: string
+                        result:
+                          description: result is how the cut ended.
+                          enum:
+                          - Taken
+                          - Failed
+                          type: string
+                      required:
+                      - id
+                      - result
+                      type: object
                     forwardEndpoint:
                       description: |-
                         forwardEndpoint is, for the qcow2 writer, the address a migration
