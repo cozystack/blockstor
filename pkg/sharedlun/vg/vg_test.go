@@ -145,8 +145,8 @@ func TestAKilledMappingIsNotRefreshed(t *testing.T) {
 	// m3 of review r4: an LV whose device went away between lvs and
 	// dmsetup is listed inactive, and an inactive one extends.
 	fx.Responses["lvs --config "+vg.Config([]string{"/dev/sdb"})+
-		" --noheadings --separator ; --units k --nosuffix -o lv_name,lv_uuid,lv_size,lv_tags,lv_active,lv_device_open san_a"] = storage.FakeResponse{
-		Stdout: []byte("  pvc-1_00000;u1;8192.00;;active;\n  pvc-2_00000;u2;8192.00;;active;\n"),
+		" --noheadings --separator ; --units k --nosuffix -o lv_name,lv_uuid,lv_size,lv_tags,lv_active,lv_device_open,lv_permissions san_a"] = storage.FakeResponse{
+		Stdout: []byte("  pvc-1_00000;u1;8192.00;;active;;writeable\n  pvc-2_00000;u2;8192.00;;active;;writeable\n"),
 	}
 	fx.Responses["dmsetup table san_a-pvc--1_00000"] = storage.FakeResponse{
 		Err: errNoDevice,
@@ -204,9 +204,9 @@ func TestReadVGAndLVs(t *testing.T) {
 		Stdout: []byte("  Hk3s0V;412;4096.00;1073741824.00;805306368.00;\n"),
 	}
 	fx.Responses["lvs --config "+cfg+" --noheadings --separator ; --units k --nosuffix "+
-		"-o lv_name,lv_uuid,lv_size,lv_tags,lv_active,lv_device_open san_a"] = storage.FakeResponse{
-		Stdout: []byte("  pvc-1_00000;0aQ9cF;4096.00;blockstor_rd:pvc-1,blockstor_vol:0;;\n" +
-			"  pvc-2_00000;1bR0dG;8192.00;;active;open\n"),
+		"-o lv_name,lv_uuid,lv_size,lv_tags,lv_active,lv_device_open,lv_permissions san_a"] = storage.FakeResponse{
+		Stdout: []byte("  pvc-1_00000;0aQ9cF;4096.00;blockstor_rd:pvc-1,blockstor_vol:0;;;writeable\n" +
+			"  pvc-2_00000;1bR0dG;8192.00;;active;open;read-only\n"),
 	}
 
 	lvm := &vg.Commands{Exec: fx}
@@ -218,7 +218,7 @@ func TestReadVGAndLVs(t *testing.T) {
 
 	lvs, err := lvm.LVs(t.Context(), "san_a", devs)
 	if err != nil || len(lvs) != 2 || !lvs[0].HasTag("blockstor_vol:0") || lvs[0].Active || lvs[0].Open ||
-		!lvs[1].Active || !lvs[1].Open {
+		!lvs[1].Active || !lvs[1].Open || lvs[0].ReadOnly || !lvs[1].ReadOnly {
 		t.Fatalf("got %+v, %v", lvs, err)
 	}
 }

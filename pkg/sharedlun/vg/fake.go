@@ -217,6 +217,7 @@ func (f *Fake) LVs(_ context.Context, vgName string, _ []string) ([]LVInfo, erro
 	for _, lv := range f.lvs {
 		cp := *lv
 		cp.Tags = slices.Clone(lv.Tags)
+		cp.ReadOnly = f.readOnly[lv.Name]
 		out = append(out, cp)
 	}
 

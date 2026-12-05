@@ -98,6 +98,9 @@ type LVInfo struct {
 	// Killed is true when this node's mapping is the error target (D23's
 	// kill): the LV is active, and nothing reaches the LUN through it.
 	Killed bool
+	// ReadOnly is true when the LV's metadata has permission r
+	// (docs/shared-lun-snapshots.md S5).
+	ReadOnly bool
 }
 
 // HasTag reports whether the LV carries tag.
@@ -362,14 +365,14 @@ func (c *Commands) MetadataText(ctx context.Context, vgName string, devs []strin
 // LVs implements LVM.
 func (c *Commands) LVs(ctx context.Context, vgName string, devs []string) ([]LVInfo, error) {
 	out, err := c.run(ctx, devs, "lvs", "--noheadings", "--separator", ";", "--units", "k", "--nosuffix",
-		"-o", "lv_name,lv_uuid,lv_size,lv_tags,lv_active,lv_device_open", vgName)
+		"-o", "lv_name,lv_uuid,lv_size,lv_tags,lv_active,lv_device_open,lv_permissions", vgName)
 	if err != nil {
 		return nil, err
 	}
 
 	var lvs []LVInfo
 
-	for _, row := range rows(out, 6) { //nolint:mnd // six columns
+	for _, row := range rows(out, 7) { //nolint:mnd // seven columns
 		size, err := parseKib(row[2])
 		if err != nil {
 			return nil, fmt.Errorf("lvs %s: %w", vgName, err)
@@ -382,6 +385,7 @@ func (c *Commands) LVs(ctx context.Context, vgName string, devs []string) ([]LVI
 
 		lvs = append(lvs, LVInfo{
 			Name: row[0], UUID: row[1], SizeKib: size, Tags: tags, Active: row[4] == "active", Open: row[5] == "open",
+			ReadOnly: row[6] == "read-only",
 		})
 	}
 
