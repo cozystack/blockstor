@@ -182,7 +182,13 @@ func TestUnreadableLocksAreUnknown(t *testing.T) {
 func TestHolderPendingAndArmAtStart(t *testing.T) {
 	r := newRig(t)
 	r.holderPoll = time.Hour
+	checks := r.w.visibleCount()
 	r.reboot()
+
+	// The watch's first pass runs at its start; it has to have read its
+	// devices, none yet, before the standby, or it reads that one.
+	eventually(t, "the first pass of the holder watch", func() bool { return r.w.visibleCount() > checks })
+
 	r.standby()
 
 	if got := r.status().Holder; got != supervisor.HolderPending {
