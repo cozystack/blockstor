@@ -155,6 +155,47 @@ What phase 2 needs to learn about the storage target, as X13:
 | What does a node see when it was fenced: I/O errors from the LUN, a notification, a reset | decides how 8.4 starts |
 | A cooperative release with no fence: stall the path under a daemon with writes in flight, `quit`, then SIGKILL. Does the process stay until its I/O has completed, and does `lvchange -an` wait for the I/O below the LV | 8.3 and 9.2 release without a fence and rely on both |
 
+### 2.6 Why qcow2, and not a thin pool or ZFS per volume
+
+A shared LUN can carry a thin format in three ways: qcow2 on a thick LV served by a storage daemon (this document), an LVM thin pool per volume, or a ZFS pool per volume on its own LV. A thin pool or a zpool per node is not an option: its metadata is held by one host, so one volume cannot move without moving every volume of the node, and live migration of a single VM is impossible. lvmlockd allows a thin pool only in exclusive mode for the same reason.
+
+**What was measured.** fio, the eight jobs of the project's earlier benchmarks (4K random write and read at queue depth 1 with fsync, at 128, and 4 jobs × 128; 4M sequential write and read, 60 s each), on one bare-metal node (Xeon W-2295, 36 threads, kernel 6.18, DRBD 9.3.4, ZFS 2.4.4, QEMU 8.2). The backing device was a 40 GiB file in tmpfs behind a loop device, so the figures are the cost of each layer, not of a disk; volumes were 30 GiB. qcow2 was served by `qemu-storage-daemon` over VDUSE with 4 queues, `cache.direct=on,aio=native`, default 64 KiB clusters, measured both on a fresh image and after the whole image was written once. ZVOLs were thick, `volblocksize` 16K, `ashift=12`. CPU is the node's busy time during the run minus an idle sample taken before it, divided by IOPS, fio itself included.
+
+IOPS as a share of the bare device (no DRBD; qcow2 fully allocated):
+
+| | sync write QD1 | write QD128 | write 4×128 | read QD1 | read QD128 | read 4×128 | seq write | seq read |
+|---|---|---|---|---|---|---|---|---|
+| thick LV | 84% | 94% | 83% | 89% | 91% | 83% | 100% | 97% |
+| thin LV | 12% | 75% | 65% | 71% | 76% | 73% | 86% | 71% |
+| qcow2 over VDUSE | 14% | 44% | 59% | 18% | 46% | 62% | 55% | 47% |
+| ZVOL | 12% | 19% | 42% | 17% | 69% | 90% | 23% | 41% |
+
+Latency in µs, mean / p99 (sync write: the whole write-plus-fsync cycle):
+
+| | sync write QD1 | read QD1 | write QD128 | write 4×128 |
+|---|---|---|---|---|
+| thick LV | 40 | 21 / 27 | 587 / 1319 | 2198 / 3654 |
+| thin LV | 273 | 26 / 27 | 736 / 1958 | 2817 / 16318 |
+| qcow2 over VDUSE | 250 | 104 / 230 | 1238 / 3719 | 3104 / 23986 |
+| ZVOL | 277 | 107 / 285 | 2949 / 147849 | 4359 / 177209 |
+
+Resources at 4 jobs × 128: CPU per I/O, write / read, was 13 / 13 µs on a thick LV, 21 / 17 µs on a thin LV, 28–31 / 26–28 µs for qcow2 with DRBD on either side of it, and 161 / 63 µs for a ZVOL under DRBD. A storage daemon held 48–78 MiB resident per volume. The ARC grew to its configured maximum (16 GiB) during the ZVOL runs.
+
+What follows from it:
+
+- The three thin formats pay the same for a flush, about 250–280 µs per write-plus-fsync cycle against 40 µs on a thick LV: each commits its metadata.
+- A thin LV is the fastest of them everywhere else. qcow2 over VDUSE adds about 75–80 µs to every request, the round trip through user space: a fourfold loss at queue depth 1 on memory, and much less on a real SAN whose own latency is 200–500 µs, where the same 75 µs is 15–35%.
+- A ZVOL is the worst: the lowest write throughput, five times the CPU per write, the ARC competing with guests for memory, and p99 write latency of 150–180 ms under load, pauses of the transaction group sync.
+- First writes after a snapshot copy a whole chunk or cluster on a thin LV and on qcow2 (64 KiB per 4 KiB written); on memory that copy is free, so this run does not show the cost of snapshots. It is measured separately on a disk.
+
+**Decision (QN12): qcow2 on a thick LV, not a thin pool or a zpool per volume.** The reason is not speed, where a thin pool per volume wins, but what a snapshot is. A thin snapshot and every clone made from it are thin LVs of the same pool and share its metadata and blocks; the pool is active on one node, so a clone runs only where the source runs, and a clone on another node needs a full copy. The same holds for a ZFS clone, which leaves its pool only by `zfs send`. A qcow2 snapshot freezes a layer as a read-only LV that every node of the space can read at once, and every clone is a new top layer over it that runs, and migrates, on any node independently of the source and of the other clones; one golden image serves any number of VMs on any node without a copy (the snapshot design, S12). A thin pool per volume would also break the rule that only the coordinator writes the space's VG metadata: a thin snapshot is created where the pool is active, on the writer's node; a crashed writer leaves a pool that needs `thin_check` before another node takes it; and every volume costs three LVs (data, metadata, spare) in the shared VG. The price of qcow2 is the latency of the user-space path and a daemon's memory per attached volume; both are recorded in 13.3 (vhost-vdpa for VMs) and in the cap (4.3).
+
+| Alternative | Why not |
+|---|---|
+| a thin pool or a zpool per node | its metadata is held by one host; one volume cannot move without all the others of its node |
+| a thin pool per volume | faster, but snapshots and clones stay on the writer's node; snapshots written by the writer, not the coordinator; `thin_check` on takeover after a crash; three LVs per volume in the shared VG |
+| a zpool per volume | slowest writes, five times the CPU, ARC pressure, 150 ms write tails; an export and import on every move; per-pool kernel threads on every node |
+
 ## 3. The model
 
 ![qcow2 volume on a shared volume group: data path on the writer, a second consumer, the coordinator](img/shared-lun-qcow2.png)
@@ -268,6 +309,8 @@ The initial size is `min(cap, extendBelowMiB + minExtendStepMiB)`, 4.5 GiB with 
 The headroom is `max(1 % of the virtual size, suspendBelowMiB)`, rounded up to an extent; with the defaults that is 1 GiB up to 100 GiB of virtual size and 1 % above. The cap is only a ceiling, not an allocation, so a larger headroom costs nothing until leaked clusters use it. It is never below `suspendBelowMiB` so that the final mark at the cap leaves that much for what is in flight below the device, the same as the second mark does below the cap (below). A daemon killed between the write of a refcount and the write of the L2 entry that uses it leaks that cluster: the image stays consistent and the cluster stays taken until a repair. The leak per kill is bounded by the allocations in flight, megabytes in practice. Phase 1 had one extent of headroom, which one kill under load can exceed; vdsm has 10 %, sized for internal snapshots and bitmaps that are not used here. The 1 % is an assumption until X7 measures the leak. The coordinator sets the condition `ImageFull` on a volume whose LV is at the cap and whose image has written past the size of a fully allocated image (`allocatedKib` above the measured size): leaked clusters are taking the headroom. `qemu-img check -r leaks` on the detached volume frees them. Doing that repair automatically is a follow-up.
 
 **At the cap the volume pauses, it does not fail.** The supervisor arms a final mark at `cap - suspendBelowMiB`, but never below the fully allocated image (`Policy.FullImage`, from the same measurement), which a healthy image does not pass. Only clusters leaked by killed daemons take a volume past it. There the device is suspended as at the second mark, the supervisor reports the volume blocked as `ImageFull`, and the coordinator's condition says why; the volume resumes when its cap grows with a resize or when a repair has freed the clusters and the volume is attached again. Because the headroom is at least `suspendBelowMiB`, the final mark is `cap - suspendBelowMiB` and is never below the fully allocated image, so the promise holds at every size: lack of space pauses a volume and never fails a write. The floor at the fully allocated image only matters for a volume whose `suspendBelowMiB` was raised after its cap was set; the controller recomputes the cap from the current policy at the next resize.
+
+The cap bounds the LV, not the node: every attached volume also costs the memory of its storage daemon, 48–78 MiB resident per volume as measured in 2.6.
 
 | Alternative | Why not |
 |---|---|
@@ -1104,6 +1147,7 @@ Stages 5.1 to 5.5 are the fixed scope (QN4). Stage 5.2 can start before phase 1 
 | QN10 | Ownership of a volume among the supervisors of a node | a per-volume exclusive `flock` under `/run/blockstor/qsd/owner`, separate from the satellite's permit (5.6) |
 | QN11 | qcow2 on a space without a held reservation | served, as raw volumes are; the pool's reservation Warning applies, and on a qcow2 pool it says that a false fence can corrupt the image beyond what `qemu-img check` repairs; fencing on false evidence is the operator's responsibility, as in phase 1 (2.5) |
 | QN9 | The width of the fence | per node and per LUN, as `fence_scsi` and a Windows failover cluster fence; a fence for one volume takes every volume of the space from the node; smaller blast radius through more spaces (2.5) |
+| QN12 | The thin format on a shared LUN | qcow2 on a thick LV, not a thin pool or a zpool per volume: a qcow2 snapshot is a read-only LV every node can read, so clones run and migrate on any node; a thin pool per volume is faster but keeps snapshots and clones on the writer's node and has the writer write the VG metadata (2.6) |
 
 ## 19. Deploying and upgrading
 
