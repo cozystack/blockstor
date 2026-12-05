@@ -20,6 +20,8 @@ package reservation
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
 	"slices"
 	"sync/atomic"
 	"testing"
@@ -248,5 +250,47 @@ func TestAStuckPathIsClosedOnceItsCommandReturned(t *testing.T) {
 
 	if dev.closed.Load() != 1 {
 		t.Fatal("the device must be closed once its command returned")
+	}
+}
+
+// A device that is not a multipath map runs under the guard too, keyed by
+// the node its name resolves to: a command that hangs is left behind after
+// the wait, and a second name of the same device sends nothing while it
+// hangs.
+func TestASingleDeviceIsGuardedByItsNode(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	node := filepath.Join(dir, "sdb")
+	link := filepath.Join(dir, "by-id")
+
+	err := os.WriteFile(node, nil, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = os.Symlink(node, link)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	target := NewFakeTarget()
+	guard := &PathGuard{Wait: 100 * time.Millisecond}
+	release := target.StickPath("n1", "")
+
+	t.Cleanup(release)
+
+	first := guardSingle(&fakeDevice{t: target, node: "n1"}, link, guard)
+
+	_, err = first.ReadKeys()
+	if !errors.Is(err, ErrPathStuck) {
+		t.Fatalf("want ErrPathStuck after the wait, got %v", err)
+	}
+
+	second := guardSingle(&fakeDevice{t: target, node: "n1"}, node, guard)
+
+	_, err = second.ReadKeys()
+	if !errors.Is(err, ErrPathStuck) || target.Sent("n1 ") != 1 {
+		t.Fatalf("want the second name refused at once with one command sent, got %v, %d", err, target.Sent("n1 "))
 	}
 }

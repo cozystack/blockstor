@@ -108,24 +108,61 @@ func TestMakeAvailable(t *testing.T) {
 			want:    v1alpha1.SharedVolumeAttach{Epoch: 2, Nodes: []string{"b"}},
 		},
 		{
-			name: "move from idle a", format: raw,
+			// A thick LV is active on several nodes: b is added, a is
+			// never moved or released by another node's call.
+			name: "raw: b is added beside an idle a", format: raw,
 			cur:     v1alpha1.SharedVolumeAttach{Epoch: 2, Nodes: []string{"a"}},
 			reports: reports(online("a", v1alpha1.ResourceSharedStateActive, 2, false)),
-			want: v1alpha1.SharedVolumeAttach{
-				Epoch: 3, Nodes: []string{"b"},
-				Releasing: []v1alpha1.SharedVolumeRelease{{Node: "a", SinceEpoch: 3}},
-			},
+			want:    v1alpha1.SharedVolumeAttach{Epoch: 3, Nodes: []string{"a", "b"}},
 			changed: true,
 		},
 		{
-			name: "move qcow2 hands the writer over", format: qcow2,
+			// The stand race: a reported idle under the current epoch
+			// before kubelet opened its device for pod A; pod B's RWX
+			// attach on b must not take the volume from a.
+			name: "raw: a stale idle report of a, second RWX attach", format: raw,
+			cur:     v1alpha1.SharedVolumeAttach{Epoch: 1, Nodes: []string{"a"}},
+			reports: reports(online("a", v1alpha1.ResourceSharedStateActive, 1, false)),
+			opts:    dual,
+			want:    v1alpha1.SharedVolumeAttach{Epoch: 2, Nodes: []string{"a", "b"}},
+			changed: true,
+		},
+		{
+			name: "move qcow2 hands the writer over on a report made after the call", format: qcow2,
 			cur:     v1alpha1.SharedVolumeAttach{Epoch: 2, Nodes: []string{"a"}, WriterNode: "a"},
 			reports: reports(online("a", v1alpha1.ResourceSharedStateActive, 2, false)),
+			opts:    attach.Options{ObservedSince: 2},
 			want: v1alpha1.SharedVolumeAttach{
 				Epoch: 3, Nodes: []string{"b"}, WriterNode: "b",
 				Releasing: []v1alpha1.SharedVolumeRelease{{Node: "a", SinceEpoch: 3}},
 			},
 			changed: true,
+		},
+		{
+			// The same race for a single writer: an idle report of a
+			// made before the call may predate the VM that opened the
+			// image since; the writer stays.
+			name: "qcow2: an idle report older than the call moves nothing", format: qcow2,
+			cur:     v1alpha1.SharedVolumeAttach{Epoch: 2, Nodes: []string{"a"}, WriterNode: "a"},
+			reports: reports(online("a", v1alpha1.ResourceSharedStateActive, 2, false)),
+			opts:    attach.Options{ObservedSince: 3},
+			want:    v1alpha1.SharedVolumeAttach{Epoch: 2, Nodes: []string{"a"}, WriterNode: "a"},
+			err:     attach.ErrInUse,
+		},
+		{
+			name: "qcow2: no report asked for moves nothing", format: qcow2,
+			cur:     v1alpha1.SharedVolumeAttach{Epoch: 2, Nodes: []string{"a"}, WriterNode: "a"},
+			reports: reports(online("a", v1alpha1.ResourceSharedStateActive, 2, false)),
+			want:    v1alpha1.SharedVolumeAttach{Epoch: 2, Nodes: []string{"a"}, WriterNode: "a"},
+			err:     attach.ErrInUse,
+		},
+		{
+			name: "qcow2: a fresh report in use moves nothing", format: qcow2,
+			cur:     v1alpha1.SharedVolumeAttach{Epoch: 3, Nodes: []string{"a"}, WriterNode: "a"},
+			reports: reports(online("a", v1alpha1.ResourceSharedStateActive, 3, true)),
+			opts:    attach.Options{ObservedSince: 3},
+			want:    v1alpha1.SharedVolumeAttach{Epoch: 3, Nodes: []string{"a"}, WriterNode: "a"},
+			err:     attach.ErrInUse,
 		},
 		{
 			name: "a idle but its report is older than the epoch", format: raw,

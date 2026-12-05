@@ -123,6 +123,12 @@ type Options struct {
 	// SecondConsumerQcow2 serves the second consumer of a qcow2 volume
 	// as a standby device (docs/shared-lun-qcow2.md 9).
 	SecondConsumerQcow2 bool
+	// ObservedSince is the epoch the caller asked the active node to
+	// report under, after the call arrived; zero when it asked nothing.
+	// A move of a qcow2 volume needs that node's report idle under it:
+	// an idle report made before the call may predate the consumer that
+	// opened the device since (MovableFrom).
+	ObservedSince int64
 }
 
 // notCreated is why the volume's LV is not created yet, as the
@@ -174,22 +180,10 @@ func MakeAvailable(vol *v1alpha1.SharedVolume, node string, reports Reports, opt
 	case 0:
 		next.Nodes = []string{node}
 	case 1:
-		other := cur.Nodes[0]
-		if !otherInUse(cur, reports, other) {
-			// A move: the idle node lets go, the new one waits for it.
-			next.Nodes = []string{node}
-			next.Releasing = append(withoutRelease(next.Releasing, other),
-				v1alpha1.SharedVolumeRelease{Node: other, SinceEpoch: next.Epoch})
-
-			break
-		}
-
-		err = secondConsumer(vol, other, opts)
+		err = besideOne(vol, next, node, reports, opts)
 		if err != nil {
 			return same, err
 		}
-
-		next.Nodes = []string{other, node}
 	default:
 		return same, fmt.Errorf("%w: nodes %v", ErrTwoActive, cur.Nodes)
 	}
@@ -225,6 +219,58 @@ func secondConsumer(vol *v1alpha1.SharedVolume, other string, opts Options) erro
 	}
 
 	return nil
+}
+
+// besideOne writes into next the attach of node while one other node is
+// active: a move of a qcow2 volume from an idle writer, otherwise node
+// beside it.
+func besideOne(vol *v1alpha1.SharedVolume, next *v1alpha1.SharedVolumeAttach, node string, reports Reports,
+	opts Options,
+) error {
+	cur := &vol.Spec.Attach
+	other := cur.Nodes[0]
+	qcow2 := vol.Spec.Format == v1alpha1.SharedVolumeFormatQcow2
+
+	if qcow2 && MovableFrom(cur, reports, other, opts.ObservedSince) {
+		// A move: the idle node lets go, the new one waits for it.
+		next.Nodes = []string{node}
+		next.Releasing = append(withoutRelease(next.Releasing, other),
+			v1alpha1.SharedVolumeRelease{Node: other, SinceEpoch: next.Epoch})
+
+		return nil
+	}
+
+	// A thick LV is active on several nodes at once, so another node is
+	// added and nobody is moved or released: only an unmake-available or
+	// a delete releases a node, as in LINSTOR, which drops no replica
+	// because another node asked. An idle report may be older than the
+	// consumer that opened the device since, so it decides nothing here.
+	if qcow2 || otherInUse(cur, reports, other) {
+		err := secondConsumer(vol, other, opts)
+		if err != nil {
+			return err
+		}
+	}
+
+	next.Nodes = []string{other, node}
+
+	return nil
+}
+
+// MovableFrom reports whether node, the one active node of a volume with
+// a single active node (qcow2), is idle by a report made after the call
+// arrived: under observedSince, the epoch the caller asked it to report
+// under, Active and not in use. A report older than the call, even one
+// under the current epoch, may predate a consumer that opened the device
+// since, so without it the node counts as in use.
+func MovableFrom(cur *v1alpha1.SharedVolumeAttach, reports Reports, node string, observedSince int64) bool {
+	if observedSince <= 0 || otherInUse(cur, reports, node) {
+		return false
+	}
+
+	rep, _ := reports.Lookup(node)
+
+	return rep.Shared.ObservedEpoch >= observedSince
 }
 
 // otherInUse reports whether node, active on the volume, may have the
