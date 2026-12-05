@@ -77,12 +77,13 @@ type SharedVolumeStore interface {
 }
 
 // ChainWrite is what UpdateChain writes: the fields under the attach
-// epoch.
+// epoch, and the next top the controller asks for outside it (S31).
 type ChainWrite struct {
-	Top    *crdv1alpha1.SharedVolumeTop
-	Chain  []crdv1alpha1.SharedChainEntry
-	Merge  *crdv1alpha1.SharedVolumeMerge
-	Attach crdv1alpha1.SharedVolumeAttach
+	Top     *crdv1alpha1.SharedVolumeTop
+	Chain   []crdv1alpha1.SharedChainEntry
+	Merge   *crdv1alpha1.SharedVolumeMerge
+	Attach  crdv1alpha1.SharedVolumeAttach
+	NextTop *crdv1alpha1.SharedVolumeTop
 }
 
 // ChainDecision is a write to the fields under the attach epoch: the new
@@ -91,7 +92,9 @@ type ChainDecision func(vol *crdv1alpha1.SharedVolume) (ChainWrite, bool, error)
 
 // ChainOf returns the fields of vol that UpdateChain writes.
 func ChainOf(vol *crdv1alpha1.SharedVolume) ChainWrite {
-	return ChainWrite{Top: vol.Spec.Top, Chain: vol.Spec.Chain, Merge: vol.Spec.Merge, Attach: vol.Spec.Attach}
+	return ChainWrite{
+		Top: vol.Spec.Top, Chain: vol.Spec.Chain, Merge: vol.Spec.Merge, Attach: vol.Spec.Attach, NextTop: vol.Spec.NextTop,
+	}
 }
 
 // CheckChainWrite is the in-process copy of the CEL rules on a write of
@@ -100,6 +103,7 @@ func ChainOf(vol *crdv1alpha1.SharedVolume) ChainWrite {
 func CheckChainWrite(vol *crdv1alpha1.SharedVolume, next *ChainWrite) (crdv1alpha1.SharedVolume, error) {
 	out := *vol.DeepCopy()
 	out.Spec.Top, out.Spec.Chain, out.Spec.Merge, out.Spec.Attach = next.Top, next.Chain, next.Merge, next.Attach
+	out.Spec.NextTop = next.NextTop
 
 	err := CheckAttachWrite(vol, &next.Attach)
 	if err != nil {

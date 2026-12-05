@@ -210,7 +210,7 @@ func (c *Coordinator) createFailed(ctx context.Context, space *crdv1alpha1.Share
 ) error {
 	cond := metav1.Condition{
 		Type: condType, Status: metav1.ConditionFalse,
-		Reason: "LVCreateFailed", Message: cause.Error(),
+		Reason: "LVCreateFailed", Message: cause.Error(), ObservedGeneration: nextTopGeneration(vol, condType),
 	}
 
 	// The free space as the volume group has it now; the recorded one
@@ -584,7 +584,8 @@ func imageFull(vol *crdv1alpha1.SharedVolume, sizeKib, allocatedKib int64) *meta
 func conditionHolds(conds []metav1.Condition, want *metav1.Condition) bool {
 	cur := meta.FindStatusCondition(conds, want.Type)
 
-	return cur != nil && cur.Status == want.Status && cur.Reason == want.Reason
+	return cur != nil && cur.Status == want.Status && cur.Reason == want.Reason &&
+		cur.ObservedGeneration == want.ObservedGeneration
 }
 
 // growth is what the attachments of a qcow2 volume report.

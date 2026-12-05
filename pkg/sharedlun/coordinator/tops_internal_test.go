@@ -187,6 +187,7 @@ func TestNextTopCreateFails(t *testing.T) {
 
 	cli := newClient(t, initialised(lvm), volume("pvc-1", qcow2, ready, func(v *crdv1alpha1.SharedVolume) {
 		v.Spec.NextTop = &crdv1alpha1.SharedVolumeTop{ID: idB, LVName: layer.LVName(idB), PhysicalSizeKib: 2048}
+		v.Generation = 3
 	}))
 	c, _ := coordinatorWith(t, cli, lvm)
 
@@ -198,6 +199,12 @@ func TestNextTopCreateFails(t *testing.T) {
 	if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != "LVCreateFailed" ||
 		got.Status.NextTop != nil || got.Status.Phase != crdv1alpha1.SharedVolumePhaseReady {
 		t.Fatalf("status %+v", got.Status)
+	}
+
+	// The failure names the generation of the ask, so a later ask does
+	// not read it as its own.
+	if cond.ObservedGeneration != got.Generation {
+		t.Fatalf("observedGeneration %d, want %d", cond.ObservedGeneration, got.Generation)
 	}
 
 	if meta.IsStatusConditionFalse(got.Status.Conditions, crdv1alpha1.SharedVolumeConditionCreated) {

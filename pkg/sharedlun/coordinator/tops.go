@@ -263,16 +263,28 @@ func (c *Coordinator) finishNextTop(ctx context.Context, space *crdv1alpha1.Shar
 		status.NextTop = &crdv1alpha1.SharedVolumeTopStatus{ID: next.ID, LVUUID: info.UUID, PhysicalSizeKib: info.SizeKib}
 		meta.SetStatusCondition(&status.Conditions, metav1.Condition{
 			Type: crdv1alpha1.SharedVolumeConditionNextTopCreated, Status: metav1.ConditionTrue,
-			Reason: "Created", Message: "LV " + space.Spec.VGName + "/" + info.Name,
+			Reason: "Created", Message: "LV " + space.Spec.VGName + "/" + info.Name, ObservedGeneration: vol.Generation,
 		})
 	})
+}
+
+// nextTopGeneration is the generation a condition of type condType
+// records: the volume's for NextTopCreated, so the controller tells a
+// failure of the next top it asked for from one of an earlier ask; zero
+// for the others.
+func nextTopGeneration(vol *crdv1alpha1.SharedVolume, condType string) int64 {
+	if condType == crdv1alpha1.SharedVolumeConditionNextTopCreated {
+		return vol.Generation
+	}
+
+	return 0
 }
 
 // nextTopFailed records why the next top cannot be created.
 func (c *Coordinator) nextTopFailed(ctx context.Context, vol *crdv1alpha1.SharedVolume, reason, message string) error {
 	cond := metav1.Condition{
 		Type: crdv1alpha1.SharedVolumeConditionNextTopCreated, Status: metav1.ConditionFalse,
-		Reason: reason, Message: message,
+		Reason: reason, Message: message, ObservedGeneration: vol.Generation,
 	}
 	if conditionHolds(vol.Status.Conditions, &cond) {
 		return nil
