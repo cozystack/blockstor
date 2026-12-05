@@ -94,13 +94,16 @@ const DefaultLogDrainWait = 5 * time.Second
 // daemon quits or is killed, and a growth suspend is lifted. A daemon
 // that had to be killed left its requests in flight in its reconnect
 // log, which the next daemon on the device would resubmit, perhaps after
-// the other node wrote: a drain daemon fails them first.
+// the other node wrote: a drain daemon fails them first. So does a
+// device whose image daemon ended with requests in flight and was not
+// started again, in this pod or an earlier one (stranded).
 func (v *volume) giveUp(ctx context.Context) error {
 	v.stopWatcher()
+	stranded := v.exitedUnserved && v.stranded()
 	killed := v.quitOrKill(ctx)
 	v.ready, v.watcher = false, nil
 
-	if killed {
+	if killed || stranded {
 		err := v.drainLog(ctx)
 		if err != nil {
 			return err
