@@ -168,17 +168,17 @@ func TestSharedSnapshotCreateAndList(t *testing.T) {
 	}
 }
 
-// S35, S7, S23: an attached volume, a volume with a pending chain change
-// and a volume not created yet are answered FAIL_IN_USE, and nothing is
-// written.
+// S7, S23: a volume attached on two nodes, a volume with a pending
+// chain change and a volume not created yet are answered FAIL_IN_USE,
+// and nothing is written.
 func TestSharedSnapshotCreateRefusals(t *testing.T) {
 	cases := map[string]struct {
 		mutate func(*crdv1alpha1.SharedVolume) bool
 		want   string
 	}{
-		"attached": {
-			mutate: func(v *crdv1alpha1.SharedVolume) bool { v.Spec.Attach.Nodes = []string{"n1"}; return true },
-			want:   "detach the volume",
+		"attached on two nodes": {
+			mutate: func(v *crdv1alpha1.SharedVolume) bool { v.Spec.Attach.Nodes = []string{"n1", "n2"}; return true },
+			want:   "live migration",
 		},
 		"next top": {
 			mutate: func(v *crdv1alpha1.SharedVolume) bool {
@@ -243,7 +243,7 @@ func TestSharedMultiSnapshot(t *testing.T) {
 	}
 
 	attached := seedQcow2Definition(t, func(v *crdv1alpha1.SharedVolume) bool {
-		v.Spec.Attach.Nodes = []string{"n1"}
+		v.Spec.Attach.Nodes = []string{"n1", "n2"}
 
 		return true
 	})
@@ -256,7 +256,7 @@ func TestSharedMultiSnapshot(t *testing.T) {
 
 	var rcs []apiv1.APICallRc
 	if json.Unmarshal([]byte(body), &rcs) != nil || len(rcs) == 0 ||
-		rcs[0].RetCode&apiCallRcFailInUse != apiCallRcFailInUse || !strings.Contains(rcs[0].Message, "detach the volume") {
+		rcs[0].RetCode&apiCallRcFailInUse != apiCallRcFailInUse || !strings.Contains(rcs[0].Message, "live migration") {
 		t.Fatalf("attached: %s", body)
 	}
 

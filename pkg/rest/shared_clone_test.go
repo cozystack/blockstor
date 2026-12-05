@@ -87,12 +87,12 @@ func TestSharedClone(t *testing.T) {
 	}
 }
 
-// S11, S35: a clone of an attached shared volume is refused FAIL_IN_USE
-// and takes no snapshot; one whose take does not end in time is refused
-// FAIL_IN_USE and keeps the snapshot for the retry.
+// S11, S7: a clone of a shared volume attached on two nodes is refused
+// FAIL_IN_USE and takes no snapshot; one whose take does not end in time
+// is refused FAIL_IN_USE and keeps the snapshot for the retry.
 func TestSharedCloneRefusals(t *testing.T) {
 	attached := seedQcow2Definition(t, func(v *crdv1alpha1.SharedVolume) bool {
-		v.Spec.Attach.Nodes = []string{"n1"}
+		v.Spec.Attach.Nodes = []string{"n1", "n2"}
 
 		return true
 	})
@@ -101,7 +101,7 @@ func TestSharedCloneRefusals(t *testing.T) {
 	defer stop()
 
 	code, body := sharedCall(t, http.MethodPost, base+"/v1/resource-definitions/pvc-q/clone", `{"name":"pvc-c"}`)
-	if code != http.StatusConflict || !strings.Contains(body, "detach the volume") || !hasInUse(body) {
+	if code != http.StatusConflict || !strings.Contains(body, "live migration") || !hasInUse(body) {
 		t.Fatalf("attached: %d %s", code, body)
 	}
 

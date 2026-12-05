@@ -91,6 +91,12 @@ func (s *Server) handleSnapshotCreateMulti(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	if running, mixed := s.sharedRunning(r.Context(), body.Snapshots); running > 1 || running > 0 && mixed {
+		writeError(w, http.StatusNotImplemented, errSharedGroupOnline.Error())
+
+		return
+	}
+
 	groupID, err := newSnapshotGroupID()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "generate snapshot group id: "+err.Error())
@@ -204,6 +210,25 @@ func newSnapshotGroupID() (string, error) {
 // Spec.GroupID + a metadata.label so the controller-side
 // SnapshotReconciler can list same-Group siblings via a label
 // selector. b353.
+// multiSharedRefusal is the answer to an entry of a definition the
+// snapshot path does not take for its shared volumes, and true; false
+// when the entry may go on.
+func (s *Server) multiSharedRefusal(ctx context.Context, entry *multiSnapshotCreateEntry) (apiv1.APICallRc, bool) {
+	sharedErr := s.sharedSnapshotRefusal(ctx, entry.ResourceName)
+	if errors.Is(sharedErr, validate.ErrSharedSnapshot) {
+		return apiv1.APICallRc{
+			RetCode: apiCallRcError | apiCallRcFailSnapshotsNotSupported,
+			Message: entry.ResourceName + "/" + entry.Name + ": " + sharedErr.Error(),
+		}, true
+	}
+
+	if sharedErr != nil {
+		return multiSnapshotEntryErr(entry, sharedErr), true
+	}
+
+	return apiv1.APICallRc{}, false
+}
+
 func (s *Server) createOneFromMulti(
 	ctx context.Context, entry *multiSnapshotCreateEntry, groupID string, groupSize int32,
 ) apiv1.APICallRc {
@@ -239,16 +264,8 @@ func (s *Server) createOneFromMulti(
 		return s.createSharedFromMulti(ctx, entry, &snap, space)
 	}
 
-	sharedErr := s.sharedSnapshotRefusal(ctx, entry.ResourceName)
-	if errors.Is(sharedErr, validate.ErrSharedSnapshot) {
-		return apiv1.APICallRc{
-			RetCode: apiCallRcError | apiCallRcFailSnapshotsNotSupported,
-			Message: entry.ResourceName + "/" + entry.Name + ": " + sharedErr.Error(),
-		}
-	}
-
-	if sharedErr != nil {
-		return multiSnapshotEntryErr(entry, sharedErr)
+	if rc, refused := s.multiSharedRefusal(ctx, entry); refused {
+		return rc
 	}
 
 	// Fail-fast offline pre-check, same contract as the per-RD create

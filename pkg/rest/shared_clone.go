@@ -4,6 +4,7 @@ package rest
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"slices"
 
@@ -33,9 +34,18 @@ func (s *Server) cloneSharedSnapshotTarget(
 		return "", true
 	}
 
-	refusal, err := s.sharedSnapshotVolumesRefusal(ctx, src.Name, snap)
+	refusal, err := splitRefusal(s.sharedSnapshotVolumesRefusal(ctx, src.Name, snap))
 	if err != nil {
 		writeCloneStoreError(w, src.Name, cloneName, err)
+
+		return "", false
+	}
+
+	if errors.Is(refusal, errSharedGroupOnline) {
+		writeCloneRefused(w, http.StatusNotImplemented, src.Name, cloneName, &apiv1.APICallRc{
+			RetCode: apiCallRcError,
+			Message: "clone of resource definition '" + src.Name + "' refused: " + refusal.Error(),
+		})
 
 		return "", false
 	}
@@ -53,6 +63,35 @@ func (s *Server) cloneSharedSnapshotTarget(
 	snap.SharedSpaceID, snap.Nodes = space, nil
 
 	return space, true
+}
+
+// takenSharedClone reads the clone's internal snapshot back once taken,
+// with its node list computed (S12); false when it answered instead.
+func (s *Server) takenSharedClone(
+	w http.ResponseWriter, r *http.Request, src *apiv1.ResourceDefinition, req *rdCloneRequest, snap *apiv1.Snapshot,
+) (apiv1.Snapshot, bool) {
+	taken, err := s.Store.Snapshots().Get(r.Context(), src.Name, snap.Name)
+	if err != nil {
+		writeCloneStoreError(w, src.Name, req.Name, err)
+
+		return taken, false
+	}
+
+	if !slices.Contains(taken.Flags, apiv1.SnapshotFlagSuccessful) {
+		writeCloneRefused(w, http.StatusConflict, src.Name, req.Name, &apiv1.APICallRc{
+			RetCode: apiCallRcError | apiCallRcFailInUse,
+			Message: "clone of resource definition '" + src.Name + "' refused: the internal snapshot '" +
+				snap.Name + "' is not taken yet",
+			Cause:  causeInUse,
+			Correc: correcRetryClone,
+		})
+
+		return taken, false
+	}
+
+	shown := s.showSharedSnapshot(w, r, &taken)
+
+	return taken, shown
 }
 
 // materializeSharedClone restores the clone from a shared internal
@@ -76,28 +115,12 @@ func (s *Server) materializeSharedClone(
 		return
 	}
 
-	taken, err := s.Store.Snapshots().Get(ctx, src.Name, snap.Name)
-	if err != nil {
-		writeCloneStoreError(w, src.Name, req.Name, err)
-
+	taken, ok := s.takenSharedClone(w, r, src, req, snap)
+	if !ok {
 		return
 	}
 
-	if !slices.Contains(taken.Flags, apiv1.SnapshotFlagSuccessful) {
-		writeCloneRefused(w, http.StatusConflict, src.Name, req.Name, &apiv1.APICallRc{
-			RetCode: apiCallRcError | apiCallRcFailInUse,
-			Message: "clone of resource definition '" + src.Name + "' refused: the internal snapshot '" +
-				snap.Name + "' is not taken yet",
-			Cause:  causeInUse,
-			Correc: correcRetryClone,
-		})
-
-		return
-	}
-
-	if !s.showSharedSnapshot(w, r, &taken) {
-		return
-	}
+	var err error
 
 	taken.Nodes, err = s.cloneSharedPlacement(ctx, src, taken.Nodes)
 	if err != nil {
