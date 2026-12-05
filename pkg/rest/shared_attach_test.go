@@ -200,36 +200,41 @@ func TestSharedMakeAvailableFirstAttach(t *testing.T) {
 }
 
 // 8.1: no replica on the node yet: one is created with the node's pool
-// of the space, never DISKLESS, born INACTIVE; the idle node lets go and
-// the call does not wait past its bound for a device that comes only
-// after that.
-func TestSharedMakeAvailableMovesFromIdleNode(t *testing.T) {
-	st := seedThickDefinition(t)
-	base := startSharedServer(t, st)
+// of the space, never DISKLESS, born INACTIVE. A thick volume active on
+// an idle node gets the new node beside it: nobody is released by
+// another node's call. This is the stand's race: n1 reported idle before
+// kubelet opened the device for pod A, and pod B's attach on n2 moved
+// the volume away from n1, whose holder kept it open for good.
+func TestSharedMakeAvailableAddsBesideAnIdleNode(t *testing.T) {
+	for name, body := range map[string]string{"RWO": "", "RWX": `{"auto_manage_dual_primary":true}`} {
+		t.Run(name, func(t *testing.T) {
+			st := seedThickDefinition(t)
+			base := startSharedServer(t, st)
 
-	code, body := makeAvailable(t, base, "n1", "")
-	if code != http.StatusOK || !strings.Contains(body, "no device yet") {
-		t.Fatalf("first: %d %s", code, body)
-	}
+			code, out := makeAvailable(t, base, "n1", "")
+			if code != http.StatusOK || !strings.Contains(out, "no device yet") {
+				t.Fatalf("first: %d %s", code, out)
+			}
 
-	reportAs(t, st, "n1", crdv1alpha1.ResourceSharedStateActive, 1, false)
+			reportAs(t, st, "n1", crdv1alpha1.ResourceSharedStateActive, 1, false)
 
-	code, body = makeAvailable(t, base, "n2", "")
-	if code != http.StatusOK {
-		t.Fatalf("move: %d %s", code, body)
-	}
+			code, out = makeAvailable(t, base, "n2", body)
+			if code != http.StatusOK {
+				t.Fatalf("second: %d %s", code, out)
+			}
 
-	res, err := st.Resources().Get(t.Context(), "pvc-t", "n2")
-	must(t, err)
+			res, err := st.Resources().Get(t.Context(), "pvc-t", "n2")
+			must(t, err)
 
-	if res.Props[apiv1.KeyStorPoolName] != "san" || slices.Contains(res.Flags, apiv1.ResourceFlagDiskless) {
-		t.Fatalf("created replica %+v", res)
-	}
+			if res.Props[apiv1.KeyStorPoolName] != "san" || slices.Contains(res.Flags, apiv1.ResourceFlagDiskless) {
+				t.Fatalf("created replica %+v", res)
+			}
 
-	cur := attachOf(t, st)
-	if cur.Epoch != 2 || !slices.Equal(cur.Nodes, []string{"n2"}) ||
-		!slices.Equal(cur.Releasing, []crdv1alpha1.SharedVolumeRelease{{Node: "n1", SinceEpoch: 2}}) {
-		t.Fatalf("attach %+v", cur)
+			cur := attachOf(t, st)
+			if cur.Epoch != 2 || !slices.Equal(cur.Nodes, []string{"n1", "n2"}) || len(cur.Releasing) != 0 {
+				t.Fatalf("attach %+v", cur)
+			}
+		})
 	}
 }
 
