@@ -596,7 +596,7 @@ Detach, when the device's open count is zero, in this order:
 4. `lvchange -an`. Deactivation is taken to wait for the I/O below the LV's device, so that when it returns nothing of this node is on its way to the LV (X13). If it is refused because the LV is still open, the procedure stops here: the lock is not released, and the satellite retries from step 2.
 5. Report `Inactive` with `releasedEpoch`: that is the release (2.5).
 
-A move from idle A to B is `nodes: [B]`, `writerNode: B`, with A in `releasing`. A detaches as above; B maps once `releasing` is empty, which it is only after A's report, and not before.
+A move from idle A to B is `nodes: [B]`, `writerNode: B`, with A in `releasing`. It is made only on A's report under an epoch the call asked for, `Active` and not in use (docs/shared-lun.md D59): an idle report from before the call may predate a consumer that opened A's device since. A detaches as above; B maps once `releasing` is empty, which it is only after A's report, and not before.
 
 ### 8.4 A node that was fenced
 

@@ -359,7 +359,8 @@ func (c *Coordinator) probe(ctx context.Context, dev reservation.Device) {
 		return
 	}
 
-	if errors.Is(err, reservation.ErrTransient) {
+	// A read that has not returned says nothing about the target either.
+	if errors.Is(err, reservation.ErrTransient) || errors.Is(err, reservation.ErrPathStuck) {
 		c.setCondition(ctx, crdv1alpha1.SharedSpaceConditionReservations, metav1.ConditionFalse, ReasonProbeRetrying,
 			"the reservation keys cannot be read on this device now; the probe is retried: "+err.Error())
 

@@ -21,6 +21,7 @@ package reservation
 import (
 	"errors"
 	"fmt"
+	"path/filepath"
 	"sync"
 	"time"
 )
@@ -140,6 +141,26 @@ func (g *PathGuard) closeAfter(path string, closeFn func() error) error {
 	g.mu.Unlock()
 
 	return closeFn()
+}
+
+// guardSingle runs the commands of a device that is not a multipath map
+// under guard, as a path's are: a read or a register that does not
+// return, on a LUN that stopped answering or a session in recovery,
+// holds the caller for the guard's wait only (ErrPathStuck), and the
+// device gets no second command until it returned. Without it such a
+// command would hold the space's pass, its renew of the registration
+// check and its fence follow-up, for as long as it hangs. The device is
+// named by the node it resolves to, so one LUN has one command in flight
+// whatever name opened it.
+func guardSingle(dev Device, path string, guard *PathGuard) Device {
+	name := path
+
+	target, err := filepath.EvalSymlinks(path)
+	if err == nil {
+		name = target
+	}
+
+	return guardedPath{dev: dev, name: name, guard: guard}
 }
 
 // guardedPath is the device of one path with its commands run by a guard.

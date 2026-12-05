@@ -191,10 +191,12 @@ func inactive(res *blockstoriov1alpha1.Resource) bool {
 }
 
 // docs/shared-lun.md 8.1, 6.1 against the API server: make-available
-// grants the first node, a move to a second node puts the first in
-// releasing, the controller drains releasing on the first node's
-// epoch-qualified confirmation, and the INACTIVE flag follows attach.nodes.
-func TestSharedAttachMove(t *testing.T) {
+// grants the first node; a second node is added beside it, the first one
+// idle, and nobody is released (D20, D59); the first node's own
+// unmake-available puts it in releasing, the controller drains releasing
+// on its epoch-qualified confirmation, and the INACTIVE flag follows
+// attach.nodes.
+func TestSharedAttachSecondNodeThenRelease(t *testing.T) {
 	e := startAttachEnv(t)
 	w1, w2 := harness.NodeWorker1, harness.NodeWorker2
 
@@ -233,26 +235,43 @@ func TestSharedAttachMove(t *testing.T) {
 	}
 
 	cur := e.attach(t)
+	if !slices.Equal(cur.Nodes, []string{w1, w2}) || len(cur.Releasing) != 0 {
+		t.Fatalf("attach after the second node: %+v", cur)
+	}
+
+	attachEventually(t, attachWithin, "both replicas lose INACTIVE", func() bool {
+		r1, r2 := e.replica(t, w1), e.replica(t, w2)
+
+		return !inactive(&r1) && !inactive(&r2) && r2.Spec.StoragePool == "san"
+	})
+
+	code, body = sharedRequest(t, http.MethodPost,
+		e.stack.RestURL+"/v1/resource-definitions/"+attachRD+"/resources/"+w1+"/unmake-available", "{}")
+	if code != http.StatusOK {
+		t.Fatalf("unmake-available on worker-1: %d %s", code, body)
+	}
+
+	cur = e.attach(t)
 	if !slices.Equal(cur.Nodes, []string{w2}) ||
-		!slices.Equal(cur.Releasing, []blockstoriov1alpha1.SharedVolumeRelease{{Node: w1, SinceEpoch: 2}}) {
-		t.Fatalf("attach after the move: %+v", cur)
+		!slices.Equal(cur.Releasing, []blockstoriov1alpha1.SharedVolumeRelease{{Node: w1, SinceEpoch: 3}}) {
+		t.Fatalf("attach after the release: %+v", cur)
 	}
 
 	attachEventually(t, attachWithin, "the INACTIVE flags follow attach.nodes", func() bool {
 		r1, r2 := e.replica(t, w1), e.replica(t, w2)
 
-		return inactive(&r1) && !inactive(&r2) && r2.Spec.StoragePool == "san"
+		return inactive(&r1) && !inactive(&r2)
 	})
 
 	// A confirmation under an older epoch does not drain releasing.
-	e.report(t, w1, blockstoriov1alpha1.ResourceSharedStateInactive, 1)
+	e.report(t, w1, blockstoriov1alpha1.ResourceSharedStateInactive, 2)
 	time.Sleep(time.Second)
 
 	if len(e.attach(t).Releasing) != 1 {
 		t.Fatalf("a stale confirmation drained releasing: %+v", e.attach(t))
 	}
 
-	e.report(t, w1, blockstoriov1alpha1.ResourceSharedStateInactive, 2)
+	e.report(t, w1, blockstoriov1alpha1.ResourceSharedStateInactive, 3)
 
 	attachEventually(t, attachWithin, "releasing drains", func() bool {
 		return len(e.attach(t).Releasing) == 0
