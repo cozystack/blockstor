@@ -13,7 +13,9 @@ import (
 
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	"github.com/cozystack/blockstor/pkg/qsd/dm"
+	"github.com/cozystack/blockstor/pkg/sharedlun/layer"
 	"github.com/cozystack/blockstor/pkg/sharedlun/thin"
+	"github.com/cozystack/blockstor/pkg/sharedlun/vg"
 )
 
 // The LV's device-mapper identity on the space of newEnv: VG UUID
@@ -280,7 +282,7 @@ func TestReportLostLeftovers(t *testing.T) {
 	t.Parallel()
 
 	mapper := newMapper(
-		dm.Device{Name: lvDevice, UUID: lvDMUUID},
+		dm.Device{Name: lvDevice, UUID: lvDMUUID, OpenCount: 1},
 		dm.Device{Name: thin.DMName(rdName, 0), UUID: consumerDM},
 		dm.Device{Name: "other", UUID: "LVM-newvguuidx"},
 	)
@@ -346,5 +348,103 @@ func markLost(t *testing.T, e *env) {
 
 	if err := e.cli.Update(t.Context(), &space); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// docs/shared-lun-snapshots.md, the lost space: a closed LV device of a
+// lost space, as a frozen layer mapped for a volume whose object is
+// gone, is removed by the leftovers pass; an open one and a device of
+// another VG are left.
+func TestSweepLostRemovesClosedLayerDevices(t *testing.T) {
+	t.Parallel()
+
+	layerDev := dm.Device{Name: vg.DMName(vgName, "bsl_0000000a"), UUID: "LVM-vguuidlayeruuid"}
+	mapper := newMapper(
+		layerDev,
+		dm.Device{Name: lvDevice, UUID: lvDMUUID, OpenCount: 1},
+		dm.Device{Name: "other", UUID: "LVM-newvguuidx"},
+	)
+	e := lostEnv(t, mapper)
+	e.att.Thin = &fakeThin{e: e}
+
+	markLost(t, e)
+
+	if err := e.att.ReportLostLeftovers(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	devs, _ := mapper.List(t.Context())
+	names := make([]string, 0, len(devs))
+
+	for _, d := range devs {
+		names = append(names, d.Name)
+	}
+
+	if slices.Contains(names, layerDev.Name) || !slices.Contains(names, lvDevice) || !slices.Contains(names, "other") {
+		t.Fatalf("devices after the sweep: %v", names)
+	}
+}
+
+// The teardown of a snapshotted volume drops its top and the frozen
+// layers of its chain, found by the UUIDs their objects record.
+func TestTearDownLostDropsTheChain(t *testing.T) {
+	t.Parallel()
+
+	topDev := dm.Device{Name: vg.DMName(vgName, layer.LVName("0000000c")), UUID: "LVM-vguuidtopuuid"}
+	ownDev := dm.Device{Name: vg.DMName(vgName, lvName), UUID: lvDMUUID}
+	// The frozen layer's device is found by the UUID its object records,
+	// though its name is another LV's.
+	layerDev := dm.Device{Name: vg.DMName(vgName, "renamed"), UUID: "LVM-vguuidlayeruuid", OpenCount: 1}
+	mapper := newMapper(topDev, ownDev, layerDev)
+	e := lostEnv(t, mapper)
+	e.att.Thin = &fakeThin{e: e}
+
+	frozen := &crdv1alpha1.SharedLayer{
+		ObjectMeta: metav1.ObjectMeta{Name: layer.ObjectName("san-a", "0000000a")},
+		Spec:       crdv1alpha1.SharedLayerSpec{SharedSpaceID: "san-a", ID: "0000000a", LVName: layer.LVName("0000000a")},
+	}
+	if err := e.cli.Create(t.Context(), frozen); err != nil {
+		t.Fatal(err)
+	}
+
+	frozen.Status.LVUUID = "layer-uuid"
+	if err := e.cli.Status().Update(t.Context(), frozen); err != nil {
+		t.Fatal(err)
+	}
+
+	var vol crdv1alpha1.SharedVolume
+	if err := e.cli.Get(t.Context(), client.ObjectKey{Name: volKey}, &vol); err != nil {
+		t.Fatal(err)
+	}
+
+	vol.Spec.Top = &crdv1alpha1.SharedVolumeTop{ID: "0000000c", LVName: layer.LVName("0000000c"), PhysicalSizeKib: 4096}
+	vol.Spec.Chain = []crdv1alpha1.SharedChainEntry{{Layer: frozen.Name, ID: "0000000a", LVName: layer.LVName("0000000a")}}
+
+	if err := e.cli.Update(t.Context(), &vol); err != nil {
+		t.Fatal(err)
+	}
+
+	vol.Status.Top = &crdv1alpha1.SharedVolumeTopStatus{ID: "0000000c", LVUUID: "top-uuid"}
+	if err := e.cli.Status().Update(t.Context(), &vol); err != nil {
+		t.Fatal(err)
+	}
+
+	markLost(t, e)
+
+	done, err := e.att.TearDownLost(t.Context(), e.replica(t, self))
+	if err != nil || done {
+		t.Fatalf("first pass: done %v, %v", done, err)
+	}
+
+	if !slices.Contains(mapper.calls, "remove "+topDev.Name) || !slices.Contains(mapper.calls, "remove "+ownDev.Name) ||
+		!slices.Contains(mapper.calls, "wipe "+layerDev.Name) {
+		t.Fatalf("calls %v", mapper.calls)
+	}
+
+	mapper.close(layerDev.Name)
+
+	done, err = e.att.TearDownLost(t.Context(), e.replica(t, self))
+	if err != nil || !done {
+		t.Fatalf("second pass: done %v, %v; calls %v", done, err, mapper.calls)
 	}
 }

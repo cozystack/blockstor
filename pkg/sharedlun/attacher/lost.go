@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"strings"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
@@ -88,13 +89,25 @@ func (a *Attacher) TearDownLost(ctx context.Context, res *crdv1alpha1.Resource) 
 
 // lostIDs names a volume's devices on a lost space.
 type lostIDs struct {
-	vgName, vgUUID, lvUUID string
+	vgName, vgUUID string
+	// consumerUUID is the consumer device's dm UUID (consumerUUID), empty
+	// for a volume whose object is gone.
+	consumerUUID string
+	// lvs are the volume's LVs: its own, its top and the layers of its
+	// chain (docs/shared-lun-snapshots.md S3).
+	lvs []lostLV
 }
 
-// lv reports whether dev is the LV's device: its dm UUID carries the
-// space's VG UUID and the LV's UUID. With the LV's UUID unknown, as for
-// a volume whose object is gone, the VG UUID and the LV's dm name.
-func (ids lostIDs) lv(dev *dm.Device, lvName string) bool {
+// lostLV is one LV of a volume: its name, and its UUID when known.
+type lostLV struct {
+	name, uuid string
+}
+
+// lv reports whether dev is one of the volume's LV devices: its dm UUID
+// carries the space's VG UUID and the LV's UUID. With the LV's UUID
+// unknown, as for a volume whose object is gone, the VG UUID and the
+// LV's dm name.
+func (ids lostIDs) lv(dev *dm.Device) bool {
 	if ids.vgUUID == "" {
 		return false
 	}
@@ -104,23 +117,26 @@ func (ids lostIDs) lv(dev *dm.Device, lvName string) bool {
 		return false
 	}
 
-	if ids.lvUUID != "" {
-		return strings.HasPrefix(rest, noDashes(ids.lvUUID))
+	for _, lv := range ids.lvs {
+		if lv.uuid != "" && strings.HasPrefix(rest, noDashes(lv.uuid)) ||
+			lv.uuid == "" && dev.Name == vg.DMName(ids.vgName, lv.name) {
+			return true
+		}
 	}
 
-	return dev.Name == vg.DMName(ids.vgName, lvName)
+	return false
 }
 
 // consumer reports whether dev is the qcow2 consumer's device of the
-// volume, by its BSQ- UUID, or with the LV's UUID unknown, by the
+// volume, by its BSQ- UUID, or with the volume's object gone, by the
 // space's part of it and the device's name.
 func (ids lostIDs) consumer(dev *dm.Device, rdName string, vn int32) bool {
 	if ids.vgUUID == "" {
 		return false
 	}
 
-	if ids.lvUUID != "" {
-		return dev.UUID == supervisor.ConsumerUUID(ids.vgUUID, ids.lvUUID)
+	if ids.consumerUUID != "" {
+		return dev.UUID == ids.consumerUUID
 	}
 
 	return strings.HasPrefix(dev.UUID, supervisor.ConsumerUUIDPrefix+noDashes(ids.vgUUID)+"-") &&
@@ -137,8 +153,16 @@ func (a *Attacher) tearDownLostVolume(ctx context.Context, rdName string, vn int
 		return false, err
 	}
 
+	ids.lvs = []lostLV{{name: vg.LVName(rdName, vn)}}
+
 	if found {
-		ids.lvUUID = vol.Status.LVUUID
+		ids.consumerUUID = consumerUUID(ids.vgUUID, vol)
+		ids.lvs[0].uuid = vol.Status.LVUUID
+
+		ids.lvs, err = a.lostChainLVs(ctx, vol, ids.lvs)
+		if err != nil {
+			return false, err
+		}
 	}
 
 	recorded := false
@@ -156,13 +180,12 @@ func (a *Attacher) tearDownLostVolume(ctx context.Context, rdName string, vn int
 		return false, nil
 	}
 
-	lvName := vg.LVName(rdName, vn)
 	done := true
 
 	for i := range devices {
 		dev := &devices[i]
 
-		if !ids.consumer(dev, rdName, vn) && !ids.lv(dev, lvName) {
+		if !ids.consumer(dev, rdName, vn) && !ids.lv(dev) {
 			continue
 		}
 
@@ -175,6 +198,35 @@ func (a *Attacher) tearDownLostVolume(ctx context.Context, rdName string, vn int
 	}
 
 	return done, nil
+}
+
+// lostChainLVs adds vol's top and the layers of its chain to lvs, with
+// the UUIDs their objects record: on a node, a volume's frozen layers
+// are mapped read-only under its top (docs/shared-lun-snapshots.md 6.1).
+// A layer mapped for several volumes is dropped with the first of them
+// torn down: every volume of the space is lost.
+func (a *Attacher) lostChainLVs(ctx context.Context, vol *crdv1alpha1.SharedVolume, lvs []lostLV) ([]lostLV, error) {
+	if top := vol.Spec.Top; top != nil {
+		uuid := ""
+		if vol.Status.Top != nil && vol.Status.Top.ID == top.ID {
+			uuid = vol.Status.Top.LVUUID
+		}
+
+		lvs = append(lvs, lostLV{name: top.LVName, uuid: uuid})
+	}
+
+	for _, entry := range vol.Spec.Chain {
+		var item crdv1alpha1.SharedLayer
+
+		err := a.Reader.Get(ctx, client.ObjectKey{Name: entry.Layer}, &item)
+		if err != nil && !apierrors.IsNotFound(err) {
+			return nil, fmt.Errorf("read shared layer %s: %w", entry.Layer, err)
+		}
+
+		lvs = append(lvs, lostLV{name: entry.LVName, uuid: item.Status.LVUUID})
+	}
+
+	return lvs, nil
 }
 
 // dropDevice puts the error target under a device of a lost space and

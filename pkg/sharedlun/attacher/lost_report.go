@@ -71,6 +71,8 @@ func (a *Attacher) ReportLostLeftovers(ctx context.Context) error {
 			listed = true
 		}
 
+		devices = a.sweepLost(ctx, space, devices)
+
 		left, err := a.leftovers(ctx, space, devices, records)
 		if err != nil {
 			errs = append(errs, err)
@@ -82,6 +84,44 @@ func (a *Attacher) ReportLostLeftovers(ctx context.Context) error {
 	}
 
 	return errors.Join(errs...)
+}
+
+// sweepLost removes every LV device of a lost space that nothing has
+// open, and returns the devices left. The teardown of a replica drops
+// its volumes' own LVs, top and chain (TearDownLost); a frozen layer
+// mapped for a volume whose object is already gone, or for one torn
+// down before its chain was known, is named by no replica, and the
+// orphan sweep skips a lost space (docs/storage-pool-lost.md 4.2). A
+// device still open belongs to a teardown in progress, which fails its
+// I/O first; a device that cannot be removed is left for the next pass.
+func (a *Attacher) sweepLost(ctx context.Context, space *crdv1alpha1.SharedSpace, devices []dm.Device) []dm.Device {
+	vgUUID := noDashes(space.Status.VGUUID)
+	if vgUUID == "" || a.DM == nil {
+		return devices
+	}
+
+	left := make([]dm.Device, 0, len(devices))
+
+	for i := range devices {
+		dev := &devices[i]
+		if dev.OpenCount > 0 || !strings.HasPrefix(dev.UUID, lvmUUIDPrefix+vgUUID) {
+			left = append(left, *dev)
+
+			continue
+		}
+
+		err := a.DM.Remove(ctx, dev.Name)
+		if err != nil {
+			a.Log.Info("cannot remove a closed device of a lost space yet", "device", dev.Name, "err", err.Error())
+			left = append(left, *dev)
+
+			continue
+		}
+
+		a.Log.Info("removed a closed device of a lost space", "space", space.Name, "device", dev.Name, "uuid", dev.UUID)
+	}
+
+	return left
 }
 
 // nodeDevices lists the node's device-mapper devices and its qsd pod's
