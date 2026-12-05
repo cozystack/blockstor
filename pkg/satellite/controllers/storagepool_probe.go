@@ -200,7 +200,7 @@ func (r *StoragePoolReconciler) attachedVolumes(ctx context.Context, pool *block
 	for i := range kernel {
 		res := &kernel[i]
 
-		vols, ok := ofPool[res.Name]
+		vols, ok := ofPool[naming.Key(res.Name)]
 		if !ok {
 			continue
 		}
@@ -219,9 +219,9 @@ func (r *StoragePoolReconciler) attachedVolumes(ctx context.Context, pool *block
 	return attached, nil
 }
 
-// poolVolumes maps each resource of this node in the pool to its volumes
-// in the pool; nil volumes means every volume of a resource placed in it
-// as a whole.
+// poolVolumes maps each resource of this node in the pool, by the
+// naming.Key of its definition, to its volumes in the pool; nil volumes
+// means every volume of a resource placed in it as a whole.
 func (r *StoragePoolReconciler) poolVolumes(resources []blockstoriov1alpha1.Resource, poolName string) map[string][]int32 {
 	ofPool := map[string][]int32{}
 
@@ -231,7 +231,7 @@ func (r *StoragePoolReconciler) poolVolumes(resources []blockstoriov1alpha1.Reso
 			continue
 		}
 
-		name := res.Spec.ResourceDefinitionName
+		name := naming.Key(res.Spec.ResourceDefinitionName)
 
 		if naming.Same(res.Spec.StoragePool, poolName) {
 			ofPool[name] = nil
