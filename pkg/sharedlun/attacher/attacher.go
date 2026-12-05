@@ -290,6 +290,43 @@ func (a *Attacher) orphan(ctx context.Context, logical *vg.LVInfo) (bool, error)
 	return attach.Decide(vol, a.Node, attach.Local{Mapped: true, Open: logical.Open}) == attach.Kill, nil
 }
 
+// raiseInUse writes inUse true before the pass reports anything when the
+// device is open and the replica does not say so yet; Sync lowers it only
+// after every report. A report under a new epoch then never stands next
+// to an inUse read before it: a move of a qcow2 volume trusts an idle
+// report only when it was made after the call (D59), and inUse is part
+// of it.
+func (a *Attacher) raiseInUse(ctx context.Context, res *crdv1alpha1.Resource, open bool) error {
+	if !open || res.Status.InUse {
+		return nil
+	}
+
+	next := res.DeepCopy()
+	next.Status.InUse = true
+
+	err := a.Client.Status().Update(ctx, next)
+	if err != nil {
+		return fmt.Errorf("report inUse of %s: %w", res.Name, err)
+	}
+
+	*res = *next
+
+	return nil
+}
+
+// settleAndRaise settles a killed mapping, then raises inUse for what is
+// open after it, before the pass reports the volume.
+func (a *Attacher) settleAndRaise(ctx context.Context, res *crdv1alpha1.Resource, sp space, logical *vg.LVInfo,
+	vn int32, epoch int64, isThin, killed bool, have attach.Local,
+) (attach.Local, bool, error) {
+	have, stop, err := a.settleKilledMapping(ctx, res, sp, logical, vn, epoch, isThin, killed, have)
+	if err != nil || stop {
+		return have, stop, err
+	}
+
+	return have, false, a.raiseInUse(ctx, res, have.Open)
+}
+
 // syncVolume handles one volume.
 func (a *Attacher) syncVolume(ctx context.Context, res *crdv1alpha1.Resource, sp space, logical vg.LVInfo, vn int32,
 ) (volumeState, error) {
@@ -324,7 +361,7 @@ func (a *Attacher) syncVolume(ctx context.Context, res *crdv1alpha1.Resource, sp
 		return state, nil
 	}
 
-	have, stop, err := a.settleKilledMapping(ctx, res, sp, &logical, vn, epoch, isThin, killed, have)
+	have, stop, err := a.settleAndRaise(ctx, res, sp, &logical, vn, epoch, isThin, killed, have)
 	if err != nil || stop {
 		return state, err
 	}
