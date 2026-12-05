@@ -180,6 +180,10 @@ type Config struct {
 	// sees QEMU's locks and counts flushes; nil means the pod at
 	// QSDStateDir. Tests set it.
 	QSDVisibility QSDVisibility
+
+	// SharedCheckWait bounds the pool pass's check of a shared pool
+	// (member.PoolChecks); zero means member.CheckPoolWait. Tests set it.
+	SharedCheckWait time.Duration
 }
 
 // QSDVisibility is the qsd pod's GET /v1/health and GET /v1/visibility.

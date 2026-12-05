@@ -36,6 +36,7 @@ import (
 	"github.com/cozystack/blockstor/pkg/finalizers"
 	"github.com/cozystack/blockstor/pkg/naming"
 	"github.com/cozystack/blockstor/pkg/satellite"
+	"github.com/cozystack/blockstor/pkg/sharedlun/member"
 	"github.com/cozystack/blockstor/pkg/storage"
 )
 
@@ -68,6 +69,9 @@ type StoragePoolReconciler struct {
 	// conflicts retries a pass that lost an optimistic-concurrency
 	// race and counts such races per object.
 	conflicts conflict.Retrier
+
+	// sharedChecks bounds the checks of the node's shared pools.
+	sharedChecks member.PoolChecks
 }
 
 // Reconcile runs one pass and retries one that lost an

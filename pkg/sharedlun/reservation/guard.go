@@ -153,6 +153,20 @@ func (p guardedPath) Register(oldKey, newKey uint64) error {
 	return p.guard.run(p.name, func() error { return p.dev.Register(oldKey, newKey) })
 }
 
+func (p guardedPath) Replace(newKey uint64) error {
+	return p.guard.run(p.name, func() error { return p.dev.Replace(newKey) })
+}
+
+// ReplaceNoRetry keeps the path a NoRetryRegisterer when its device is.
+func (p guardedPath) ReplaceNoRetry(newKey uint64) error {
+	registerer, ok := p.dev.(NoRetryRegisterer)
+	if !ok {
+		return errNoRetryRegister
+	}
+
+	return p.guard.run(p.name, func() error { return registerer.ReplaceNoRetry(newKey) })
+}
+
 // RegisterNoRetry keeps the path a NoRetryRegisterer when its device is.
 func (p guardedPath) RegisterNoRetry(oldKey, newKey uint64) error {
 	registerer, ok := p.dev.(NoRetryRegisterer)

@@ -238,7 +238,7 @@ func TestAPathThatCameBackIsRegistered(t *testing.T) {
 
 	// M1 of review r7: the add is the register without retries.
 	if !slices.ContainsFunc(w.target.Log, func(e string) bool {
-		return strings.HasPrefix(e, node+"/sdd register-once ")
+		return strings.HasPrefix(e, node+"/sdd replace-once ")
 	}) {
 		t.Fatalf("the path must be added with the register without retries: %q", w.target.Log)
 	}

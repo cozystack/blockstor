@@ -25,15 +25,19 @@ import (
 	"testing"
 )
 
-// M8 of review r1: no command sets PR_FL_IGNORE_KEY, so the registration
-// check (a register of the key over itself) is refused unless this
-// initiator holds the key.
+// M8 of review r1: only Replace sets PR_FL_IGNORE_KEY, so the
+// registration check (a register of the key over itself) is refused
+// unless this initiator holds the key.
 func TestNoCommandIgnoresTheKey(t *testing.T) {
 	t.Parallel()
 
 	if registerArg(1, 1).Flags&prFlagIgnoreKey != 0 || registerArg(0, 2).Flags != 0 ||
 		reserveArg(1).Flags != 0 || preemptArg(1, 2).Flags != 0 || clearArg(1).Flags != 0 {
 		t.Fatal("a reservation command sets a flag")
+	}
+
+	if a := replaceArg(2); a.Flags != prFlagIgnoreKey || a.OldKey != 0 || a.NewKey != 2 || prFlagIgnoreKey != 1 {
+		t.Fatalf("replace argument %+v", a)
 	}
 
 	if a := preemptArg(1, 2); a.OldKey != 1 || a.NewKey != 2 || a.Type != prWriteExclusiveAllRegs {

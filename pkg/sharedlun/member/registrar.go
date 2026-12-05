@@ -160,7 +160,86 @@ func (r *Runner) register(ctx context.Context, spaceID string) error {
 		return nil
 	}
 
+	if r.backingOff(spaceID) {
+		return nil
+	}
+
 	return r.registerFresh(ctx, space, dev, member, devs)
+}
+
+// RegisterBackoffMax caps the wait between a node's attempts to register
+// its key after one failed.
+const RegisterBackoffMax = 5 * time.Minute
+
+// ReasonRegisterFailing is the prefix of the reason a node's Unregistered
+// entry carries while its register fails; the register is tried again
+// after a wait that doubles with every failure.
+const ReasonRegisterFailing = "RegisterFailing: "
+
+// registerFailed waits before the next register: from the interval,
+// doubling with each failure in a row up to RegisterBackoffMax. A
+// register that fails is never repeated at once, also not on a wake from
+// the conflict it logged itself. The entry says why.
+func (r *Runner) registerFailed(ctx context.Context, spaceID string, member crdv1alpha1.SharedSpaceMember,
+	cause error,
+) error {
+	wait := r.backoff(spaceID, true)
+
+	r.Log.Info("the reservation key could not be registered; trying again later", "space", spaceID,
+		"retryIn", wait, "err", cause)
+
+	return errors.Join(cause, r.writeEntry(ctx, spaceID, member, crdv1alpha1.SharedSpaceNodeUnregistered,
+		ReasonRegisterFailing+cause.Error()+"; trying again in "+wait.String()))
+}
+
+// backoff counts a failed register of space and answers the wait until
+// the next, or ends the count after a register that succeeded.
+func (r *Runner) backoff(spaceID string, failed bool) time.Duration {
+	r.checkMu.Lock()
+	defer r.checkMu.Unlock()
+
+	if !failed {
+		delete(r.registerWait, spaceID)
+
+		return 0
+	}
+
+	if r.registerWait == nil {
+		r.registerWait = map[string]registerRetry{}
+	}
+
+	retry := r.registerWait[spaceID]
+
+	wait := r.Interval
+	if wait <= 0 {
+		wait = time.Second
+	}
+
+	for range retry.failures {
+		wait = min(2*wait, RegisterBackoffMax)
+	}
+
+	retry.failures++
+	retry.next = r.clock().Add(wait)
+	r.registerWait[spaceID] = retry
+
+	return wait
+}
+
+// backingOff: a register of space failed and its wait has not passed.
+func (r *Runner) backingOff(spaceID string) bool {
+	r.checkMu.Lock()
+	defer r.checkMu.Unlock()
+
+	retry, ok := r.registerWait[spaceID]
+
+	return ok && r.clock().Before(retry.next)
+}
+
+// registerRetry is when a node registers again after failures in a row.
+type registerRetry struct {
+	failures int
+	next     time.Time
 }
 
 // atEpoch acts on what the node's entry says at its member's epoch:
@@ -257,7 +336,7 @@ func (r *Runner) registerFresh(ctx context.Context, space *crdv1alpha1.SharedSpa
 	}
 
 	if err != nil {
-		return fmt.Errorf("register %s: %w", reservation.FormatKey(key), err)
+		return r.registerFailed(ctx, space.Name, member, fmt.Errorf("register %s: %w", reservation.FormatKey(key), err))
 	}
 
 	// Read the member again: a fence or a new epoch decided while the
@@ -275,6 +354,7 @@ func (r *Runner) registerFresh(ctx context.Context, space *crdv1alpha1.SharedSpa
 	// (m5 of review r3).
 	return r.check(ctx, space.Name, dev, member, key, devs, func() error {
 		r.Log.Info("registered the reservation key", "space", space.Name, "key", reservation.FormatKey(key))
+		r.backoff(space.Name, false)
 
 		return r.writeEntry(ctx, space.Name, member, crdv1alpha1.SharedSpaceNodeRegistered, "")
 	})
@@ -785,13 +865,14 @@ func (r *Runner) addPath(ctx context.Context, space *crdv1alpha1.SharedSpace, pa
 	key uint64, devs []string,
 ) (bool, error) {
 	// Once, without the midlayer's retries, so the register lives no
-	// longer than the bound the coordinator settles for (M1 of review r7).
-	err := path.RegisterNoRetry(0, key)
+	// longer than the bound the coordinator settles for (M1 of review r7);
+	// ignoring the key the path's nexus may still hold, as registerKey.
+	err := path.ReplaceNoRetry(key)
 	if err != nil {
 		err = fmt.Errorf("register %s on path %s: %w", reservation.FormatKey(key), path.Name, err)
 
 		if errors.Is(err, reservation.ErrConflict) {
-			return false, err // the nexus holds another key; nothing was registered
+			return false, err // refused; nothing was registered
 		}
 	}
 
@@ -852,9 +933,14 @@ func held(dev reservation.Device, key uint64) (bool, error) {
 }
 
 // registerKey registers the key of epoch on the device. A key already
-// listed is accepted without a command. A key of an earlier epoch that
-// this initiator still holds is replaced, so no stale key of this node is
-// left behind; only keys the device lists are tried.
+// listed is accepted without a command. Otherwise the key is registered
+// with REGISTER AND IGNORE EXISTING KEY: the nexus is this node's own and
+// may still hold a key the target kept, of an earlier epoch or of an
+// earlier space on the same LUN (a space whose storage was declared lost
+// and adopted again), and a plain REGISTER from zero is refused with
+// RESERVATION CONFLICT for as long as it does. Only a member with
+// permission that is not fenced gets here (register), so a preempted key
+// is never put back by it.
 func registerKey(dev reservation.Device, node string, epoch int64) error {
 	key := reservation.Key(node, epoch)
 
@@ -867,10 +953,7 @@ func registerKey(dev reservation.Device, node string, epoch int64) error {
 		return nil
 	}
 
-	// An older key of this node still on the nexus makes the register a
-	// conflict. It is not replaced here: the coordinator preempts it as
-	// stale, and the next pass registers (m4 of review r2).
-	return dev.Register(0, key) //nolint:wrapcheck // wrapped by the caller
+	return dev.Replace(key) //nolint:wrapcheck // wrapped by the caller
 }
 
 func (r *Runner) hash() func(string) uint32 {

@@ -31,6 +31,8 @@ const (
 	opPersistentReserveOut = 0x5F
 	proutCDBLen            = 10
 	saRegister             = 0x00
+	// saRegisterIgnore is REGISTER AND IGNORE EXISTING KEY.
+	saRegisterIgnore = 0x06
 	// proutParamLen is the basic parameter list: the reservation key,
 	// the service action reservation key, four obsolete bytes, the flags
 	// and three more bytes.
@@ -58,9 +60,16 @@ type sgCommand func(cdb, buf []byte, toDevice bool, timeout time.Duration) (
 // proutRegister is the CDB and the parameter list of PERSISTENT RESERVE
 // OUT, REGISTER, with APTPL set.
 func proutRegister(oldKey, newKey uint64) ([]byte, []byte) {
+	return prout(saRegister, oldKey, newKey)
+}
+
+// prout is the CDB and the parameter list of PERSISTENT RESERVE OUT with
+// the service action and the keys, with APTPL set. REGISTER AND IGNORE
+// EXISTING KEY ignores the reservation key, so it is sent as zero.
+func prout(action byte, oldKey, newKey uint64) ([]byte, []byte) {
 	cdb := make([]byte, proutCDBLen)
 	cdb[0] = opPersistentReserveOut
-	cdb[1] = saRegister
+	cdb[1] = action
 	binary.BigEndian.PutUint32(cdb[proutLenOffset:proutLenOffset+4], proutParamLen)
 
 	params := make([]byte, proutParamLen)
@@ -76,6 +85,18 @@ func proutRegister(oldKey, newKey uint64) ([]byte, []byte) {
 func registerNoRetry(run sgCommand, oldKey, newKey uint64) error {
 	cdb, params := proutRegister(oldKey, newKey)
 
+	return runOnce(run, cdb, params)
+}
+
+// replaceNoRetry sends REGISTER AND IGNORE EXISTING KEY through run once,
+// with PathRegisterTimeout.
+func replaceNoRetry(run sgCommand, newKey uint64) error {
+	cdb, params := prout(saRegisterIgnore, 0, newKey)
+
+	return runOnce(run, cdb, params)
+}
+
+func runOnce(run sgCommand, cdb, params []byte) error {
 	status, sense, _, err := run(cdb, params, true, PathRegisterTimeout)
 	if err != nil {
 		return err

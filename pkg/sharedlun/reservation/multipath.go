@@ -56,15 +56,32 @@ type Multipath interface {
 	CommandBound() time.Duration
 }
 
-// NoRetryRegisterer is a path that can send REGISTER once, without the
-// SCSI midlayer's retries, with PathRegisterTimeout (D52).
+// NoRetryRegisterer is a path that can send REGISTER, and REGISTER AND
+// IGNORE EXISTING KEY, once, without the SCSI midlayer's retries, with
+// PathRegisterTimeout (D52).
 type NoRetryRegisterer interface {
 	RegisterNoRetry(oldKey, newKey uint64) error
+	ReplaceNoRetry(newKey uint64) error
 }
 
 // errNoRetryRegister: the path's device cannot send a register without
 // retries, so a path is not added behind a live registration.
 var errNoRetryRegister = errors.New("the path cannot send a register without retries")
+
+// ReplaceNoRetry replaces the path's key once (NoRetryRegisterer).
+func (p Path) ReplaceNoRetry(newKey uint64) error {
+	registerer, ok := p.Device.(NoRetryRegisterer)
+	if !ok {
+		return fmt.Errorf("%s: %w", p.Name, errNoRetryRegister)
+	}
+
+	err := registerer.ReplaceNoRetry(newKey)
+	if err != nil {
+		return fmt.Errorf("%s: %w", p.Name, err)
+	}
+
+	return nil
+}
 
 // RegisterNoRetry registers through the path once (NoRetryRegisterer).
 func (p Path) RegisterNoRetry(oldKey, newKey uint64) error {
@@ -154,6 +171,11 @@ func (m *multipath) Register(oldKey, newKey uint64) error {
 	default:
 		return m.each(func(path Path) error { return path.Register(oldKey, newKey) })
 	}
+}
+
+// Replace registers newKey on every live path, whatever key each holds.
+func (m *multipath) Replace(newKey uint64) error {
+	return m.each(func(path Path) error { return path.Replace(newKey) })
 }
 
 // Reserve and Clear do not move on past a stuck path: the command may
