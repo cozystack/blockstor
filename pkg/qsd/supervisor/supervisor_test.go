@@ -5,6 +5,7 @@ package supervisor_test
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"slices"
 	"strings"
 	"sync"
@@ -43,6 +44,8 @@ type rig struct {
 	dmTimeout time.Duration
 	// handoverWait is the HandoverWait of the pods of bootPod.
 	handoverWait time.Duration
+	// log, when set, is the supervisor's Log.
+	log *slog.Logger
 }
 
 func newRig(t *testing.T) *rig {
@@ -78,7 +81,7 @@ func (r *rig) boot() {
 		ArmAtStart: r.armAtStart,
 		Locks:      r.w, HolderPoll: 2 * time.Millisecond, HolderScan: r.holderScan,
 		LocklessAfter: 100 * time.Millisecond, HolderConfirm: 10 * time.Millisecond,
-		Clock: r.clock, DMTimeout: r.dmTimeout,
+		Clock: r.clock, DMTimeout: r.dmTimeout, Log: r.log,
 	}
 	if sup.HolderScan == 0 {
 		sup.HolderScan = 10 * time.Millisecond
@@ -483,7 +486,9 @@ func TestStopInOrder(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if calls := strings.Join(r.w.callLog(), "|"); !strings.HasSuffix(calls, "dm remove|detach image") {
+	// The image daemon quits first and the device is removed behind a
+	// drain daemon (X8).
+	if calls := strings.Join(r.w.callLog(), "|"); !strings.HasSuffix(calls, "dm remove|quit image|attach drain|detach drain") {
 		t.Fatalf("calls = %s", calls)
 	}
 
