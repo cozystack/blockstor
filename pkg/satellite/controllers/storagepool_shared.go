@@ -74,7 +74,18 @@ func (r *StoragePoolReconciler) writeSharedCapacity(ctx context.Context, pool *b
 	logger := log.FromContext(ctx).WithValues("storagepool", pool.Name)
 
 	m := sharedMember(&r.Config, r.Client)
-	state := m.CheckPool(ctx, pool.Spec.SharedSpaceID)
+
+	// Bounded, so a command of the space that hangs holds neither this
+	// pass nor the next work of the pool worker, a probe of the pool
+	// among it.
+	state := r.sharedChecks.Check(ctx, pool.Spec.SharedSpaceID, r.Config.SharedCheckWait, func(ctx context.Context) member.PoolState {
+		return m.CheckPool(ctx, pool.Spec.SharedSpaceID)
+	})
+	if state.Reason == member.ReasonNoAnswer {
+		r.writeSharedUnknown(ctx, pool, state)
+
+		return
+	}
 
 	cond := metav1.Condition{
 		Type: StoragePoolConditionVolumeGroup, Status: metav1.ConditionTrue,
@@ -131,6 +142,23 @@ func (r *StoragePoolReconciler) noteHandover(pool *blockstoriov1alpha1.StoragePo
 	}
 
 	r.Config.Recorder.Eventf(pool, nil, corev1.EventTypeWarning, reasonHandoverStuck, "QSDHandover", "%s", next.Message)
+}
+
+// writeSharedUnknown records a pool check that has not returned: the
+// VolumeGroup condition says Unknown and why, and the capacity and
+// PoolMissing stay as the last check that answered left them.
+func (r *StoragePoolReconciler) writeSharedUnknown(ctx context.Context, pool *blockstoriov1alpha1.StoragePool, state member.PoolState) {
+	changed := meta.SetStatusCondition(&pool.Status.Conditions, metav1.Condition{
+		Type: StoragePoolConditionVolumeGroup, Status: metav1.ConditionUnknown, Reason: state.Reason, Message: state.Message,
+	})
+	if !changed {
+		return
+	}
+
+	err := r.Status().Update(ctx, pool)
+	if err != nil {
+		log.FromContext(ctx).Info("Status.Update for a shared pool", "storagepool", pool.Name, "err", err)
+	}
 }
 
 // addSharedRunnables registers the shared spaces' runner and orphan

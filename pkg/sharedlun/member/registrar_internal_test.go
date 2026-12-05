@@ -399,30 +399,160 @@ func TestANodeWhoseKeyCollidesRefuses(t *testing.T) {
 	}
 }
 
-func TestAnOlderKeyOfThisPathIsLeftToTheCoordinator(t *testing.T) {
+// A nexus that still holds a key the target kept, of an earlier epoch
+// of this node or of an earlier space on the same LUN (a space whose
+// storage was declared lost and adopted again, scenario S on the stand),
+// registers: the key is replaced with REGISTER AND IGNORE EXISTING KEY,
+// where a plain REGISTER was refused with RESERVATION CONFLICT for as
+// long as the old key stayed.
+func TestANexusHoldingAnotherKeyRegisters(t *testing.T) {
+	t.Parallel()
+
+	for name, held := range map[string]uint64{
+		"older epoch":   reservation.Key(node, 2),
+		"earlier space": reservation.Key(node, 9),
+		"foreign key":   0x1234,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			w := newRegWorld(t, 3, func(s *crdv1alpha1.SharedSpace) {
+				s.Status.Reservations.State = crdv1alpha1.SharedSpaceReservationsEnabling
+			})
+			w.runner.Swept.Mark("san-a")
+			w.target.RegisterAs(node, held)
+
+			err := w.register(t)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			keys := w.target.Keys()
+			if len(keys) != 1 || keys[0] != reservation.Key(node, 3) || !isRegistered(w.target) {
+				t.Fatalf("want the key of epoch 3 in place of %x, got %x", held, keys)
+			}
+
+			if e := w.entry(t); e.State != crdv1alpha1.SharedSpaceNodeRegistered {
+				t.Fatalf("entry %+v", e)
+			}
+		})
+	}
+}
+
+// A fenced member never registers, also not over a key its nexus still
+// holds: the replace that ignores the old key is sent only where a plain
+// register would be.
+func TestAFencedMemberDoesNotReplaceItsKey(t *testing.T) {
 	t.Parallel()
 
 	w := newRegWorld(t, 3, func(s *crdv1alpha1.SharedSpace) {
-		s.Status.Reservations.State = crdv1alpha1.SharedSpaceReservationsEnabling
+		for i := range s.Spec.Members {
+			if s.Spec.Members[i].Node == node {
+				s.Spec.Members[i].Fenced = true
+			}
+		}
 	})
 	w.runner.Swept.Mark("san-a")
-	w.target.RegisterAs(node, reservation.Key(node, 2))
+	w.target.RegisterAs(node, reservation.Key(node, 9))
 
-	if w.register(t) == nil {
-		t.Fatal("a register over an older key of this nexus must fail")
+	_ = w.register(t)
+
+	if keys := w.target.Keys(); len(keys) != 1 || keys[0] != reservation.Key(node, 9) {
+		t.Fatalf("a fenced member changed its nexus's key: %x", keys)
 	}
 
-	keys := w.target.Keys()
-	if len(keys) != 1 || keys[0] != reservation.Key(node, 2) {
-		t.Fatalf("the registrar must not replace the older key itself, got %x", keys)
+	for _, e := range w.target.Log {
+		if strings.Contains(e, "replace") || strings.Contains(e, "register") {
+			t.Fatalf("a fenced member sent %q", e)
+		}
+	}
+}
+
+// A register that fails is not repeated at once, not even on the wake
+// its own conflict logs: the next one waits the interval, then twice
+// that, up to RegisterBackoffMax, and the entry says why. A register
+// that succeeds ends the wait.
+func TestAFailingRegisterBacksOff(t *testing.T) {
+	t.Parallel()
+
+	w := newRegWorld(t, 3, nil)
+	w.runner.Swept.Mark("san-a")
+	w.runner.Interval = 10 * time.Second
+
+	now := time.Now()
+	w.runner.now = func() time.Time { return now }
+	w.target.FailRegister = fmt.Errorf("%w: refused", reservation.ErrConflict)
+
+	sent := func() int {
+		n := 0
+
+		for _, e := range w.target.Log {
+			if strings.Contains(e, " replace ") {
+				n++
+			}
+		}
+
+		return n
 	}
 
-	// The coordinator preempts the stale key; the next pass registers.
-	w.target.Restart()
+	waits := []time.Duration{10 * time.Second, 20 * time.Second, 40 * time.Second}
+
+	for i, wait := range waits {
+		if err := w.register(t); err == nil {
+			t.Fatalf("attempt %d: the failure was not reported", i)
+		}
+
+		if n := sent(); n != i+1 {
+			t.Fatalf("attempt %d: %d registers sent", i, n)
+		}
+
+		e := w.entry(t)
+		if e.State != crdv1alpha1.SharedSpaceNodeUnregistered || !strings.HasPrefix(e.Reason, ReasonRegisterFailing) ||
+			!strings.Contains(e.Reason, wait.String()) {
+			t.Fatalf("attempt %d: entry %+v", i, e)
+		}
+
+		// Woken at once, and once more just before the wait is over.
+		for _, after := range []time.Duration{0, wait - time.Second} {
+			now = now.Add(after)
+
+			_ = w.register(t)
+
+			if n := sent(); n != i+1 {
+				t.Fatalf("attempt %d: registered again %v into a wait of %v", i, after, wait)
+			}
+		}
+
+		now = now.Add(time.Second)
+	}
+
+	if w.runner.backoff("san-a", true) > RegisterBackoffMax {
+		t.Fatal("the wait is not capped")
+	}
+
+	for range 10 {
+		w.runner.backoff("san-a", true)
+	}
+
+	if wait := w.runner.backoff("san-a", true); wait != RegisterBackoffMax {
+		t.Fatalf("capped wait %v, want %v", wait, RegisterBackoffMax)
+	}
+
+	w.target.FailRegister = nil
+	now = now.Add(RegisterBackoffMax)
 
 	err := w.register(t)
 	if err != nil || !isRegistered(w.target) {
-		t.Fatalf("want the key of epoch 3 once the stale one is gone: %v", err)
+		t.Fatalf("want registered once the wait is over: %v", err)
+	}
+
+	if w.runner.backingOff("san-a") {
+		t.Fatal("a register that succeeded must end the wait")
+	}
+
+	// The count starts again: the next failure waits the interval.
+	if wait := w.runner.backoff("san-a", true); wait != 10*time.Second {
+		t.Fatalf("first wait after a success %v, want 10s", wait)
 	}
 }
 

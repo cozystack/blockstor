@@ -168,6 +168,12 @@ func (d *blockDevice) Register(oldKey, newKey uint64) error {
 	return d.ioctl(iocPRRegister, unsafe.Pointer(&arg))
 }
 
+func (d *blockDevice) Replace(newKey uint64) error {
+	arg := replaceArg(newKey)
+
+	return d.ioctl(iocPRRegister, unsafe.Pointer(&arg))
+}
+
 func (d *blockDevice) Reserve(key uint64) error {
 	arg := reserveArg(key)
 
@@ -254,6 +260,11 @@ func (d *blockDevice) Capabilities() (Capabilities, error) {
 // new recovery of the session.
 func (d *blockDevice) RegisterNoRetry(oldKey, newKey uint64) error {
 	return registerNoRetry(d.sgio, oldKey, newKey)
+}
+
+// ReplaceNoRetry is Replace through SG_IO, run once (RegisterNoRetry).
+func (d *blockDevice) ReplaceNoRetry(newKey uint64) error {
+	return replaceNoRetry(d.sgio, newKey)
 }
 
 // ioctl runs one reservation ioctl. A positive return is the pr_status

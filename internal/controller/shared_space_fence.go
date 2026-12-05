@@ -90,11 +90,16 @@ func (r *FenceReconciler) Reconcile(ctx context.Context, req reconcile.Request) 
 	var space blockstoriov1alpha1.SharedSpace
 
 	err := r.Get(ctx, req.NamespacedName, &space)
-	if err != nil {
-		return reconcile.Result{}, ctrl.IgnoreNotFound(err)
+	if apierrors.IsNotFound(err) {
+		// D26: a space that is gone leaves no node offered for it.
+		return reconcile.Result{}, r.unpublish(ctx, req.Name, nil, &livePools{r: r, spaceID: req.Name})
 	}
 
-	pools, err := r.poolNodes(ctx, space.Name)
+	if err != nil {
+		return reconcile.Result{}, err
+	}
+
+	pools, err := r.poolNodes(ctx, r.Client, space.Name)
 	if err != nil {
 		return reconcile.Result{}, err
 	}
@@ -319,11 +324,12 @@ func (r *FenceReconciler) evidence(ctx context.Context, node string) (string, bo
 	return "", online, nil
 }
 
-// poolNodes are the nodes with a live pool of the space.
-func (r *FenceReconciler) poolNodes(ctx context.Context, spaceID string) ([]string, error) {
+// poolNodes are the nodes with a live pool of the space, as reader sees
+// them.
+func (r *FenceReconciler) poolNodes(ctx context.Context, reader ctrl.Reader, spaceID string) ([]string, error) {
 	var list blockstoriov1alpha1.StoragePoolList
 
-	err := r.List(ctx, &list)
+	err := reader.List(ctx, &list)
 	if err != nil {
 		return nil, fmt.Errorf("list storage pools: %w", err)
 	}
@@ -382,9 +388,13 @@ func (r *FenceReconciler) namedNodes(ctx context.Context, spaceID string) (map[s
 // publish writes the node property of D26 for every node with a pool of
 // the space: true, or false while the space fences with a reservation and
 // the node cannot be given a volume for a while (attach.Offered). linstor-csi reads it into the
-// node's topology when its node plugin registers.
+// node's topology when its node plugin registers. The property goes with
+// the node's last pool of the space (unpublish). A write is made only for
+// a node whose pool a direct read still finds: the cache may trail the
+// delete of the pool, whose door removed the property already.
 func (r *FenceReconciler) publish(ctx context.Context, space *blockstoriov1alpha1.SharedSpace, pools []string) error {
 	prop := apiv1.SharedSpaceNodeProp(space.Name)
+	live := &livePools{r: r, spaceID: space.Name}
 
 	for _, node := range pools {
 		want := "true"
@@ -395,6 +405,19 @@ func (r *FenceReconciler) publish(ctx context.Context, space *blockstoriov1alpha
 		current, err := r.Store.Nodes().Get(ctx, node)
 		if errors.Is(err, store.ErrNotFound) || (err == nil && current.Props[prop] == want) {
 			continue
+		}
+
+		if err == nil {
+			var has bool
+
+			has, err = live.has(ctx, node)
+			if err != nil {
+				return err
+			}
+
+			if !has {
+				continue
+			}
 		}
 
 		if err == nil {
@@ -410,5 +433,85 @@ func (r *FenceReconciler) publish(ctx context.Context, space *blockstoriov1alpha
 		}
 	}
 
+	return r.unpublish(ctx, space.Name, pools, live)
+}
+
+// unpublish removes the property of D26 for spaceID, under every
+// namespace, from each node that carries it without a pool of the space:
+// its last pool was deleted, also where the door that deleted it did not
+// remove the property, or the space is gone. A direct read confirms that
+// the node has no live pool before anything is removed.
+func (r *FenceReconciler) unpublish(ctx context.Context, spaceID string, pools []string, live *livePools) error {
+	nodes, err := r.Store.Nodes().List(ctx)
+	if err != nil {
+		return fmt.Errorf("list nodes: %w", err)
+	}
+
+	for i := range nodes {
+		node := nodes[i].Name
+		if !carries(nodes[i].Props, spaceID) || slices.ContainsFunc(pools, func(n string) bool { return naming.Same(n, node) }) {
+			continue
+		}
+
+		has, err := live.has(ctx, node)
+		if err != nil {
+			return err
+		}
+
+		if has {
+			continue
+		}
+
+		err = r.Store.Nodes().PatchProps(ctx, node, func(props map[string]string) error {
+			for key := range props {
+				if apiv1.IsSharedSpaceNodeProp(key, spaceID) {
+					delete(props, key)
+				}
+			}
+
+			return nil
+		})
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return fmt.Errorf("remove the property of shared space %s from node %s: %w", spaceID, node, err)
+		}
+
+		log.FromContext(ctx).Info("removed the node's shared-space property with its last pool of the space",
+			"space", spaceID, "node", node)
+	}
+
 	return nil
+}
+
+// carries reports whether props hold the property of D26 for spaceID
+// under any namespace.
+func carries(props map[string]string, spaceID string) bool {
+	for key := range props {
+		if apiv1.IsSharedSpaceNodeProp(key, spaceID) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// livePools reads the nodes with a live pool of a space past the cache,
+// once, when a write needs them.
+type livePools struct {
+	r       *FenceReconciler
+	spaceID string
+	nodes   []string
+	read    bool
+}
+
+func (l *livePools) has(ctx context.Context, node string) (bool, error) {
+	if !l.read {
+		nodes, err := l.r.poolNodes(ctx, l.r.direct(), l.spaceID)
+		if err != nil {
+			return false, err
+		}
+
+		l.nodes, l.read = nodes, true
+	}
+
+	return slices.ContainsFunc(l.nodes, func(n string) bool { return naming.Same(n, node) }), nil
 }
