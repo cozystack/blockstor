@@ -571,8 +571,8 @@ func (s *Supervisor) daemonStall() time.Duration {
 // in flight waits for ever, and nothing would suspend its device when
 // the LV runs short. The kill ends it like any crash, so the volume's
 // actor takes the usual path: a new image daemon while the permit
-// exists, and otherwise none until the volume is stopped or killed. No other volume is touched, and the
-// liveness probe is not failed for it.
+// exists, and a drain daemon otherwise. No other volume is touched, and
+// the liveness probe is not failed for it.
 func (s *Supervisor) watchStalls(ctx context.Context) {
 	period := max(s.daemonStall()/stallChecks, time.Millisecond)
 
@@ -804,6 +804,10 @@ type volume struct {
 	stopW    func()
 	stopA    func() // ends the arming monitor
 	done     bool
+	// exitedUnserved: the image daemon exited or was killed and none
+	// has started since; without the permit the device then gets a
+	// drain daemon (drainUnpermitted). drainedOnExit: it has one.
+	exitedUnserved, drainedOnExit bool
 
 	// mu guards what the status reads from other goroutines: the
 	// snapshot the actor publishes after every step, and the note.
@@ -1056,16 +1060,23 @@ func (v *volume) converge(ctx context.Context) error {
 	}
 
 	if v.handle != nil && isDrain(v.handle) {
-		// A refusing standby that is to serve: the drain daemon never
-		// opened the image and goes first.
-		v.quit(ctx)
+		err = v.leaveDrain(ctx)
+		if err != nil {
+			return v.note(err)
+		}
 	}
 
 	if v.handle == nil {
 		err = v.startImage(ctx)
+		if errors.Is(err, ErrNoPermit) && v.exitedUnserved {
+			err = errors.Join(err, v.drainUnpermitted(ctx))
+		}
+
 		if err != nil {
 			return v.note(err)
 		}
+
+		v.exitedUnserved, v.drainedOnExit = false, false
 	}
 
 	if !v.ready {
@@ -1079,6 +1090,47 @@ func (v *volume) converge(ctx context.Context) error {
 	}
 
 	return v.note(nil)
+}
+
+// leaveDrain quits the drain daemon on the device before the image daemon
+// starts: a refusing standby that is to serve, or a drained device whose
+// permit is back; the drain daemon never opened the image. A device
+// drained after its daemon ended without the permit keeps its drain
+// daemon, and ErrNoPermit, until the permit is back.
+func (v *volume) leaveDrain(ctx context.Context) error {
+	if v.drainedOnExit {
+		held, err := v.sup.Permits.Held(v.rec.Spec.Name)
+		if err != nil || !held {
+			return errors.Join(errors.Wrap(ErrNoPermit, v.rec.Spec.Name), errors.WithStack(err))
+		}
+	}
+
+	v.quit(ctx)
+
+	return nil
+}
+
+// drainUnpermitted serves the volume's kernel device by a drain daemon
+// when its daemon exited or was killed and the permit is gone: what is in flight then fails with EIO instead of
+// waiting, in the kernel, for a daemon that never comes, which is what a
+// later `vdpa dev del` would hang on (Q19); and without the permit
+// nothing may write anyway. A device that does not exist needs none.
+func (v *volume) drainUnpermitted(ctx context.Context) error {
+	exists, err := v.sup.Host.VDUSEExists(v.rec.Spec.Name)
+	if err != nil || !exists {
+		return errors.WithStack(err)
+	}
+
+	v.sup.logInfo("no permit; a drain daemon serves the device", "volume", v.rec.Spec.Name)
+
+	err = v.startDrain(ctx)
+	if err != nil {
+		return err
+	}
+
+	v.drainedOnExit = true
+
+	return nil
 }
 
 // startImage starts the image daemon if the permit and the room allow.
@@ -1439,9 +1491,12 @@ func (v *volume) exited(ctx context.Context) {
 	v.sup.logInfo("daemon exited", "volume", v.rec.Spec.Name, "kind", kind, "restarts", v.restarts+1,
 		"teardown", v.rec.Teardown)
 
+	drained := isDrain(v.handle)
+
 	v.stopWatcher()
 	v.handle, v.ready = nil, false
 	v.restarts++
+	v.exitedUnserved = !v.rec.Teardown && !drained
 
 	if v.rec.Teardown || time.Since(v.started) < v.sup.retry() {
 		return

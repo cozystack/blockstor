@@ -260,14 +260,33 @@ func TestRestartOnExitOnlyWithPermit(t *testing.T) {
 		t.Fatalf("calls = %v", r.w.callLog())
 	}
 
-	// Crash after the permit was removed: nothing comes back.
+	// Crash after the permit was removed: no image daemon comes back;
+	// a drain daemon answers what was in flight with EIO, since nothing
+	// may write and a request nobody answers would hang a later removal
+	// of the device (Q19).
 	r.revoke()
 	time.Sleep(10 * time.Millisecond)
 	r.w.lastHandle().die()
-	never(t, "a restart without a permit", func() bool { return len(r.w.attachedKinds()) > 2 })
+	eventually(t, "the drain daemon", func() bool {
+		return slices.Equal(r.w.attachedKinds(), []daemon.Kind{daemon.KindImage, daemon.KindImage, daemon.KindDrain})
+	})
+	never(t, "an image daemon without a permit, or a second drain", func() bool { return len(r.w.attachedKinds()) > 3 })
 
-	if st := r.status(); st.Blocked != "NoPermit" {
+	if st := r.status(); st.Blocked != "NoPermit" || st.Kind != supervisor.KindImage || !st.Running {
 		t.Fatalf("status = %+v", st)
+	}
+
+	// The permit is back: the drain daemon goes and the image daemon
+	// serves the device again.
+	r.grant()
+	eventually(t, "the image served again", func() bool {
+		kinds := r.w.attachedKinds()
+
+		return len(kinds) == 4 && kinds[3] == daemon.KindImage && r.status().Blocked == ""
+	})
+
+	if !strings.Contains(strings.Join(r.w.callLog(), "|"), "attach drain|quit drain|attach image") {
+		t.Fatalf("calls = %v", r.w.callLog())
 	}
 }
 
@@ -521,13 +540,18 @@ func TestStopOfADeadDaemonDrains(t *testing.T) {
 	r.revoke()
 	time.Sleep(10 * time.Millisecond)
 	r.w.lastHandle().die()
-	eventually(t, "the exit", func() bool { return !r.status().Running })
+
+	// Without the permit the dead daemon's device gets a drain daemon
+	// at once, and the stop removes the device behind it.
+	eventually(t, "the drain daemon", func() bool {
+		return strings.HasSuffix(strings.Join(r.w.callLog(), "|"), "attach drain")
+	})
 
 	if err := r.sup.Stop(context.Background(), name); err != nil {
 		t.Fatal(err)
 	}
 
-	if calls := strings.Join(r.w.callLog(), "|"); !strings.HasSuffix(calls, "attach drain|detach drain") {
+	if calls := strings.Join(r.w.callLog(), "|"); !strings.HasSuffix(calls, "attach drain|dm remove|detach drain") {
 		t.Fatalf("calls = %s", calls)
 	}
 }
@@ -696,8 +720,8 @@ func TestAStalledDaemonIsKilledAlone(t *testing.T) {
 }
 
 // QN6: each daemon that does not answer is killed once, not on every
-// round of the stall check; with the permit gone nothing restarts, as
-// after any crash, and nothing is killed again.
+// round of the stall check; with the permit gone a drain daemon takes
+// the device, which has no watcher and is not killed.
 func TestAStalledDaemonIsKilledOnce(t *testing.T) {
 	r, _ := stallRig(t)
 
@@ -730,6 +754,10 @@ func TestAStalledDaemonIsKilledOnce(t *testing.T) {
 
 		return len(r.w.killed) > 1
 	})
+
+	if kinds := r.w.attachedKinds(); kinds[len(kinds)-1] != daemon.KindDrain {
+		t.Fatalf("attached %v, want a drain daemon last", kinds)
+	}
 
 	if st := r.status(); st.StallKills != 1 || st.Blocked != "NoPermit" {
 		t.Fatalf("status %+v", st)
