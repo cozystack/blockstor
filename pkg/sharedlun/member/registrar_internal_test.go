@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -32,6 +33,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	kubefake "k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
@@ -85,6 +87,9 @@ func newRegWorld(t *testing.T, epoch int64, mutate func(*crdv1alpha1.SharedSpace
 		},
 		Reservations: target.Opener(node),
 		Swept:        &Swept{},
+		// No controller runs here: a pass that found its key lost
+		// gives up on the next epoch at once unless a test plays it.
+		NextEpochWait: time.Millisecond,
 	}}
 }
 
@@ -294,6 +299,328 @@ func TestALostKeyIsReportedNotReplaced(t *testing.T) {
 				t.Fatal("the node must wait for the controller's next epoch")
 			}
 		})
+	}
+}
+
+// E15(d) on the stand: after a re-login the node registered 15-18 s
+// later, the loss seen on one pass and the register made on the next. The
+// pass that finds its key lost now waits for the controller's next epoch
+// and registers under it; without a new epoch in time it leaves it to the
+// next pass, and a register that failed waits out its backoff.
+func TestALostKeyRegistersInTheSamePass(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		bump, failed, earlier bool
+		want                  int64
+	}{
+		"the controller gives the next epoch":  {bump: true, want: 2},
+		"no next epoch in time":                {},
+		"a failed register backs off":          {bump: true, failed: true},
+		"the loss reported by an earlier pass": {bump: true, earlier: true, want: 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			w := newRegWorld(t, 1, nil)
+			w.runner.Swept.Mark("san-a")
+			w.runner.NextEpochWait = 200 * time.Millisecond
+
+			must(t, w.register(t))
+			w.target.Relogin(node)
+
+			// An earlier pass saw the loss and gave up on the next epoch.
+			if tc.earlier {
+				must(t, w.register(t))
+
+				if w.entry(t).Reason != reservation.ReasonRegistrationLost {
+					t.Fatalf("the loss is not reported: %+v", w.entry(t))
+				}
+			}
+
+			if tc.bump {
+				w.runner.NextEpochWait = time.Minute
+			}
+
+			if tc.failed {
+				w.runner.backoff("san-a", true)
+			}
+
+			done := make(chan error, 1)
+			go func() { done <- w.register(t) }()
+
+			// The controller, played here: the next epoch once the
+			// loss is reported (D51).
+			if tc.bump {
+				eventually(t, "the loss is reported", func() bool {
+					return w.entry(t).Reason == reservation.ReasonRegistrationLost
+				})
+
+				// Reported already: the pass must be waiting by now.
+				if tc.earlier {
+					time.Sleep(300 * time.Millisecond)
+				}
+
+				w.setMemberEpoch(t, 2)
+			}
+
+			select {
+			case err := <-done:
+				must(t, err)
+			case <-time.After(30 * time.Second):
+				t.Fatal("the pass did not return")
+			}
+
+			got, ok := w.target.Registered(node)
+			if tc.want == 0 {
+				if ok {
+					t.Fatalf("registered %s, want nothing in this pass", reservation.FormatKey(got))
+				}
+
+				return
+			}
+
+			e := w.entry(t)
+			if !ok || got != reservation.Key(node, tc.want) ||
+				e.State != crdv1alpha1.SharedSpaceNodeRegistered || e.KeyEpoch != tc.want {
+				t.Fatalf("want the key of epoch %d registered in the pass, got %v %s, entry %+v",
+					tc.want, ok, reservation.FormatKey(got), e)
+			}
+		})
+	}
+}
+
+// hangingKill is an LVM whose kill of a mapping does not return until
+// released, as one on a LUN that stopped answering.
+type hangingKill struct {
+	*vg.Fake
+
+	release chan struct{}
+	kills   atomic.Int32
+}
+
+func (h *hangingKill) LVKill(ctx context.Context, vgName string, devs []string, name string) error {
+	h.kills.Add(1)
+	<-h.release
+
+	return h.Fake.LVKill(ctx, vgName, devs, name) //nolint:wrapcheck // the fake's own answer
+}
+
+// E15(d) on the stand: a pass right after a re-login did not return
+// within its bound. The kill of the node's mappings before it registers
+// runs LVM commands that read the LUN; one that hangs holds the pass for
+// KillWait only, the entry says why the node is not registered, no second
+// kill starts while it hangs, and the node registers once it returned.
+func TestAHangingKillHoldsThePassForItsWaitOnly(t *testing.T) {
+	t.Parallel()
+
+	w := newRegWorld(t, 1, nil)
+	w.runner.Swept.Mark("san-a")
+	w.mapLV(t, "pvc-1_00000", false)
+
+	lvm := &hangingKill{Fake: w.lvm, release: make(chan struct{})}
+	w.runner.LVM = lvm
+	w.runner.KillWait = 100 * time.Millisecond
+
+	t.Cleanup(func() {
+		select {
+		case <-lvm.release:
+		default:
+			close(lvm.release)
+		}
+	})
+
+	for pass := range 2 {
+		start := time.Now()
+
+		err := w.register(t)
+		if !errors.Is(err, errKillPending) || time.Since(start) > 5*time.Second {
+			t.Fatalf("pass %d: want errKillPending within the wait, got %v after %v", pass, err, time.Since(start))
+		}
+
+		if e := w.entry(t); e.State != crdv1alpha1.SharedSpaceNodeUnregistered ||
+			!strings.HasPrefix(e.Reason, ReasonKillPending) {
+			t.Fatalf("pass %d: want the reason in the entry, got %+v", pass, e)
+		}
+
+		if isRegistered(w.target) {
+			t.Fatalf("pass %d: registered before the mappings were killed", pass)
+		}
+	}
+
+	if n := lvm.kills.Load(); n != 1 {
+		t.Fatalf("want one kill while it hangs, got %d", n)
+	}
+
+	close(lvm.release)
+
+	eventually(t, "the node registers once the kill returned", func() bool {
+		return w.register(t) == nil && w.entry(t).State == crdv1alpha1.SharedSpaceNodeRegistered
+	})
+
+	if w.active(t, "pvc-1_00000") {
+		t.Fatal("the mapping is still active")
+	}
+}
+
+// killedLV reports whether node-b's mapping of name was killed: an open
+// LV keeps its mapping, switched to the error target.
+func (w *regWorld) killedLV(t *testing.T, name string) bool {
+	t.Helper()
+
+	lvs, err := w.lvm.LVs(t.Context(), "san_a", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, lv := range lvs {
+		if lv.Name == name {
+			return lv.Killed
+		}
+	}
+
+	return false
+}
+
+// askRotation plays the coordinator's request and the controller's next
+// epoch: node-b's Registered entry says KeyRotation, its member moves on.
+func (w *regWorld) askRotation(t *testing.T) {
+	t.Helper()
+
+	err := w.runner.updateSpace(t.Context(), "san-a", func(s *crdv1alpha1.SharedSpaceStatus) {
+		for i := range s.Reservations.Nodes {
+			if s.Reservations.Nodes[i].Node == node {
+				s.Reservations.Nodes[i].Reason = reservation.ReasonKeyRotation
+			}
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	w.setMemberEpoch(t, 2)
+}
+
+// A key rotation (the coordinator found the node's key on dead nexuses)
+// moves every live path from the old key to the new one with a REGISTER
+// naming the old key: no mapping is killed and the reservation the node
+// holds stays. A path that refuses the move registers the normal way,
+// with the kill; a path that does not answer is tried again on the next
+// pass, without one.
+func TestAKeyRotationMovesThePathsWithoutAKill(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		relogin, stuck, notAsked bool
+		killed                   bool
+	}{
+		"every path moves":                  {},
+		"no rotation asked: the normal way": {notAsked: true, killed: true},
+		"a path refuses: the normal way":    {relogin: true, killed: true},
+		"a path does not answer":            {stuck: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			w := newRegWorld(t, 1, nil)
+			w.runner.Swept.Mark("san-a")
+			w.target.Guard.Wait = 100 * time.Millisecond
+			must(t, w.register(t))
+			w.mapLV(t, "pvc-1_00000", true)
+
+			dev, err := w.target.Opener(node).Open("")
+			must(t, err)
+			must(t, dev.Reserve(reservation.Key(node, 1)))
+
+			if tc.notAsked {
+				w.setMemberEpoch(t, 2)
+			} else {
+				w.askRotation(t)
+			}
+
+			if tc.relogin {
+				w.target.Relogin(node)
+			}
+
+			if tc.stuck {
+				release := w.target.StickPath(node, "")
+
+				if err := w.register(t); !errors.Is(err, reservation.ErrPathStuck) {
+					t.Fatalf("want the stuck path reported, got %v", err)
+				}
+
+				if !w.active(t, "pvc-1_00000") || w.entry(t).KeyEpoch != 1 {
+					t.Fatalf("a stuck path must not kill or move on: %+v", w.entry(t))
+				}
+
+				release()
+			}
+
+			eventually(t, "the node registers at epoch 2", func() bool {
+				return w.register(t) == nil && w.entry(t).KeyEpoch == 2
+			})
+
+			e := w.entry(t)
+			got, ok := w.target.Registered(node)
+
+			if e.State != crdv1alpha1.SharedSpaceNodeRegistered || e.Reason != "" || !ok || got != reservation.Key(node, 2) {
+				t.Fatalf("want Registered at the next key, got %+v, %x", e, got)
+			}
+
+			if killed := !w.active(t, "pvc-1_00000") || w.killedLV(t, "pvc-1_00000"); killed != tc.killed {
+				t.Fatalf("killed %v, want %v", killed, tc.killed)
+			}
+
+			if holder, held := w.target.Holder(); !tc.killed && (!held || holder != reservation.Key(node, 2)) {
+				t.Fatalf("the reservation must stay with the node's new key, holder %x %v", holder, held)
+			}
+		})
+	}
+}
+
+// setMemberEpoch moves node-b's member to epoch, as the controller does.
+func (w *regWorld) setMemberEpoch(t *testing.T, epoch int64) {
+	t.Helper()
+
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var spc crdv1alpha1.SharedSpace
+
+		err := w.cli.Get(t.Context(), client.ObjectKey{Name: "san-a"}, &spc)
+		if err != nil {
+			return fmt.Errorf("get san-a: %w", err)
+		}
+
+		for i := range spc.Spec.Members {
+			if spc.Spec.Members[i].Node == node {
+				spc.Spec.Members[i].KeyEpoch = epoch
+			}
+		}
+
+		return w.cli.Update(t.Context(), &spc)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func must(t *testing.T, err error) {
+	t.Helper()
+
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func eventually(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+
+	deadline := time.Now().Add(10 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out: %s", what)
+		}
+
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 

@@ -69,6 +69,51 @@ var (
 // an older path of the node.
 const ReasonRegistrationLost = "RegistrationLost: the node's key is not registered through its device"
 
+// ReasonKeyRotation is the reason the coordinator writes in its own
+// Registered entry when its current key is registered on more I_T
+// nexuses than its device has live paths: a path that re-logged in got
+// the key again and its dead nexus keeps it. A PREEMPT naming the key
+// would remove the live paths too, so the controller gives the next
+// epoch, the registrar moves every live path to it, and the copies of
+// the old key are then a stale older epoch the coordinator removes.
+const ReasonKeyRotation = "KeyRotation: this node's key is held by more I_T nexuses than its device has live paths"
+
+// HeldOnEveryPath answers nil when every live path of dev holds key and
+// answered: a single device, or each path of a multipath map, accepts a
+// register of key over itself. Unlike the check of a map, a stuck path
+// fails it, since it may be a live nexus holding another key.
+func HeldOnEveryPath(dev Device, key uint64) error {
+	paths, ok := dev.(Multipath)
+	if !ok {
+		err := dev.Register(key, key)
+		if err != nil {
+			return fmt.Errorf("register %s over itself: %w", FormatKey(key), err)
+		}
+
+		return nil
+	}
+
+	var errs []error
+
+	for _, path := range paths.Paths() {
+		err := path.Register(key, key)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("path %s: %w", path.Name, err))
+		}
+	}
+
+	return errors.Join(errs...)
+}
+
+// LivePaths is how many live paths dev has: one for a single device.
+func LivePaths(dev Device) int {
+	if mp, ok := dev.(Multipath); ok {
+		return len(mp.Paths())
+	}
+
+	return 1
+}
+
 // TypeWriteExclusiveAllRegistrants is the SCSI reservation type 7 that
 // the shared spaces use (D42). The kernel's ioctls number it 5.
 const TypeWriteExclusiveAllRegistrants = 7

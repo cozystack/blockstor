@@ -1360,8 +1360,8 @@ func TestAnIstgtRelabelIsNeverCountedAsAFence(t *testing.T) {
 	}
 }
 
-// M5 of review r1: the coordinator never preempts its own prefix, not
-// even a stale key of its own; fenced itself, it stops.
+// M5 of review r1: the coordinator never preempts its own current key or
+// a key of a newer epoch of its prefix; fenced itself, it stops.
 func TestTheCoordinatorNeverPreemptsItsOwnPrefix(t *testing.T) {
 	t.Parallel()
 
@@ -1389,6 +1389,218 @@ func TestTheCoordinatorNeverPreemptsItsOwnPrefix(t *testing.T) {
 	if !slices.Contains(w.target.Keys(), reservation.Key(self, 1)) {
 		t.Fatal("the coordinator preempted its own key")
 	}
+}
+
+// Stand finding: every re-login of the coordinator's node left its old
+// key on the dead I_T nexus, where LIO keeps it (lio-b: epochs 1 to 4 next
+// to the current 5). The keys of an older epoch of its own prefix go once
+// its device shows its live nexus holds the current key; the current key,
+// the reservation and the peer stay.
+func TestTheCoordinatorPreemptsItsOwnOlderKeys(t *testing.T) {
+	t.Parallel()
+
+	w := enabled(t)
+
+	for epoch := int64(2); epoch <= 3; epoch++ {
+		w.target.Relogin(self)
+		w.setMember(t, self, func(m *crdv1alpha1.SharedSpaceMember) { m.KeyEpoch = epoch })
+		w.registerNode(t, self)
+	}
+
+	if n := countKey(w.target.Keys(), reservation.Key(self, 1)) + countKey(w.target.Keys(), reservation.Key(self, 2)); n != 2 {
+		t.Fatalf("want the two older keys on dead nexuses, got %d; keys %x", n, w.target.Keys())
+	}
+
+	mustPass(t, w)
+
+	keys := w.target.Keys()
+	if slices.Contains(keys, reservation.Key(self, 1)) || slices.Contains(keys, reservation.Key(self, 2)) {
+		t.Fatalf("the older keys of this node stay; keys %x", keys)
+	}
+
+	if got, ok := w.target.Registered(self); !ok || got != reservation.Key(self, 3) || !w.target.Reserved() ||
+		!w.target.CanWrite(self) || !w.target.CanWrite(peer) {
+		t.Fatalf("the live registration, the reservation or the peer was touched; keys %x", keys)
+	}
+}
+
+// A path of a multipath map that holds an older key of the node may be a
+// live nexus the registrar has not moved to the current key yet: its
+// removal would make its writes reservation conflicts. While a path does
+// not hold the current key, no older key of the node goes.
+func TestTheCoordinatorKeepsItsOlderKeyWhileAPathHoldsIt(t *testing.T) {
+	t.Parallel()
+
+	w := newPRWorld(t, nil)
+	w.target.Multipath = map[string][]string{self: {"sdc", "sdd"}}
+	mustPass(t, w)
+	w.registerNode(t, self)
+	mustPass(t, w)
+
+	if w.state(t) != crdv1alpha1.SharedSpaceReservationsEnabled {
+		t.Fatalf("want Enabled, got %q", w.state(t))
+	}
+
+	// The next epoch reached sdd only; sdc, live, still holds epoch 1.
+	w.setMember(t, self, func(m *crdv1alpha1.SharedSpaceMember) { m.KeyEpoch = 2 })
+	w.target.RegisterAs(self+"/sdd", reservation.Key(self, 2))
+	mustPass(t, w)
+
+	if key, ok := w.target.RegisteredPath(self, "sdc"); !ok || key != reservation.Key(self, 1) {
+		t.Fatalf("a live path's older key was preempted; keys %x", w.target.Keys())
+	}
+
+	// Once every live path holds the current key, the older one left on
+	// a dead nexus goes.
+	w.target.RegisterAs("dead-nexus", reservation.Key(self, 1))
+	w.target.RegisterAs(self+"/sdc", reservation.Key(self, 2))
+	mustPass(t, w)
+
+	if slices.Contains(w.target.Keys(), reservation.Key(self, 1)) {
+		t.Fatalf("the older key on the dead nexus stays; keys %x", w.target.Keys())
+	}
+}
+
+// Stand finding (lio-a): the coordinator's current key was registered six
+// times through dead I_T nexuses, which a PREEMPT naming the key cannot
+// remove without the live paths. Listed more often than its device has
+// live paths, it asks for the next epoch; once its registrar moved the
+// live paths, the copies are an older key and go. It asks at most once
+// per KeyRotationPasses, so a target that keeps adding registrations
+// gets no rotation loop.
+func TestTheCoordinatorAsksForAKeyRotation(t *testing.T) {
+	t.Parallel()
+
+	w := enabled(t)
+	mustPass(t, w)
+
+	if e := w.observed(t, self); e.Reason != "" {
+		t.Fatalf("one copy per live path asks nothing: %+v", e)
+	}
+
+	w.target.RegisterAs("dead-nexus-1", reservation.Key(self, 1))
+	w.target.RegisterAs("dead-nexus-2", reservation.Key(self, 1))
+	mustPass(t, w)
+
+	if e := w.observed(t, self); e.Reason != reservation.ReasonKeyRotation || e.KeyEpoch != 1 ||
+		e.State != crdv1alpha1.SharedSpaceNodeRegistered {
+		t.Fatalf("want a rotation asked at epoch 1, got %+v", e)
+	}
+
+	// The controller's next epoch and the registrar's move, played here.
+	w.setMember(t, self, func(m *crdv1alpha1.SharedSpaceMember) { m.KeyEpoch = 2 })
+
+	dev, _ := w.target.Opener(self).Open("")
+	if err := dev.Register(reservation.Key(self, 1), reservation.Key(self, 2)); err != nil {
+		t.Fatal(err)
+	}
+
+	w.setObserved(t, crdv1alpha1.SharedSpaceNodeReservation{Node: self, State: crdv1alpha1.SharedSpaceNodeRegistered, KeyEpoch: 2})
+	mustPass(t, w)
+
+	if n := countKey(w.target.Keys(), reservation.Key(self, 1)); n != 0 || !w.target.Reserved() || !w.target.CanWrite(peer) {
+		t.Fatalf("the copies on dead nexuses must go and nothing else; keys %x", w.target.Keys())
+	}
+
+	// The target adds copies again at once: the next rotation is asked
+	// KeyRotationPasses passes after the first, not sooner. One pass ran
+	// since the first.
+	w.target.RegisterAs("dead-nexus-3", reservation.Key(self, 2))
+
+	passes := 1
+	for w.observed(t, self).Reason == "" && passes < 2*KeyRotationPasses {
+		mustPass(t, w)
+
+		passes++
+	}
+
+	if e := w.observed(t, self); e.Reason != reservation.ReasonKeyRotation || e.KeyEpoch != 2 || passes != KeyRotationPasses {
+		t.Fatalf("want the next rotation %d passes after the first, got it after %d: %+v", KeyRotationPasses, passes, e)
+	}
+}
+
+// The copies are counted only when every live path answered in the pass:
+// a stuck path of a multipath map may hold the key too.
+func TestNoKeyRotationWhileAPathIsStuck(t *testing.T) {
+	t.Parallel()
+
+	w := newPRWorld(t, nil)
+	w.target.Multipath = map[string][]string{self: {"sdc", "sdd"}}
+	w.target.Guard.Wait = 100 * time.Millisecond
+	mustPass(t, w)
+	w.registerNode(t, self)
+	w.registerNode(t, peer)
+	mustPass(t, w)
+
+	w.target.RegisterAs("dead-nexus", reservation.Key(self, 1))
+	w.target.RegisterAs("older-nexus", reservation.Key(self, 0))
+	release := w.target.StickPath(self, "sdd")
+	t.Cleanup(release)
+
+	_ = w.pass(t)
+
+	if e := w.observed(t, self); e.Reason != "" {
+		t.Fatalf("a rotation asked with a stuck path: %+v", e)
+	}
+
+	// A stuck path may be a live nexus with the older key: it stays.
+	if !slices.Contains(w.target.Keys(), reservation.Key(self, 0)) {
+		t.Fatal("an older key of this node was preempted while a path was stuck")
+	}
+
+	release()
+	time.Sleep(200 * time.Millisecond)
+	mustPass(t, w)
+
+	if e := w.observed(t, self); e.Reason != reservation.ReasonKeyRotation {
+		t.Fatalf("want the rotation once every path answers, got %+v", e)
+	}
+}
+
+// collidesWithSelf is a node name whose key prefix is node-a's: FNV-1a
+// of both is the same 32 bits, found by a search outside the tests.
+const collidesWithSelf = "c-1ncwkz0"
+
+// A key of the coordinator's prefix may be another member's when their
+// names collide (D43): then no key of the prefix goes.
+func TestTheCoordinatorKeepsItsPrefixWhenANameCollides(t *testing.T) {
+	t.Parallel()
+
+	if reservation.NodeHash(collidesWithSelf) != reservation.NodeHash(self) {
+		t.Fatal("the names must collide")
+	}
+
+	w := enabled(t)
+
+	space := getSpace(t, w.cli)
+	space.Spec.Members = append(space.Spec.Members, crdv1alpha1.SharedSpaceMember{Node: collidesWithSelf, KeyEpoch: 1})
+
+	err := w.cli.Update(t.Context(), &space)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	w.target.Relogin(self)
+	w.setMember(t, self, func(m *crdv1alpha1.SharedSpaceMember) { m.KeyEpoch = 2 })
+	w.registerNode(t, self)
+
+	_ = w.pass(t)
+
+	if !slices.Contains(w.target.Keys(), reservation.Key(self, 1)) {
+		t.Fatalf("a key of a colliding prefix was preempted; keys %x", w.target.Keys())
+	}
+}
+
+func countKey(keys []uint64, key uint64) int {
+	n := 0
+
+	for _, k := range keys {
+		if k == key {
+			n++
+		}
+	}
+
+	return n
 }
 
 func TestEvidenceAgainstItsOwnNodeStopsTheCoordinator(t *testing.T) {

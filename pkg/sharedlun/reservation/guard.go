@@ -21,6 +21,7 @@ package reservation
 import (
 	"errors"
 	"fmt"
+	"io"
 	"path/filepath"
 	"sync"
 	"time"
@@ -153,14 +154,67 @@ func (g *PathGuard) closeAfter(path string, closeFn func() error) error {
 // named by the node it resolves to, so one LUN has one command in flight
 // whatever name opened it.
 func guardSingle(dev Device, path string, guard *PathGuard) Device {
-	name := path
+	return guardedPath{dev: dev, name: singleKey(path), guard: guard}
+}
 
+// singleKey is the guard's key of a device that is not a multipath map:
+// the device node its path resolves to.
+func singleKey(path string) string {
 	target, err := filepath.EvalSymlinks(path)
-	if err == nil {
-		name = target
+	if err != nil {
+		return path
 	}
 
-	return guardedPath{dev: dev, name: name, guard: guard}
+	return target
+}
+
+// guardOpen opens the device of path under guard, as a command: open(2)
+// of a block device can wait on a session in recovery or on a device in
+// SCSI error handling, and then holds its caller for the guard's wait
+// only (ErrPathStuck), and the path gets no command while the open is in
+// flight. A device opened after its caller gave up is closed.
+func guardOpen[D io.Closer](guard *PathGuard, path string, open func() (D, error)) (D, error) {
+	var (
+		mu        sync.Mutex
+		opened    D
+		have      bool
+		abandoned bool
+	)
+
+	err := guard.run(path, func() error {
+		dev, err := open()
+		if err != nil {
+			return err
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+
+		if abandoned {
+			return dev.Close()
+		}
+
+		opened, have = dev, true
+
+		return nil
+	})
+
+	mu.Lock()
+	defer mu.Unlock()
+
+	if err != nil {
+		abandoned = true
+
+		if have {
+			_ = opened.Close()
+		}
+
+		var none D
+
+		return none, err
+	}
+
+	return opened, nil
 }
 
 // guardedPath is the device of one path with its commands run by a guard.

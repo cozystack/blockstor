@@ -188,7 +188,15 @@ func TestFenceDecision(t *testing.T) {
 			state: enabled, members: member(1, false),
 			observed: seen(blockstoriov1alpha1.SharedSpaceNodeUnregistered, 1, false, reservation.ReasonRegistrationLost),
 		}, wantEpoch: 2},
-		"registered: nothing changes":               {fenceCase: fenceCase{state: enabled, members: member(1, false), observed: registered}, wantEpoch: 1},
+		"registered: nothing changes": {fenceCase: fenceCase{state: enabled, members: member(1, false), observed: registered}, wantEpoch: 1},
+		"key rotation asked: next epoch": {fenceCase: fenceCase{
+			state: enabled, members: member(1, false),
+			observed: seen(blockstoriov1alpha1.SharedSpaceNodeRegistered, 1, false, reservation.ReasonKeyRotation),
+		}, wantEpoch: 2},
+		"key rotation asked at an older epoch": {fenceCase: fenceCase{
+			state: enabled, members: member(2, false),
+			observed: seen(blockstoriov1alpha1.SharedSpaceNodeRegistered, 1, false, reservation.ReasonKeyRotation),
+		}, wantEpoch: 2},
 		"back and clean: admitted":                  {fenceCase: fenceCase{state: enabled, members: member(1, true), observed: verified}, wantEpoch: 2},
 		"back but not preempted":                    {fenceCase: fenceCase{state: enabled, members: member(1, true)}, wantEpoch: 1, wantFenced: true},
 		"back, still tainted":                       {fenceCase: fenceCase{state: enabled, members: member(1, true), observed: verified, tainted: true}, wantEpoch: 1, wantFenced: true},
@@ -251,6 +259,10 @@ func TestFenceDecisionsAreLogged(t *testing.T) {
 			state: enabled, members: member(1, false),
 			observed: seen(blockstoriov1alpha1.SharedSpaceNodeUnregistered, 1, false, reservation.ReasonRegistrationLost),
 		}, want: `"msg"="shared space member lost its registration; it registers again at a new epoch"`},
+		"key rotation": {fenceCase: fenceCase{
+			state: enabled, members: member(1, false),
+			observed: seen(blockstoriov1alpha1.SharedSpaceNodeRegistered, 1, false, reservation.ReasonKeyRotation),
+		}, want: `"msg"="shared space member's key is on dead nexuses; it moves its live paths to a new epoch"`},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

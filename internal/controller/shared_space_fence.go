@@ -159,7 +159,7 @@ func (r *FenceReconciler) decide(ctx context.Context, spaceID string, pools []st
 
 		err = r.Update(ctx, &space)
 		if err == nil {
-			logMemberChanges(log.FromContext(ctx), spaceID, old, next)
+			logMemberChanges(log.FromContext(ctx), &space, old, next)
 		}
 
 		return err
@@ -206,7 +206,11 @@ func (r *FenceReconciler) members(ctx context.Context, space *blockstoriov1alpha
 // logMemberChanges logs the fence decisions an update of spec.members
 // made: a fence decided, a verified preempt recorded, a lost
 // registration's next epoch, and a fenced node admitted again.
-func logMemberChanges(logger logr.Logger, spaceID string, old, next []blockstoriov1alpha1.SharedSpaceMember) {
+func logMemberChanges(logger logr.Logger, space *blockstoriov1alpha1.SharedSpace,
+	old, next []blockstoriov1alpha1.SharedSpaceMember,
+) {
+	spaceID := space.Name
+
 	for _, m := range next {
 		i := slices.IndexFunc(old, func(o blockstoriov1alpha1.SharedSpaceMember) bool { return naming.Same(o.Node, m.Node) })
 		if i < 0 {
@@ -217,16 +221,8 @@ func logMemberChanges(logger logr.Logger, spaceID string, old, next []blockstori
 		memberLog := logger.WithValues("space", spaceID, "node", m.Node,
 			"keyPrefix", reservation.FormatPrefix(m.Node), "keyEpoch", m.KeyEpoch)
 
-		switch {
-		case !was.Fenced && m.Fenced:
-			memberLog.Info("shared space member fenced; the coordinator preempts its keys", "evidence", m.Evidence)
-		case was.Fenced && m.Fenced && !was.Preempted && m.Preempted:
-			memberLog.Info("shared space member's preempt verified and recorded; its volumes are released", "evidence", m.Evidence)
-		case was.Fenced && !m.Fenced:
-			memberLog.Info("fenced shared space member admitted again at a new epoch", "previousEpoch", was.KeyEpoch)
-		case !was.Fenced && !m.Fenced && m.KeyEpoch > was.KeyEpoch:
-			memberLog.Info("shared space member lost its registration; it registers again at a new epoch",
-				"previousEpoch", was.KeyEpoch)
+		if msg := memberChange(space, &was, &m); msg != "" {
+			memberLog.Info(msg, memberChangeValues(&was, &m)...)
 		}
 	}
 }
@@ -259,7 +255,7 @@ func step(space *blockstoriov1alpha1.SharedSpace, m *blockstoriov1alpha1.SharedS
 	switch {
 	case !m.Fenced && fencing && evidence != "":
 		m.Fenced, m.Evidence = true, evidence
-	case !m.Fenced && registrationLost(space, m):
+	case !m.Fenced && (registrationLost(space, m) || rotationAsked(space, m)):
 		m.KeyEpoch++
 	case m.Fenced && evidence == "" && idle && !naming.Same(space.Status.Coordinator.Node, m.Node) &&
 		(!attach.Enforced(space) || m.Preempted):
@@ -290,6 +286,50 @@ func registrationLost(space *blockstoriov1alpha1.SharedSpace, m *blockstoriov1al
 
 	return ok && seen.KeyEpoch == m.KeyEpoch && seen.State == blockstoriov1alpha1.SharedSpaceNodeUnregistered &&
 		seen.Reason == reservation.ReasonRegistrationLost
+}
+
+// memberChange is the log message of a fence decision between was and m,
+// "" when there is none.
+func memberChange(space *blockstoriov1alpha1.SharedSpace, was, m *blockstoriov1alpha1.SharedSpaceMember) string {
+	nextEpoch := !was.Fenced && !m.Fenced && m.KeyEpoch > was.KeyEpoch
+
+	switch {
+	case !was.Fenced && m.Fenced:
+		return "shared space member fenced; the coordinator preempts its keys"
+	case was.Fenced && m.Fenced && !was.Preempted && m.Preempted:
+		return "shared space member's preempt verified and recorded; its volumes are released"
+	case was.Fenced && !m.Fenced:
+		return "fenced shared space member admitted again at a new epoch"
+	case nextEpoch && rotationAsked(space, was):
+		return "shared space member's key is on dead nexuses; it moves its live paths to a new epoch"
+	case nextEpoch:
+		return "shared space member lost its registration; it registers again at a new epoch"
+	}
+
+	return ""
+}
+
+// memberChangeValues are the values logged with memberChange.
+func memberChangeValues(was, m *blockstoriov1alpha1.SharedSpaceMember) []any {
+	switch {
+	case m.Fenced:
+		return []any{"evidence", m.Evidence}
+	case m.KeyEpoch > was.KeyEpoch:
+		return []any{"previousEpoch", was.KeyEpoch}
+	}
+
+	return nil
+}
+
+// rotationAsked: the coordinator found the member's current key on more
+// I_T nexuses than the member has live paths (ReasonKeyRotation); the
+// next epoch lets the member move its live paths to a new key and the
+// copies left on dead nexuses become stale.
+func rotationAsked(space *blockstoriov1alpha1.SharedSpace, m *blockstoriov1alpha1.SharedSpaceMember) bool {
+	seen, ok := attach.Observed(space, m.Node)
+
+	return ok && seen.KeyEpoch == m.KeyEpoch && seen.State == blockstoriov1alpha1.SharedSpaceNodeRegistered &&
+		seen.Reason == reservation.ReasonKeyRotation
 }
 
 // evidence is the statement that node is dead, if any, and whether its
