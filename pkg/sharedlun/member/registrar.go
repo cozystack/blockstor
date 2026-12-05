@@ -156,15 +156,18 @@ func (r *Runner) register(ctx context.Context, spaceID string) error {
 		return r.writeEntry(ctx, spaceID, member, crdv1alpha1.SharedSpaceNodeUnregistered, ReasonKeyCollision+other)
 	}
 
-	if !r.Swept.Done(spaceID) || !keyScanned(space, r.Node, member.KeyEpoch) {
-		return nil
-	}
-
-	if r.backingOff(spaceID) {
+	if !r.mayRegister(space, member) {
 		return nil
 	}
 
 	return r.registerFresh(ctx, space, dev, member, devs)
+}
+
+// mayRegister: the node's sweep of the space ran, the keys the LU carried
+// before the space are recorded below the member's epoch, and no wait
+// after a failed register is pending.
+func (r *Runner) mayRegister(space *crdv1alpha1.SharedSpace, member crdv1alpha1.SharedSpaceMember) bool {
+	return r.Swept.Done(space.Name) && keyScanned(space, r.Node, member.KeyEpoch) && !r.backingOff(space.Name)
 }
 
 // keyScanned: the coordinator recorded the keys the LU carried before the
