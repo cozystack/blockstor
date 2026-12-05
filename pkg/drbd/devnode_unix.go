@@ -39,5 +39,5 @@ func statRdev(info os.FileInfo) (uint64, bool) {
 		return 0, false
 	}
 
-	return uint64(stat.Rdev), true //nolint:unconvert // Rdev type varies by OS and arch
+	return uint64(stat.Rdev), true //nolint:gosec,unconvert // Rdev is uint64 on Linux, int32 on macOS; a device number is never negative
 }
