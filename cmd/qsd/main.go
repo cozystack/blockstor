@@ -68,6 +68,12 @@ const (
 	// podUIDEnv names the pod (the downward API's metadata.uid): it
 	// keeps the pod's generation across restarts of its container.
 	podUIDEnv = "POD_UID"
+
+	// testFaultsEnv must hold testFaultsAck for any test-only fault
+	// flag to take effect: a flag alone, copied into a manifest by
+	// mistake, stops the pod instead of breaking volumes.
+	testFaultsEnv = "BLOCKSTOR_QSD_TEST_FAULTS"
+	testFaultsAck = "i-break-volumes-on-purpose"
 )
 
 func main() {
@@ -78,6 +84,10 @@ func main() {
 		"arm every standby device when it is created, instead of when something other than a loop device holds it "+
 			"(docs/shared-lun-qcow2.md 9.2, QN8): every reader then takes the image, the host's probes included")
 
+	stallDrain := flag.String("test-only-stall-drain", "",
+		"TEST ONLY, never in production: the drain daemon of this VDUSE device answers no request, "+
+			"so that its removal cannot drain; takes effect only with "+testFaultsEnv+"="+testFaultsAck)
+
 	flag.Parse()
 
 	if *probe != "" {
@@ -87,22 +97,46 @@ func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
 	logger.Info("blockstor-qsd starting", "blockstor_version", version.Version, "state_dir", *stateDir)
 
+	err := checkTestFaults(*stallDrain, os.Getenv)
+	if err != nil {
+		logger.Error("refusing to start", "err", err)
+		os.Exit(1)
+	}
+
+	if *stallDrain != "" {
+		logger.Warn("TEST-ONLY FAULT: the drain daemon of this device answers no request", "device", *stallDrain)
+	}
+
 	// udev leaves the devices of qcow2 volumes alone (9.2, R1). Without
 	// the rules a standby device is read on every uevent and hands the
 	// image back and forth; the pod still runs, and says so loudly.
-	err := hostdev.InstallUdevRules(hostdev.DefaultUdevRulesDir)
+	err = hostdev.InstallUdevRules(hostdev.DefaultUdevRulesDir)
 	if err != nil {
 		logger.Error("udev reads the devices of qcow2 volumes: install the rules", "err", err)
 	}
 
-	err = run(*stateDir, *armAtStart, logger)
+	err = run(*stateDir, *armAtStart, *stallDrain, logger)
 	if err != nil {
 		logger.Error("blockstor-qsd stopped", "err", err)
 		os.Exit(1)
 	}
 }
 
-func run(stateDir string, armAtStart bool, logger *slog.Logger) error {
+// errUnacknowledgedFault: a test-only fault flag was given without
+// testFaultsEnv set to testFaultsAck.
+var errUnacknowledgedFault = errors.New("a test-only fault was asked for without " + testFaultsEnv + "=" + testFaultsAck)
+
+// checkTestFaults refuses a test-only fault that the environment does not
+// acknowledge.
+func checkTestFaults(stallDrain string, getenv func(string) string) error {
+	if stallDrain != "" && getenv(testFaultsEnv) != testFaultsAck {
+		return errUnacknowledgedFault
+	}
+
+	return nil
+}
+
+func run(stateDir string, armAtStart bool, stallDrain string, logger *slog.Logger) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 
@@ -117,7 +151,7 @@ func run(stateDir string, armAtStart bool, logger *slog.Logger) error {
 	// The kubelet's directory is mounted at its own path, for the
 	// backing files of its loop devices (9.2).
 	bus := &vdpa.Bus{Exec: exec}
-	layout := daemon.Layout{Root: stateDir}
+	layout := daemon.Layout{Root: stateDir, TestStallDrain: stallDrain}
 	sup := &supervisor.Supervisor{
 		Store:   supervisor.Store{Root: stateDir},
 		Permits: permit.In(stateDir),

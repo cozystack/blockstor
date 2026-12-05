@@ -323,7 +323,7 @@ func serve(t *testing.T, health server.Health) *rig {
 	sup := &supervisor.Supervisor{
 		Store: supervisor.Store{Root: root}, Permits: r.perms, Daemons: r.node, Host: r.node, DM: r.node,
 		Layout: daemon.Layout{Root: root}, Retry: time.Hour, Poll: time.Hour, FastPoll: time.Hour,
-		Stall: 50 * time.Millisecond,
+		Stall: 50 * time.Millisecond, DaemonStall: 500 * time.Millisecond, QMPTimeout: 100 * time.Millisecond,
 	}
 
 	err = sup.Start(ctx)
@@ -524,8 +524,9 @@ func TestHandOver(t *testing.T) {
 	}
 }
 
-// QN6: the liveness answer is 204 while the supervisor works and 503
-// while an observation of a watcher does not return.
+// QN6: the liveness answer is 204 while the supervisor works, also
+// while a daemon does not answer its watcher: that daemon is killed
+// instead.
 func TestLive(t *testing.T) {
 	t.Parallel()
 
@@ -550,29 +551,23 @@ func TestLive(t *testing.T) {
 	}
 
 	deadline := time.Now().Add(2 * time.Second)
-	for err := r.cli.Live(ctx); err == nil; err = r.cli.Live(ctx) {
+	for !slices.Contains(r.node.seen(), "kill") {
 		if time.Now().After(deadline) {
-			t.Fatal("a hung watcher was not reported")
+			t.Fatalf("the daemon that does not answer was not killed: %v", r.node.seen())
+		}
+
+		if err := r.cli.Live(ctx); err != nil {
+			t.Fatalf("live while a daemon does not answer: %v", err)
 		}
 
 		time.Sleep(5 * time.Millisecond)
 	}
 
-	if err := r.cli.Live(ctx); status(t, err) != http.StatusServiceUnavailable {
-		t.Fatalf("live while hung: %v", err)
+	if err := r.cli.Live(ctx); err != nil {
+		t.Fatalf("live after the kill: %v", err)
 	}
 
 	close(gate)
-
-	// The observation returns, and the watcher marks itself idle.
-	deadline = time.Now().Add(2 * time.Second)
-	for err := r.cli.Live(ctx); err != nil; err = r.cli.Live(ctx) {
-		if time.Now().After(deadline) {
-			t.Fatalf("live after the hang: %v", err)
-		}
-
-		time.Sleep(5 * time.Millisecond)
-	}
 }
 
 // 9.2: ?standby=true gives a served volume up and keeps the device;

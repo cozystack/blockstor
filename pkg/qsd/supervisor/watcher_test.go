@@ -503,3 +503,60 @@ func TestTheStandsPolicyFollowsTheWriteRateAcrossPauses(t *testing.T) {
 		}
 	}
 }
+
+// silentMonitor answers no query until its context ends, as a frozen
+// daemon.
+type silentMonitor struct{ fakeMonitor }
+
+func (*silentMonitor) QueryNodeStats(ctx context.Context) ([]qmp.BlockStats, error) {
+	<-ctx.Done()
+
+	return nil, ctx.Err() //nolint:wrapcheck // test
+}
+
+// QN6: each QMP call of an observation is bounded by QMPTimeout; a
+// daemon whose calls run out of it counts as unanswered from the first
+// such observation, and an answer clears it. A query that fails at once
+// is no silence.
+func TestAWatcherCountsAnUnansweredDaemon(t *testing.T) {
+	t.Parallel()
+
+	clk := &clock{now: time.Unix(1000, 0)}
+	size := &lvSize{size: gib}
+	rec := &recorder{}
+	w := &supervisor.Watcher{
+		Policy: supervisor.DefaultPolicy(10*gib, 4<<20), Monitor: &silentMonitor{},
+		LVSize: size.get, Suspend: rec.suspend, Save: rec.save, Now: clk.Now,
+		QMPTimeout: time.Millisecond,
+	}
+
+	err := w.Observe(t.Context(), 0)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("observe: %v", err)
+	}
+
+	clk.advance(time.Minute)
+
+	if !w.Unanswered(30 * time.Second) {
+		t.Fatal("a daemon silent for a minute counts as answering")
+	}
+
+	w.Monitor = &fakeMonitor{}
+
+	if err := w.Observe(t.Context(), 0); err != nil {
+		t.Fatal(err)
+	}
+
+	if w.Unanswered(0) {
+		t.Fatal("a daemon that answered counts as silent")
+	}
+
+	w.Monitor = &fakeMonitor{fail: true}
+	_ = w.Observe(t.Context(), 0)
+
+	clk.advance(time.Minute)
+
+	if w.Unanswered(30 * time.Second) {
+		t.Fatal("a failed query counts as silence")
+	}
+}

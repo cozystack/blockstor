@@ -242,3 +242,33 @@ func TestDaemonExitsAndStartsAreLogged(t *testing.T) {
 			strings.Count(log, `level=INFO msg="daemon started" volume=`+name+" kind=image") >= 2
 	})
 }
+
+// X8: the drain daemon that stood behind a removal is logged when it
+// ends with its device, as its start is.
+func TestTheDrainDaemonsEndIsLogged(t *testing.T) {
+	r, stop := startedStop(t, 0, time.Minute)
+
+	var out syncBuffer
+
+	r.log = slog.New(slog.NewTextHandler(&out, nil))
+	r.stop()
+	r.sup.Shutdown(context.Background())
+	r.boot()
+	r.grant()
+
+	if _, err := r.sup.Put(context.Background(), &r.spec); err != nil {
+		t.Fatal(err)
+	}
+
+	r.revoke()
+
+	if err := <-stop(); err != nil {
+		t.Fatal(err)
+	}
+
+	log := out.String()
+	if !strings.Contains(log, `level=INFO msg="daemon started" volume=`+name+" kind=drain") ||
+		!strings.Contains(log, `level=INFO msg="daemon exited" volume=`+name+` kind=drain during="removal done"`) {
+		t.Fatalf("log: %s", log)
+	}
+}

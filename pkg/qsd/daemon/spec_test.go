@@ -7,6 +7,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/cozystack/blockstor/pkg/qsd/daemon"
 )
@@ -192,6 +193,48 @@ func TestDrainGraph(t *testing.T) {
 
 	if bad := (daemon.Spec{Name: "bsq-v", Image: "/x", Size: 1000}); bad.Validate(layout) == nil {
 		t.Error("a size that is not a multiple of a sector validated")
+	}
+}
+
+// The test-only fault TestStallDrain makes the drain daemon of that one
+// device answer nothing: no error rules, and a null node that delays
+// every request by a day. Every other drain daemon is as before.
+func TestAStalledDrainGraphAnswersNothing(t *testing.T) {
+	image := daemon.Spec{Name: "bsq-v", Image: "/dev/vg/lv", Size: 1 << 30}
+	drain := image.Drain()
+	other := drain
+	other.Name = "bsq-w"
+
+	layout := daemon.Layout{Root: "/run/blockstor/qsd", TestStallDrain: "bsq-v"}
+
+	args, err := drain.Args(layout)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var null, dbg map[string]any
+
+	mustJSON(t, args[1], &null)
+	mustJSON(t, args[3], &dbg)
+
+	rules, _ := dbg["inject-error"].([]any)
+	if null["latency-ns"] != float64(24*time.Hour) || len(rules) != 0 {
+		t.Fatalf("stalled drain: null %v, blkdebug %v", null, dbg)
+	}
+
+	args, err = other.Args(layout)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	null, dbg = nil, nil
+
+	mustJSON(t, args[1], &null)
+	mustJSON(t, args[3], &dbg)
+
+	rules, _ = dbg["inject-error"].([]any)
+	if _, ok := null["latency-ns"]; ok || len(rules) != 3 {
+		t.Fatalf("another drain stalled: null %v, blkdebug %v", null, dbg)
 	}
 }
 
