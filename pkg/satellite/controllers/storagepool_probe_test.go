@@ -34,6 +34,7 @@ import (
 	blockstoriov1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/drbd"
+	"github.com/cozystack/blockstor/pkg/naming"
 	"github.com/cozystack/blockstor/pkg/satellite"
 	"github.com/cozystack/blockstor/pkg/satellite/controllers"
 	"github.com/cozystack/blockstor/pkg/sharedlun/vg"
@@ -82,7 +83,7 @@ func probedPool(kind, token string, props map[string]string) *blockstoriov1alpha
 
 func poolReplica(name, pool string) *blockstoriov1alpha1.Resource {
 	return &blockstoriov1alpha1.Resource{
-		ObjectMeta: metav1.ObjectMeta{Name: name + ".n1"},
+		ObjectMeta: metav1.ObjectMeta{Name: naming.Key(name) + ".n1"},
 		Spec:       blockstoriov1alpha1.ResourceSpec{ResourceDefinitionName: name, NodeName: "n1", StoragePool: pool},
 	}
 }
@@ -114,6 +115,8 @@ func runProbe(t *testing.T, cfg controllers.Config, objs ...client.Object) *bloc
 // its backing answers, and what of it is still active on the node: the
 // VG's device-mapper devices and the DRBD volumes of the pool whose disk
 // is still attached. Diskless and Failed volumes are not a disk there.
+// A replica is matched to its DRBD resource by name key, whatever the
+// spelling of the definition's name.
 func TestALocalProbeReportsTheBackingAndWhatIsActive(t *testing.T) {
 	t.Parallel()
 
@@ -128,6 +131,8 @@ func TestALocalProbeReportsTheBackingAndWhatIsActive(t *testing.T) {
 		{Name: "r2", Devices: []drbd.KernelDevice{{Volume: 0, DiskState: "Diskless"}}},
 		{Name: "r3", Devices: []drbd.KernelDevice{{Volume: 0, DiskState: "Failed"}}},
 		{Name: "r4", Devices: []drbd.KernelDevice{{Volume: 0, DiskState: "UpToDate"}}},
+		{Name: "r5", Devices: []drbd.KernelDevice{{Volume: 0, DiskState: "UpToDate"}}},
+		{Name: "R6", Devices: []drbd.KernelDevice{{Volume: 0, DiskState: "UpToDate"}}},
 	}
 
 	for name, tc := range map[string]struct {
@@ -142,7 +147,8 @@ func TestALocalProbeReportsTheBackingAndWhatIsActive(t *testing.T) {
 
 			probe := runProbe(t, controllers.Config{Exec: vgsExec{tc.vgs}, ProbeHost: host, KernelStatus: kernel},
 				probedPool(apiv1.StoragePoolKindLVM, "tok", props),
-				poolReplica("r1", "lvm"), poolReplica("r2", "lvm"), poolReplica("r3", "lvm"), poolReplica("r4", "other"))
+				poolReplica("r1", "lvm"), poolReplica("r2", "lvm"), poolReplica("r3", "lvm"), poolReplica("r4", "other"),
+				poolReplica("R5", "lvm"), poolReplica("r6", "lvm"))
 
 			if probe == nil || probe.Token != "tok" || probe.ObservedAt.IsZero() || probe.Unknown != "" {
 				t.Fatalf("probe %+v", probe)
@@ -152,7 +158,10 @@ func TestALocalProbeReportsTheBackingAndWhatIsActive(t *testing.T) {
 				t.Fatalf("backing present %v, want %v", probe.BackingPresent, tc.present)
 			}
 
-			want := []string{"device-mapper device vg--a-r1_00000", "DRBD volume r1/0 is UpToDate"}
+			want := []string{
+				"device-mapper device vg--a-r1_00000", "DRBD volume r1/0 is UpToDate", "DRBD volume r5/0 is UpToDate",
+				"DRBD volume R6/0 is UpToDate",
+			}
 			if !slices.Equal(probe.Active, want) {
 				t.Fatalf("active %q, want %q", probe.Active, want)
 			}
