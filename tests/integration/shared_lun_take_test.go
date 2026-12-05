@@ -66,7 +66,7 @@ func TestSharedTakeOfAPhaseTwoVolume(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if res, err := take.Step(ctx, st, noReports, vol.Name, plan); err != nil || res.Done {
+	if res, err := take.Step(ctx, st, noReports, vol.Name, plan, nil); err != nil || res.Done {
 		t.Fatalf("ask: %+v, %v", res, err)
 	}
 
@@ -78,7 +78,7 @@ func TestSharedTakeOfAPhaseTwoVolume(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	res, err := take.Step(ctx, st, noReports, vol.Name, plan)
+	res, err := take.Step(ctx, st, noReports, vol.Name, plan, nil)
 	if err != nil || !res.Done {
 		t.Fatalf("switch: %+v, %v", res, err)
 	}
