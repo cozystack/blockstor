@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/cockroachdb/errors"
+	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -63,7 +64,47 @@ func (r *ResourceReconciler) holdLostReplica(
 		return ctrl.Result{RequeueAfter: attacher.Poll}, nil
 	}
 
-	return ctrl.Result{}, nil
+	return ctrl.Result{}, r.reportLostReleased(ctx, res)
+}
+
+// reportLostReleased reports a replica of a lost space whose mappings are
+// all gone from the node as what it now is: not in use, and nothing of
+// its volumes mapped (docs/storage-pool-lost.md 4.2). The attacher, which
+// reports these otherwise, never runs on a lost space, and the last
+// report, in use and Active, would stay for good: linstor-csi's
+// DeleteVolume waits for no replica to be in use before it deletes, and
+// the controller keeps a SharedVolume's finalizer while a replica reports
+// a mapping of it.
+func (r *ResourceReconciler) reportLostReleased(ctx context.Context, res *blockstoriov1alpha1.Resource) error {
+	next := res.DeepCopy()
+	next.Status.InUse = false
+
+	for i := range next.Status.Shared {
+		entry := &next.Status.Shared[i]
+		entry.State = blockstoriov1alpha1.ResourceSharedStateInactive
+		entry.ImageOpenEpoch = nil
+		entry.Waiting = false
+		entry.Holder = ""
+		entry.ForwardEndpoint = ""
+	}
+
+	if equality.Semantic.DeepEqual(next.Status, res.Status) {
+		return nil
+	}
+
+	// A merge patch: the StorageLost condition was just applied, and
+	// only this node's satellite writes these fields.
+	err := r.Status().Patch(ctx, next, client.MergeFrom(res))
+	if err != nil {
+		return errors.Wrapf(err, "report %s released on a lost space", res.Name)
+	}
+
+	log.FromContext(ctx).Info("a replica of a lost space has nothing left on the node; reported not in use",
+		"resource", res.Name)
+
+	*res = *next
+
+	return nil
 }
 
 // markStorageLost sets the StorageLost condition of a replica of a lost

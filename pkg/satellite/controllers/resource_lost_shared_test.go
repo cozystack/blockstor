@@ -25,8 +25,10 @@ import (
 	"strings"
 	"testing"
 
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -63,6 +65,12 @@ func newLostSharedRig(t *testing.T, deleting bool) *lostSharedRig {
 	res := &blockstoriov1alpha1.Resource{
 		ObjectMeta: metav1.ObjectMeta{Name: lostRD + "." + lostNode, Finalizers: []string{SatelliteResourceFinalizer}},
 		Spec:       blockstoriov1alpha1.ResourceSpec{NodeName: lostNode, ResourceDefinitionName: lostRD, StoragePool: "san"},
+		// The last report before the space was lost: attached and open.
+		Status: blockstoriov1alpha1.ResourceStatus{InUse: true, Shared: []blockstoriov1alpha1.ResourceSharedStatus{{
+			VolumeNumber: 0, ObservedEpoch: 3, State: blockstoriov1alpha1.ResourceSharedStateActive,
+			ImageOpenEpoch: ptr.To[int64](3), Holder: blockstoriov1alpha1.ResourceSharedHolderWriteLocked,
+			Waiting: true, ForwardEndpoint: "10.0.0.1:7000",
+		}}},
 	}
 
 	if deleting {
@@ -113,7 +121,13 @@ func newLostSharedRig(t *testing.T, deleting bool) *lostSharedRig {
 
 // applyAsUpdate stores what an apply patch of the status asks, which the
 // fake client does not take.
-func applyAsUpdate(ctx context.Context, cli client.Client, _ string, obj client.Object, _ client.Patch, _ ...client.SubResourcePatchOption) error {
+func applyAsUpdate(
+	ctx context.Context, cli client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption,
+) error {
+	if patch.Type() != types.ApplyPatchType {
+		return cli.SubResource(sub).Patch(ctx, obj, patch, opts...) //nolint:wrapcheck // the fake client's own answer
+	}
+
 	applied, _ := obj.(*blockstoriov1alpha1.Resource)
 
 	var live blockstoriov1alpha1.Resource
@@ -186,7 +200,9 @@ func TestTheDeletionOfAReplicaOfALostSpaceTearsItsDeviceDown(t *testing.T) {
 
 // A live replica of a lost shared space is held as on a local pool, and
 // its mappings are taken down too: looked at again while its device is
-// open, not once it is gone.
+// open, not once it is gone. It is reported in use and attached while
+// its device is open, and neither once nothing is left, so that a
+// DeleteVolume that waits for no replica to be in use goes on.
 func TestALiveReplicaOfALostSpaceIsTornDown(t *testing.T) {
 	t.Parallel()
 
@@ -195,6 +211,12 @@ func TestALiveReplicaOfALostSpaceIsTornDown(t *testing.T) {
 	result, err := r.rec.Reconcile(t.Context(), r.req)
 	if err != nil || result.RequeueAfter != attacher.Poll {
 		t.Fatalf("first pass: %+v %v", result, err)
+	}
+
+	var open blockstoriov1alpha1.Resource
+	if err := r.cli.Get(t.Context(), r.req.NamespacedName, &open); err != nil ||
+		!open.Status.InUse || open.Status.Shared[0].State != blockstoriov1alpha1.ResourceSharedStateActive {
+		t.Fatalf("reported released while its device is open: %+v %v", open.Status, err)
 	}
 
 	result, err = r.rec.Reconcile(t.Context(), r.req)
@@ -206,6 +228,16 @@ func TestALiveReplicaOfALostSpaceIsTornDown(t *testing.T) {
 	if err := r.cli.Get(t.Context(), r.req.NamespacedName, &got); err != nil ||
 		!slices.Contains(got.Finalizers, SatelliteResourceFinalizer) {
 		t.Fatalf("a live replica lost its finalizer: %+v %v", got.Finalizers, err)
+	}
+
+	shared := got.Status.Shared
+	if got.Status.InUse || len(shared) != 1 || shared[0].State != blockstoriov1alpha1.ResourceSharedStateInactive ||
+		shared[0].ImageOpenEpoch != nil || shared[0].Holder != "" || shared[0].Waiting || shared[0].ForwardEndpoint != "" {
+		t.Fatalf("not reported released once nothing is left: %+v", got.Status)
+	}
+
+	if !meta.IsStatusConditionTrue(got.Status.Conditions, blockstoriov1alpha1.ConditionStorageLost) {
+		t.Fatalf("the StorageLost condition went: %+v", got.Status.Conditions)
 	}
 
 	r.checkLostTeardown(t)
