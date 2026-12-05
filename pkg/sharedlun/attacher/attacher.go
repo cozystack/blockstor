@@ -892,6 +892,54 @@ func (a *Attacher) reportWaiting(ctx context.Context, res *crdv1alpha1.Resource,
 	return a.report(ctx, res, vn, &report, device)
 }
 
+// mapOrRefresh maps the image's chain when the LV is not active, or
+// refreshes the LV when the coordinator extended it since the last
+// report.
+func (a *Attacher) mapOrRefresh(ctx context.Context, sp space, vol *crdv1alpha1.SharedVolume, logical *vg.LVInfo,
+	prev *crdv1alpha1.ResourceSharedStatus,
+) error {
+	if !logical.Active {
+		return a.mapImage(ctx, sp, vol, logical.Name)
+	}
+
+	if prev.RefreshedSizeKib != 0 && logical.SizeKib > prev.RefreshedSizeKib {
+		err := a.LVM.LVRefresh(ctx, sp.vgName, sp.devs, logical.Name)
+		if err != nil {
+			return fmt.Errorf("refresh %s/%s: %w", sp.vgName, logical.Name, err)
+		}
+	}
+
+	return nil
+}
+
+// activeReport is the writer's report at the volume's epoch: the image
+// open since the epoch it was first opened at, and the growth request
+// carried over only from a report on the same top (S21).
+func activeReport(prev *crdv1alpha1.ResourceSharedStatus, vol *crdv1alpha1.SharedVolume, vn int32, lvKib int64,
+	usage *thin.Usage, allocatedKib int64,
+) crdv1alpha1.ResourceSharedStatus {
+	epoch := vol.Spec.Attach.Epoch
+
+	opened := prev.ImageOpenEpoch
+	if opened == nil {
+		opened = &epoch
+	}
+
+	requested := prev.RequestedPhysicalSizeKib
+	if prev.TopID != topID(vol) {
+		requested = 0
+	}
+
+	return crdv1alpha1.ResourceSharedStatus{
+		VolumeNumber: vn, ObservedEpoch: epoch, State: crdv1alpha1.ResourceSharedStateActive,
+		ReleasedEpoch: prev.ReleasedEpoch, ImageOpenEpoch: opened, RefreshedSizeKib: lvKib,
+		RequestedPhysicalSizeKib: max(requested, ceilKib(usage.Requested)),
+		AllocatedKib:             max(allocatedKib, ceilKib(usage.Allocated)),
+		Holder:                   usage.Holder,
+		TopID:                    topID(vol),
+	}
+}
+
 // keepThin brings the writer's data path up or keeps it (7.3): the LV
 // is refreshed when the coordinator extended it, the daemon and the
 // consumer device exist at the volume's virtual size, and the growth
@@ -905,21 +953,9 @@ func (a *Attacher) keepThin(ctx context.Context, res *crdv1alpha1.Resource, sp s
 	prev := sharedOf(res, vn)
 	epoch := vol.Spec.Attach.Epoch
 
-	opened := prev.ImageOpenEpoch
-	if opened == nil {
-		opened = &epoch
-	}
-
-	if !logical.Active {
-		err := a.mapImage(ctx, sp, vol, logical.Name)
-		if err != nil {
-			return err
-		}
-	} else if prev.RefreshedSizeKib != 0 && logical.SizeKib > prev.RefreshedSizeKib {
-		err := a.LVM.LVRefresh(ctx, sp.vgName, sp.devs, logical.Name)
-		if err != nil {
-			return fmt.Errorf("refresh %s/%s: %w", sp.vgName, logical.Name, err)
-		}
+	err := a.mapOrRefresh(ctx, sp, vol, &logical, &prev)
+	if err != nil {
+		return err
 	}
 
 	allocatedKib, err := a.allocated(ctx, vol)
@@ -947,14 +983,15 @@ func (a *Attacher) keepThin(ctx context.Context, res *crdv1alpha1.Resource, sp s
 		a.Log.Info("the qsd pod does not run the image", "resource", rdName, "volume", vn, "reason", usage.Blocked)
 	}
 
-	report := crdv1alpha1.ResourceSharedStatus{
-		VolumeNumber: vn, ObservedEpoch: epoch, State: crdv1alpha1.ResourceSharedStateActive,
-		ReleasedEpoch: prev.ReleasedEpoch, ImageOpenEpoch: opened, RefreshedSizeKib: logical.SizeKib,
-		RequestedPhysicalSizeKib: max(prev.RequestedPhysicalSizeKib, ceilKib(usage.Requested)),
-		AllocatedKib:             max(allocatedKib, ceilKib(usage.Allocated)),
-		Holder:                   usage.Holder,
-		TopID:                    topID(vol),
+	behind := graphBehind(&usage, &prev, "/dev/"+sp.vgName+"/"+logical.Name, topID(vol))
+	if behind != "" {
+		a.Log.Info("not reporting the epoch: the daemon does not run the recorded graph", "resource", rdName,
+			"volume", vn, "epoch", epoch, "reason", behind)
+
+		return nil
 	}
+
+	report := activeReport(&prev, vol, vn, logical.SizeKib, &usage, allocatedKib)
 
 	// Reported as a local STORAGE-only volume, as for raw (D38): the
 	// device and the size the consumer sees, no DRBD disk state, and as
@@ -963,6 +1000,36 @@ func (a *Attacher) keepThin(ctx context.Context, res *crdv1alpha1.Resource, sp s
 		VolumeNumber: vn, StoragePool: res.Spec.StoragePool, DevicePath: path,
 		AppliedSizeKib: vol.Spec.VirtualSizeKib, AllocatedKib: logical.SizeKib,
 	})
+}
+
+// graphBehind says why the writer's report must not name the volume's
+// epoch yet, empty when it may: a report says what runs (S23), so it
+// waits while the daemon writes another top than the recorded image, or
+// runs the recorded one unconfirmed. A daemon that does not run is
+// started from the record, and the report is the intent's. A pod that
+// does not say what runs is believed only while the top its last Active
+// report served is still the recorded one: an activation's report left
+// no daemon on another top.
+func graphBehind(usage *thin.Usage, prev *crdv1alpha1.ResourceSharedStatus, image, top string) string {
+	graph := usage.Graph
+	if graph == nil {
+		if prev.State == crdv1alpha1.ResourceSharedStateActive && prev.TopID != top {
+			return "the qsd pod does not report its graph and the top changed; upgrade the pod"
+		}
+
+		return ""
+	}
+
+	switch {
+	case graph.Top == "":
+		return ""
+	case graph.Top != image:
+		return "the daemon writes " + graph.Top + ", not " + image
+	case !graph.Live:
+		return "the daemon's graph is not confirmed"
+	}
+
+	return ""
 }
 
 // ceilKib is bytes in KiB, rounded up.

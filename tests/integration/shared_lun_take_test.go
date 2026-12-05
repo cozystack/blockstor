@@ -28,6 +28,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	blockstoriov1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	"github.com/cozystack/blockstor/pkg/sharedlun/attach"
 	"github.com/cozystack/blockstor/pkg/sharedlun/layer"
 	"github.com/cozystack/blockstor/pkg/sharedlun/take"
 	k8sstore "github.com/cozystack/blockstor/pkg/store/k8s"
@@ -65,7 +66,7 @@ func TestSharedTakeOfAPhaseTwoVolume(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if res, err := take.Step(ctx, st, vol.Name, plan); err != nil || res.Done {
+	if res, err := take.Step(ctx, st, noReports, vol.Name, plan); err != nil || res.Done {
 		t.Fatalf("ask: %+v, %v", res, err)
 	}
 
@@ -77,7 +78,7 @@ func TestSharedTakeOfAPhaseTwoVolume(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	res, err := take.Step(ctx, st, vol.Name, plan)
+	res, err := take.Step(ctx, st, noReports, vol.Name, plan)
 	if err != nil || !res.Done {
 		t.Fatalf("switch: %+v, %v", res, err)
 	}
@@ -101,4 +102,9 @@ func TestSharedTakeOfAPhaseTwoVolume(t *testing.T) {
 	if err != nil {
 		t.Fatalf("restore: %v", err)
 	}
+}
+
+// noReports are the reports of a detached volume: none.
+func noReports(context.Context, *blockstoriov1alpha1.SharedVolume) (attach.Reports, error) {
+	return attach.Reports{}, nil
 }

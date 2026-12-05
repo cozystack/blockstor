@@ -395,6 +395,7 @@ func setupSharedVolumes(mgr ctrl.Manager, st store.Store) {
 	err = (&controller.SharedSnapshotReconciler{
 		SnapshotReconciler: controller.SnapshotReconciler{Client: mgr.GetClient(), Scheme: mgr.GetScheme()},
 		Shared:             shared,
+		Store:              st,
 	}).SetupWithManager(mgr)
 	if err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "shared-snapshot")

@@ -35,6 +35,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	blockstoriov1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	"github.com/cozystack/blockstor/pkg/sharedlun/attach"
+	"github.com/cozystack/blockstor/pkg/sharedlun/door"
 	"github.com/cozystack/blockstor/pkg/sharedlun/layer"
 	"github.com/cozystack/blockstor/pkg/sharedlun/take"
 	"github.com/cozystack/blockstor/pkg/store"
@@ -57,6 +59,9 @@ type SharedSnapshotReconciler struct {
 	SnapshotReconciler
 
 	Shared store.SharedStore
+	// Store reads the reports of the volumes' nodes (S23); nil reads
+	// none, as for a store that keeps no replicas.
+	Store store.Store
 
 	// Random is the source of layer ids; nil means crypto/rand.
 	Random io.Reader
@@ -179,7 +184,7 @@ func (r *SharedSnapshotReconciler) step(ctx context.Context, snap *blockstoriov1
 	done := true
 
 	for _, vn := range slices.Sorted(maps.Keys(plans)) {
-		res, err := take.Step(ctx, r.Shared, store.SharedVolumeName(snap.Spec.ResourceDefinitionName, vn), plans[vn])
+		res, err := take.Step(ctx, r.Shared, r.reports, store.SharedVolumeName(snap.Spec.ResourceDefinitionName, vn), plans[vn])
 		if err != nil {
 			return nil, false, fmt.Errorf("volume %d: %w", vn, err)
 		}
@@ -245,6 +250,20 @@ func (r *SharedSnapshotReconciler) fail(ctx context.Context, snap *blockstoriov1
 
 	return ctrl.Result{}, r.stampSnapshotFailure(ctx, snap, blockstoriov1alpha1.SnapshotStatusFlagFailed,
 		"snapshot aborted: "+cause.Error())
+}
+
+// reports are the reports of the nodes of vol's definition.
+func (r *SharedSnapshotReconciler) reports(ctx context.Context, vol *blockstoriov1alpha1.SharedVolume) (attach.Reports, error) {
+	if r.Store == nil {
+		return attach.Reports{}, nil
+	}
+
+	replicas, err := r.Store.Resources().ListByDefinition(ctx, vol.Spec.ResourceDefinition)
+	if err != nil {
+		return nil, fmt.Errorf("list the replicas of %s: %w", vol.Spec.ResourceDefinition, err)
+	}
+
+	return door.Reports(ctx, r.Store, replicas, vol), nil
 }
 
 func (r *SharedSnapshotReconciler) now() time.Time {

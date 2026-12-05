@@ -121,6 +121,10 @@ type Usage struct {
 	// Holder is what the holders of the consumer's device hold on it
 	// by QEMU's image locks (QN8); empty when the pod does not say.
 	Holder crdv1alpha1.ResourceSharedHolder
+	// Graph is the image daemon's graph against the record
+	// (docs/shared-lun-snapshots.md S23); nil when the pod does not say,
+	// as a pod older than online snapshots.
+	Graph *supervisor.Graph
 }
 
 // Exporter drives this node's qcow2 volumes.
@@ -200,6 +204,7 @@ func (e *Exporter) Observe(ctx context.Context, rdName string, vn int32) (Usage,
 	}
 
 	usage.Holder = crdv1alpha1.ResourceSharedHolder(st.Holder)
+	usage.Graph = st.Graph
 
 	return usage, nil
 }

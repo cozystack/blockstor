@@ -27,6 +27,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	"github.com/cozystack/blockstor/pkg/qsd/supervisor"
 	"github.com/cozystack/blockstor/pkg/sharedlun/thin"
 	"github.com/cozystack/blockstor/pkg/sharedlun/vg"
 )
@@ -63,6 +64,11 @@ type fakeThin struct {
 	// standbyErr is the pod's answer to a standby: a call that failed
 	// or timed out.
 	standbyErr error
+	// graph is what the pod says about the daemon's graph; nil for the
+	// graph of the last spec, live. oldPod makes it a pod that does not
+	// say.
+	graph  *supervisor.Graph
+	oldPod bool
 }
 
 func (f *fakeThin) Refuse(context.Context, string, int32) error {
@@ -122,6 +128,11 @@ func (f *fakeThin) Observe(context.Context, string, int32) (thin.Usage, error) {
 
 	usage := thin.Usage{
 		Requested: f.want, Allocated: f.allocated, Standby: f.standby, Waiting: f.waiting, Holder: f.holder,
+		Graph: f.graph,
+	}
+
+	if usage.Graph == nil && !f.oldPod && f.got != nil {
+		usage.Graph = &supervisor.Graph{Top: f.got.Image, Live: true}
 	}
 	if f.waiting {
 		usage.WaitingSince = f.waitingSince

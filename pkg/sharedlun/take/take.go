@@ -16,11 +16,13 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package take is the offline snapshot of a shared qcow2 volume
-// (docs/shared-lun-snapshots.md 5.1): the volume's old top becomes a
-// frozen layer under a new, empty top. The take is a sequence of steps,
-// each safe to repeat, keyed by a plan decided once and recorded on the
-// Snapshot before the first write (S33).
+// Package take is the snapshot of a shared qcow2 volume
+// (docs/shared-lun-snapshots.md 5.1, 5.2): the volume's old top becomes
+// a frozen layer under a new, empty top. The take is a sequence of
+// steps, each safe to repeat, keyed by a plan decided once and recorded
+// on the Snapshot before the first write (S33). Online, the record moves
+// first and the writer's daemon follows it (S6); the layer is named only
+// once no node reports the image open on another top.
 package take
 
 import (
@@ -34,6 +36,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	"github.com/cozystack/blockstor/pkg/sharedlun/attach"
 	"github.com/cozystack/blockstor/pkg/sharedlun/layer"
 	"github.com/cozystack/blockstor/pkg/sharedlun/thin"
 	"github.com/cozystack/blockstor/pkg/sharedlun/vg"
@@ -56,9 +59,12 @@ type Plan struct {
 	Next   string
 }
 
+// ReportsFunc returns the reports of the nodes of vol's definition
+// (pkg/sharedlun/door.Reports).
+type ReportsFunc func(ctx context.Context, vol *crdv1alpha1.SharedVolume) (attach.Reports, error)
+
 // NewPlan decides the take of vol, with ids read from random (nil:
-// crypto/rand). A volume attached anywhere is refused: online snapshots
-// are not served yet.
+// crypto/rand). A volume Takeable refuses is refused.
 func NewPlan(vol *crdv1alpha1.SharedVolume, random io.Reader) (Plan, error) {
 	err := Takeable(vol)
 	if err != nil {
@@ -106,17 +112,17 @@ func ParsePlan(value string) (Plan, bool) {
 	return Plan{Frozen: frozen, Next: next}, true
 }
 
-// Takeable refuses a volume the offline take cannot serve: one not in
-// qcow2, being deleted, attached anywhere (S35) or with a merge (S23).
+// Takeable refuses a volume the take cannot serve: one not in qcow2,
+// being deleted, attached on two nodes (S7) or with a merge (S23).
 func Takeable(vol *crdv1alpha1.SharedVolume) error {
 	switch {
 	case vol.Spec.Format != crdv1alpha1.SharedVolumeFormatQcow2:
 		return fmt.Errorf("%w: shared volume %s is not qcow2", ErrFailed, vol.Name)
 	case !vol.DeletionTimestamp.IsZero():
 		return fmt.Errorf("%w: shared volume %s is being deleted", ErrFailed, vol.Name)
-	case len(vol.Spec.Attach.Nodes) > 0:
-		return fmt.Errorf("%w: shared volume %s is attached; online snapshots of qcow2 volumes are not served yet, "+
-			"detach the volume", ErrInUse, vol.Name)
+	case len(vol.Spec.Attach.Nodes) > 1:
+		return fmt.Errorf("%w: shared volume %s is attached on two nodes; a live migration is under way, "+
+			"retry once it is over", ErrInUse, vol.Name)
 	case vol.Spec.Merge != nil:
 		return fmt.Errorf("%w: shared volume %s has a merge in progress", ErrInUse, vol.Name)
 	}
@@ -132,10 +138,11 @@ type Result struct {
 }
 
 // Step runs the next step of plan on the volume name. It returns Done
-// with the layer once the volume's record holds it, not Done while a
-// step waits for the coordinator, and an error wrapping ErrFailed or
-// ErrInUse when the take cannot complete.
-func Step(ctx context.Context, shared store.SharedStore, name string, plan Plan) (Result, error) {
+// with the layer once the volume's record holds it and no node writes
+// the layer any more, not Done while a step waits for the coordinator or
+// for the volume's nodes, and an error wrapping ErrFailed or ErrInUse
+// when the take cannot complete.
+func Step(ctx context.Context, shared store.SharedStore, reports ReportsFunc, name string, plan Plan) (Result, error) {
 	vol, err := shared.SharedVolumes().Get(ctx, name)
 	if err != nil {
 		return Result{}, fmt.Errorf("read shared volume %s: %w", name, err)
@@ -148,7 +155,7 @@ func Step(ctx context.Context, shared store.SharedStore, name string, plan Plan)
 	}
 
 	if vol.Spec.Top != nil && vol.Spec.Top.ID == plan.Next {
-		return frozenDone(ctx, shared, &vol, plan, frozen)
+		return frozenDone(ctx, shared, reports, &vol, plan, frozen)
 	}
 
 	if topID(&vol) != "" && topID(&vol) != plan.Frozen {
@@ -165,12 +172,58 @@ func Step(ctx context.Context, shared store.SharedStore, name string, plan Plan)
 		return Result{}, err
 	}
 
+	settled, err := Settled(ctx, reports, &vol)
+	if err != nil || !settled {
+		return Result{}, err
+	}
+
 	err = createLayer(ctx, shared, &vol, plan, frozen)
 	if err != nil {
 		return Result{}, err
 	}
 
-	return switchTop(ctx, shared, name, plan, frozen)
+	return switchTop(ctx, shared, reports, name, plan, frozen)
+}
+
+// Settled reports whether every node of the volume's attach.nodes
+// reported its current epoch: a report says what runs (S23), and a chain
+// change is written only over a graph every node runs.
+func Settled(ctx context.Context, reports ReportsFunc, vol *crdv1alpha1.SharedVolume) (bool, error) {
+	if len(vol.Spec.Attach.Nodes) == 0 {
+		return true, nil
+	}
+
+	got, err := reports(ctx, vol)
+	if err != nil {
+		return false, fmt.Errorf("read the reports of %s: %w", vol.Name, err)
+	}
+
+	for _, node := range vol.Spec.Attach.Nodes {
+		rep, _ := got.Lookup(node)
+		if rep.Shared == nil || rep.Shared.ObservedEpoch != vol.Spec.Attach.Epoch {
+			return false, nil
+		}
+	}
+
+	return true, nil
+}
+
+// leftBehind returns a node that reports the volume's image open on a
+// top other than next, which may still write the layer that froze; empty
+// when none does (5.2, step 5).
+func leftBehind(ctx context.Context, reports ReportsFunc, vol *crdv1alpha1.SharedVolume, next string) (string, error) {
+	got, err := reports(ctx, vol)
+	if err != nil {
+		return "", fmt.Errorf("read the reports of %s: %w", vol.Name, err)
+	}
+
+	for node, rep := range got {
+		if rep.Shared != nil && rep.Shared.ImageOpenEpoch != nil && rep.Shared.TopID != next {
+			return node, nil
+		}
+	}
+
+	return "", nil
 }
 
 // named serves a pristine top: the snapshot names the layer under it.
@@ -335,10 +388,12 @@ func backing(vol *crdv1alpha1.SharedVolume) string {
 	return ""
 }
 
-// switchTop is the volume's write of 5.1, step 2: the old top joins the
-// chain, the next top becomes the top, pristine, at epoch +1; then the
-// check of S22.
-func switchTop(ctx context.Context, shared store.SharedStore, name string, plan Plan, frozen string) (Result, error) {
+// switchTop is the volume's write of 5.1, step 2 and 5.2, step 3: the
+// old top joins the chain, the next top becomes the top at epoch +1,
+// pristine only when no node is attached (S9); then the check of S22.
+func switchTop(ctx context.Context, shared store.SharedStore, reports ReportsFunc, name string, plan Plan,
+	frozen string,
+) (Result, error) {
 	written, err := shared.SharedVolumes().UpdateChain(ctx, name, func(fresh *crdv1alpha1.SharedVolume) (store.ChainWrite, bool, error) {
 		next := store.ChainOf(fresh)
 		if topID(fresh) != "" && topID(fresh) != plan.Frozen {
@@ -355,7 +410,7 @@ func switchTop(ctx context.Context, shared store.SharedStore, name string, plan 
 		}
 
 		top := *fresh.Spec.NextTop
-		top.Pristine = true
+		top.Pristine = len(fresh.Spec.Attach.Nodes) == 0 && fresh.Spec.Attach.WriterNode == ""
 
 		next.Chain = append(append([]crdv1alpha1.SharedChainEntry{}, fresh.Spec.Chain...),
 			crdv1alpha1.SharedChainEntry{Layer: frozen, ID: plan.Frozen, LVName: frozenLV(fresh)})
@@ -369,12 +424,16 @@ func switchTop(ctx context.Context, shared store.SharedStore, name string, plan 
 		return Result{}, fmt.Errorf("switch the top of %s: %w", name, err)
 	}
 
-	return frozenDone(ctx, shared, &written, plan, frozen)
+	return frozenDone(ctx, shared, reports, &written, plan, frozen)
 }
 
-// frozenDone finishes a take whose write is done: the check of S22, then
-// the layer Ready, since no writer holds it (5.1, step 3).
-func frozenDone(ctx context.Context, shared store.SharedStore, vol *crdv1alpha1.SharedVolume, plan Plan, frozen string) (Result, error) {
+// frozenDone finishes a take whose write is done: the check of S22; the
+// layer Freezing while a node reports the image open on another top,
+// which may still write it (5.2, step 5); then the layer Ready (5.1,
+// step 3).
+func frozenDone(ctx context.Context, shared store.SharedStore, reports ReportsFunc, vol *crdv1alpha1.SharedVolume,
+	plan Plan, frozen string,
+) (Result, error) {
 	n := len(vol.Spec.Chain)
 	if n == 0 || vol.Spec.Chain[n-1].ID != plan.Frozen {
 		return Result{}, fmt.Errorf("%w: %s is not under the top of %s", ErrFailed, plan.Frozen, vol.Name)
@@ -383,6 +442,24 @@ func frozenDone(ctx context.Context, shared store.SharedStore, vol *crdv1alpha1.
 	err := layer.CheckReferences(ctx, shared, &layer.Check{Chain: vol.Spec.Chain, Volume: vol.Name, Freezing: []string{frozen}})
 	if err != nil {
 		return Result{}, fmt.Errorf("%w: %w", ErrFailed, err)
+	}
+
+	behind, err := leftBehind(ctx, reports, vol, plan.Next)
+	if err != nil {
+		return Result{}, err
+	}
+
+	if behind != "" {
+		err = shared.SharedLayers().PatchStatus(ctx, frozen, func(status *crdv1alpha1.SharedLayerStatus) {
+			if status.Phase == "" {
+				status.Phase = crdv1alpha1.SharedLayerPhaseFreezing
+			}
+		})
+		if err != nil {
+			return Result{}, fmt.Errorf("mark layer %s Freezing: %w", frozen, err)
+		}
+
+		return Result{}, nil
 	}
 
 	err = shared.SharedLayers().PatchStatus(ctx, frozen, func(status *crdv1alpha1.SharedLayerStatus) {

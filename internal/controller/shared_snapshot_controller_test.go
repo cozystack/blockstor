@@ -166,13 +166,14 @@ func TestSharedSnapshotTake(t *testing.T) {
 	}
 }
 
-// Stage 6.2 takes detached volumes only: an attached one fails the
-// snapshot at once and nothing is asked of the coordinator.
+// A volume attached on two nodes (a live migration) fails the snapshot
+// at once and nothing is asked of the coordinator; one running on a
+// single node is taken online (5.2).
 func TestSharedSnapshotOfAnAttachedVolumeFails(t *testing.T) {
 	t.Parallel()
 
 	cli := takeFixture(t, func(v *blockstoriov1alpha1.SharedVolume) {
-		v.Spec.Attach = blockstoriov1alpha1.SharedVolumeAttach{Epoch: 3, Nodes: []string{"n1"}, WriterNode: "n1"}
+		v.Spec.Attach = blockstoriov1alpha1.SharedVolumeAttach{Epoch: 3, Nodes: []string{"n1", "n2"}, WriterNode: "n1"}
 	})
 
 	takeReconcile(t, cli, takeStart)

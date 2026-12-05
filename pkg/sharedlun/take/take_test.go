@@ -20,12 +20,14 @@ package take_test
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"testing"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	"github.com/cozystack/blockstor/pkg/sharedlun/attach"
 	"github.com/cozystack/blockstor/pkg/sharedlun/layer"
 	"github.com/cozystack/blockstor/pkg/sharedlun/take"
 	"github.com/cozystack/blockstor/pkg/store"
@@ -102,7 +104,12 @@ func created(t *testing.T, st *store.InMemory, id string) {
 func step(t *testing.T, st *store.InMemory, plan take.Plan) (take.Result, error) {
 	t.Helper()
 
-	return take.Step(t.Context(), st, vname, plan) //nolint:wrapcheck // the step's own answer
+	return take.Step(t.Context(), st, noReports, vname, plan) //nolint:wrapcheck // the step's own answer
+}
+
+// noReports are the reports of a volume no node has reported on.
+func noReports(context.Context, *crdv1alpha1.SharedVolume) (attach.Reports, error) {
+	return attach.Reports{}, nil
 }
 
 // 5.1: the old top becomes a frozen layer under a new pristine top, in
@@ -206,14 +213,14 @@ func TestTakeOfAVolumeWithoutATop(t *testing.T) {
 	}
 }
 
-// S7, S23 and the online take of stage 6.3: refused while attached, or
-// while another next top or a merge is pending.
+// S7, S23: refused while attached on two nodes, or while another next
+// top or a merge is pending.
 func TestTakeRefusals(t *testing.T) {
 	t.Parallel()
 
 	for name, mutate := range map[string]func(*crdv1alpha1.SharedVolume){
-		"attached": func(v *crdv1alpha1.SharedVolume) {
-			v.Spec.Attach = crdv1alpha1.SharedVolumeAttach{Epoch: 3, Nodes: []string{"node-a"}, WriterNode: "node-a"}
+		"attached on two nodes": func(v *crdv1alpha1.SharedVolume) {
+			v.Spec.Attach = crdv1alpha1.SharedVolumeAttach{Epoch: 3, Nodes: []string{"node-a", "node-b"}, WriterNode: "node-a"}
 		},
 		"merging": func(v *crdv1alpha1.SharedVolume) {
 			v.Spec.Chain = []crdv1alpha1.SharedChainEntry{{Layer: layer.ObjectName(space, idB), ID: idB, LVName: layer.LVName(idB)}}
