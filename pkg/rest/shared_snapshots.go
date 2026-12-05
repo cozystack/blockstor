@@ -250,7 +250,9 @@ func (s *Server) showSharedSnapshotNodes(ctx context.Context, snaps []apiv1.Snap
 	pools := map[string]map[string]string{}
 
 	for i := range snaps {
-		space := snaps[i].SharedSpaceID
+		snap := &snaps[i]
+
+		space := snap.SharedSpaceID
 		if space == "" {
 			continue
 		}
@@ -264,15 +266,15 @@ func (s *Server) showSharedSnapshotNodes(ctx context.Context, snaps []apiv1.Snap
 			nodes[space], pools[space] = members, byNode
 		}
 
-		snaps[i].Nodes = slices.Clone(nodes[space])
-		perNode := make([]apiv1.SnapshotPerNode, 0, len(snaps[i].Nodes))
+		snap.Nodes = slices.Clone(nodes[space])
+		perNode := make([]apiv1.SnapshotPerNode, 0, len(snap.Nodes))
 
-		for _, entry := range makeSnapshotPerNode(snaps[i].Name, snaps[i].Nodes, snaps[i].VolumeDefinitions) {
+		for _, entry := range makeSnapshotPerNode(snap.Name, snap.Nodes, snap.VolumeDefinitions) {
 			entry.StoragePool = pools[space][naming.Key(entry.NodeName)]
 			perNode = append(perNode, entry)
 		}
 
-		snaps[i].Snapshots = perNode
+		snap.Snapshots = perNode
 	}
 
 	return nil
