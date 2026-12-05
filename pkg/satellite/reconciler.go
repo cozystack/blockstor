@@ -7390,10 +7390,10 @@ func (r *Reconciler) resolveVolumeSeed(ctx context.Context, resourceName string,
 	// blank fallback, or a restart that lost the in-memory clone record,
 	// holds none of the snapshot's data and must come up Inconsistent and
 	// SyncTarget the real restored peer instead of latching UpToDate empty.
-	// The controller's persisted SkipInitialSync=false is the primary
-	// remote-source guard; this is the satellite-side restart/blank-fallback
-	// backstop. The legitimate all-clone fast path is preserved while the
-	// positive clone record stands.
+	// This gate is the guard itself: the controller still stamps
+	// !RD.Initialized and does not decide remote-source placement here.
+	// The legitimate all-clone fast path is preserved while the positive
+	// clone record stands.
 	if skipAllowed && vol.GetSourceSnapshot() != "" &&
 		!r.isRestoredFromSnapshot(resourceName, vol.GetVolumeNumber()) {
 		skipAllowed = false
