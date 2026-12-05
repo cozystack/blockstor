@@ -282,6 +282,11 @@ type Runner struct {
 	// for the controller's next epoch to register under it; zero is
 	// member.NextEpochWait.
 	NextEpochWait time.Duration
+	// KillWait bounds the kill of the node's mappings of a space before
+	// it registers; zero is KillMappingsWait.
+	KillWait time.Duration
+	// kills runs those kills, one per space at a time.
+	kills bounded[error]
 
 	// keyHash replaces reservation.NodeHash in tests, which cannot find
 	// a real collision of the hash in reasonable time.

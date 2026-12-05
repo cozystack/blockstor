@@ -401,6 +401,11 @@ func (r *Runner) registerFresh(ctx context.Context, space *crdv1alpha1.SharedSpa
 	// can write again.
 	if space.Status.Reservations.State == crdv1alpha1.SharedSpaceReservationsEnabled {
 		err := r.killMappings(ctx, space, devs)
+		if errors.Is(err, errKillPending) {
+			return errors.Join(err, r.writeEntry(ctx, space.Name, member, crdv1alpha1.SharedSpaceNodeUnregistered,
+				ReasonKillPending+err.Error()))
+		}
+
 		if err != nil {
 			return err
 		}
@@ -554,6 +559,37 @@ func (r *Runner) killMappings(ctx context.Context, space *crdv1alpha1.SharedSpac
 		return nil
 	}
 
+	wait := r.KillWait
+	if wait <= 0 {
+		wait = KillMappingsWait
+	}
+
+	err, ok := r.kills.run(ctx, space.Name, wait, func(ctx context.Context) error {
+		return r.killMappingsNow(ctx, space, devs)
+	})
+	if !ok {
+		return fmt.Errorf("%w: not done within %v (an LVM command of the space hangs)", errKillPending, wait)
+	}
+
+	return err
+}
+
+// KillMappingsWait bounds how long a pass waits for the kill of this
+// node's mappings of a space before it registers: the LVM commands read
+// the LUN and can hang with it. The kill goes on alone, and the space
+// gets no second one until it returned.
+const KillMappingsWait = 10 * time.Second
+
+// ReasonKillPending is the prefix of the reason of an Unregistered entry
+// whose register waits for the kill of the node's mappings.
+const ReasonKillPending = "KillPending: "
+
+// errKillPending: the kill of the node's mappings has not returned within
+// its wait.
+var errKillPending = errors.New("the kill of this node's mappings of the space has not returned")
+
+// killMappingsNow kills this node's active mappings of the space.
+func (r *Runner) killMappingsNow(ctx context.Context, space *crdv1alpha1.SharedSpace, devs []string) error {
 	lvs, err := r.LVM.LVs(ctx, space.Spec.VGName, devs)
 	if err != nil {
 		return fmt.Errorf("list the LVs of %s: %w", space.Spec.VGName, err)
