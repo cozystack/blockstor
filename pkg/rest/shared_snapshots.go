@@ -1,0 +1,338 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/*
+Copyright 2026 Cozystack contributors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package rest
+
+import (
+	"context"
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"net/http"
+	"slices"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+
+	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
+	"github.com/cozystack/blockstor/pkg/naming"
+	"github.com/cozystack/blockstor/pkg/sharedlun/take"
+	"github.com/cozystack/blockstor/pkg/store"
+	"github.com/cozystack/blockstor/pkg/validate"
+)
+
+// sharedSnapshotSpace returns the shared space of a definition whose
+// replicas sit in a SHARED_LVM_QCOW2 pool, empty for any other
+// definition: its snapshots are layers on the LUN
+// (docs/shared-lun-snapshots.md 13.1).
+func (s *Server) sharedSnapshotSpace(ctx context.Context, rd string) (string, error) {
+	replicas, pools, err := s.sharedFacts(ctx, rd)
+	if err != nil {
+		return "", err
+	}
+
+	pool, ok := validate.DefinitionSharedPool(replicas, pools)
+	if !ok || pool.ProviderKind != apiv1.StoragePoolKindSharedLVMQcow2 {
+		return "", nil
+	}
+
+	return pool.SharedSpaceID, nil
+}
+
+var (
+	errSharedVolumeMissing = errors.New("the shared volume is not created yet")
+	errSharedChainChange   = errors.New("another chain change of the shared volume is pending")
+)
+
+// sharedSnapshotTarget makes snap a shared snapshot when rd is in a
+// shared qcow2 pool: no nodes, its space recorded (S32). A node list the
+// caller asked for (asked) is ignored, since the snapshot is one copy on
+// the LUN, and the answer says so (S40). It returns the space, empty for
+// any other definition, the notes for the answer, and false when an
+// answer has been written.
+func (s *Server) sharedSnapshotTarget(
+	w http.ResponseWriter, r *http.Request, rd string, snap *apiv1.Snapshot, asked bool,
+) (string, []apiv1.APICallRc, bool) {
+	space, err := s.sharedSnapshotSpace(r.Context(), rd)
+	if err != nil {
+		writeStoreError(w, err)
+
+		return "", nil, false
+	}
+
+	if space == "" {
+		return "", nil, true
+	}
+
+	if s.refuseSharedSnapshotVolumes(w, r, rd, snap) {
+		return "", nil, false
+	}
+
+	snap.SharedSpaceID, snap.Nodes = space, nil
+
+	var notes []apiv1.APICallRc
+	if asked {
+		notes = append(notes, apiv1.APICallRc{
+			RetCode: maskInfo,
+			Message: "the node list was ignored: a snapshot of a shared pool is one copy on the LUN, " +
+				"listed on every node of shared space " + space + " that is not fenced",
+		})
+	}
+
+	return space, notes, true
+}
+
+// snapshotDeleteCoversEveryNode decides a snapshot delete that names
+// nodes. Only a shared snapshot takes one, and only one naming every node
+// it is listed on: it is one copy on the LUN and cannot be hidden on some
+// nodes without storing that (S40). False means an answer has been
+// written.
+func (s *Server) snapshotDeleteCoversEveryNode(w http.ResponseWriter, r *http.Request, rd, snapName string, nodes []string) bool {
+	snap, err := s.Store.Snapshots().Get(r.Context(), rd, snapName)
+	if errors.Is(err, store.ErrNotFound) {
+		return true // answered as a snapshot that is gone
+	}
+
+	if err != nil || snap.SharedSpaceID == "" {
+		writeError(w, http.StatusNotImplemented,
+			"deleting snapshot '"+snapName+"' of '"+rd+"' on some nodes only is not supported: "+
+				"leave out the node list to delete it everywhere")
+
+		return false
+	}
+
+	listed, _, err := s.sharedSpaceNodes(r.Context(), snap.SharedSpaceID)
+	if err != nil {
+		writeStoreError(w, err)
+
+		return false
+	}
+
+	for _, node := range listed {
+		if !slices.ContainsFunc(nodes, func(n string) bool { return naming.Same(n, node) }) {
+			writeError(w, http.StatusBadRequest,
+				"snapshot '"+snapName+"' of '"+rd+"' is in a shared pool: it is one copy on the LUN, "+
+					"listed on every node of its space; delete it without --nodes")
+
+			return false
+		}
+	}
+
+	return true
+}
+
+// writeVolumeRestoreFailed answers a volume-definition restore whose
+// volumes were not written: a shared restore refused by S22 with
+// FAIL_IN_USE, anything else as the store error it is.
+func writeVolumeRestoreFailed(w http.ResponseWriter, target, snapName string, err error) {
+	if errors.Is(err, take.ErrRestoreRefused) {
+		writeSharedInUse(w, target, "snapshot restore of '"+snapName+"' into '"+target+"' refused: "+err.Error())
+
+		return
+	}
+
+	writeStoreError(w, err)
+}
+
+// refuseSharedSnapshotVolumes refuses a snapshot of a shared definition
+// whose volumes the offline take cannot serve: a volume without its
+// SharedVolume yet, one being deleted, attached anywhere (S7, S35), with
+// a merge or another chain change pending (S23). It answers FAIL_IN_USE,
+// which linstor-csi retries.
+func (s *Server) refuseSharedSnapshotVolumes(w http.ResponseWriter, r *http.Request, rd string, snap *apiv1.Snapshot) bool {
+	shared, ok := s.Store.(store.SharedStore)
+	if !ok {
+		return false
+	}
+
+	for _, vd := range snap.VolumeDefinitions {
+		name := store.SharedVolumeName(rd, vd.VolumeNumber)
+
+		vol, err := shared.SharedVolumes().Get(r.Context(), name)
+
+		switch {
+		case errors.Is(err, store.ErrNotFound):
+			err = fmt.Errorf("%w: %s", errSharedVolumeMissing, name)
+		case err != nil:
+			writeStoreError(w, err)
+
+			return true
+		default:
+			err = take.Takeable(&vol)
+		}
+
+		if err == nil && vol.Spec.NextTop != nil {
+			err = fmt.Errorf("%w: %s", errSharedChainChange, name)
+		}
+
+		if err != nil {
+			writeSharedInUse(w, rd, "snapshot of resource definition '"+rd+"' refused: "+err.Error())
+
+			return true
+		}
+	}
+
+	return false
+}
+
+// writeSharedInUse answers FAIL_IN_USE, which linstor-csi retries.
+func writeSharedInUse(w http.ResponseWriter, rd, message string) {
+	writeJSON(w, http.StatusConflict, []apiv1.APICallRc{{
+		RetCode: apiCallRcError | apiCallRcFailInUse,
+		Message: message,
+		Cause:   causeInUse,
+		ObjRefs: map[string]string{objRefRscDfn: rd},
+	}})
+}
+
+// restoreSharedVolumes creates the SharedVolumes of rd restored from the
+// shared snapshot snap (docs/shared-lun-snapshots.md S10), before any of
+// rd's replicas is placed: the volume controller then finds them and
+// creates none. Each goes with rd. A refusal wraps take.ErrRestoreRefused.
+func (s *Server) restoreSharedVolumes(ctx context.Context, rd string, snap *apiv1.Snapshot) error {
+	shared, ok := s.Store.(store.SharedStore)
+	if !ok {
+		return fmt.Errorf("%w: this server keeps no shared volumes", take.ErrRestoreRefused)
+	}
+
+	def, err := s.Store.ResourceDefinitions().Get(ctx, rd)
+	if err != nil {
+		return fmt.Errorf("read resource definition %s: %w", rd, err)
+	}
+
+	owner := &metav1.OwnerReference{
+		APIVersion: crdv1alpha1.GroupVersion.String(), Kind: "ResourceDefinition",
+		Name: naming.Key(rd), UID: types.UID(def.UUID),
+	}
+
+	for i := range snap.VolumeDefinitions {
+		vd := &snap.VolumeDefinitions[i]
+
+		idx := slices.IndexFunc(snap.SharedLayers, func(l apiv1.SnapshotSharedLayer) bool { return l.VolumeNumber == vd.VolumeNumber })
+		if idx < 0 {
+			return fmt.Errorf("%w: snapshot %s names no layer of volume %d", take.ErrRestoreRefused, snap.Name, vd.VolumeNumber)
+		}
+
+		err = take.Restore(ctx, shared, snap.SharedLayers[idx].Layer, &take.Target{
+			Definition: rd, VolumeNumber: vd.VolumeNumber, VirtualSizeKib: vd.SizeKib, Owner: owner,
+		}, rand.Reader)
+		if err != nil {
+			return fmt.Errorf("restore volume %d of %s: %w", vd.VolumeNumber, rd, err)
+		}
+	}
+
+	return nil
+}
+
+// showSharedSnapshotNodes fills the nodes of every shared snapshot in
+// snaps, computed when read (S12): the nodes of its space that have a
+// pool of it and are not fenced. The data is on the LUN, so any of them
+// can restore it, and each node's pool is the space's pool there, so a
+// restore stays in the space (S10).
+func (s *Server) showSharedSnapshotNodes(ctx context.Context, snaps []apiv1.Snapshot) error {
+	nodes := map[string][]string{}
+	pools := map[string]map[string]string{}
+
+	for i := range snaps {
+		space := snaps[i].SharedSpaceID
+		if space == "" {
+			continue
+		}
+
+		if _, ok := nodes[space]; !ok {
+			members, byNode, err := s.sharedSpaceNodes(ctx, space)
+			if err != nil {
+				return err
+			}
+
+			nodes[space], pools[space] = members, byNode
+		}
+
+		snaps[i].Nodes = slices.Clone(nodes[space])
+		perNode := make([]apiv1.SnapshotPerNode, 0, len(snaps[i].Nodes))
+
+		for _, entry := range makeSnapshotPerNode(snaps[i].Name, snaps[i].Nodes, snaps[i].VolumeDefinitions) {
+			entry.StoragePool = pools[space][naming.Key(entry.NodeName)]
+			perNode = append(perNode, entry)
+		}
+
+		snaps[i].Snapshots = perNode
+	}
+
+	return nil
+}
+
+// showSharedSnapshot is showSharedSnapshotNodes for one snapshot. False
+// means an answer has been written.
+func (s *Server) showSharedSnapshot(w http.ResponseWriter, r *http.Request, snap *apiv1.Snapshot) bool {
+	one := []apiv1.Snapshot{*snap}
+
+	err := s.showSharedSnapshotNodes(r.Context(), one)
+	if err != nil {
+		writeStoreError(w, err)
+
+		return false
+	}
+
+	*snap = one[0]
+
+	return true
+}
+
+// sharedSpaceNodes returns the nodes with a SHARED_LVM_QCOW2 pool of
+// space that are not fenced, sorted, and the pool of each by node key.
+func (s *Server) sharedSpaceNodes(ctx context.Context, space string) ([]string, map[string]string, error) {
+	pools, err := s.Store.StoragePools().List(ctx)
+	if err != nil {
+		return nil, nil, fmt.Errorf("list storage pools: %w", err)
+	}
+
+	fenced := map[string]bool{}
+
+	if shared, ok := s.Store.(store.SharedStore); ok {
+		obj, err := shared.SharedSpaces().Get(ctx, space)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return nil, nil, fmt.Errorf("read shared space %s: %w", space, err)
+		}
+
+		for _, member := range obj.Spec.Members {
+			fenced[naming.Key(member.Node)] = member.Fenced
+		}
+	}
+
+	var out []string
+
+	byNode := map[string]string{}
+
+	for i := range pools {
+		pool := &pools[i]
+
+		key := naming.Key(pool.NodeName)
+		if pool.SharedSpaceID != space || pool.ProviderKind != apiv1.StoragePoolKindSharedLVMQcow2 || fenced[key] || byNode[key] != "" {
+			continue
+		}
+
+		byNode[key] = pool.StoragePoolName
+		out = append(out, pool.NodeName)
+	}
+
+	slices.Sort(out)
+
+	return out, byNode, nil
+}
