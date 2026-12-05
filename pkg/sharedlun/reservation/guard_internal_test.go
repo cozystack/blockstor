@@ -72,6 +72,98 @@ func stuckMap(t *testing.T) (*FakeTarget, Multipath, func()) {
 	return target, mp, release
 }
 
+// HeldOnEveryPath, unlike the check of a map, fails on a stuck path: the
+// path may be a live nexus holding another key.
+func TestHeldOnEveryPathFailsOnAStuckPath(t *testing.T) {
+	t.Parallel()
+
+	_, mp, release := stuckMap(t)
+	kb := Key("node-b", 1)
+
+	if err := mp.Register(kb, kb); err != nil {
+		t.Fatalf("the check leaves the stuck path out: %v", err)
+	}
+
+	if err := HeldOnEveryPath(mp, kb); !errors.Is(err, ErrPathStuck) {
+		t.Fatalf("want ErrPathStuck, got %v", err)
+	}
+
+	release()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for HeldOnEveryPath(mp, kb) != nil {
+		if time.Now().After(deadline) {
+			t.Fatal("every path holds the key once the stuck one answers")
+		}
+
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	if LivePaths(mp) != 2 {
+		t.Fatalf("live paths %d", LivePaths(mp))
+	}
+}
+
+// closer counts its closes.
+type closer struct{ closed *atomic.Int32 }
+
+func (c closer) Close() error {
+	c.closed.Add(1)
+
+	return nil
+}
+
+// E15(d) on the stand: open(2) of a device whose session is in recovery
+// can hold a space's pass past its bound. The open holds its caller for
+// the guard's wait only, the path gets no command and no second open
+// while it is in flight, and a device opened after the caller gave up is
+// closed.
+func TestAHangingOpenIsLeftBehind(t *testing.T) {
+	t.Parallel()
+
+	guard := &PathGuard{Wait: 100 * time.Millisecond}
+	release := make(chan struct{})
+
+	var closed atomic.Int32
+
+	start := time.Now()
+
+	_, err := guardOpen(guard, "/dev/sdb", func() (closer, error) {
+		<-release
+
+		return closer{&closed}, nil
+	})
+	if !errors.Is(err, ErrPathStuck) || time.Since(start) > 5*time.Second {
+		t.Fatalf("want ErrPathStuck after the wait, got %v after %v", err, time.Since(start))
+	}
+
+	_, err = guardOpen(guard, "/dev/sdb", func() (closer, error) { return closer{&closed}, nil })
+	if !errors.Is(err, ErrPathStuck) {
+		t.Fatalf("a second open while the first is in flight: %v", err)
+	}
+
+	err = guard.run("/dev/sdb", func() error { return nil })
+	if !errors.Is(err, ErrPathStuck) {
+		t.Fatalf("a command while the open is in flight: %v", err)
+	}
+
+	close(release)
+
+	deadline := time.Now().Add(5 * time.Second)
+	for closed.Load() != 1 || guard.Stuck("/dev/sdb") {
+		if time.Now().After(deadline) {
+			t.Fatalf("the late device is not closed: %d closes, stuck %v", closed.Load(), guard.Stuck("/dev/sdb"))
+		}
+
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	dev, err := guardOpen(guard, "/dev/sdb", func() (closer, error) { return closer{&closed}, nil })
+	if err != nil || dev.closed == nil || closed.Load() != 1 {
+		t.Fatalf("an open once the path answers: %v, %d closes", err, closed.Load())
+	}
+}
+
 // Stand finding (E15 d, e): a path whose iSCSI session is in recovery
 // holds its command in the queue, where the command's own timeout does
 // not run. The command is left behind after the guard's wait, the path

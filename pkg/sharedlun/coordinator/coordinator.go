@@ -148,6 +148,10 @@ type Coordinator struct {
 	// orphanSince is when each LV of the phase-3 kind was first found
 	// named by nothing (S31).
 	orphanSince map[string]time.Time
+	// rotationAsked says this term asked for a key rotation of its node,
+	// and passesSinceRotation counts the passes since (KeyRotationPasses).
+	rotationAsked       bool
+	passesSinceRotation int
 }
 
 // settle is a verified preempt waiting to be recorded.
