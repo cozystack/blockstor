@@ -199,11 +199,47 @@ func refuseLocal(report probeReport) *lostRefusal {
 		return &lostRefusal{
 			message:    "the storage of " + report.node + "/" + report.pool + " is still active on the node",
 			cause:      strings.Join(probe.Active, "; "),
-			correction: "detach the DRBD volumes and remove the devices of the pool, then call again",
+			correction: activeCorrection(report.node, probe.Active),
 		}
 	}
 
 	return nil
+}
+
+// dmActivePrefix starts a probe's entry for a device-mapper device of the
+// pool still on the node.
+const dmActivePrefix = "device-mapper device "
+
+// activeCorrection is what the operator does about what a probe found
+// active on node: the exact command for each device-mapper device left
+// behind, which `sp lost` never removes itself, since it cannot tell
+// a device nobody needs from one a process still uses.
+func activeCorrection(node string, active []string) string {
+	var (
+		cmds  []string
+		other bool
+	)
+
+	for _, entry := range active {
+		name, ok := strings.CutPrefix(entry, dmActivePrefix)
+		if ok {
+			cmds = append(cmds, "`dmsetup remove "+name+"`")
+		} else {
+			other = true
+		}
+	}
+
+	if len(cmds) == 0 {
+		return "detach the DRBD volumes and remove the devices of the pool on node " + node + ", then call again"
+	}
+
+	correction := "on node " + node + " run " + strings.Join(cmds, ", then ") +
+		" (a device that is still open has a holder to stop first), then call again"
+	if other {
+		correction = "detach the DRBD volumes and remove the other devices named; " + correction
+	}
+
+	return correction
 }
 
 // probe asks the satellite of each pool for a fresh probe and waits for

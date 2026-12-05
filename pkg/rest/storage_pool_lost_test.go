@@ -224,6 +224,62 @@ func TestSPLostRefusesALocalPool(t *testing.T) {
 	}
 }
 
+// A device-mapper device left behind, as after DRBD detached by itself,
+// refuses the call with the exact command and the node to run it on;
+// nothing removes it for the operator.
+func TestSPLostNamesTheCommandForALeftoverDevice(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		active []string
+		want   []string
+	}{
+		"device alone": {
+			[]string{"device-mapper device vg_lloc-lt1_00000"},
+			[]string{"on node n1 run `dmsetup remove vg_lloc-lt1_00000`"},
+		},
+		"two devices": {
+			[]string{"device-mapper device vg-a_00000", "device-mapper device vg-b_00000"},
+			[]string{"`dmsetup remove vg-a_00000`, then `dmsetup remove vg-b_00000`"},
+		},
+		"with a disk attached": {
+			[]string{"DRBD volume r1/0 is UpToDate", "device-mapper device vg-r1_00000"},
+			[]string{"detach the DRBD volumes", "on node n1 run `dmsetup remove vg-r1_00000`"},
+		},
+		"disk only": {
+			[]string{"DRBD volume r1/0 is UpToDate"},
+			[]string{"detach the DRBD volumes and remove the devices of the pool on node n1"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			f := newLostFixture(t, true, func(apiv1.StoragePool) *apiv1.PoolProbe {
+				return &apiv1.PoolProbe{Active: tc.active}
+			})
+
+			code, rcs := f.call(t, http.MethodDelete, "n1", "lvm")
+			if code != http.StatusConflict {
+				t.Fatalf("answer %d %+v", code, rcs)
+			}
+
+			for _, want := range tc.want {
+				if !strings.Contains(rcs[0].Correc, want) {
+					t.Fatalf("correction %q does not say %q", rcs[0].Correc, want)
+				}
+			}
+
+			if tc.active[0] == "DRBD volume r1/0 is UpToDate" && len(tc.active) == 1 && strings.Contains(rcs[0].Correc, "dmsetup") {
+				t.Fatalf("correction %q names a command for no device", rcs[0].Correc)
+			}
+
+			if sp := f.pool(t, "n1", "lvm"); sp.Lost != nil {
+				t.Fatalf("a refused call marked the pool: %+v", sp.Lost)
+			}
+		})
+	}
+}
+
 // 4.1, 4.5: a pool whose backing is gone and of which nothing is active
 // is marked lost, with one Warning Event, and nothing else changes: the
 // replica in it stays for the normal deletion. A second call answers
