@@ -266,6 +266,18 @@ const AnnotationSnapshotAdoptedCreatedAt = "blockstor.org/adopted-created-at"
 // annotations; the controller trusts either copy.
 const AnnotationSnapshotAbortReason = "blockstor.org/abort-reason"
 
+// SnapshotLabelSharedSpace marks a snapshot of a definition in a shared
+// qcow2 pool with its space (docs/shared-lun-snapshots.md S32). Such a
+// snapshot has no per-node copies: it names layers on the LUN, its nodes
+// are computed when it is read (S12), and the per-node orchestration of
+// the other pools leaves it alone (C15).
+const SnapshotLabelSharedSpace = "blockstor.org/shared-space"
+
+// SnapshotAnnotationSharedTakePrefix, followed by a volume number, keys
+// the plan of that volume's take, recorded before the take's first
+// write (S33).
+const SnapshotAnnotationSharedTakePrefix = "blockstor.org/shared-take-"
+
 // SnapshotStatusFlagFailed is stamped on Status.Flags by the
 // satellite reconciler when CreateSnapshot returned a terminal
 // error (e.g. parent volume missing, unknown resource, source

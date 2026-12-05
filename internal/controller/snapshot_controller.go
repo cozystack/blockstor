@@ -114,8 +114,10 @@ func (r *SnapshotReconciler) ReconcilePass(ctx context.Context, req ctrl.Request
 	// pkg/satellite/controllers/snapshot.go). Skip orchestration
 	// for a Snapshot that's already being deleted — flipping
 	// Spec.SuspendIO on a terminating object would just race the
-	// satellite's finalizer-strip.
-	if !snap.DeletionTimestamp.IsZero() {
+	// satellite's finalizer-strip. A snapshot in a shared pool has no
+	// per-node copies; its take is SharedSnapshotReconciler's
+	// (docs/shared-lun-snapshots.md C15).
+	if !snap.DeletionTimestamp.IsZero() || IsSharedSnapshot(&snap) {
 		return ctrl.Result{}, nil
 	}
 

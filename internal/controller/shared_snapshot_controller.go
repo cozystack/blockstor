@@ -1,0 +1,271 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/*
+Copyright 2026 Cozystack contributors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"slices"
+	"strconv"
+	"time"
+
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
+
+	blockstoriov1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	"github.com/cozystack/blockstor/pkg/sharedlun/layer"
+	"github.com/cozystack/blockstor/pkg/sharedlun/take"
+	"github.com/cozystack/blockstor/pkg/store"
+)
+
+// sharedTakeDeadline bounds a shared take, counted from the snapshot's
+// creation: the coordinator creates and formats the next top within it,
+// or the take is abandoned (S31).
+const sharedTakeDeadline = snapshotSuspendDeadline
+
+// sharedTakePoll is how often a take that waits for the coordinator
+// looks again.
+const sharedTakePoll = time.Second
+
+// SharedSnapshotReconciler takes the snapshots of definitions in a shared
+// qcow2 pool (docs/shared-lun-snapshots.md 5.1): per volume, the old top
+// becomes a frozen layer under a new pristine top, and the snapshot names
+// the layers. No satellite takes part (S12, C15).
+type SharedSnapshotReconciler struct {
+	SnapshotReconciler
+
+	Shared store.SharedStore
+
+	// Random is the source of layer ids; nil means crypto/rand.
+	Random io.Reader
+	// Now is the clock; nil means time.Now.
+	Now func() time.Time
+}
+
+// IsSharedSnapshot reports whether snap is a snapshot of a definition in
+// a shared pool (S32).
+func IsSharedSnapshot(snap *blockstoriov1alpha1.Snapshot) bool {
+	return snap.Labels[blockstoriov1alpha1.SnapshotLabelSharedSpace] != ""
+}
+
+// Reconcile implements reconcile.Reconciler.
+func (r *SharedSnapshotReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	var snap blockstoriov1alpha1.Snapshot
+
+	err := r.Get(ctx, req.NamespacedName, &snap)
+	if err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+
+	if !IsSharedSnapshot(&snap) || !snap.DeletionTimestamp.IsZero() || takeEnded(&snap) {
+		return ctrl.Result{}, nil
+	}
+
+	plans, planned, err := r.plan(ctx, &snap)
+	if err != nil || !planned {
+		return r.fail(ctx, &snap, plans, err)
+	}
+
+	layers, done, err := r.step(ctx, &snap, plans)
+	if err != nil {
+		return r.fail(ctx, &snap, plans, err)
+	}
+
+	if !done {
+		if r.now().After(snap.CreationTimestamp.Add(sharedTakeDeadline)) {
+			return r.fail(ctx, &snap, plans, fmt.Errorf("%w: the next top was not created in %s", take.ErrFailed, sharedTakeDeadline))
+		}
+
+		return ctrl.Result{RequeueAfter: sharedTakePoll}, nil
+	}
+
+	err = r.name(ctx, &snap, layers)
+	if err != nil {
+		return r.fail(ctx, &snap, plans, err)
+	}
+
+	return ctrl.Result{}, r.markSnapshotSuccessful(ctx, &snap)
+}
+
+// plan returns the plan of every volume of the snapshot, recording the
+// ones missing on the snapshot first. planned is false when a refusal
+// is to be recorded.
+func (r *SharedSnapshotReconciler) plan(ctx context.Context, snap *blockstoriov1alpha1.Snapshot) (map[int32]take.Plan, bool, error) {
+	plans := map[int32]take.Plan{}
+	missing := false
+
+	for _, vd := range snap.Spec.VolumeDefinitions {
+		plan, ok := take.ParsePlan(snap.Annotations[sharedTakeKey(vd.VolumeNumber)])
+		if ok {
+			plans[vd.VolumeNumber] = plan
+
+			continue
+		}
+
+		vol, err := r.Shared.SharedVolumes().Get(ctx, store.SharedVolumeName(snap.Spec.ResourceDefinitionName, vd.VolumeNumber))
+		if err != nil {
+			return plans, false, fmt.Errorf("%w: volume %d: %w", take.ErrFailed, vd.VolumeNumber, err)
+		}
+
+		plan, err = take.NewPlan(&vol, r.Random)
+		if err != nil {
+			return plans, false, err
+		}
+
+		plans[vd.VolumeNumber] = plan
+		missing = true
+	}
+
+	if !missing {
+		return plans, true, nil
+	}
+
+	return plans, true, r.recordPlans(ctx, snap, plans)
+}
+
+// recordPlans writes the plans the snapshot lacks, under the
+// resourceVersion read: a pass that lost the race leaves the winner's.
+func (r *SharedSnapshotReconciler) recordPlans(ctx context.Context, snap *blockstoriov1alpha1.Snapshot, plans map[int32]take.Plan) error {
+	if snap.Annotations == nil {
+		snap.Annotations = map[string]string{}
+	}
+
+	for vn, plan := range plans {
+		if _, ok := snap.Annotations[sharedTakeKey(vn)]; !ok {
+			snap.Annotations[sharedTakeKey(vn)] = plan.String()
+		}
+	}
+
+	err := r.Update(ctx, snap)
+	if err != nil {
+		return fmt.Errorf("record the take of %s: %w", snap.Name, err)
+	}
+
+	return nil
+}
+
+func sharedTakeKey(vn int32) string {
+	return blockstoriov1alpha1.SnapshotAnnotationSharedTakePrefix + strconv.Itoa(int(vn))
+}
+
+// step runs the next step of every volume's take and returns the layers
+// once every take is done.
+func (r *SharedSnapshotReconciler) step(ctx context.Context, snap *blockstoriov1alpha1.Snapshot,
+	plans map[int32]take.Plan,
+) ([]blockstoriov1alpha1.SnapshotSharedLayer, bool, error) {
+	layers := make([]blockstoriov1alpha1.SnapshotSharedLayer, 0, len(plans))
+	done := true
+
+	for _, vn := range slices.Sorted(maps.Keys(plans)) {
+		res, err := take.Step(ctx, r.Shared, store.SharedVolumeName(snap.Spec.ResourceDefinitionName, vn), plans[vn])
+		if err != nil {
+			return nil, false, fmt.Errorf("volume %d: %w", vn, err)
+		}
+
+		done = done && res.Done
+		layers = append(layers, blockstoriov1alpha1.SnapshotSharedLayer{VolumeNumber: vn, Layer: res.Layer})
+	}
+
+	return layers, done, nil
+}
+
+// name writes the layers on the snapshot, then the check of S22; a
+// refused reference is taken back.
+func (r *SharedSnapshotReconciler) name(ctx context.Context, snap *blockstoriov1alpha1.Snapshot,
+	layers []blockstoriov1alpha1.SnapshotSharedLayer,
+) error {
+	rd, name := snap.Spec.ResourceDefinitionName, snap.Spec.SnapshotName
+
+	err := r.Shared.SnapshotLayers().Set(ctx, rd, name, layers)
+	if err != nil {
+		return fmt.Errorf("name the layers of %s: %w", snap.Name, err)
+	}
+
+	names := make([]string, 0, len(layers))
+	for _, ref := range layers {
+		names = append(names, ref.Layer)
+	}
+
+	err = layer.CheckReferences(ctx, r.Shared, &layer.Check{Layers: names})
+	if err == nil {
+		return nil
+	}
+
+	undoErr := r.Shared.SnapshotLayers().Set(ctx, rd, name, nil)
+
+	return errors.Join(fmt.Errorf("%w: %w", take.ErrFailed, err), undoErr)
+}
+
+// fail records a take that cannot complete as FAILED, after clearing the
+// next tops it asked for; an error that is neither a refusal nor a
+// failure is returned for a retry.
+func (r *SharedSnapshotReconciler) fail(ctx context.Context, snap *blockstoriov1alpha1.Snapshot,
+	plans map[int32]take.Plan, cause error,
+) (ctrl.Result, error) {
+	if cause == nil {
+		return ctrl.Result{}, nil
+	}
+
+	if !errors.Is(cause, take.ErrFailed) && !errors.Is(cause, take.ErrInUse) {
+		if apierrors.IsConflict(cause) {
+			return ctrl.Result{Requeue: true}, nil
+		}
+
+		return ctrl.Result{}, cause
+	}
+
+	for vn, plan := range plans {
+		err := take.Abandon(ctx, r.Shared, store.SharedVolumeName(snap.Spec.ResourceDefinitionName, vn), plan)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+
+	return ctrl.Result{}, r.stampSnapshotFailure(ctx, snap, blockstoriov1alpha1.SnapshotStatusFlagFailed,
+		"snapshot aborted: "+cause.Error())
+}
+
+func (r *SharedSnapshotReconciler) now() time.Time {
+	if r.Now != nil {
+		return r.Now()
+	}
+
+	return time.Now()
+}
+
+// SetupWithManager registers the controller for the shared snapshots.
+func (r *SharedSnapshotReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	err := ctrl.NewControllerManagedBy(mgr).
+		For(&blockstoriov1alpha1.Snapshot{}, builder.WithPredicates(predicate.NewPredicateFuncs(func(obj client.Object) bool {
+			return obj.GetLabels()[blockstoriov1alpha1.SnapshotLabelSharedSpace] != ""
+		}))).
+		Named("shared-snapshot").
+		Complete(r)
+	if err != nil {
+		return fmt.Errorf("set up shared-snapshot: %w", err)
+	}
+
+	return nil
+}
