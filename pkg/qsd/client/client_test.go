@@ -93,6 +93,14 @@ func (m *monitor) QueryNodeStats(ctx context.Context) ([]qmp.BlockStats, error) 
 
 func (*monitor) SetWriteThreshold(context.Context, string, int64) error { return nil }
 
+func (*monitor) BlockdevAdd(context.Context, any) error { return nil }
+
+func (*monitor) BlockdevSnapshot(context.Context, string, string) error { return nil }
+
+func (*monitor) QueryBlockExports(context.Context) ([]qmp.BlockExportInfo, error) { return nil, nil }
+
+func (*monitor) QueryNamedBlockNodes(context.Context) ([]qmp.BlockNode, error) { return nil, nil }
+
 func (m *monitor) BlockResize(_ context.Context, _ string, size int64) error {
 	m.n.mu.Lock()
 	defer m.n.mu.Unlock()

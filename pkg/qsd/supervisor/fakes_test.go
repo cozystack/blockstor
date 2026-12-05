@@ -89,6 +89,8 @@ type world struct {
 	// doubleOpen lists the volumes a daemon was started on while
 	// another daemon of the same volume still ran.
 	doubleOpen []string
+	// faults are the failures of a daemon's switch to a new top.
+	faults graphFaults
 
 	calls []string
 }
@@ -174,6 +176,7 @@ func (w *world) Attach(_ context.Context, spec *daemon.Spec) (supervisor.Handle,
 		w: w, name: spec.Name, kind: full.Kind, exited: make(chan struct{}), events: make(chan qmp.Event),
 		qmp: &fakeQMP{w: w, name: spec.Name, disk: w.disks[spec.Name]},
 	}
+	h.qmp.startGraph(&full)
 	w.handles = append(w.handles, h)
 
 	return h, w.disks[spec.Name], nil
@@ -267,6 +270,11 @@ type fakeQMP struct {
 	highest   int64
 	threshold []int64
 	resized   []int64
+	// thresholdNodes are the nodes the thresholds were armed on.
+	thresholdNodes []string
+	// nodes and export are the daemon's block graph.
+	nodes  map[string]*fakeNode
+	export string
 }
 
 func (q *fakeQMP) QueryNodeStats(ctx context.Context) ([]qmp.BlockStats, error) {
@@ -296,16 +304,21 @@ func (q *fakeQMP) QueryNodeStats(ctx context.Context) ([]qmp.BlockStats, error) 
 	var st qmp.BlockStats
 
 	st.NodeName = daemon.NodeProtocol
+	if q.export != "" {
+		st.NodeName = q.nodes[q.export].file
+	}
+
 	st.Stats.WrHighestOffset = q.highest
 
 	return []qmp.BlockStats{st}, nil
 }
 
-func (q *fakeQMP) SetWriteThreshold(_ context.Context, _ string, threshold int64) error {
+func (q *fakeQMP) SetWriteThreshold(_ context.Context, node string, threshold int64) error {
 	q.w.mu.Lock()
 	defer q.w.mu.Unlock()
 
 	q.threshold = append(q.threshold, threshold)
+	q.thresholdNodes = append(q.thresholdNodes, node)
 
 	return nil
 }

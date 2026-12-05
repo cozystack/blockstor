@@ -49,10 +49,12 @@ type ImageInfo struct {
 
 // BlockNode is one entry of query-named-block-nodes.
 type BlockNode struct {
-	NodeName       string    `json:"node-name"`
-	Driver         string    `json:"drv"`
-	File           string    `json:"file"`
-	ReadOnly       bool      `json:"ro"`
+	NodeName string `json:"node-name"`
+	Driver   string `json:"drv"`
+	File     string `json:"file"`
+	ReadOnly bool   `json:"ro"`
+	// BackingDepth is the number of images under this one.
+	BackingDepth   int       `json:"backing_file_depth"`
 	WriteThreshold int64     `json:"write_threshold"`
 	Image          ImageInfo `json:"image"`
 }

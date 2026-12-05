@@ -38,7 +38,6 @@ const (
 	watchDir   = "watch"
 	holderDir  = "holders"
 	dirMode    = 0o700
-	fileMode   = 0o600
 	// maxDMName is the longest device-mapper name the kernel takes,
 	// without the terminating NUL.
 	maxDMName = 127
@@ -306,12 +305,16 @@ func writeJSON(path string, value any) error {
 		return errors.Wrapf(err, "qsd: create %s", dir)
 	}
 
-	tmp := path + ".tmp"
-
-	file, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, fileMode)
+	// A file of its own per write: the put that stamps a watch state
+	// and the watcher's own save may write one path at once, and a
+	// shared temporary name would let one rename the other's away. The
+	// name does not end in .json, so Load never reads it.
+	file, err := os.CreateTemp(dir, filepath.Base(path)+".*.tmp")
 	if err != nil {
 		return errors.Wrapf(err, "qsd: write %s", path)
 	}
+
+	tmp := file.Name()
 
 	_, err = file.Write(raw)
 	if err == nil {

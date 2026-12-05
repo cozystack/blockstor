@@ -340,23 +340,37 @@ func imageGraph(full *Spec) []map[string]any {
 		backing = LayerFormat(frozen.ID)
 	}
 
-	return append(nodes,
-		map[string]any{
+	return append(nodes, topNodes(full, NodeProtocol, NodeFormat, backing)...)
+}
+
+// TopNodes are the protocol and the qcow2 node of spec's image under
+// the names protocol and format, with no backing: the overlay a daemon
+// adds before blockdev-snapshot puts it over its running image
+// (docs/shared-lun-snapshots.md 5.2).
+func TopNodes(spec *Spec, protocol, format string) []map[string]any {
+	full := spec.withDefaults()
+
+	return topNodes(&full, protocol, format, nil)
+}
+
+func topNodes(full *Spec, protocol, format string, backing any) []map[string]any {
+	return []map[string]any{
+		{
 			keyDriver:   full.Driver,
-			keyNodeName: NodeProtocol,
+			keyNodeName: protocol,
 			"filename":  full.Image,
 			"cache":     map[string]any{"direct": true, "no-flush": false},
 			"aio":       full.AIO,
 			keyDiscard:  discardUnmap,
 		},
-		map[string]any{
+		{
 			keyDriver:   "qcow2",
-			keyNodeName: NodeFormat,
-			keyFile:     NodeProtocol,
+			keyNodeName: format,
+			keyFile:     protocol,
 			keyBacking:  backing,
 			keyDiscard:  discardUnmap,
 		},
-	)
+	}
 }
 
 // stalledLatency is the delay of every request to a drain daemon under

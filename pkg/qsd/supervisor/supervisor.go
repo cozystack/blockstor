@@ -756,6 +756,10 @@ type Status struct {
 	// and since when.
 	Stuck string `json:"stuck,omitempty"`
 	Error string `json:"error,omitempty"`
+	// Graph is the image daemon's graph against the record; every
+	// status of this version carries it (docs/shared-lun-snapshots.md
+	// S23).
+	Graph *Graph `json:"graph,omitempty"`
 }
 
 type op int
@@ -809,6 +813,8 @@ type volume struct {
 	// has started since; without the permit the device then gets a
 	// drain daemon (drainUnpermitted). drainedOnExit: it has one.
 	exitedUnserved, drainedOnExit bool
+	// graph is the graph of the running image daemon (live).
+	graph liveGraph
 
 	// mu guards what the status reads from other goroutines: the
 	// snapshot the actor publishes after every step, and the note.
@@ -829,6 +835,7 @@ type snapshot struct {
 	disk     string
 	restarts int
 	watcher  *Watcher
+	graph    *Graph
 }
 
 // publish makes the actor's state visible to status.
@@ -840,6 +847,7 @@ func (v *volume) publish() {
 	v.snap = snapshot{
 		known: v.known, owned: v.owner != nil || v.sup.Owners == nil,
 		rec: v.rec, handle: v.handle, disk: v.disk, restarts: v.restarts, watcher: v.watcher,
+		graph: v.liveStatus(),
 	}
 
 	if prev.known != v.snap.known || prev.rec.Standby != v.snap.rec.Standby || prev.rec.kind() != v.snap.rec.kind() ||
@@ -998,6 +1006,13 @@ func (v *volume) put(ctx context.Context, spec *VolumeSpec) result {
 		}
 	}
 
+	err = v.stampWatch(&next.Spec)
+	if err != nil {
+		return result{err: err}
+	}
+
+	// The graph is on disk before the daemon is asked to follow it, so
+	// that a revive never opens an older one (5.2, C11).
 	err = v.sup.Store.Put(&next)
 	if err != nil {
 		return result{err: err}
@@ -1070,6 +1085,8 @@ func (v *volume) converge(ctx context.Context) error {
 			return v.note(err)
 		}
 	}
+
+	v.followRecord(ctx)
 
 	if v.handle == nil {
 		err = v.startImage(ctx)
@@ -1204,6 +1221,7 @@ func (v *volume) startImage(ctx context.Context) error {
 	}
 
 	v.handle, v.disk, v.ready, v.started = handle, disk, false, time.Now()
+	v.startedGraph()
 	v.sup.logInfo("daemon started", "volume", name, "kind", "image", "restarts", v.restarts)
 
 	return nil
@@ -1242,7 +1260,7 @@ func (v *volume) room() error {
 		return errors.WithStack(err)
 	}
 
-	st, err := v.sup.Store.Watch(spec.Name)
+	st, err := v.watchState()
 	if err != nil {
 		return err
 	}
@@ -1290,13 +1308,13 @@ func (v *volume) prepare(ctx context.Context) error {
 	}
 
 	if size < spec.Size {
-		err = v.handle.QMP().BlockResize(ctx, daemon.NodeFormat, spec.Size)
+		err = v.handle.QMP().BlockResize(ctx, v.topFormat(), spec.Size)
 		if err != nil {
 			return errors.Wrapf(err, "qsd: resize the image of %s", spec.Name)
 		}
 	}
 
-	st, err := v.sup.Store.Watch(spec.Name)
+	st, err := v.watchState()
 	if err != nil {
 		return err
 	}
@@ -1438,7 +1456,7 @@ func (v *volume) startWatcher(ctx context.Context) {
 
 	spec := v.rec.Spec
 
-	st, err := v.sup.Store.Watch(spec.Name)
+	st, err := v.watchState()
 	if err != nil {
 		v.sup.logf("read the watch state", "volume", spec.Name, "err", err)
 	}
@@ -1446,6 +1464,7 @@ func (v *volume) startWatcher(ctx context.Context) {
 	w := &Watcher{
 		Policy:     spec.Policy,
 		Monitor:    v.handle.QMP(),
+		Node:       v.topProtocol(),
 		LVSize:     func() (int64, error) { return v.sup.Host.DeviceBytes(spec.Image) },
 		Suspend:    v.suspendFunc(spec.DMName, v.handle),
 		Save:       func(st WatchState) error { return v.sup.Store.SaveWatch(spec.Name, &st) },
@@ -1453,7 +1472,7 @@ func (v *volume) startWatcher(ctx context.Context) {
 		FastPoll:   v.sup.FastPoll,
 		QMPTimeout: v.sup.QMPTimeout,
 	}
-	w.Seed(st, spec.Allocated)
+	w.Seed(&st, spec.Allocated)
 
 	wctx, cancel := context.WithCancel(ctx)
 	events, unsubscribe := v.handle.Subscribe()
@@ -1951,6 +1970,7 @@ func (v *volume) status(ctx context.Context) Status {
 	v.mu.Unlock()
 
 	st.Kind = rec.kind()
+	st.Graph = orNoGraph(snap.graph)
 
 	if handle != nil {
 		select {
@@ -1967,6 +1987,9 @@ func (v *volume) status(ctx context.Context) Status {
 		watch = w.State()
 	} else {
 		watch, _ = v.sup.Store.Watch(spec.Name)
+		if watch.Image != "" && watch.Image != spec.Image {
+			watch = WatchState{}
+		}
 	}
 
 	st.LVSize, st.Highest, st.Requested, st.Suspended = watch.LVSize, watch.Highest, watch.Requested,

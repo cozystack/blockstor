@@ -40,6 +40,10 @@ var ErrForeignHandle = errors.New("qsd: handle is not a daemon")
 type QMP interface {
 	Monitor
 	BlockResize(ctx context.Context, node string, size int64) error
+	BlockdevAdd(ctx context.Context, opts any) error
+	BlockdevSnapshot(ctx context.Context, node, overlay string) error
+	QueryBlockExports(ctx context.Context) ([]qmp.BlockExportInfo, error)
+	QueryNamedBlockNodes(ctx context.Context) ([]qmp.BlockNode, error)
 }
 
 // Handle is a running daemon.

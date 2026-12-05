@@ -82,6 +82,14 @@ func (c *Client) BlockdevAdd(ctx context.Context, opts any) error {
 	return c.Execute(ctx, "blockdev-add", opts, nil)
 }
 
+// BlockdevSnapshot puts overlay over node: every parent of node, the
+// export included, moves to overlay, whose backing becomes node, and
+// node is reopened read-only (docs/shared-lun-snapshots.md 5.2). QEMU
+// ignores a failure of that reopen, so the caller reads the graph back.
+func (c *Client) BlockdevSnapshot(ctx context.Context, node, overlay string) error {
+	return c.Execute(ctx, "blockdev-snapshot", map[string]any{"node": node, "overlay": overlay}, nil)
+}
+
 // BlockdevDel removes a node nothing uses any more.
 func (c *Client) BlockdevDel(ctx context.Context, node string) error {
 	return c.Execute(ctx, "blockdev-del", map[string]any{keyNodeName: node}, nil)
