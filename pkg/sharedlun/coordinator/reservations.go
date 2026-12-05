@@ -936,13 +936,16 @@ func collision(space *crdv1alpha1.SharedSpace, node string) string {
 // current key of a member that is not fenced: older epochs, nodes that
 // are no member. Fenced members' keys go with their fence, unless
 // withFenced, which is the clean-up before the reservation is taken;
-// keys of this node's prefix and keys of another layout (key 0 included)
-// are left alone, and so are the keys of members whose names collide.
+// keys of another layout (key 0 included) are left alone, and so are the
+// keys of members whose names collide. Of this node's prefix only keys
+// of an older epoch go, and only while every live path of its device
+// holds the current key (ownStale).
 func (c *Coordinator) preemptStale(dev reservation.Device, own uint64, keys []uint64, space *crdv1alpha1.SharedSpace,
 	withFenced bool,
 ) error {
 	current := map[uint64]bool{own: true}
 	skip := map[uint32]bool{reservation.NodeHash(c.cfg.Node): true}
+	errs := []error{c.preemptOwnStale(dev, own, keys, space)}
 
 	for _, m := range space.Spec.Members {
 		if collision(space, m.Node) != "" || (m.Fenced && !withFenced) {
@@ -958,9 +961,7 @@ func (c *Coordinator) preemptStale(dev reservation.Device, own uint64, keys []ui
 		current[reservation.Key(m.Node, m.KeyEpoch)] = true
 	}
 
-	var errs []error
-
-	for _, key := range keys {
+	for _, key := range slices.Compact(slices.Sorted(slices.Values(keys))) {
 		if !reservation.Ours(key) || current[key] || skip[reservation.KeyHash(key)] {
 			continue
 		}
@@ -970,6 +971,60 @@ func (c *Coordinator) preemptStale(dev reservation.Device, own uint64, keys []ui
 		err := dev.PreemptAbort(own, key)
 		if err != nil && !errors.Is(err, reservation.ErrConflict) {
 			errs = append(errs, fmt.Errorf("preempt the stale key %s: %w", reservation.FormatKey(key), err))
+		}
+	}
+
+	return errors.Join(errs...)
+}
+
+// preemptOwnStale removes the keys of this node's prefix of an epoch
+// older than own's: each re-login of the coordinator's node leaves its
+// old key on the dead I_T nexus, where the target keeps it, and the
+// registrations grow with every re-login. A key of an older epoch is on
+// a nexus this node no longer uses once the device shows, by a register
+// of own over itself that every live path accepts, that each live nexus
+// holds own: a nexus holds one key. A path without own yet (ErrPartial)
+// may be a live nexus still holding an older key, whose removal would
+// turn its writes into reservation conflicts, so nothing goes then. The
+// PREEMPT names the old key, never own, so the issuing nexus is not among
+// those it removes on any reading of SPC-4; when the old key is the one
+// LIO records as the reservation's holder, the preempt re-establishes the
+// reservation for the issuing nexus (SPC-4 5.13.11.4.3). A key of a
+// newer epoch is left alone, and so is the prefix when another member's
+// name hashes to it.
+func (c *Coordinator) preemptOwnStale(dev reservation.Device, own uint64, keys []uint64,
+	space *crdv1alpha1.SharedSpace,
+) error {
+	var stale []uint64
+
+	for _, key := range slices.Compact(slices.Sorted(slices.Values(keys))) {
+		if reservation.Ours(key) && reservation.KeyHash(key) == reservation.KeyHash(own) &&
+			reservation.KeyEpoch(key) < reservation.KeyEpoch(own) {
+			stale = append(stale, key)
+		}
+	}
+
+	if len(stale) == 0 || collision(space, c.cfg.Node) != "" {
+		return nil
+	}
+
+	err := dev.Register(own, own)
+	if err != nil {
+		c.cfg.Log.Info("keys of an older epoch of this node are left while a path does not hold its current key",
+			"space", c.cfg.SpaceID, "keys", len(stale), "err", err)
+
+		return nil
+	}
+
+	var errs []error
+
+	for _, key := range stale {
+		c.cfg.Log.Info("preempting a key of an older epoch of this node, left on a nexus it no longer uses",
+			"space", c.cfg.SpaceID, "key", reservation.FormatKey(key))
+
+		err := dev.PreemptAbort(own, key)
+		if err != nil && !errors.Is(err, reservation.ErrConflict) {
+			errs = append(errs, fmt.Errorf("preempt this node's stale key %s: %w", reservation.FormatKey(key), err))
 		}
 	}
 
