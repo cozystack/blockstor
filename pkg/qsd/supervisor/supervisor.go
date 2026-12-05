@@ -884,6 +884,8 @@ func (v *volume) run(ctx context.Context) {
 	defer v.stopWatcher()
 	defer v.stopArming()
 
+	v.adopt()
+
 	for !v.done {
 		var exited <-chan struct{}
 		if v.handle != nil {
@@ -1131,6 +1133,48 @@ func (v *volume) drainUnpermitted(ctx context.Context) error {
 	v.drainedOnExit = true
 
 	return nil
+}
+
+// adopt notes, for a recorded image volume this actor takes over from
+// an earlier pod, that the earlier pod's image daemon is gone: what it
+// left in flight is resubmitted by the next daemon on the device.
+func (v *volume) adopt() {
+	if v.known && v.handle == nil && v.rec.Standby == "" && !v.rec.Teardown && v.stranded() {
+		v.exitedUnserved = true
+	}
+}
+
+// stranded reports whether requests are in flight on the existing
+// device of the volume while no daemon of this actor serves it. When
+// the image daemon of this pod or of an earlier one ended there
+// (exitedUnserved), they are in its reconnect log or in the virtqueue,
+// and the next daemon on the device resubmits them: without the permit
+// a drain daemon fails them first. A count that cannot be read counts
+// as some.
+func (v *volume) stranded() bool {
+	if v.handle != nil {
+		return false
+	}
+
+	exists, err := v.sup.Host.VDUSEExists(v.rec.Spec.Name)
+	if err != nil {
+		return true
+	}
+
+	if !exists {
+		return false
+	}
+
+	if v.disk == "" {
+		disk, err := v.sup.Host.Disk(v.rec.Spec.Name)
+		if err != nil {
+			return true
+		}
+
+		v.disk = disk
+	}
+
+	return v.inFlight()
 }
 
 // startImage starts the image daemon if the permit and the room allow.
@@ -1809,6 +1853,7 @@ func (v *volume) own(ctx context.Context) error {
 	switch {
 	case found:
 		v.rec, v.known = rec, true
+		v.adopt()
 	case v.known:
 		// Stopped by the peer before it was handed over.
 		v.known = false
