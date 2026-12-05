@@ -72,6 +72,10 @@ type StoragePoolReconciler struct {
 
 	// sharedChecks bounds the checks of the node's shared pools.
 	sharedChecks member.PoolChecks
+
+	// probes bounds the probes of `sp lost` (docs/storage-pool-lost.md
+	// 4.4).
+	probes probeRuns
 }
 
 // Reconcile runs one pass and retries one that lost an
@@ -121,6 +125,10 @@ func (r *StoragePoolReconciler) ReconcilePass(ctx context.Context, req ctrl.Requ
 		}
 
 		return ctrl.Result{RequeueAfter: time.Second}, nil
+	}
+
+	if result, done := r.lostOrProbed(ctx, &pool); done {
+		return result, nil
 	}
 
 	provider, err := satellite.NewProviderFromKind(pool.Spec.ProviderKind, pool.Spec.Props, r.Config.Exec)

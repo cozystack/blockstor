@@ -82,7 +82,7 @@ const (
 //   - only when blkid reads the device as empty: a device that carries a
 //     filesystem is adopted, one the probe cannot read is refused and
 //     asked again on the next pass.
-func (a *Attacher) format(ctx context.Context, res *crdv1alpha1.Resource, sp space, vol *crdv1alpha1.SharedVolume,
+func (a *Attacher) format(ctx context.Context, res *crdv1alpha1.Resource, sp *space, vol *crdv1alpha1.SharedVolume,
 	logical vg.LVInfo, vn int32,
 ) error {
 	if !a.mayFormat(res, vol, logical) {

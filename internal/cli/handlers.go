@@ -134,6 +134,7 @@ var handlers = map[string]handler{
 
 	"storage-pool create": storagePoolCreate,
 	"storage-pool delete": storagePoolDelete,
+	cmdStoragePoolLost:    storagePoolLost,
 
 	"volume-group create": volumeGroupCreate,
 	"volume-group list":   volumeGroupList,

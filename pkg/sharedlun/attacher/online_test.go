@@ -141,3 +141,42 @@ func TestAPodThatDoesNotSayAfterAnActivationReports(t *testing.T) {
 		t.Fatalf("held after an activation: %+v", got)
 	}
 }
+
+// docs/storage-pool-lost.md 4.2: the consumer device's identity is the
+// volume's, not its top's: a volume created with a top keeps the one it
+// was served with across a snapshot, so the supervisor takes its own
+// device over.
+func TestTheConsumerUUIDOutlivesASnapshot(t *testing.T) {
+	t.Parallel()
+
+	e, fake := newThinEnv(t, crdv1alpha1.SharedVolumeAttach{Epoch: 3, Nodes: []string{self}, WriterNode: self})
+
+	var vol crdv1alpha1.SharedVolume
+	if err := e.cli.Get(t.Context(), client.ObjectKey{Name: volKey}, &vol); err != nil {
+		t.Fatal(err)
+	}
+
+	vol.UID = "0f0f0f0f-1111-2222-3333-444444444444"
+	if err := e.cli.Update(t.Context(), &vol); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := e.sync(t); err != nil {
+		t.Fatal(err)
+	}
+
+	before := fake.got.DMUUID
+	if before != "BSQ-vguuid-0f0f0f0f111122223333444444444444" {
+		t.Fatalf("consumer uuid %q", before)
+	}
+
+	snapshotOnline(t, e)
+
+	if _, err := e.sync(t); err != nil {
+		t.Fatal(err)
+	}
+
+	if fake.got.DMUUID != before || fake.got.Image == "/dev/"+vgName+"/"+lvName {
+		t.Fatalf("after the snapshot: %+v", fake.got)
+	}
+}

@@ -41,6 +41,7 @@ import (
 	"github.com/cozystack/blockstor/pkg/naming"
 	"github.com/cozystack/blockstor/pkg/sharedlun/attach"
 	"github.com/cozystack/blockstor/pkg/sharedlun/reservation"
+	"github.com/cozystack/blockstor/pkg/sharedlun/thin"
 	"github.com/cozystack/blockstor/pkg/sharedlun/vg"
 )
 
@@ -484,6 +485,16 @@ func (c *Coordinator) pass(ctx context.Context) error {
 		return nil
 	}
 
+	// docs/storage-pool-lost.md 4.2: nothing is read or written on a lost
+	// space's LUN, its metadata included; the controller releases its
+	// volumes once no node maps them.
+	if space.Spec.Lost != nil {
+		c.setCondition(ctx, crdv1alpha1.SharedSpaceConditionCoordinatorReady, metav1.ConditionFalse,
+			"StorageLost", "the space was declared lost; nothing is written to it")
+
+		return nil
+	}
+
 	devs, err := c.cfg.Devices.Resolve(ctx, space.Status.PVUUIDs)
 	if err != nil {
 		c.setCondition(ctx, crdv1alpha1.SharedSpaceConditionCoordinatorReady, metav1.ConditionFalse,
@@ -533,14 +544,21 @@ func (c *Coordinator) pass(ctx context.Context) error {
 	c.setCondition(ctx, crdv1alpha1.SharedSpaceConditionCoordinatorReady, metav1.ConditionTrue,
 		"Coordinating", c.cfg.Node+" coordinates this space")
 
-	open, err := c.reconcileVolumes(ctx, &space, devs)
+	return c.reconcile(ctx, &space, devs)
+}
+
+// reconcile brings the space's volumes and layers in line with their
+// objects and writes its capacity. Layers wait while the metadata is
+// inconsistent or a deadline passed.
+func (c *Coordinator) reconcile(ctx context.Context, space *crdv1alpha1.SharedSpace, devs []string) error {
+	open, err := c.reconcileVolumes(ctx, space, devs)
 	if errors.Is(err, ErrMetadataInconsistent) || errors.Is(err, ErrDeadline) {
-		return errors.Join(err, c.capacity(ctx, &space, devs, open))
+		return errors.Join(err, c.capacity(ctx, space, devs, open))
 	}
 
-	err = errors.Join(err, c.reconcileLayers(ctx, &space, devs))
+	err = errors.Join(err, c.reconcileLayers(ctx, space, devs))
 
-	return errors.Join(err, c.capacity(ctx, &space, devs, open))
+	return errors.Join(err, c.capacity(ctx, space, devs, open))
 }
 
 // spaceDevices resolves the space's devices, or none.
@@ -563,31 +581,32 @@ func (c *Coordinator) spaceDevices(ctx context.Context) []string {
 // capacity writes the volume group's size and free space into the space:
 // the number the placer reads for every pool of it (4.4). openKib is
 // what the growth requests of the space's qcow2 volumes still lack after
-// this pass; more of it than the VG has free is GrowthStarved (10).
+// this pass; more of it than the VG has free is GrowthStarved (10). A
+// volume group smaller than the smallest qcow2 volume's first LV is
+// Qcow2PolicyFits False, with a Warning Event when it turns so, on a
+// space that has a qcow2 pool.
 func (c *Coordinator) capacity(ctx context.Context, space *crdv1alpha1.SharedSpace, devs []string, openKib int64) error {
 	info, err := c.cfg.LVM.ReadVG(ctx, space.Spec.VGName, devs)
 	if err != nil {
 		return fmt.Errorf("read volume group %s: %w", space.Spec.VGName, err)
 	}
 
-	starved := metav1.Condition{
-		Type: crdv1alpha1.SharedSpaceConditionGrowthStarved, Status: metav1.ConditionFalse, Reason: "Enough",
-		Message: "the volume group has room for every open growth request",
-	}
-	if openKib > info.FreeKib {
-		starved.Status, starved.Reason = metav1.ConditionTrue, "FreeBelowRequests"
-		starved.Message = fmt.Sprintf("qcow2 volumes ask for %d KiB more, the volume group has %d KiB free",
-			openKib, info.FreeKib)
+	fits, err := c.policyFits(ctx, space, info)
+	if err != nil {
+		return err
 	}
 
-	if cur := meta.FindStatusCondition(space.Status.Conditions, starved.Type); cur != nil &&
-		cur.Status == starved.Status && cur.Reason == starved.Reason && cur.Message == starved.Message &&
+	starved := starvedCondition(openKib, info)
+
+	if sameCondition(space, &starved) && keptCondition(space, crdv1alpha1.SharedSpaceConditionQcow2PolicyFits, fits) &&
 		space.Status.TotalCapacity == info.SizeKib && space.Status.FreeCapacity == info.FreeKib {
 		return nil
 	}
 
 	return c.updateSpace(ctx, func(fresh *crdv1alpha1.SharedSpace) bool {
 		changed := meta.SetStatusCondition(&fresh.Status.Conditions, starved)
+		changed = setOrDrop(&fresh.Status.Conditions, crdv1alpha1.SharedSpaceConditionQcow2PolicyFits, fits) || changed
+
 		if fresh.Status.TotalCapacity == info.SizeKib && fresh.Status.FreeCapacity == info.FreeKib &&
 			fresh.Status.ExtentSizeKib == info.ExtentSizeKib {
 			return changed
@@ -600,6 +619,122 @@ func (c *Coordinator) capacity(ctx context.Context, space *crdv1alpha1.SharedSpa
 		return true
 	})
 }
+
+// starvedCondition is GrowthStarved: openKib is what the growth requests
+// of the space's qcow2 volumes still lack (10).
+func starvedCondition(openKib int64, info vg.Info) metav1.Condition {
+	starved := metav1.Condition{
+		Type: crdv1alpha1.SharedSpaceConditionGrowthStarved, Status: metav1.ConditionFalse, Reason: "Enough",
+		Message: "the volume group has room for every open growth request",
+	}
+
+	if openKib > info.FreeKib {
+		starved.Status, starved.Reason = metav1.ConditionTrue, "FreeBelowRequests"
+		starved.Message = fmt.Sprintf("qcow2 volumes ask for %d KiB more, the volume group has %d KiB free",
+			openKib, info.FreeKib)
+	}
+
+	return starved
+}
+
+// policyFits is the space's Qcow2PolicyFits condition, nil when the
+// space has no qcow2 pool; a Warning Event goes out when it turns False.
+func (c *Coordinator) policyFits(ctx context.Context, space *crdv1alpha1.SharedSpace, info vg.Info) (*metav1.Condition, error) {
+	qcow2, err := c.hasQcow2Pool(ctx)
+	if err != nil || !qcow2 {
+		return nil, err
+	}
+
+	fits := qcow2Fits(&space.Spec.Qcow2, info)
+
+	cur := meta.FindStatusCondition(space.Status.Conditions, fits.Type)
+	if fits.Status == metav1.ConditionFalse && (cur == nil || cur.Status != metav1.ConditionFalse) {
+		c.event(ctx, fits.Reason, "Capacity", fits.Message)
+	}
+
+	return &fits, nil
+}
+
+// keptCondition reports whether the space carries cond as it is, or
+// carries no condition of the type when cond is nil.
+func keptCondition(space *crdv1alpha1.SharedSpace, condType string, cond *metav1.Condition) bool {
+	if cond == nil {
+		return meta.FindStatusCondition(space.Status.Conditions, condType) == nil
+	}
+
+	return sameCondition(space, cond)
+}
+
+// setOrDrop sets cond, or removes the condition of the type when cond is
+// nil, and reports a change.
+func setOrDrop(conds *[]metav1.Condition, condType string, cond *metav1.Condition) bool {
+	if cond == nil {
+		return meta.RemoveStatusCondition(conds, condType)
+	}
+
+	return meta.SetStatusCondition(conds, *cond)
+}
+
+// hasQcow2Pool reports whether a SHARED_LVM_QCOW2 pool is in the space:
+// only then is the qcow2 policy's fit a question.
+func (c *Coordinator) hasQcow2Pool(ctx context.Context) (bool, error) {
+	var pools crdv1alpha1.StoragePoolList
+
+	err := c.reader().List(ctx, &pools)
+	if err != nil {
+		return false, fmt.Errorf("list storage pools: %w", err)
+	}
+
+	for i := range pools.Items {
+		spec := &pools.Items[i].Spec
+		if spec.SharedSpaceID == c.cfg.SpaceID && spec.ProviderKind == poolKindQcow2 {
+			return true, nil
+		}
+	}
+
+	return false, nil
+}
+
+// poolKindQcow2 is the provider kind of a qcow2 pool of a shared space.
+const poolKindQcow2 = "SHARED_LVM_QCOW2"
+
+// sameCondition reports whether the space already carries cond as it is.
+func sameCondition(space *crdv1alpha1.SharedSpace, cond *metav1.Condition) bool {
+	cur := meta.FindStatusCondition(space.Status.Conditions, cond.Type)
+
+	return cur != nil && cur.Status == cond.Status && cur.Reason == cond.Reason && cur.Message == cond.Message
+}
+
+// qcow2Fits is the Qcow2PolicyFits condition of a volume group: whether
+// the LV the smallest qcow2 volume starts with under spec.qcow2, one
+// extent of virtual size, fits into it at all (docs/shared-lun-qcow2.md
+// 4.2, 4.3). That LV is never below suspendBelowMiB, which the cap keeps
+// as headroom so that lack of space pauses a volume and never fails a
+// write; the policy is not shrunk to fit the volume group.
+func qcow2Fits(spec *crdv1alpha1.SharedSpaceQcow2, info vg.Info) metav1.Condition {
+	extent := max(info.ExtentSizeKib, minExtentKib)
+	initial, _ := thin.Sizes(spec, info.ExtentSizeKib, extent)
+
+	if initial <= info.SizeKib {
+		return metav1.Condition{
+			Type: crdv1alpha1.SharedSpaceConditionQcow2PolicyFits, Status: metav1.ConditionTrue, Reason: "Fits",
+			Message: fmt.Sprintf("the smallest qcow2 volume starts with an LV of %d KiB; the volume group has %d KiB",
+				initial, info.SizeKib),
+		}
+	}
+
+	return metav1.Condition{
+		Type: crdv1alpha1.SharedSpaceConditionQcow2PolicyFits, Status: metav1.ConditionFalse, Reason: "PolicyLargerThanSpace",
+		Message: fmt.Sprintf("the smallest qcow2 volume starts with an LV of %d KiB under spec.qcow2, the volume group "+
+			"has %d KiB: no qcow2 volume fits. The LV keeps suspendBelowMiB of headroom, so that lack of space "+
+			"pauses a volume and never fails a write; use a larger LUN, or a lower suspendBelowMiB, which must "+
+			"still hold what the device's queues can have in flight", initial, info.SizeKib),
+	}
+}
+
+// minExtentKib is LVM's default extent, for a volume group that did not
+// report one.
+const minExtentKib = 4 << 10
 
 // updateSpace applies mutate to a fresh copy of the space's status and
 // writes it when mutate reports a change, retrying on conflict.

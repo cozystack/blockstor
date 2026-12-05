@@ -84,6 +84,20 @@ type StoragePool struct {
 	// on every other kind. An attach of a qcow2 volume on the node is
 	// refused with it.
 	QSDFault string `json:"-"`
+
+	// Lost is an internal carrier, not on the wire: the record of the
+	// `sp lost` call that declared the pool's storage gone
+	// (docs/storage-pool-lost.md). Nil while it is not lost. Carried
+	// through every spec write, since the field never changes once set.
+	Lost *StorageLost `json:"-"`
+
+	// Probe is an internal carrier, not on the wire: the satellite's
+	// answer to the last probe request, ProbeRequested.
+	Probe *PoolProbe `json:"-"`
+
+	// ProbeRequested is an internal carrier, not on the wire: the token
+	// of the last probe request.
+	ProbeRequested string `json:"-"`
 }
 
 // APICallRc is the upstream `ApiCallRc` envelope. We define a minimal subset

@@ -58,6 +58,8 @@ type fenceCase struct {
 	disabled bool
 	// logs, when set, collects the reconciler's log.
 	logs *strings.Builder
+	// floor is the epoch the key scan found for n1, when set.
+	floor int64
 }
 
 func (tc *fenceCase) run(t *testing.T) (client.Client, *blockstoriov1alpha1.SharedSpace) {
@@ -73,6 +75,12 @@ func (tc *fenceCase) run(t *testing.T) (client.Client, *blockstoriov1alpha1.Shar
 			Coordinator:  blockstoriov1alpha1.SharedSpaceCoordinator{Node: tc.coordNode},
 			Reservations: blockstoriov1alpha1.SharedSpaceReservations{State: tc.state, Nodes: tc.observed},
 		},
+	}
+
+	if tc.floor != 0 {
+		space.Status.Reservations.KeyScan = blockstoriov1alpha1.SharedSpaceKeyScan{
+			Done: true, MaxEpochByPrefix: map[string]int64{reservation.FormatPrefix("n1"): tc.floor},
+		}
 	}
 
 	if tc.disabled {
@@ -189,12 +197,17 @@ func TestFenceDecision(t *testing.T) {
 			state: enabled, members: member(2, false),
 			observed: seen(blockstoriov1alpha1.SharedSpaceNodeRegistered, 1, false, reservation.ReasonKeyRotation),
 		}, wantEpoch: 2},
-		"back and clean: admitted":    {fenceCase: fenceCase{state: enabled, members: member(1, true), observed: verified}, wantEpoch: 2},
-		"back but not preempted":      {fenceCase: fenceCase{state: enabled, members: member(1, true)}, wantEpoch: 1, wantFenced: true},
-		"back, still tainted":         {fenceCase: fenceCase{state: enabled, members: member(1, true), observed: verified, tainted: true}, wantEpoch: 1, wantFenced: true},
-		"back, offline":               {fenceCase: fenceCase{state: enabled, members: member(1, true), observed: verified, offline: true}, wantEpoch: 1, wantFenced: true},
-		"back, named by a volume":     {fenceCase: fenceCase{state: enabled, members: member(1, true), observed: verified, volume: named}, wantEpoch: 1, wantFenced: true},
-		"back, still the coordinator": {fenceCase: fenceCase{state: enabled, members: member(1, true), observed: verified, coordNode: "n1"}, wantEpoch: 1, wantFenced: true},
+		"back and clean: admitted":                  {fenceCase: fenceCase{state: enabled, members: member(1, true), observed: verified}, wantEpoch: 2},
+		"back but not preempted":                    {fenceCase: fenceCase{state: enabled, members: member(1, true)}, wantEpoch: 1, wantFenced: true},
+		"back, still tainted":                       {fenceCase: fenceCase{state: enabled, members: member(1, true), observed: verified, tainted: true}, wantEpoch: 1, wantFenced: true},
+		"back, offline":                             {fenceCase: fenceCase{state: enabled, members: member(1, true), observed: verified, offline: true}, wantEpoch: 1, wantFenced: true},
+		"back, named by a volume":                   {fenceCase: fenceCase{state: enabled, members: member(1, true), observed: verified, volume: named}, wantEpoch: 1, wantFenced: true},
+		"a new member starts above the scanned key": {fenceCase: fenceCase{state: enabling, floor: 5}, wantEpoch: 6},
+		"a member at the scanned key moves above":   {fenceCase: fenceCase{state: enabling, members: member(5, false), floor: 5}, wantEpoch: 6},
+		"a member above the scanned key stays":      {fenceCase: fenceCase{state: enabling, members: member(7, false), floor: 5}, wantEpoch: 7},
+		"no epoch above the last one":               {fenceCase: fenceCase{state: enabling, members: member(3, false), floor: reservation.MaxEpoch}, wantEpoch: 3},
+		"a fenced member keeps its epoch":           {fenceCase: fenceCase{state: enabled, members: member(1, true), floor: 5}, wantEpoch: 1, wantFenced: true},
+		"back, still the coordinator":               {fenceCase: fenceCase{state: enabled, members: member(1, true), observed: verified, coordNode: "n1"}, wantEpoch: 1, wantFenced: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

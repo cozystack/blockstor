@@ -273,3 +273,66 @@ func TestOutOfServiceTaintOverrulesWithoutReservations(t *testing.T) {
 		})
 	}
 }
+
+// docs/storage-pool-lost.md 4.2: a deleted volume of a lost space loses
+// its finalizer without an lvremove once no node reports a mapping of
+// it; a node that still does holds it, and is looked at again.
+func TestSharedVolumeOfALostSpaceIsReleasedOnceUnmapped(t *testing.T) {
+	t.Parallel()
+
+	for name, state := range map[string]blockstoriov1alpha1.ResourceSharedState{
+		"active":   blockstoriov1alpha1.ResourceSharedStateActive,
+		"inactive": blockstoriov1alpha1.ResourceSharedStateInactive,
+		"none":     "",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			space := &blockstoriov1alpha1.SharedSpace{
+				ObjectMeta: metav1.ObjectMeta{Name: "san-a"},
+				Spec: blockstoriov1alpha1.SharedSpaceSpec{
+					VGName: "san_a",
+					Lost:   &blockstoriov1alpha1.StorageLost{At: metav1.Now(), Requester: "CN=ops", Pool: "n1/san"},
+				},
+			}
+			vol := &blockstoriov1alpha1.SharedVolume{
+				ObjectMeta: metav1.ObjectMeta{Name: "pvc-1-00000", Finalizers: []string{blockstoriov1alpha1.SharedVolumeFinalizer}},
+				Spec: blockstoriov1alpha1.SharedVolumeSpec{
+					SharedSpaceID: "san-a", ResourceDefinition: "pvc-1", Format: blockstoriov1alpha1.SharedVolumeFormatRaw,
+					VirtualSizeKib: 1024, PhysicalSizeKib: 1024,
+				},
+			}
+			replica := &blockstoriov1alpha1.Resource{
+				ObjectMeta: metav1.ObjectMeta{Name: "pvc-1.n1"},
+				Spec:       blockstoriov1alpha1.ResourceSpec{ResourceDefinitionName: "pvc-1", NodeName: "n1", StoragePool: "san"},
+				Status: blockstoriov1alpha1.ResourceStatus{Shared: []blockstoriov1alpha1.ResourceSharedStatus{
+					{VolumeNumber: 0, State: state},
+				}},
+			}
+			// Another volume of the definition, mapped, holds nothing.
+			replica.Status.Shared = append(replica.Status.Shared, blockstoriov1alpha1.ResourceSharedStatus{
+				VolumeNumber: 1, State: blockstoriov1alpha1.ResourceSharedStateActive,
+			})
+
+			cli := sharedFixture(t, space, vol, replica)
+
+			if err := cli.Delete(t.Context(), vol); err != nil {
+				t.Fatal(err)
+			}
+
+			r := &controllerpkg.SharedVolumeReconciler{Client: cli}
+
+			result, err := r.ReconcileSharedVolume(t.Context(), reconcile.Request{NamespacedName: client.ObjectKey{Name: vol.Name}})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			held := state == blockstoriov1alpha1.ResourceSharedStateActive
+			err = cli.Get(t.Context(), client.ObjectKey{Name: vol.Name}, vol)
+
+			if gone := apierrors.IsNotFound(err); gone == held || (result.RequeueAfter > 0) != held {
+				t.Fatalf("gone %v, requeue %v, with a report %q (%v)", gone, result.RequeueAfter, state, err)
+			}
+		})
+	}
+}

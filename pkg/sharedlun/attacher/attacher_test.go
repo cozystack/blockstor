@@ -103,7 +103,7 @@ func newEnv(t *testing.T, cur crdv1alpha1.SharedVolumeAttach, funcs *interceptor
 	}
 
 	builder := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).
-		WithStatusSubresource(&crdv1alpha1.Resource{}, &crdv1alpha1.SharedVolume{})
+		WithStatusSubresource(&crdv1alpha1.Resource{}, &crdv1alpha1.SharedVolume{}, &crdv1alpha1.SharedSpace{})
 	if funcs != nil {
 		builder = builder.WithInterceptorFuncs(*funcs)
 	}
@@ -147,6 +147,24 @@ func (e *env) setReport(t *testing.T, node string, report crdv1alpha1.ResourceSh
 	res.Status.Shared = []crdv1alpha1.ResourceSharedStatus{report}
 
 	err := e.cli.Status().Update(t.Context(), res)
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (e *env) setVolumeStatus(t *testing.T, mutate func(*crdv1alpha1.SharedVolumeStatus)) {
+	t.Helper()
+
+	var vol crdv1alpha1.SharedVolume
+
+	err := e.cli.Get(t.Context(), client.ObjectKey{Name: volKey}, &vol)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mutate(&vol.Status)
+
+	err = e.cli.Status().Update(t.Context(), &vol)
 	if err != nil {
 		t.Fatal(err)
 	}

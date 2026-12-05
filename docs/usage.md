@@ -381,6 +381,29 @@ A volume has one row per node that has attached it at some point. Rows of nodes 
 - Resize waits until every node with the volume attached has refreshed its mapping.
 - The LV is removed when the resource definition is deleted, on a truncate (linstor-csi's DeleteVolume), or when the last replica is deleted with `linstor resource delete`. Deleting one of several replicas, `node lost` and eviction never remove it.
 
+## Declaring a pool's storage lost
+
+When the storage behind a pool is gone for good, its replicas cannot be deleted, because the satellite waits for the storage to answer. Examples: a failed disk with its VG, a destroyed zpool, a LUN that was deleted on the array. `blockstor storage-pool lost` declares it lost (`docs/storage-pool-lost.md`):
+
+```sh
+blockstor storage-pool lost worker-1 data     # or: blockstor sp lost worker-1 data
+```
+
+The call checks first and refuses in these cases:
+
+- the node is not `ONLINE`;
+- the satellite still sees the backing, or still has a device of it active;
+- for a shared pool, any online member still sees the volume group;
+- for a shared pool, a member that is not `ONLINE` and not fenced may still map a volume (set the `node.kubernetes.io/out-of-service` taint on it, or run `linstor node lost`, once it is powered off).
+
+A device left active is often a device-mapper device of a volume whose DRBD already detached from the failed disk by itself: the refusal names it, and its correction gives the node and the exact command, for example "on node worker-1 run `dmsetup remove data-pvc-1_00000`". The call never removes such a device itself, because it cannot tell one nobody uses from one a process still holds. Run the command on that node (from a debug pod with the host's `/dev`, or the node's shell); if `dmsetup` answers that the device is busy, find and stop its holder first (`dmsetup info -c`, `ls /sys/block/dm-*/holders`). Then call `sp lost` again.
+
+When the checks pass, the call marks the pool lost, or the whole shared space with all its pools. It cannot be undone. It deletes nothing itself. Delete the replicas as usual (`linstor resource delete`, or the PVCs); they now complete without the storage. Once the pool is empty, the controller removes the pool row, and a pool of the same name can be created again. A Warning Event `StorageLost` on each pool records who called and what the satellites answered; like every blockstor Event on a cluster-scoped object it is in namespace `default`, with the REST server that took the call as its reporter, `blockstor-apiserver` or `blockstor-controller` (`kubectl get events -n default --field-selector reason=StorageLost`).
+
+The client reaches the REST apiserver with a port-forward from your kubeconfig, or through `--controllers` with the client-certificate flags.
+
+`spec.lost` is admitted only from the apiserver's service account. The `ValidatingAdmissionPolicy` `blockstor-storage-lost` enforces that. Deleting that policy lets anyone with `update` on the pools set the field by hand and skip every check above.
+
 ## Cleanup
 
 Deleting the resource-definition removes every replica, frees the DRBD port, and tears down the backing volumes:

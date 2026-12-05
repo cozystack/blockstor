@@ -33,7 +33,7 @@ import (
 // spec.top's, <rd>_<n> for a volume without one. With the object gone,
 // it is the LV whose tags name the volume as its top, if this node maps
 // one.
-func topLV(vol *crdv1alpha1.SharedVolume, found bool, sp space, rdName string, vn int32) string {
+func topLV(vol *crdv1alpha1.SharedVolume, found bool, sp *space, rdName string, vn int32) string {
 	if found && vol.Spec.Top != nil {
 		return vol.Spec.Top.LVName
 	}
@@ -67,7 +67,7 @@ func topID(vol *crdv1alpha1.SharedVolume) string {
 }
 
 // backing is the volume's chain as the daemon opens it.
-func backing(sp space, vol *crdv1alpha1.SharedVolume) []daemon.Layer {
+func backing(sp *space, vol *crdv1alpha1.SharedVolume) []daemon.Layer {
 	out := make([]daemon.Layer, 0, len(vol.Spec.Chain))
 
 	for _, entry := range vol.Spec.Chain {
@@ -78,7 +78,7 @@ func backing(sp space, vol *crdv1alpha1.SharedVolume) []daemon.Layer {
 }
 
 // mapImage maps the volume's chain, then its top, called name (C5).
-func (a *Attacher) mapImage(ctx context.Context, sp space, vol *crdv1alpha1.SharedVolume, name string) error {
+func (a *Attacher) mapImage(ctx context.Context, sp *space, vol *crdv1alpha1.SharedVolume, name string) error {
 	err := a.mapChain(ctx, sp, vol)
 	if err != nil {
 		return err
@@ -95,7 +95,7 @@ func (a *Attacher) mapImage(ctx context.Context, sp space, vol *crdv1alpha1.Shar
 // mapChain maps every layer of the volume's chain that this node does not
 // map yet, read-only whatever the LV's permission (S5, C5). It runs after
 // the direct read that let this node map the volume, before the top.
-func (a *Attacher) mapChain(ctx context.Context, sp space, vol *crdv1alpha1.SharedVolume) error {
+func (a *Attacher) mapChain(ctx context.Context, sp *space, vol *crdv1alpha1.SharedVolume) error {
 	for _, entry := range vol.Spec.Chain {
 		if sp.lvs[entry.LVName].Active {
 			continue
@@ -112,7 +112,7 @@ func (a *Attacher) mapChain(ctx context.Context, sp space, vol *crdv1alpha1.Shar
 
 // unmapChain unmaps the layers of the volume's chain that no other
 // volume this node holds lists (S13, C17), on a direct read.
-func (a *Attacher) unmapChain(ctx context.Context, sp space, vol *crdv1alpha1.SharedVolume) error {
+func (a *Attacher) unmapChain(ctx context.Context, sp *space, vol *crdv1alpha1.SharedVolume) error {
 	if vol == nil || len(vol.Spec.Chain) == 0 {
 		return nil
 	}

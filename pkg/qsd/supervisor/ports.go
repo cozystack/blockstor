@@ -125,6 +125,8 @@ type Mapper interface {
 	Create(ctx context.Context, name, table string) error
 	Remove(ctx context.Context, name string) error
 	Info(ctx context.Context, name string) (dm.Info, error)
+	// SetUUID gives a device without a dm UUID its UUID.
+	SetUUID(ctx context.Context, name, uuid string) error
 	Table(ctx context.Context, name string) (string, error)
 	Reload(ctx context.Context, name, table string) error
 	Suspend(ctx context.Context, name string) error
