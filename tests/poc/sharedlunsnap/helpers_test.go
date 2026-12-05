@@ -96,7 +96,7 @@ func startQSD(t *testing.T, dir string) *qsd {
 	t.Helper()
 
 	sock := filepath.Join(dir, "qmp.sock")
-	cmd := exec.Command("qemu-storage-daemon",
+	cmd := exec.CommandContext(context.Background(), "qemu-storage-daemon",
 		"--chardev", "socket,id=qmp0,path="+sock+",server=on,wait=off",
 		"--monitor", "chardev=qmp0",
 		"--nbd-server", "addr.type=unix,addr.path="+filepath.Join(dir, "nbd.sock"))
@@ -160,7 +160,12 @@ func (d *qsd) exec(command string, args any) error {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
-	return d.qmp.Execute(ctx, command, args, nil)
+	err := d.qmp.Execute(ctx, command, args, nil)
+	if err != nil {
+		return fmt.Errorf("%s: %w", command, err)
+	}
+
+	return nil
 }
 
 // must runs a QMP command and fails the test when it fails.
@@ -279,7 +284,7 @@ func headerBacking(t *testing.T, image string) string {
 	t.Helper()
 
 	var info struct {
-		Backing string `json:"backing-filename"`
+		Backing string `json:"backing-filename"` //nolint:tagliatelle // qemu-img's name
 	}
 
 	out := run(t, "qemu-img", "info", "--output=json", "-U", image)

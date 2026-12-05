@@ -92,8 +92,6 @@ func z9Nodes(t *testing.T) (*node, *node, string) {
 // Z9 (docs/shared-lun-snapshots.md, section 16, S5): LVM permissions and
 // read-only activations on the shared VG, with a second node and an open
 // device.
-//
-//nolint:funlen,maintidx // one experiment, logged step by step
 func TestZ9Permissions(t *testing.T) {
 	a, b, vgName := z9Nodes(t)
 	dir := scratch(t)
