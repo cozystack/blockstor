@@ -228,3 +228,38 @@ func TestSharedVolumeChainOnlyForQcow2(t *testing.T) {
 		t.Fatalf("err = %v; want the raw refusal", err)
 	}
 }
+
+// S31: nextTop is a qcow2 volume's next top, neither its top nor a layer
+// of its chain.
+func TestSharedVolumeNextTop(t *testing.T) {
+	t.Parallel()
+
+	const a, b, c = "0000000a", "0000000b", "0000000c"
+
+	for name, tc := range map[string]struct {
+		spec v1alpha1.SharedVolumeSpec
+		msg  string
+	}{
+		"fresh": {spec: v1alpha1.SharedVolumeSpec{
+			Format: v1alpha1.SharedVolumeFormatQcow2, Top: top(b, 4096, false), Chain: chain(a), NextTop: top(c, 4096, true),
+		}},
+		"the-top": {spec: v1alpha1.SharedVolumeSpec{
+			Format: v1alpha1.SharedVolumeFormatQcow2, Top: top(b, 4096, false), NextTop: top(b, 4096, true),
+		}, msg: "neither the top nor in the chain"},
+		"in-the-chain": {spec: v1alpha1.SharedVolumeSpec{
+			Format: v1alpha1.SharedVolumeFormatQcow2, Top: top(b, 4096, false), Chain: chain(a), NextTop: top(a, 4096, true),
+		}, msg: "neither the top nor in the chain"},
+		"raw": {spec: v1alpha1.SharedVolumeSpec{
+			Format: v1alpha1.SharedVolumeFormatRaw, NextTop: top(c, 4096, true),
+		}, msg: "only for qcow2"},
+	} {
+		err := validate.SharedVolumeChain(&tc.spec)
+		if tc.msg == "" && err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+
+		if tc.msg != "" && (!errors.Is(err, validate.ErrSharedChain) || !strings.Contains(err.Error(), tc.msg)) {
+			t.Errorf("%s: err = %v; want %q", name, err, tc.msg)
+		}
+	}
+}

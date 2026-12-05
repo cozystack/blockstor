@@ -424,3 +424,31 @@ func TestSharedLayerCEL(t *testing.T) {
 	other.Status.LVUUID = "uuid-2"
 	expectRefusal(t, env.Client.Status().Update(ctx, other), "status.lvUUID is immutable")
 }
+
+// S31: the CRD refuses a nextTop that is the top or a layer of the chain,
+// or on a raw volume; a fresh one is written without an epoch.
+func TestSharedVolumeNextTopCEL(t *testing.T) {
+	env := harness.Start(t)
+	ctx := context.Background()
+
+	sv := newSharedVolume("next-top", blockstoriov1alpha1.SharedVolumeFormatQcow2, epochAt(5))
+	setChainState(sv, chainState{top: celTop(lB, 4096, false), chain: celChain(lA), attach: epochAt(5)})
+
+	if err := env.Client.Create(ctx, sv); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, bad := range []string{lB, lA} {
+		sv.Spec.NextTop = celTop(bad, 4096, true)
+		expectRefusal(t, env.Client.Update(ctx, sv), "neither the top nor in the chain")
+	}
+
+	sv.Spec.NextTop = celTop(lC, 4096, true)
+	if err := env.Client.Update(ctx, sv); err != nil {
+		t.Fatalf("a fresh nextTop without an epoch: %v", err)
+	}
+
+	raw := newSharedVolume("next-top-raw", blockstoriov1alpha1.SharedVolumeFormatRaw, blockstoriov1alpha1.SharedVolumeAttach{Epoch: 1})
+	raw.Spec.NextTop = celTop(lC, 4096, true)
+	expectRefusal(t, env.Client.Create(ctx, raw), "nextTop is set only for qcow2")
+}

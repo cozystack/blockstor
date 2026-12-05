@@ -204,6 +204,8 @@ const MaxChainDepth = 8
 // +kubebuilder:validation:XValidation:rule="self.format == 'qcow2' || (!has(self.top) && !has(self.chain) && !has(self.merge))",message="top, chain and merge are set only for qcow2 volumes"
 // +kubebuilder:validation:XValidation:rule="!has(self.merge) || !has(self.attach.nodes) || self.attach.nodes.size() < 2",message="merge is empty while two nodes are attached"
 // +kubebuilder:validation:XValidation:rule="!has(self.merge) || has(self.top)",message="merge needs a top"
+// +kubebuilder:validation:XValidation:rule="self.format == 'qcow2' || !has(self.nextTop)",message="nextTop is set only for qcow2 volumes"
+// +kubebuilder:validation:XValidation:rule="!has(self.nextTop) || ((!has(self.top) || self.nextTop.id != self.top.id) && (!has(self.chain) || !self.chain.exists(e, e.id == self.nextTop.id)))",message="nextTop is neither the top nor in the chain"
 // +kubebuilder:validation:XValidation:rule="!has(self.chain) || self.chain.all(e, self.chain.exists_one(f, f.id == e.id))",message="chain entries are distinct"
 // +kubebuilder:validation:XValidation:rule="!has(self.chain) || !has(self.top) || !self.chain.exists(e, e.id == self.top.id)",message="the top is not in the chain"
 // +kubebuilder:validation:XValidation:rule="(has(self.top) == has(oldSelf.top) && (!has(self.top) || (self.top.id == oldSelf.top.id && self.top.lvName == oldSelf.top.lvName && (has(self.top.pristine) && self.top.pristine) == (has(oldSelf.top.pristine) && oldSelf.top.pristine)))) && (has(self.chain) == has(oldSelf.chain) && (!has(self.chain) || self.chain == oldSelf.chain)) && (has(self.merge) == has(oldSelf.merge) && (!has(self.merge) || self.merge == oldSelf.merge)) || self.attach.epoch == oldSelf.attach.epoch + 1",message="every change of top, chain or merge sets attach.epoch to the old epoch plus one"
@@ -274,6 +276,13 @@ type SharedVolumeSpec struct {
 	// merge is a merge in progress in the volume's writer.
 	// +optional
 	Merge *SharedVolumeMerge `json:"merge,omitempty"`
+
+	// nextTop is, for qcow2, a top the controller asked the coordinator
+	// to create before a snapshot records it (docs/shared-lun-snapshots.md
+	// S31). It is not under the epoch: nothing maps it until the write
+	// that makes it the top, which clears it. One at a time.
+	// +optional
+	NextTop *SharedVolumeTop `json:"nextTop,omitempty"`
 }
 
 // SharedVolumeFinalizer holds a SharedVolume until its coordinator has
@@ -366,6 +375,11 @@ type SharedVolumeStatus struct {
 	// top is the coordinator's view of spec.top.
 	// +optional
 	Top *SharedVolumeTopStatus `json:"top,omitempty"`
+
+	// nextTop is the coordinator's view of spec.nextTop: set once its LV
+	// is created, formatted and tagged (S31).
+	// +optional
+	NextTop *SharedVolumeTopStatus `json:"nextTop,omitempty"`
 
 	// conditions represent the current state of the volume.
 	// +listType=map

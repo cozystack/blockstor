@@ -50,6 +50,11 @@ func SharedVolumeChain(spec *v1alpha1.SharedVolumeSpec) error {
 		return fmt.Errorf("%w: merge needs a top", ErrSharedChain)
 	}
 
+	err := nextTop(spec)
+	if err != nil {
+		return err
+	}
+
 	seen := make(map[string]bool, len(spec.Chain))
 	for _, entry := range spec.Chain {
 		if seen[entry.ID] {
@@ -61,6 +66,24 @@ func SharedVolumeChain(spec *v1alpha1.SharedVolumeSpec) error {
 
 	if spec.Top != nil && seen[spec.Top.ID] {
 		return fmt.Errorf("%w: the top is not in the chain", ErrSharedChain)
+	}
+
+	return nil
+}
+
+// nextTop: qcow2 only, neither the top nor in the chain (S31).
+func nextTop(spec *v1alpha1.SharedVolumeSpec) error {
+	if spec.NextTop == nil {
+		return nil
+	}
+
+	if spec.Format != v1alpha1.SharedVolumeFormatQcow2 {
+		return fmt.Errorf("%w: nextTop is set only for qcow2 volumes", ErrSharedChain)
+	}
+
+	if (spec.Top != nil && spec.Top.ID == spec.NextTop.ID) ||
+		slices.ContainsFunc(spec.Chain, func(e v1alpha1.SharedChainEntry) bool { return e.ID == spec.NextTop.ID }) {
+		return fmt.Errorf("%w: nextTop is neither the top nor in the chain", ErrSharedChain)
 	}
 
 	return nil
