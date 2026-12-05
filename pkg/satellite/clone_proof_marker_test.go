@@ -19,8 +19,11 @@ limitations under the License.
 package satellite
 
 import (
+	"context"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/cozystack/blockstor/pkg/drbd"
@@ -124,9 +127,82 @@ func TestForgetRestoreRecordRemovesCloneProof(t *testing.T) {
 		t.Fatalf("clone proof marker missing: %v", err)
 	}
 
-	rec.forgetRestoreRecord("pvc-clone", 0)
+	_ = rec.forgetRestoreRecord("pvc-clone", 0)
 
 	if _, err := os.Stat(marker); !os.IsNotExist(err) {
 		t.Fatalf("clone proof marker survived forgetRestoreRecord: %v", err)
+	}
+}
+
+type notFoundFetcher struct{}
+
+func (notFoundFetcher) Fetch(context.Context, string, string, int32) (io.ReadCloser, string, error) {
+	return nil, "", storage.ErrNotFound
+}
+
+type shipperFakeProvider struct {
+	*restoreSeedFakeProvider
+}
+
+func (*shipperFakeProvider) SendSnapshot(context.Context, storage.Snapshot) (io.ReadCloser, error) {
+	return io.NopCloser(strings.NewReader("")), nil
+}
+
+func (*shipperFakeProvider) RecvSnapshot(context.Context, storage.Volume, storage.Snapshot, io.Reader) error {
+	return nil
+}
+
+// TestCrossNodeBlankFallbackDoesNotWriteCloneProof is the production blank
+// path: the fetcher is wired but answers ErrNotFound (including
+// ErrStreamDisabled). crossNodeClone then blank-creates the volume. That
+// must not leave a .cloned marker, and after a restart the winner must
+// refuse the day0 skip.
+func TestCrossNodeBlankFallbackDoesNotWriteCloneProof(t *testing.T) {
+	dir := t.TempDir()
+	prov := &shipperFakeProvider{
+		restoreSeedFakeProvider: &restoreSeedFakeProvider{
+			kind:       ProviderKindZFSThin,
+			restoreErr: storage.ErrNotFound,
+			absent:     true,
+		},
+	}
+	vol := &intent.DesiredVolume{
+		VolumeNumber:   0,
+		SizeKib:        1024 * 1024,
+		StoragePool:    "zfsthin1",
+		SourceSnapshot: "pvc-src:snap-1",
+	}
+
+	rec := NewReconciler(ReconcilerConfig{
+		Providers:        map[string]storage.Provider{"zfsthin1": prov},
+		CrossNodeFetcher: notFoundFetcher{},
+		StateDir:         dir,
+		NodeName:         "n1",
+	})
+	if err := rec.materializeVolume(t.Context(), prov, "pvc-blank", vol, vol.GetSizeKib()); err != nil {
+		t.Fatalf("materializeVolume: %v", err)
+	}
+
+	marker := filepath.Join(dir, "pvc-blank_00000.cloned")
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("cross-node blank fallback wrote a clone proof marker: %v", err)
+	}
+
+	fx := storage.NewFakeExec()
+	fx.Expect("drbdsetup status pvc-blank --json",
+		storage.FakeResponse{Stdout: []byte(`[{"node-id":0,"connections":[]}]`)})
+
+	prov.absent = false
+	restarted := NewReconciler(ReconcilerConfig{
+		Providers: map[string]storage.Provider{"zfsthin1": prov},
+		Adm:       drbd.NewAdm(fx),
+		StateDir:  dir,
+		NodeName:  "n1",
+	})
+
+	skip := true
+	_, ok := restarted.resolveVolumeSeed(t.Context(), "pvc-blank", vol, false, true, &skip)
+	if ok {
+		t.Fatal("cross-node blank fallback must not seed the winner UpToDate after restart")
 	}
 }
