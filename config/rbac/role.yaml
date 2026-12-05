@@ -27,6 +27,7 @@ rules:
   - resourcedefinitions
   - resourcegroups
   - resources
+  - sharedlayers
   - sharedvolumes
   - snapshots
   - storagepools
@@ -45,6 +46,7 @@ rules:
   - resourcedefinitions/finalizers
   - resourcegroups/finalizers
   - resources/finalizers
+  - sharedlayers/finalizers
   - sharedvolumes/finalizers
   - snapshots/finalizers
   - storagepools/finalizers
@@ -57,6 +59,7 @@ rules:
   - resourcedefinitions/status
   - resourcegroups/status
   - resources/status
+  - sharedlayers/status
   - sharedspaces/status
   - sharedvolumes/status
   - snapshots/status

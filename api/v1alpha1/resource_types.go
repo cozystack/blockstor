@@ -531,6 +531,49 @@ type ResourceSharedStatus struct {
 	// +kubebuilder:validation:MaxLength=512
 	// +optional
 	ForwardEndpoint string `json:"forwardEndpoint,omitempty"`
+
+	// topID is, for qcow2, the id of the top that refreshedSizeKib,
+	// requestedPhysicalSizeKib and allocatedKib were measured on; the
+	// coordinator and the controller ignore them for any other top
+	// (docs/shared-lun-snapshots.md S21). Empty for a volume without a
+	// spec.top.
+	// +kubebuilder:validation:MaxLength=8
+	// +optional
+	TopID string `json:"topID,omitempty"`
+
+	// layers is, for the qcow2 writer, the growth of frozen layers it
+	// writes: the base of an intermediate commit (8.2), apart from the
+	// top's.
+	// +kubebuilder:validation:MaxItems=4
+	// +listType=map
+	// +listMapKey=id
+	// +optional
+	Layers []ResourceSharedLayerStatus `json:"layers,omitempty"`
+}
+
+// ResourceSharedLayerStatus is the growth of one frozen layer a writer
+// writes.
+type ResourceSharedLayerStatus struct {
+	// id is the layer's id.
+	// +kubebuilder:validation:Pattern=`^[0-9a-f]{8}$`
+	// +kubebuilder:validation:MaxLength=8
+	// +required
+	ID string `json:"id"`
+
+	// requestedPhysicalSizeKib is the writer's growth request.
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	RequestedPhysicalSizeKib int64 `json:"requestedPhysicalSizeKib,omitempty"`
+
+	// allocatedKib is how far into the LV the image has written.
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	AllocatedKib int64 `json:"allocatedKib,omitempty"`
+
+	// refreshedSizeKib is the LV size the node's mapping has.
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	RefreshedSizeKib int64 `json:"refreshedSizeKib,omitempty"`
 }
 
 // ResourceStatus is the observed state of a placed resource.

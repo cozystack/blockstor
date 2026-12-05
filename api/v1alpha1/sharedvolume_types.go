@@ -109,9 +109,108 @@ type SharedVolumeAttach struct {
 	Fenced []SharedVolumeFence `json:"fenced,omitempty"`
 }
 
+// SharedVolumeTop is the writable layer of a qcow2 volume: the image its
+// daemon opens read-write (docs/shared-lun-snapshots.md 4.1).
+type SharedVolumeTop struct {
+	// id names the LV and the block graph's nodes: 8 hex digits.
+	// +kubebuilder:validation:Pattern=`^[0-9a-f]{8}$`
+	// +kubebuilder:validation:MaxLength=8
+	// +required
+	ID string `json:"id"`
+
+	// lvName is the top's LV: bsl_<id>.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=127
+	// +required
+	LVName string `json:"lvName"`
+
+	// physicalSizeKib is the floor of this top's LV. It never decreases
+	// while id is unchanged.
+	// +kubebuilder:validation:Minimum=0
+	// +required
+	PhysicalSizeKib int64 `json:"physicalSizeKib"`
+
+	// pristine is true only for a top that no daemon has written (S9).
+	// Absent means not pristine.
+	// +optional
+	Pristine bool `json:"pristine,omitempty"`
+}
+
+// SharedChainEntry is one frozen layer of a volume's chain.
+type SharedChainEntry struct {
+	// layer is the SharedLayer's name.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=127
+	// +required
+	Layer string `json:"layer"`
+
+	// id is the layer's id.
+	// +kubebuilder:validation:Pattern=`^[0-9a-f]{8}$`
+	// +kubebuilder:validation:MaxLength=8
+	// +required
+	ID string `json:"id"`
+
+	// lvName is the layer's LV.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=127
+	// +required
+	LVName string `json:"lvName"`
+}
+
+// SharedVolumeMergeKind is the kind of a merge (S15).
+// +kubebuilder:validation:Enum=stream;commit
+type SharedVolumeMergeKind string
+
+const (
+	// SharedVolumeMergeStream streams a layer into the volume's top.
+	SharedVolumeMergeStream SharedVolumeMergeKind = "stream"
+	// SharedVolumeMergeCommit commits a frozen layer into its backing.
+	SharedVolumeMergeCommit SharedVolumeMergeKind = "commit"
+)
+
+// SharedVolumeMerge is a merge in progress in the volume's writer, by
+// layer ids (8.2).
+type SharedVolumeMerge struct {
+	// kind is stream or commit.
+	// +required
+	Kind SharedVolumeMergeKind `json:"kind"`
+
+	// layer is the id of the hidden layer merged away.
+	// +kubebuilder:validation:Pattern=`^[0-9a-f]{8}$`
+	// +kubebuilder:validation:MaxLength=8
+	// +required
+	Layer string `json:"layer"`
+
+	// into is the id of the layer the merge writes: the top for a
+	// stream, the base for a commit.
+	// +kubebuilder:validation:Pattern=`^[0-9a-f]{8}$`
+	// +kubebuilder:validation:MaxLength=8
+	// +required
+	Into string `json:"into"`
+}
+
+// MaxChainEntries bounds a volume's chain in the API. It is not the
+// depth at which a volume is flagged (MaxChainDepth), and nothing refuses
+// a snapshot below it (docs/shared-lun-snapshots.md S17, S26).
+const MaxChainEntries = 64
+
+// MaxChainDepth is the depth beyond which a volume carries ChainDeep
+// (S17, owner).
+const MaxChainDepth = 8
+
 // SharedVolumeSpec is the desired state of one LV of a shared space.
 //
 // +kubebuilder:validation:XValidation:rule="self.format == 'qcow2' || !has(self.attach.writerNode) || self.attach.writerNode.size() == 0",message="writerNode is set only for qcow2 volumes"
+// +kubebuilder:validation:XValidation:rule="self.format == 'qcow2' || (!has(self.top) && !has(self.chain) && !has(self.merge))",message="top, chain and merge are set only for qcow2 volumes"
+// +kubebuilder:validation:XValidation:rule="!has(self.merge) || !has(self.attach.nodes) || self.attach.nodes.size() < 2",message="merge is empty while two nodes are attached"
+// +kubebuilder:validation:XValidation:rule="!has(self.merge) || has(self.top)",message="merge needs a top"
+// +kubebuilder:validation:XValidation:rule="!has(self.chain) || self.chain.all(e, self.chain.exists_one(f, f.id == e.id))",message="chain entries are distinct"
+// +kubebuilder:validation:XValidation:rule="!has(self.chain) || !has(self.top) || !self.chain.exists(e, e.id == self.top.id)",message="the top is not in the chain"
+// +kubebuilder:validation:XValidation:rule="(has(self.top) == has(oldSelf.top) && (!has(self.top) || (self.top.id == oldSelf.top.id && self.top.lvName == oldSelf.top.lvName && (has(self.top.pristine) && self.top.pristine) == (has(oldSelf.top.pristine) && oldSelf.top.pristine)))) && (has(self.chain) == has(oldSelf.chain) && (!has(self.chain) || self.chain == oldSelf.chain)) && (has(self.merge) == has(oldSelf.merge) && (!has(self.merge) || self.merge == oldSelf.merge)) || self.attach.epoch == oldSelf.attach.epoch + 1",message="every change of top, chain or merge sets attach.epoch to the old epoch plus one"
+// +kubebuilder:validation:XValidation:rule="(has(self.chain) == has(oldSelf.chain) && (!has(self.chain) || self.chain == oldSelf.chain)) || (has(self.top) && (!has(oldSelf.top) || self.top.id != oldSelf.top.id) && has(self.chain) && (has(oldSelf.chain) ? (self.chain.size() == oldSelf.chain.size() + 1 && oldSelf.chain + [self.chain[self.chain.size() - 1]] == self.chain) : self.chain.size() == 1) && (!has(oldSelf.top) || self.chain[self.chain.size() - 1].id == oldSelf.top.id)) || (has(oldSelf.chain) && has(self.top) && has(oldSelf.top) && self.top.id == oldSelf.top.id && (has(self.chain) ? (self.chain.size() + 1 == oldSelf.chain.size() && oldSelf.chain.exists(r, oldSelf.chain.filter(e, e.id != r.id) == self.chain)) : oldSelf.chain.size() == 1))",message="chain changes only by appending the old top with a new top, or by removing one entry"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.top) || (has(self.top) && (self.top.id == oldSelf.top.id || (has(self.chain) && self.chain[self.chain.size() - 1].id == oldSelf.top.id)))",message="top.id changes only together with the old top appended to the chain"
+// +kubebuilder:validation:XValidation:rule="(has(self.top) == has(oldSelf.top) && (!has(self.top) || self.top.id == oldSelf.top.id) && (has(self.chain) == has(oldSelf.chain) && (!has(self.chain) || self.chain == oldSelf.chain))) || ((!has(self.attach.nodes) || self.attach.nodes.size() < 2) && (!has(oldSelf.attach.nodes) || oldSelf.attach.nodes.size() < 2))",message="top and chain do not change while two nodes are attached"
+// +kubebuilder:validation:XValidation:rule="!has(self.top) || !has(oldSelf.top) || self.top.id != oldSelf.top.id || self.top.physicalSizeKib >= oldSelf.top.physicalSizeKib",message="top.physicalSizeKib never decreases while top.id is unchanged"
 type SharedVolumeSpec struct {
 	// sharedSpaceID names the SharedSpace the LV lives in.
 	// +kubebuilder:validation:MinLength=1
@@ -158,6 +257,23 @@ type SharedVolumeSpec struct {
 	// +kubebuilder:default={}
 	// +optional
 	Attach SharedVolumeAttach `json:"attach"`
+
+	// top is, for qcow2, the writable layer. Absent on a volume created
+	// before snapshots: its LV is <rd>_<n> (docs/shared-lun-snapshots.md
+	// S3).
+	// +optional
+	Top *SharedVolumeTop `json:"top,omitempty"`
+
+	// chain is, for qcow2, the frozen layers under the top, bottom to
+	// top.
+	// +kubebuilder:validation:MaxItems=64
+	// +listType=atomic
+	// +optional
+	Chain []SharedChainEntry `json:"chain,omitempty"`
+
+	// merge is a merge in progress in the volume's writer.
+	// +optional
+	Merge *SharedVolumeMerge `json:"merge,omitempty"`
 }
 
 // SharedVolumeFinalizer holds a SharedVolume until its coordinator has
@@ -187,6 +303,28 @@ const (
 	// Absent on a volume whose extension never failed.
 	SharedVolumeConditionExtendFailed = "ExtendFailed"
 )
+
+// SharedVolumeTopStatus is the coordinator's view of a volume's top.
+type SharedVolumeTopStatus struct {
+	// id is the top's id this status describes.
+	// +kubebuilder:validation:Pattern=`^[0-9a-f]{8}$`
+	// +kubebuilder:validation:MaxLength=8
+	// +required
+	ID string `json:"id"`
+
+	// lvUUID is the top LV's UUID. Immutable while id is unchanged.
+	// +kubebuilder:validation:MaxLength=64
+	// +optional
+	LVUUID string `json:"lvUUID,omitempty"`
+
+	// physicalSizeKib is the top LV's current size.
+	// +optional
+	PhysicalSizeKib int64 `json:"physicalSizeKib,omitempty"`
+}
+
+// SharedVolumeConditionChainDeep is True while a volume's chain is deeper
+// than MaxChainDepth (docs/shared-lun-snapshots.md S17).
+const SharedVolumeConditionChainDeep = "ChainDeep"
 
 // SharedVolumePhase is the lifecycle phase of a shared volume.
 // +kubebuilder:validation:Enum=Creating;Ready;Deleting;Failed
@@ -225,6 +363,10 @@ type SharedVolumeStatus struct {
 	// +optional
 	LVUUID string `json:"lvUUID,omitempty"`
 
+	// top is the coordinator's view of spec.top.
+	// +optional
+	Top *SharedVolumeTopStatus `json:"top,omitempty"`
+
 	// conditions represent the current state of the volume.
 	// +listType=map
 	// +listMapKey=type
@@ -236,6 +378,7 @@ type SharedVolumeStatus struct {
 // +kubebuilder:subresource:status
 // +kubebuilder:resource:scope=Cluster
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || !has(oldSelf.status.lvUUID) || oldSelf.status.lvUUID.size() == 0 || (has(self.status) && has(self.status.lvUUID) && self.status.lvUUID == oldSelf.status.lvUUID)",message="status.lvUUID is immutable once set"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || !has(oldSelf.status.top) || !has(oldSelf.status.top.lvUUID) || oldSelf.status.top.lvUUID.size() == 0 || !has(self.status) || !has(self.status.top) || self.status.top.id != oldSelf.status.top.id || (has(self.status.top.lvUUID) && self.status.top.lvUUID == oldSelf.status.top.lvUUID)",message="status.top.lvUUID is immutable while status.top.id is unchanged"
 // +kubebuilder:printcolumn:name="Space",type=string,JSONPath=`.spec.sharedSpaceID`
 // +kubebuilder:printcolumn:name="Definition",type=string,JSONPath=`.spec.resourceDefinition`
 // +kubebuilder:printcolumn:name="Format",type=string,JSONPath=`.spec.format`

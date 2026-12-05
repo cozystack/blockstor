@@ -912,6 +912,47 @@ spec:
                       format: int64
                       minimum: 0
                       type: integer
+                    layers:
+                      description: |-
+                        layers is, for the qcow2 writer, the growth of frozen layers it
+                        writes: the base of an intermediate commit (8.2), apart from the
+                        top's.
+                      items:
+                        description: |-
+                          ResourceSharedLayerStatus is the growth of one frozen layer a writer
+                          writes.
+                        properties:
+                          allocatedKib:
+                            description: allocatedKib is how far into the LV the image
+                              has written.
+                            format: int64
+                            minimum: 0
+                            type: integer
+                          id:
+                            description: id is the layer's id.
+                            maxLength: 8
+                            pattern: ^[0-9a-f]{8}$
+                            type: string
+                          refreshedSizeKib:
+                            description: refreshedSizeKib is the LV size the node's
+                              mapping has.
+                            format: int64
+                            minimum: 0
+                            type: integer
+                          requestedPhysicalSizeKib:
+                            description: requestedPhysicalSizeKib is the writer's
+                              growth request.
+                            format: int64
+                            minimum: 0
+                            type: integer
+                        required:
+                        - id
+                        type: object
+                      maxItems: 4
+                      type: array
+                      x-kubernetes-list-map-keys:
+                      - id
+                      x-kubernetes-list-type: map
                     observedEpoch:
                       description: observedEpoch is the attach epoch this report was
                         made under.
@@ -945,6 +986,15 @@ spec:
                       - Activating
                       - Active
                       - Deactivating
+                      type: string
+                    topID:
+                      description: |-
+                        topID is, for qcow2, the id of the top that refreshedSizeKib,
+                        requestedPhysicalSizeKib and allocatedKib were measured on; the
+                        coordinator and the controller ignore them for any other top
+                        (docs/shared-lun-snapshots.md S21). Empty for a volume without a
+                        spec.top.
+                      maxLength: 8
                       type: string
                     volumeNumber:
                       description: |-

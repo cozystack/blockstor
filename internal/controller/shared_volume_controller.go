@@ -45,6 +45,9 @@ import (
 // +kubebuilder:rbac:groups=blockstor.org,resources=sharedvolumes,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=blockstor.org,resources=sharedvolumes/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=blockstor.org,resources=sharedvolumes/finalizers,verbs=update
+// +kubebuilder:rbac:groups=blockstor.org,resources=sharedlayers,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=blockstor.org,resources=sharedlayers/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=blockstor.org,resources=sharedlayers/finalizers,verbs=update
 // +kubebuilder:rbac:groups=blockstor.org,resources=sharedspaces,verbs=get;list;watch;update;patch
 // +kubebuilder:rbac:groups=blockstor.org,resources=sharedspaces/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=blockstor.org,resources=storagepools,verbs=get;list;watch

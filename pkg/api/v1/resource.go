@@ -574,4 +574,7 @@ type SharedAttachment struct {
 	ForwardEndpoint          string
 	Waiting                  bool
 	Holder                   string
+	// TopID is the top the growth fields were measured on
+	// (docs/shared-lun-snapshots.md S21).
+	TopID string
 }

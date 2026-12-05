@@ -1,0 +1,369 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.20.1
+  name: sharedlayers.blockstor.org
+spec:
+  group: blockstor.org
+  names:
+    kind: SharedLayer
+    listKind: SharedLayerList
+    plural: sharedlayers
+    singular: sharedlayer
+  scope: Cluster
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.sharedSpaceID
+      name: Space
+      type: string
+    - jsonPath: .spec.lvName
+      name: LV
+      type: string
+    - jsonPath: .spec.backing
+      name: Backing
+      type: string
+    - jsonPath: .status.phase
+      name: Phase
+      type: string
+    - jsonPath: .status.physicalSizeKib
+      name: Size
+      type: integer
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          SharedLayer is one frozen layer of a qcow2 chain on a shared space: an
+          LV that no consumer writes, read by the volumes whose chain lists it
+          (docs/shared-lun-snapshots.md 4.1, S2).
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: spec defines the desired state of SharedLayer
+            properties:
+              backing:
+                description: |-
+                  backing is the SharedLayer below this one, or empty. It changes only
+                  by a merge.
+                maxLength: 127
+                type: string
+              id:
+                description: 'id names the LV and the block graph''s nodes: 8 hex
+                  digits.'
+                maxLength: 8
+                pattern: ^[0-9a-f]{8}$
+                type: string
+                x-kubernetes-validations:
+                - message: id is immutable
+                  rule: self == oldSelf
+              lvName:
+                description: |-
+                  lvName is the LV's name: bsl_<id>, or <rd>_<n> for the first top of
+                  a volume older than snapshots.
+                maxLength: 127
+                minLength: 1
+                type: string
+                x-kubernetes-validations:
+                - message: lvName is immutable
+                  rule: self == oldSelf
+              merge:
+                description: merge is the record of the merge that holds this layer.
+                properties:
+                  epoch:
+                    description: epoch is the volume's attach epoch at which the record
+                      was taken.
+                    format: int64
+                    minimum: 0
+                    type: integer
+                  node:
+                    description: node is that writer.
+                    maxLength: 253
+                    minLength: 1
+                    type: string
+                  role:
+                    description: role is what the merge does to this layer.
+                    enum:
+                    - base
+                    - top
+                    - above
+                    - streamed
+                    type: string
+                  volume:
+                    description: volume is the SharedVolume whose writer runs the
+                      merge.
+                    maxLength: 253
+                    minLength: 1
+                    type: string
+                required:
+                - epoch
+                - node
+                - role
+                - volume
+                type: object
+              mergeHold:
+                description: mergeHold keeps merges off this layer until its deadline.
+                properties:
+                  reason:
+                    description: reason says why, for example HolderPending.
+                    maxLength: 64
+                    minLength: 1
+                    type: string
+                  until:
+                    description: until is when the hold expires.
+                    format: date-time
+                    type: string
+                required:
+                - reason
+                - until
+                type: object
+              origin:
+                description: origin is the volume the layer was frozen from.
+                properties:
+                  resourceDefinition:
+                    description: resourceDefinition is the definition's name as given
+                      on the wire.
+                    maxLength: 253
+                    minLength: 1
+                    type: string
+                  volumeNumber:
+                    description: volumeNumber is the volume's number in the definition.
+                    format: int32
+                    minimum: 0
+                    type: integer
+                required:
+                - resourceDefinition
+                - volumeNumber
+                type: object
+              releasing:
+                description: |-
+                  releasing are volumes that dropped this layer and have not
+                  confirmed it yet.
+                items:
+                  description: |-
+                    SharedLayerRelease is a volume that dropped the layer from its chain
+                    and whose nodes have not all confirmed the drop yet
+                    (docs/shared-lun-snapshots.md 7.2).
+                  properties:
+                    sinceEpoch:
+                      description: |-
+                        sinceEpoch is the volume's attach epoch of the write that dropped
+                        the layer.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    volume:
+                      description: volume is the SharedVolume's name.
+                      maxLength: 253
+                      minLength: 1
+                      type: string
+                  required:
+                  - sinceEpoch
+                  - volume
+                  type: object
+                maxItems: 256
+                type: array
+                x-kubernetes-list-map-keys:
+                - volume
+                x-kubernetes-list-type: map
+              removeConfirmed:
+                description: |-
+                  removeConfirmed is the second phase: set after that read found no
+                  reference. It cannot be cleared, nor removing after it.
+                type: boolean
+              removing:
+                description: |-
+                  removing is the first phase of a removal: set before the direct
+                  read that confirms nothing references the layer (S22).
+                type: boolean
+              sharedSpaceID:
+                description: sharedSpaceID names the SharedSpace the LV lives in.
+                maxLength: 63
+                minLength: 1
+                type: string
+                x-kubernetes-validations:
+                - message: sharedSpaceID is immutable
+                  rule: self == oldSelf
+              virtualSizeKib:
+                description: virtualSizeKib is the size of the image in this layer.
+                format: int64
+                minimum: 1
+                type: integer
+                x-kubernetes-validations:
+                - message: virtualSizeKib is immutable
+                  rule: self == oldSelf
+            required:
+            - id
+            - lvName
+            - sharedSpaceID
+            - virtualSizeKib
+            type: object
+            x-kubernetes-validations:
+            - message: removeConfirmed cannot be cleared
+              rule: '!has(oldSelf.removeConfirmed) || !oldSelf.removeConfirmed ||
+                (has(self.removeConfirmed) && self.removeConfirmed)'
+            - message: removeConfirmed needs removing
+              rule: '!has(self.removeConfirmed) || !self.removeConfirmed || (has(self.removing)
+                && self.removing)'
+            - message: removeConfirmed is set only in a write after the one that set
+                removing
+              rule: '!has(self.removeConfirmed) || !self.removeConfirmed || (has(oldSelf.removeConfirmed)
+                && oldSelf.removeConfirmed) || (has(oldSelf.removing) && oldSelf.removing)'
+            - message: a merge record is replaced only after it was cleared
+              rule: '!has(self.merge) || !has(oldSelf.merge) || self.merge == oldSelf.merge'
+          status:
+            description: status defines the observed state of SharedLayer
+            properties:
+              allocatedKib:
+                description: allocatedKib is the image's end, last known.
+                format: int64
+                type: integer
+              conditions:
+                description: conditions represent the current state of the layer.
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+              dependants:
+                description: dependants counts the direct dependants.
+                properties:
+                  layers:
+                    description: layers whose backing this layer is.
+                    format: int32
+                    type: integer
+                  snapshots:
+                    description: snapshots that name this layer.
+                    format: int32
+                    type: integer
+                  volumes:
+                    description: volumes whose top this layer directly backs.
+                    format: int32
+                    type: integer
+                type: object
+              growthClosedEpoch:
+                description: |-
+                  growthClosedEpoch is the epoch of the merge record after which the
+                  coordinator extends the LV no more (S25).
+                format: int64
+                type: integer
+              lvUUID:
+                description: lvUUID is the LV's UUID. Set once.
+                maxLength: 64
+                type: string
+              permission:
+                description: permission is what the coordinator last set on the LV
+                  (S5).
+                enum:
+                - r
+                - rw
+                type: string
+              phase:
+                description: phase is the lifecycle phase.
+                enum:
+                - Freezing
+                - Ready
+                - Merging
+                - Removing
+                type: string
+              physicalSizeKib:
+                description: physicalSizeKib is the LV's size.
+                format: int64
+                type: integer
+              writeGeneration:
+                description: |-
+                  writeGeneration is raised whenever a base record on this layer is
+                  cleared (S25).
+                format: int64
+                type: integer
+            type: object
+            x-kubernetes-validations:
+            - message: writeGeneration never decreases
+              rule: '!has(oldSelf.writeGeneration) || (has(self.writeGeneration) &&
+                self.writeGeneration >= oldSelf.writeGeneration)'
+        required:
+        - spec
+        type: object
+        x-kubernetes-validations:
+        - message: status.lvUUID is immutable once set
+          rule: '!has(oldSelf.status) || !has(oldSelf.status.lvUUID) || oldSelf.status.lvUUID.size()
+            == 0 || (has(self.status) && has(self.status.lvUUID) && self.status.lvUUID
+            == oldSelf.status.lvUUID)'
+        - message: the name is <sharedSpaceID>.<id>
+          rule: self.metadata.name == self.spec.sharedSpaceID + '.' + self.spec.id
+    served: true
+    storage: true
+    subresources:
+      status: {}

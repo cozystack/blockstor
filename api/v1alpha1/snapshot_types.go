@@ -169,6 +169,30 @@ type SnapshotSpec struct {
 	// keeps an aborted snapshot definition failed for good.
 	// +optional
 	AbortReason string `json:"abortReason,omitempty"`
+
+	// sharedLayers are, for a snapshot of volumes in a shared qcow2
+	// pool, the frozen layer each volume's snapshot names. Written by
+	// the controller when the snapshot is taken and when a merge
+	// repoints it (docs/shared-lun-snapshots.md 4.1).
+	// +kubebuilder:validation:MaxItems=128
+	// +listType=map
+	// +listMapKey=volumeNumber
+	// +optional
+	SharedLayers []SnapshotSharedLayer `json:"sharedLayers,omitempty"`
+}
+
+// SnapshotSharedLayer is the layer a snapshot names for one volume.
+type SnapshotSharedLayer struct {
+	// volumeNumber is the volume's number in the definition.
+	// +kubebuilder:validation:Minimum=0
+	// +required
+	VolumeNumber int32 `json:"volumeNumber"`
+
+	// layer is the SharedLayer's name.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=127
+	// +required
+	Layer string `json:"layer"`
 }
 
 // SnapshotLUKSKey is the wrapped password of one source replica's volume.
