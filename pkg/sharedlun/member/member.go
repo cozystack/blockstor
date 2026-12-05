@@ -296,9 +296,11 @@ type Runner struct {
 	unwatched atomic.Pointer[string]
 
 	// checkMu guards checkStreak: per space, the checks in a row that
-	// reached no decision.
-	checkMu     sync.Mutex
-	checkStreak map[string]int
+	// reached no decision, and registerWait: per space, the registers in
+	// a row that failed and when the next may run.
+	checkMu      sync.Mutex
+	checkStreak  map[string]int
+	registerWait map[string]registerRetry
 
 	leaseMu   sync.Mutex
 	leaseSeen map[string]leaseObservation

@@ -50,9 +50,9 @@ const (
 	prStatusRetryPath      = 0xe0000
 	prStatusPathFastFailed = 0xf0000
 
-	// prFlagIgnoreKey is PR_FL_IGNORE_KEY. It is never set: a register
-	// that ignored the old key would succeed for any initiator, so the
-	// registration check would always pass.
+	// prFlagIgnoreKey is PR_FL_IGNORE_KEY, REGISTER AND IGNORE EXISTING
+	// KEY. Only Replace sets it: a register that ignored the old key
+	// succeeds for any initiator, so the registration check never does.
 	prFlagIgnoreKey = 1
 )
 
@@ -88,6 +88,11 @@ type (
 // this initiator holds the key.
 func registerArg(oldKey, newKey uint64) prRegistration {
 	return prRegistration{OldKey: oldKey, NewKey: newKey}
+}
+
+// replaceArg is the argument of Replace: newKey with PR_FL_IGNORE_KEY.
+func replaceArg(newKey uint64) prRegistration {
+	return prRegistration{NewKey: newKey, Flags: prFlagIgnoreKey}
 }
 
 func reserveArg(key uint64) prReservation {

@@ -104,6 +104,12 @@ type Device interface {
 	// With oldKey == newKey it changes nothing and answers ErrConflict
 	// unless this initiator is registered with that key.
 	Register(oldKey, newKey uint64) error
+	// Replace registers newKey for this initiator whatever key it holds,
+	// with REGISTER AND IGNORE EXISTING KEY: the registration of this
+	// node's own nexus, which may still hold a key the target kept from
+	// an earlier space on the LUN. Never a check: it succeeds for any
+	// initiator.
+	Replace(newKey uint64) error
 	// Reserve takes the reservation of type 7 under key.
 	Reserve(key uint64) error
 	// PreemptAbort removes every registration of victim and aborts the

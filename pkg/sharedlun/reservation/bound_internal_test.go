@@ -82,6 +82,42 @@ func TestTheNoRetryRegisterIsAPersistentReserveOut(t *testing.T) {
 	}
 }
 
+// The path add's replace is PERSISTENT RESERVE OUT, REGISTER AND IGNORE
+// EXISTING KEY: service action 06h, the reservation key zero (ignored)
+// and the new key, APTPL set, sent once with PathRegisterTimeout.
+func TestTheNoRetryReplaceIgnoresTheExistingKey(t *testing.T) {
+	t.Parallel()
+
+	var (
+		gotCDB, gotParams []byte
+		gotTimeout        time.Duration
+	)
+
+	run := func(cdb, buf []byte, _ bool, timeout time.Duration) (byte, []byte, int, error) {
+		gotCDB, gotParams, gotTimeout = cdb, buf, timeout
+
+		return 0, nil, 0, nil
+	}
+
+	err := replaceNoRetry(run, 0xB5000000AA000002)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	wantCDB := []byte{0x5F, 0x06, 0, 0, 0, 0, 0, 0, 24, 0}
+	if !bytes.Equal(gotCDB, wantCDB) {
+		t.Errorf("CDB % x, want % x", gotCDB, wantCDB)
+	}
+
+	wantParams := make([]byte, 24)
+	copy(wantParams[8:16], []byte{0xB5, 0, 0, 0, 0xAA, 0, 0, 2})
+	wantParams[20] = 0x01
+
+	if !bytes.Equal(gotParams, wantParams) || gotTimeout != PathRegisterTimeout {
+		t.Errorf("parameters % x (want % x), timeout %v", gotParams, wantParams, gotTimeout)
+	}
+}
+
 // sysPath lays out a SCSI disk name whose device sits under parent (a
 // path below /sys/devices), with its command timeout, which the bound
 // does not use, and its error-handler timeout.
