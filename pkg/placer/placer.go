@@ -53,16 +53,38 @@ import (
 type CapacityShortfallError struct {
 	RequiredKib int64
 	MaxFreeKib  int64
+	// VirtualKib is set when RequiredKib is the LV a qcow2 volume of
+	// this virtual size starts with (docs/shared-lun-qcow2.md 4.2): the
+	// space's growth policy, not the volume's size, is what does not fit.
+	VirtualKib int64
 }
 
 // Error formats the actionable shortfall message. Format is stable:
 // "not enough free capacity on candidate pools: required N KiB, max free M KiB".
 // Operators grep for the prefix; tools surface the numbers verbatim.
 func (e *CapacityShortfallError) Error() string {
-	return fmt.Sprintf(
+	msg := fmt.Sprintf(
 		"not enough free capacity on candidate pools: required %d KiB, max free %d KiB",
 		e.RequiredKib, e.MaxFreeKib,
 	)
+
+	if reason := e.Qcow2Reason(); reason != "" {
+		msg += " (" + reason + ")"
+	}
+
+	return msg
+}
+
+// Qcow2Reason names why a qcow2 volume needs more than its virtual size,
+// or is empty when the shortfall is the volume's size.
+func (e *CapacityShortfallError) Qcow2Reason() string {
+	if e.VirtualKib <= 0 {
+		return ""
+	}
+
+	return fmt.Sprintf("a qcow2 volume of %d KiB starts with an LV of %d KiB: the space's extendBelowMiB "+
+		"plus minExtendStepMiB, at most its cap, the fully allocated image plus the larger of 1 %% of the "+
+		"virtual size and suspendBelowMiB", e.VirtualKib, e.RequiredKib)
 }
 
 // OversubRatioKind names which over-subscription cap a pool tripped on.
@@ -327,6 +349,7 @@ type placePlan struct {
 	disabled          map[string]struct{}
 	requiredKib       int64
 	maxFreeKib        int64
+	qcow2Floor        int64
 	capacityShortfall bool
 	// oversubShortfall carries the closest-miss over-subscription
 	// rejection from candidatePools. Surfaced by Place when no pool
@@ -351,10 +374,18 @@ func (pl *placePlan) shortfallError() error {
 		return pl.oversubShortfall
 	}
 
-	return &CapacityShortfallError{
-		RequiredKib: pl.requiredKib,
-		MaxFreeKib:  pl.maxFreeKib,
+	return pl.floorShortfall()
+}
+
+// floorShortfall is the CapacityShortfallError of the plan: what the
+// closest pool rejected by the floor needed, and for a qcow2 pool the
+// virtual size that floor comes from.
+func (pl *placePlan) floorShortfall() *CapacityShortfallError {
+	if pl.qcow2Floor > 0 {
+		return &CapacityShortfallError{RequiredKib: pl.qcow2Floor, MaxFreeKib: pl.maxFreeKib, VirtualKib: pl.requiredKib}
 	}
+
+	return &CapacityShortfallError{RequiredKib: pl.requiredKib, MaxFreeKib: pl.maxFreeKib}
 }
 
 // partialShortfall is the error a placement that fell short of want
@@ -374,10 +405,7 @@ func (pl *placePlan) partialShortfall(placed, want int) error {
 	}
 
 	if pl.maxFreeKib > 0 {
-		return &CapacityShortfallError{
-			RequiredKib: pl.requiredKib,
-			MaxFreeKib:  pl.maxFreeKib,
-		}
+		return pl.floorShortfall()
 	}
 
 	if pl.oversubShortfall != nil {
@@ -412,6 +440,7 @@ func (p *Placer) buildPlan(ctx context.Context, rdName string, filter *apiv1.Aut
 		return &placePlan{
 			requiredKib:       requiredKib,
 			maxFreeKib:        gates.maxFreeBelow,
+			qcow2Floor:        gates.qcow2FloorBelow,
 			capacityShortfall: true,
 			oversubShortfall:  gates.oversubBest,
 		}, nil
@@ -502,6 +531,7 @@ func (p *Placer) assemblePlan(ctx context.Context, rdName string, filter *apiv1.
 		disabled:         disabled,
 		requiredKib:      requiredKib,
 		maxFreeKib:       gates.maxFreeBelow,
+		qcow2Floor:       gates.qcow2FloorBelow,
 		oversubShortfall: gates.oversubBest,
 	}, nil
 }
@@ -1208,7 +1238,10 @@ func (p *Placer) applyNotPlaceWith(ctx context.Context, rdName string, filter *a
 // ratio to tune.
 type candidateGates struct {
 	maxFreeBelow int64
-	oversubBest  *OversubscriptionShortfallError
+	// qcow2FloorBelow is the initial LV size the pool of maxFreeBelow
+	// needed when it is a qcow2 pool; zero otherwise.
+	qcow2FloorBelow int64
+	oversubBest     *OversubscriptionShortfallError
 }
 
 // candidatePools returns the pool set eligible for a placement, after
@@ -1302,17 +1335,22 @@ func applyCapacityAndOversubGates(all []apiv1.StoragePool, filter *apiv1.AutoSel
 		// pool race seen in 7.15 e2e. A qcow2 pool takes from its
 		// volume group only the volume's initial allocation; its
 		// virtual size is the over-subscription gate's (QN5).
-		floor := minFreeKib
+		floor, qcow2 := minFreeKib, false
 
 		if pool.ProviderKind == apiv1.StoragePoolKindSharedLVMQcow2 {
 			if initial, ok := floors[pool.SharedSpaceID]; ok {
-				floor = initial
+				floor, qcow2 = initial, true
 			}
 		}
 
 		if minFreeKib > 0 && pool.FreeCapacity < floor {
-			if pool.FreeCapacity > gates.maxFreeBelow {
+			if pool.FreeCapacity >= gates.maxFreeBelow {
 				gates.maxFreeBelow = pool.FreeCapacity
+				gates.qcow2FloorBelow = 0
+
+				if qcow2 {
+					gates.qcow2FloorBelow = floor
+				}
 			}
 
 			continue
