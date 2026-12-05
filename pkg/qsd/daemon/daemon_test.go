@@ -222,6 +222,8 @@ type busExec struct {
 	mu    sync.Mutex
 	calls []string
 	disk  bool
+	// onAdd runs after a device is put on the bus.
+	onAdd func()
 }
 
 func (b *busExec) Run(_ context.Context, name string, args ...string) ([]byte, error) {
@@ -234,6 +236,10 @@ func (b *busExec) Run(_ context.Context, name string, args ...string) ([]byte, e
 	switch {
 	case len(args) == 6 && args[1] == "add":
 		addBusDevice(dev, args[3], b.disk)
+
+		if b.onAdd != nil {
+			b.onAdd()
+		}
 	case len(args) == 3 && args[1] == "del":
 		_ = os.RemoveAll(filepath.Join(dev, args[2]))
 	}
@@ -589,13 +595,22 @@ func TestStaleSocketIsReplaced(t *testing.T) {
 	h.mgr.Kill(d)
 }
 
+// A device put on the bus whose disk does not appear is taken off
+// again and the daemon stopped. The wait for the disk ends when the
+// caller's context ends, cancelled once the device is on the bus, as a
+// start timeout would end it: no timer races the daemon's start on a
+// loaded machine.
 func TestAttachRollsBackWhenNoDiskAppears(t *testing.T) {
 	h := newHarness(t, behaviour{})
 	h.exec.disk = false
-	h.mgr.StartTimeout = 100 * time.Millisecond
 
-	_, _, err := h.mgr.Attach(context.Background(), &h.spec)
-	if !errors.Is(err, context.DeadlineExceeded) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	h.exec.onAdd = cancel
+
+	_, _, err := h.mgr.Attach(ctx, &h.spec)
+	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("err = %v", err)
 	}
 
