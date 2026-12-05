@@ -332,6 +332,9 @@ func serve(t *testing.T, health server.Health) *rig {
 		Store: supervisor.Store{Root: root}, Permits: r.perms, Daemons: r.node, Host: r.node, DM: r.node,
 		Layout: daemon.Layout{Root: root}, Retry: time.Hour, Poll: time.Hour, FastPoll: time.Hour,
 		Stall: 50 * time.Millisecond, DaemonStall: 500 * time.Millisecond, QMPTimeout: 100 * time.Millisecond,
+		// No opener ever holds a standby device here; the default would
+		// disarm an armed one while a slow run is still between calls.
+		DisarmAfter: time.Hour,
 	}
 
 	err = sup.Start(ctx)
