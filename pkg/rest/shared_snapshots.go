@@ -328,7 +328,9 @@ func writeSharedInUse(w http.ResponseWriter, rd, message string) {
 // restoreSharedVolumes creates the SharedVolumes of rd restored from the
 // shared snapshot snap (docs/shared-lun-snapshots.md S10), before any of
 // rd's replicas is placed: the volume controller then finds them and
-// creates none. Each goes with rd. A refusal wraps take.ErrRestoreRefused.
+// creates none. Each goes with rd. A refusal wraps take.ErrRestoreRefused
+// and takes back the volumes restored before it, so that a retry starts
+// clean.
 func (s *Server) restoreSharedVolumes(ctx context.Context, rd string, snap *apiv1.Snapshot) error {
 	shared, ok := s.Store.(store.SharedStore)
 	if !ok {
@@ -345,23 +347,47 @@ func (s *Server) restoreSharedVolumes(ctx context.Context, rd string, snap *apiv
 		Name: naming.Key(rd), UID: types.UID(def.UUID),
 	}
 
+	type restored struct {
+		from   string
+		target *take.Target
+	}
+
+	var done []restored
+
 	for i := range snap.VolumeDefinitions {
 		vd := &snap.VolumeDefinitions[i]
 
 		idx := slices.IndexFunc(snap.SharedLayers, func(l apiv1.SnapshotSharedLayer) bool { return l.VolumeNumber == vd.VolumeNumber })
 		if idx < 0 {
-			return fmt.Errorf("%w: snapshot %s names no layer of volume %d", take.ErrRestoreRefused, snap.Name, vd.VolumeNumber)
+			err = fmt.Errorf("%w: snapshot %s names no layer of volume %d", take.ErrRestoreRefused, snap.Name, vd.VolumeNumber)
+
+			break
 		}
 
-		err = take.Restore(ctx, shared, snap.SharedLayers[idx].Layer, &take.Target{
+		next := restored{from: snap.SharedLayers[idx].Layer, target: &take.Target{
 			Definition: rd, VolumeNumber: vd.VolumeNumber, VirtualSizeKib: vd.SizeKib, Owner: owner,
-		}, rand.Reader)
+		}}
+
+		err = take.Restore(ctx, shared, next.from, next.target, rand.Reader)
 		if err != nil {
-			return fmt.Errorf("restore volume %d of %s: %w", vd.VolumeNumber, rd, err)
+			err = fmt.Errorf("restore volume %d of %s: %w", vd.VolumeNumber, rd, err)
+
+			break
 		}
+
+		done = append(done, next)
 	}
 
-	return nil
+	if err == nil {
+		return nil
+	}
+
+	errs := []error{err}
+	for _, back := range done {
+		errs = append(errs, take.Unrestore(ctx, shared, back.from, back.target))
+	}
+
+	return errors.Join(errs...)
 }
 
 // showSharedSnapshotNodes fills the nodes of every shared snapshot in

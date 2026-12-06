@@ -185,6 +185,34 @@ func newVolume(ctx context.Context, shared store.SharedStore, src *crdv1alpha1.S
 	}, nil
 }
 
+// Unrestore takes back the volume a restore from the layer named made
+// for target, while no node was ever granted it: the undo of a restore
+// of several volumes when a later one is refused (S10, S22). A volume
+// that is not that restore's, or is gone, is left as it is.
+func Unrestore(ctx context.Context, shared store.SharedStore, from string, target *Target) error {
+	name := store.SharedVolumeName(target.Definition, target.VolumeNumber)
+
+	found, err := shared.SharedVolumes().GetDirect(ctx, name)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil
+	}
+
+	if err != nil {
+		return fmt.Errorf("read shared volume %s: %w", name, err)
+	}
+
+	if found.Labels[LabelRestoredFrom] != from || found.Spec.Attach.Epoch != 0 {
+		return nil
+	}
+
+	err = shared.SharedVolumes().Delete(ctx, name)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return fmt.Errorf("take back shared volume %s: %w", name, err)
+	}
+
+	return nil
+}
+
 // ours accepts a volume of that name only when an earlier try of this
 // restore created it.
 func ours(ctx context.Context, shared store.SharedStore, name, from string, chain []crdv1alpha1.SharedChainEntry,

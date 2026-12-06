@@ -255,3 +255,56 @@ func TestRestoreOfABrokenChain(t *testing.T) {
 		t.Fatalf("%v", err)
 	}
 }
+
+// S10, review r1 MINOR 10: the undo of a restore takes back its own
+// volume while no node was ever granted it, and leaves a granted one,
+// one another restore made, and a gone one.
+func TestUnrestoreTakesBackOnlyItsOwnUngrantedVolume(t *testing.T) {
+	t.Parallel()
+
+	target := &take.Target{Definition: "pvc-2", VolumeNumber: 0}
+
+	for name, tc := range map[string]struct {
+		from    string
+		granted bool
+		gone    bool
+	}{
+		"its own":         {from: layer.ObjectName(space, idA), gone: true},
+		"granted":         {from: layer.ObjectName(space, idA), granted: true},
+		"another restore": {from: layer.ObjectName(space, idB)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			st := setup(t, nil)
+			frozenLayer(t, st, idA, "", nil)
+
+			if err := restore(t, st, idA); err != nil {
+				t.Fatal(err)
+			}
+
+			if tc.granted {
+				_, err := st.SharedVolumes().UpdateAttach(t.Context(), restored,
+					func(*crdv1alpha1.SharedVolume) (crdv1alpha1.SharedVolumeAttach, bool, error) {
+						return crdv1alpha1.SharedVolumeAttach{Epoch: 1, Nodes: []string{"n1"}, WriterNode: "n1"}, true, nil
+					})
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			if err := take.Unrestore(t.Context(), st, tc.from, target); err != nil {
+				t.Fatal(err)
+			}
+
+			_, err := st.SharedVolumes().Get(t.Context(), restored)
+			if gone := errors.Is(err, store.ErrNotFound); gone != tc.gone {
+				t.Fatalf("gone %v: %v", gone, err)
+			}
+
+			if err := take.Unrestore(t.Context(), st, tc.from, target); err != nil {
+				t.Fatalf("again: %v", err)
+			}
+		})
+	}
+}

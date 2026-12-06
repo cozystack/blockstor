@@ -398,6 +398,57 @@ func TestSharedSnapshotRestoreVolumeDefinition(t *testing.T) {
 	}
 }
 
+// S10, S22, review r1 MINOR 10: a restore of a two-volume snapshot whose
+// second layer is being removed refuses FAIL_IN_USE and leaves neither
+// volume, so a retry starts clean.
+func TestASharedRestoreRefusedForOneVolumeLeavesNone(t *testing.T) {
+	st := seedQcow2Definition(t, nil)
+	seedTakenSnapshot(t, st, false)
+
+	second := layer.ObjectName("san-a", "0000000e")
+
+	err := st.SharedLayers().Create(t.Context(), &crdv1alpha1.SharedLayer{
+		ObjectMeta: metav1.ObjectMeta{Name: second},
+		Spec: crdv1alpha1.SharedLayerSpec{
+			SharedSpaceID: "san-a", ID: "0000000e", LVName: layer.LVName("0000000e"), VirtualSizeKib: 1 << 20, Removing: true,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	snap, err := st.Snapshots().Get(t.Context(), "pvc-q", "s1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	snap.VolumeDefinitions = append(snap.VolumeDefinitions, apiv1.SnapshotVolumeDef{VolumeNumber: 1, SizeKib: 1 << 20})
+	snap.SharedLayers = append(snap.SharedLayers, apiv1.SnapshotSharedLayer{VolumeNumber: 1, Layer: second})
+
+	if err := st.Snapshots().Update(t.Context(), &snap); err != nil {
+		t.Fatal(err)
+	}
+
+	err = st.ResourceDefinitions().Create(t.Context(), &apiv1.ResourceDefinition{Name: "pvc-r", LayerStack: []string{apiv1.LayerKindStorage}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	base, stop := startServerWithStore(t, st)
+	defer stop()
+
+	code, body := sharedCall(t, http.MethodPost, base+"/v1/resource-definitions/pvc-q/snapshot-restore-volume-definition/s1", `{"to_resource":"pvc-r"}`)
+	if code != http.StatusConflict || !strings.Contains(body, "refused") {
+		t.Fatalf("restore: %d %s", code, body)
+	}
+
+	for vn := range int32(2) {
+		if _, err := st.SharedVolumes().Get(t.Context(), store.SharedVolumeName("pvc-r", vn)); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("volume %d left behind: %v", vn, err)
+		}
+	}
+}
+
 // S10, S12: the resource restore onto a member node that held no replica
 // places the replica in the space's pool there, over the restored volume.
 func TestSharedSnapshotRestoreResource(t *testing.T) {
