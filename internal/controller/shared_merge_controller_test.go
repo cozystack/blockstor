@@ -150,6 +150,20 @@ func TestSharedMergeRunsTheFlowOfACommit(t *testing.T) {
 	mergeLayerStatus(t, cli, mergeBase, func(s *blockstoriov1alpha1.SharedLayerStatus) {
 		s.Permission = blockstoriov1alpha1.SharedLayerPermissionReadWrite
 	})
+
+	// 8.2, before the job: no spec.merge until the base is extended to
+	// the writer's estimate.
+	if res := reconcileMerge(t, cli); res.RequeueAfter == 0 || takeVolume(t, cli).Spec.Merge != nil {
+		t.Fatalf("started without an estimate: %+v", res)
+	}
+
+	estimateReport(t, cli, 3, 8192)
+
+	if reconcileMerge(t, cli); takeVolume(t, cli).Spec.Merge != nil {
+		t.Fatal("started before the base was extended")
+	}
+
+	mergeLayerStatus(t, cli, mergeBase, func(s *blockstoriov1alpha1.SharedLayerStatus) { s.PhysicalSizeKib = 8192 })
 	reconcileMerge(t, cli)
 
 	vol := takeVolume(t, cli)

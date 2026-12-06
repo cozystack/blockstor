@@ -18,10 +18,17 @@ import (
 func mergeNow() time.Time { return time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC) }
 
 // observed is the writer's report at epoch, released at released.
+// estimateKib is what the writer of observed() asks for the base of a
+// commit of B into A before the job (8.2).
+const estimateKib = 4096
+
 func observed(epoch, released int64) attach.Reports {
 	return attach.Reports{writer: {
 		Node: writer, Online: true, Present: true, NodeExists: true,
-		Shared: &crdv1alpha1.ResourceSharedStatus{ObservedEpoch: epoch, ReleasedEpoch: released},
+		Shared: &crdv1alpha1.ResourceSharedStatus{
+			ObservedEpoch: epoch, ReleasedEpoch: released,
+			Layers: []crdv1alpha1.ResourceSharedLayerStatus{{ID: "0000000a", RequestedPhysicalSizeKib: estimateKib}},
+		},
 	}}
 }
 

@@ -34,6 +34,10 @@ func mergeStore(t *testing.T, mutate ...func(*crdv1alpha1.SharedVolume)) *store.
 	}
 
 	for _, l := range []crdv1alpha1.SharedLayer{frozen("0000000a", ""), frozen("0000000b", "0000000a")} {
+		// Extended to the estimate observed() reports (8.2, before the
+		// job).
+		l.Status.PhysicalSizeKib = estimateKib
+
 		err = mem.SharedLayers().Create(ctx, &l)
 		if err != nil {
 			t.Fatal(err)

@@ -50,6 +50,10 @@ const (
 	// MergeWaitingForPermissions: the coordinator has not recorded rw on
 	// the base and the layer above yet.
 	MergeWaitingForPermissions MergeStep = "WaitingForPermissions"
+	// MergeWaitingForExtension: a commit's base is not extended yet to
+	// the writer's estimate of what the commit adds (8.2, before the
+	// job).
+	MergeWaitingForExtension MergeStep = "WaitingForExtension"
 	// MergeStarted: the volume's spec.merge was written (epoch +1).
 	MergeStarted MergeStep = "Started"
 	// MergeRunning: the volume's spec.merge asks for the job.
@@ -152,7 +156,7 @@ func StepMerge(ctx context.Context, shared store.SharedStore, reports attach.Rep
 	case closing(layers, m):
 		return closeRecords(ctx, shared, m, layers)
 	case vol.Spec.Merge == nil && vol.Spec.Attach.Epoch == m.Epoch:
-		return startMerge(ctx, shared, &vol, layers, m, now)
+		return startMerge(ctx, shared, &vol, layers, reports, m, now)
 	case vol.Spec.Merge != nil && sameMerge(vol.Spec.Merge, &vol, layers, m):
 		lost, err := unfenced(ctx, shared, &vol, m)
 		if err != nil {
@@ -182,7 +186,7 @@ func StepMerge(ctx context.Context, shared store.SharedStore, reports attach.Rep
 // re-check closes the records instead: no spec.merge was written at
 // their epoch, so no job ran under them.
 func startMerge(ctx context.Context, shared store.SharedStore, vol *crdv1alpha1.SharedVolume,
-	layers map[string]*crdv1alpha1.SharedLayer, m *Merge, now time.Time,
+	layers map[string]*crdv1alpha1.SharedLayer, reports attach.Reports, m *Merge, now time.Time,
 ) (MergeState, error) {
 	hold := held(layers, now)
 	if hold != nil {
@@ -224,7 +228,44 @@ func startMerge(ctx context.Context, shared store.SharedStore, vol *crdv1alpha1.
 		return state, err
 	}
 
+	if !extended(vol, layers, reports, m) {
+		return MergeState{Step: MergeWaitingForExtension}, nil
+	}
+
 	return MergeState{Step: MergeStarted}, writeMerge(ctx, shared, volumeMerge(vol, layers, m), m)
+}
+
+// extended reports whether a commit's base was extended to the estimate
+// its writer reported at the volume's epoch (8.2, before the job), or to
+// the volume's cap when the estimate is past it. A stream grows the top
+// by its own round trip and waits for nothing here.
+func extended(vol *crdv1alpha1.SharedVolume, layers map[string]*crdv1alpha1.SharedLayer, reports attach.Reports,
+	m *Merge,
+) bool {
+	if m.Kind != crdv1alpha1.SharedVolumeMergeCommit {
+		return true
+	}
+
+	base, ok := layers[m.Layer]
+	rep, found := reports.Lookup(m.Node)
+
+	if !ok || !found || rep.Shared == nil || rep.Shared.ObservedEpoch != vol.Spec.Attach.Epoch {
+		return false
+	}
+
+	i := slices.IndexFunc(rep.Shared.Layers, func(l crdv1alpha1.ResourceSharedLayerStatus) bool {
+		return l.ID == base.Spec.ID
+	})
+	if i < 0 || rep.Shared.Layers[i].RequestedPhysicalSizeKib == 0 {
+		return false
+	}
+
+	target := rep.Shared.Layers[i].RequestedPhysicalSizeKib
+	if limit := vol.Spec.MaxPhysicalSizeKib; limit > 0 {
+		target = min(target, limit)
+	}
+
+	return base.Status.PhysicalSizeKib >= target
 }
 
 // writeMerge writes the volume's spec.merge under a new epoch, on a fresh
