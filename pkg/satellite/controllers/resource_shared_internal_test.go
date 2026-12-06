@@ -31,6 +31,7 @@ import (
 
 	blockstoriov1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	"github.com/cozystack/blockstor/pkg/sharedlun/attacher"
+	"github.com/cozystack/blockstor/pkg/sharedlun/member"
 	"github.com/cozystack/blockstor/pkg/sharedlun/vg"
 )
 
@@ -228,5 +229,40 @@ func TestTheSweepAndTheSyncsShareTheGuard(t *testing.T) {
 	sweeper, syncer := sharedAttacher(nil, cfg), sharedAttacher(nil, &copied)
 	if sweeper.Guards == nil || sweeper.Guards != syncer.Guards {
 		t.Fatalf("guards %p and %p", sweeper.Guards, syncer.Guards)
+	}
+}
+
+// skippingSweeper skips the pass of one space and sweeps the others.
+type skippingSweeper struct{ skip string }
+
+func (skippingSweeper) ReportLostLeftovers(context.Context) error { return nil }
+
+func (s skippingSweeper) Sweep(_ context.Context, spaceID string) error {
+	if spaceID == s.skip {
+		return attacher.ErrSweepSkipped
+	}
+
+	return nil
+}
+
+// D23, review r3 B1: a skipped pass leaves its space unmarked, so the
+// node does not register its key while an orphan of the space may
+// still be mapped; a pass that ran marks it.
+func TestASkippedSweepLeavesItsSpaceUnswept(t *testing.T) {
+	t.Parallel()
+
+	r, _ := sharedTestReconciler(t)
+	swept := &member.Swept{}
+
+	sweepShared(t.Context(), r.Client, skippingSweeper{skip: "san-a"}, "node-a", swept)
+
+	if swept.Done("san-a") {
+		t.Fatal("a skipped pass marked its space swept")
+	}
+
+	sweepShared(t.Context(), r.Client, skippingSweeper{}, "node-a", swept)
+
+	if !swept.Done("san-a") {
+		t.Fatal("a pass that ran left its space unmarked")
 	}
 }

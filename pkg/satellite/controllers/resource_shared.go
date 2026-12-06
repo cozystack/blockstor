@@ -312,55 +312,66 @@ func (r *ResourceReconciler) enqueueForSharedVolume(_ context.Context, obj clien
 	}}
 }
 
+// sharedSweeper is what a pass of the orphan sweep runs.
+type sharedSweeper interface {
+	ReportLostLeftovers(ctx context.Context) error
+	Sweep(ctx context.Context, spaceID string) error
+}
+
+// sweepShared is one pass of the orphan sweep over the shared spaces of
+// node's pools. Only a pass that ran marks its space swept: a skipped or
+// failed one leaves the space unmarked, and the node's key waits for a
+// pass that ran (D23).
+func sweepShared(ctx context.Context, c client.Reader, att sharedSweeper, node string, swept *member.Swept) {
+	logger := log.Log.WithName("shared-sweep")
+
+	var pools blockstoriov1alpha1.StoragePoolList
+
+	err := c.List(ctx, &pools)
+	if err != nil {
+		return
+	}
+
+	// docs/storage-pool-lost.md 4.2: what this node still has of a lost
+	// space, read from its own devices and records only.
+	err = att.ReportLostLeftovers(ctx)
+	if err != nil {
+		logger.Info("report the leftovers of lost spaces", "err", err.Error())
+	}
+
+	seen := map[string]bool{}
+
+	for i := range pools.Items {
+		pool := &pools.Items[i]
+		if !naming.Same(pool.Spec.NodeName, node) || !apiv1.IsSharedPoolKind(pool.Spec.ProviderKind) ||
+			pool.Spec.SharedSpaceID == "" || seen[pool.Spec.SharedSpaceID] {
+			continue
+		}
+
+		seen[pool.Spec.SharedSpaceID] = true
+
+		err = att.Sweep(ctx, pool.Spec.SharedSpaceID)
+		if err != nil {
+			logger.Info("sweep", "space", pool.Spec.SharedSpaceID, "err", err.Error())
+
+			continue
+		}
+
+		swept.Mark(pool.Spec.SharedSpaceID)
+	}
+}
+
 // addSharedSweep registers the orphan sweep of D23. Runnables start once
 // the caches synced; every kill rests on a direct read on top of that.
 func addSharedSweep(mgr manager.Manager, cfg *Config, swept *member.Swept) error {
 	att := sharedAttacher(mgr.GetClient(), cfg)
-	logger := log.Log.WithName("shared-sweep")
-
-	sweep := func(ctx context.Context) {
-		var pools blockstoriov1alpha1.StoragePoolList
-
-		err := mgr.GetClient().List(ctx, &pools)
-		if err != nil {
-			return
-		}
-
-		// docs/storage-pool-lost.md 4.2: what this node still has of a
-		// lost space, read from its own devices and records only.
-		err = att.ReportLostLeftovers(ctx)
-		if err != nil {
-			logger.Info("report the leftovers of lost spaces", "err", err.Error())
-		}
-
-		seen := map[string]bool{}
-
-		for i := range pools.Items {
-			pool := &pools.Items[i]
-			if !naming.Same(pool.Spec.NodeName, cfg.NodeName) || !apiv1.IsSharedPoolKind(pool.Spec.ProviderKind) ||
-				pool.Spec.SharedSpaceID == "" || seen[pool.Spec.SharedSpaceID] {
-				continue
-			}
-
-			seen[pool.Spec.SharedSpaceID] = true
-
-			err = att.Sweep(ctx, pool.Spec.SharedSpaceID)
-			if err != nil {
-				logger.Info("sweep", "space", pool.Spec.SharedSpaceID, "err", err.Error())
-
-				continue
-			}
-
-			swept.Mark(pool.Spec.SharedSpaceID)
-		}
-	}
 
 	runnable := manager.RunnableFunc(func(ctx context.Context) error {
 		ticker := time.NewTicker(sharedSweepInterval)
 		defer ticker.Stop()
 
 		for {
-			sweep(ctx)
+			sweepShared(ctx, mgr.GetClient(), att, cfg.NodeName, swept)
 
 			select {
 			case <-ctx.Done():

@@ -97,6 +97,10 @@ type Attacher struct {
 	// SyncTimeout bounds a sync's pass, and so how long it holds its
 	// space's guard; DefaultSyncTimeout when zero.
 	SyncTimeout time.Duration
+	// SweepWait bounds how long a sweep waits for the running syncs of
+	// its space to leave, new ones held behind it; DefaultSweepWait when
+	// zero.
+	SweepWait time.Duration
 	// Now is the clock; time.Now when nil.
 	Now func() time.Time
 	// Log is the logger.
@@ -108,6 +112,16 @@ type Attacher struct {
 // 180 s worker timeout, well above a switchover (docs/shared-lun-qcow2.md
 // 9.2).
 const DefaultDrainAfter = 30 * time.Second
+
+// DefaultSweepWait is how long a sweep waits for the running syncs of its
+// space: a pass of a sync takes seconds, so only a sync that hangs on its
+// LUN outlasts it.
+const DefaultSweepWait = 20 * time.Second
+
+// ErrSweepSkipped is a sweep's pass that did not run, the syncs of its
+// space having outlasted SweepWait: the space is not swept, so nothing
+// that waits for its sweep may go on.
+var ErrSweepSkipped = errors.New("the sweep's pass was skipped")
 
 // DefaultSyncTimeout bounds a sync's pass: past it, the commands and
 // calls of the pass are cancelled, and the next pass starts again.
@@ -157,15 +171,12 @@ func (a *Attacher) Sync(ctx context.Context, res *crdv1alpha1.Resource) (Result,
 		return Result{}, err
 	}
 
-	defer a.Guards.share(sp.shared.Name)()
-
-	timeout := a.SyncTimeout
-	if timeout <= 0 {
-		timeout = DefaultSyncTimeout
+	ctx, release, err := a.pass(ctx, sp.shared.Name)
+	if err != nil {
+		return Result{}, err
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
+	defer release()
 
 	lvs, err := a.LVM.LVs(ctx, sp.vgName, sp.devs)
 	if err != nil {
@@ -231,14 +242,18 @@ type volumeState struct {
 // node whose Resource was deleted while it was away, or by a crash
 // between a map and its report. It must run only after the informers
 // synced; every decision rests on a direct read, made once a pass, and
-// no sync of the space runs between it and the kills. A pass that finds
-// a sync of the space running is skipped: the next one sweeps.
+// no sync of the space runs between it and the kills. A pass whose syncs
+// of the space did not leave within SweepWait is skipped with
+// ErrSweepSkipped: the space is not swept, and the next pass tries again.
 func (a *Attacher) Sweep(ctx context.Context, spaceID string) error {
-	release, ok := a.Guards.try(spaceID)
-	if !ok {
-		a.Log.V(1).Info("a sync of the space runs; the sweep waits for its next pass", "space", spaceID)
+	wait := a.SweepWait
+	if wait <= 0 {
+		wait = DefaultSweepWait
+	}
 
-		return nil
+	release, ok := a.Guards.take(ctx, spaceID, wait)
+	if !ok {
+		return fmt.Errorf("%w: %s", ErrSweepSkipped, spaceID)
 	}
 
 	defer release()

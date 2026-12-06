@@ -45,9 +45,9 @@ func (g *listGate) LVs(ctx context.Context, vgName string, devs []string) ([]vg.
 	return g.LVM.LVs(ctx, vgName, devs) //nolint:wrapcheck // the fake's error
 }
 
-// D23, review r2 N1: a sweep that finds a sync of its space running
-// skips its pass at once rather than wait behind it, and kills nothing;
-// the sync is not held up.
+// D23, review r2 N1, r3 B1: a sweep whose space's sync outlasts its
+// wait skips its pass, kills nothing, and says so with ErrSweepSkipped,
+// so the space is not counted as swept; the sync is not held up.
 func TestASweepSkipsItsPassWhileASyncOfTheSpaceRuns(t *testing.T) {
 	t.Parallel()
 
@@ -58,6 +58,7 @@ func TestASweepSkipsItsPassWhileASyncOfTheSpaceRuns(t *testing.T) {
 	gate := &listGate{LVM: e.att.LVM, entered: make(chan struct{}), release: make(chan struct{})}
 	e.att.LVM = gate
 	e.att.Guards = &attacher.Guards{}
+	e.att.SweepWait = 50 * time.Millisecond
 	res := e.replica(t, self)
 
 	synced := make(chan error, 1)
@@ -75,12 +76,12 @@ func TestASweepSkipsItsPassWhileASyncOfTheSpaceRuns(t *testing.T) {
 
 	select {
 	case err := <-swept:
-		if err != nil {
-			t.Fatal(err)
+		if !errors.Is(err, attacher.ErrSweepSkipped) {
+			t.Fatalf("a skipped pass answered %v", err)
 		}
 	case <-time.After(5 * time.Second):
 		close(gate.release)
-		t.Fatal("the sweep waits behind the sync")
+		t.Fatal("the sweep waits past its bound")
 	}
 
 	if lv, _ := e.lvm.LV(layer.LVName(layerD)); lv.Killed || !lv.Active {
@@ -91,6 +92,56 @@ func TestASweepSkipsItsPassWhileASyncOfTheSpaceRuns(t *testing.T) {
 
 	if err := <-synced; err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Review r3 M1: a sweep that finds a sync of its space running waits
+// for it rather than skip, so the syncs of a busy space cannot starve
+// the sweep, and the pass runs once the sync left.
+func TestASweepWaitsForTheSyncOfItsSpace(t *testing.T) {
+	t.Parallel()
+
+	e, _ := newThinEnv(t, crdv1alpha1.SharedVolumeAttach{Epoch: 3, Nodes: []string{self}, WriterNode: self})
+	chained(t, e)
+
+	gate := &listGate{LVM: e.att.LVM, entered: make(chan struct{}), release: make(chan struct{})}
+	e.att.LVM = gate
+	e.att.Guards = &attacher.Guards{}
+	e.att.SweepWait = time.Minute
+	res := e.replica(t, self)
+
+	synced := make(chan error, 1)
+
+	go func() {
+		_, err := e.att.Sync(t.Context(), res)
+		synced <- err
+	}()
+
+	<-gate.entered
+
+	swept := make(chan error, 1)
+
+	go func() { swept <- e.att.Sweep(t.Context(), "san-a") }()
+
+	select {
+	case err := <-swept:
+		t.Fatalf("the sweep went inside the sync: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(gate.release)
+
+	if err := <-synced; err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case err := <-swept:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the sweep did not run once the sync left")
 	}
 }
 
