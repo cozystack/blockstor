@@ -536,15 +536,23 @@ func sameMerge(want *crdv1alpha1.SharedVolumeMerge, vol *crdv1alpha1.SharedVolum
 }
 
 // writerGone: the writer the records name released the volume at or
-// past their epoch, or was fenced; it runs no job any more.
+// past their epoch and was not granted it again, or was fenced; it runs
+// no job any more. A release a later grant to the same node outdated,
+// in the volume's nodes or in an image opened since, is not one: the
+// node may run the job again under the grant.
 func writerGone(vol *crdv1alpha1.SharedVolume, reports attach.Reports, m *Merge) bool {
 	if attach.Fenced(&vol.Spec.Attach, m.Node) {
 		return true
 	}
 
 	rep, ok := reports.Lookup(m.Node)
+	if !ok || rep.Shared == nil || rep.Shared.ReleasedEpoch < m.Epoch || attach.InNodes(&vol.Spec.Attach, m.Node) {
+		return false
+	}
 
-	return ok && rep.Shared != nil && rep.Shared.ReleasedEpoch >= m.Epoch
+	open := rep.Shared.ImageOpenEpoch
+
+	return open == nil || *open <= rep.Shared.ReleasedEpoch
 }
 
 // writerDone: the writer the records name is gone, or reported an epoch

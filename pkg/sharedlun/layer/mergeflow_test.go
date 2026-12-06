@@ -217,7 +217,7 @@ func TestAWriterThatLetGoCancelsItsMerge(t *testing.T) {
 		reports attach.Reports
 		fenced  bool
 	}{
-		{name: "released", reports: observed(4, 4)},
+		{name: "released", reports: observed(5, 5)},
 		{name: "released at the records' epoch", reports: observed(3, 3)},
 		{name: "fenced", reports: observed(4, 0), fenced: true},
 	} {
@@ -231,19 +231,23 @@ func TestAWriterThatLetGoCancelsItsMerge(t *testing.T) {
 			layerStatus(t, mem, "0000000a", func(s *crdv1alpha1.SharedLayerStatus) { s.Permission = crdv1alpha1.SharedLayerPermissionReadWrite })
 			step(t, mem, observed(3, 0), merge, layer.MergeStarted)
 
-			if tc.fenced {
-				_, err := mem.SharedVolumes().UpdateChain(context.Background(), "vm-a-0001",
-					func(fresh *crdv1alpha1.SharedVolume) (store.ChainWrite, bool, error) {
-						next := store.ChainOf(fresh)
-						next.Attach = crdv1alpha1.SharedVolumeAttach{
-							Epoch: fresh.Spec.Attach.Epoch + 1, Fenced: []crdv1alpha1.SharedVolumeFence{{Node: writer, Epoch: 5}},
-						}
+			// The writer leaves the volume's nodes: fenced, or released.
+			_, err := mem.SharedVolumes().UpdateChain(context.Background(), "vm-a-0001",
+				func(fresh *crdv1alpha1.SharedVolume) (store.ChainWrite, bool, error) {
+					next := store.ChainOf(fresh)
+					next.Attach = crdv1alpha1.SharedVolumeAttach{
+						Epoch: 5, Releasing: []crdv1alpha1.SharedVolumeRelease{{Node: writer, SinceEpoch: 5}},
+					}
 
-						return next, true, nil
-					})
-				if err != nil {
-					t.Fatal(err)
-				}
+					if tc.fenced {
+						next.Attach.Releasing = nil
+						next.Attach.Fenced = []crdv1alpha1.SharedVolumeFence{{Node: writer, Epoch: 5}}
+					}
+
+					return next, true, nil
+				})
+			if err != nil {
+				t.Fatal(err)
 			}
 
 			step(t, mem, tc.reports, merge, layer.MergeCancelled)
@@ -253,6 +257,71 @@ func TestAWriterThatLetGoCancelsItsMerge(t *testing.T) {
 			}
 
 			step(t, mem, tc.reports, merge, layer.MergeClosingGrowth)
+		})
+	}
+}
+
+// Review r1 M7: a writer that released the volume and was granted it
+// again is not gone: a release the volume's nodes or an image opened
+// since outdated keeps the merge running, and the clear after a cancel
+// waits for the writer's report.
+func TestAWriterGrantedAgainIsNotGone(t *testing.T) {
+	t.Parallel()
+
+	opened := func(epoch int64) *int64 { return &epoch }
+
+	for _, tc := range []struct {
+		name    string
+		reports attach.Reports
+		attach  crdv1alpha1.SharedVolumeAttach
+	}{
+		{
+			name: "in the nodes, no report since", reports: observed(4, 4),
+			attach: crdv1alpha1.SharedVolumeAttach{Epoch: 5, Nodes: []string{writer}, WriterNode: writer},
+		},
+		{
+			name: "an image opened since", reports: func() attach.Reports {
+				reports := observed(5, 4)
+				reports[writer].Shared.ImageOpenEpoch = opened(5)
+
+				return reports
+			}(),
+			attach: crdv1alpha1.SharedVolumeAttach{
+				Epoch: 5, Releasing: []crdv1alpha1.SharedVolumeRelease{{Node: writer, SinceEpoch: 5}},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			mem := mergeStore(t)
+			merge := takeCommit(t, mem)
+
+			step(t, mem, observed(3, 0), merge, layer.MergeRechecked)
+			layerStatus(t, mem, "0000000a", func(s *crdv1alpha1.SharedLayerStatus) { s.Permission = crdv1alpha1.SharedLayerPermissionReadWrite })
+			step(t, mem, observed(3, 0), merge, layer.MergeStarted)
+
+			_, err := mem.SharedVolumes().UpdateChain(context.Background(), "vm-a-0001",
+				func(fresh *crdv1alpha1.SharedVolume) (store.ChainWrite, bool, error) {
+					next := store.ChainOf(fresh)
+					next.Attach = tc.attach
+
+					return next, true, nil
+				})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			step(t, mem, tc.reports, merge, layer.MergeRunning)
+
+			// A cancel for another reason: the clear waits for the
+			// writer's report of the cancel's epoch.
+			err = layer.CancelMerge(context.Background(), mem, "vm-a-0001")
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			step(t, mem, tc.reports, merge, layer.MergeWaitingForWriter)
 		})
 	}
 }
