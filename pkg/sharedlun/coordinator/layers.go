@@ -66,7 +66,10 @@ func (c *Coordinator) reconcileLayers(ctx context.Context, space *crdv1alpha1.Sh
 		}
 
 		if item.DeletionTimestamp.IsZero() {
-			err = errors.Join(c.extendBase(ctx, space, devs, item, lvs), c.freezeLayer(ctx, space, devs, item, lvs))
+			err = errors.Join(c.extendBase(ctx, space, devs, item, lvs), c.closeGrowth(ctx, item, lvs))
+			if err == nil {
+				err = c.freezeLayer(ctx, space, devs, item, lvs)
+			}
 		} else {
 			err = c.removeLayer(ctx, space, devs, item, lvs)
 		}
@@ -83,13 +86,16 @@ func (c *Coordinator) reconcileLayers(ctx context.Context, space *crdv1alpha1.Sh
 	return errors.Join(append(errs, c.sweepOrphans(ctx, space, devs, lvs))...)
 }
 
-// freezeLayer gives a Ready layer's LV permission r and the layer's tags
-// in place of a top's, and records what it set. A Freezing layer is left
-// alone: its writer may still write it (5.2).
+// freezeLayer gives a Ready layer's LV the permission it should have
+// (S5): rw while a rechecked merge record makes it a commit's base with
+// its growth not asked closed, or the frozen layer above the commit's
+// top; r otherwise. It gives the LV the layer's tags in place of a
+// top's, and records what it set. A Freezing layer is left alone: its
+// writer may still write it (5.2).
 func (c *Coordinator) freezeLayer(ctx context.Context, space *crdv1alpha1.SharedSpace, devs []string,
 	item *crdv1alpha1.SharedLayer, lvs lvSet,
 ) error {
-	if item.Status.Phase != crdv1alpha1.SharedLayerPhaseReady || item.Spec.Merge != nil {
+	if item.Status.Phase != crdv1alpha1.SharedLayerPhaseReady {
 		return nil
 	}
 
@@ -98,12 +104,19 @@ func (c *Coordinator) freezeLayer(ctx context.Context, space *crdv1alpha1.Shared
 		return nil
 	}
 
-	if !info.ReadOnly {
-		err := c.write(ctx, space, devs, "lvchange --permission r "+info.Name, func(ctx context.Context) error {
-			return c.cfg.LVM.LVPermission(ctx, space.Spec.VGName, devs, info.Name, true)
+	permission := crdv1alpha1.SharedLayerPermissionRead
+	if writable(item) {
+		permission = crdv1alpha1.SharedLayerPermissionReadWrite
+	}
+
+	if readOnly := permission == crdv1alpha1.SharedLayerPermissionRead; info.ReadOnly != readOnly {
+		what := "lvchange --permission " + string(permission) + " " + info.Name
+
+		err := c.write(ctx, space, devs, what, func(ctx context.Context) error {
+			return c.cfg.LVM.LVPermission(ctx, space.Spec.VGName, devs, info.Name, readOnly)
 		})
 		if err != nil {
-			return fmt.Errorf("permission r on %s: %w", info.Name, err)
+			return fmt.Errorf("permission %s on %s: %w", permission, info.Name, err)
 		}
 	}
 
@@ -123,15 +136,38 @@ func (c *Coordinator) freezeLayer(ctx context.Context, space *crdv1alpha1.Shared
 	}
 
 	st := item.Status
-	if st.Permission == crdv1alpha1.SharedLayerPermissionRead && st.LVUUID == info.UUID && st.PhysicalSizeKib == info.SizeKib {
+	if st.Permission == permission && st.LVUUID == info.UUID && st.PhysicalSizeKib == info.SizeKib {
 		return nil
 	}
 
 	return c.setLayer(ctx, item, func(status *crdv1alpha1.SharedLayerStatus) {
-		status.Permission = crdv1alpha1.SharedLayerPermissionRead
+		status.Permission = permission
 		status.LVUUID = info.UUID
 		status.PhysicalSizeKib = info.SizeKib
 	})
+}
+
+// writable reports whether the layer's LV is to be writable for its
+// merge (S5, 8.2): the record was rechecked (S25), and it makes the
+// layer a commit's base whose growth was not asked closed, or the frozen
+// layer above a commit's top. Every other layer, and every layer once
+// its record goes, is read-only.
+func writable(item *crdv1alpha1.SharedLayer) bool {
+	rec := item.Spec.Merge
+	if rec == nil || !rec.Rechecked {
+		return false
+	}
+
+	switch rec.Role {
+	case crdv1alpha1.SharedLayerMergeRoleBase:
+		return !rec.CloseGrowth
+	case crdv1alpha1.SharedLayerMergeRoleAbove:
+		return true
+	case crdv1alpha1.SharedLayerMergeRoleTop, crdv1alpha1.SharedLayerMergeRoleStreamed:
+		return false
+	}
+
+	return false
 }
 
 // removeLayer removes the LV of a layer being deleted, only once the

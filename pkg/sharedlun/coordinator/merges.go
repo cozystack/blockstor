@@ -28,12 +28,48 @@ import (
 )
 
 // growthOpen reports whether the coordinator extends the layer for its
-// merge record: the record makes it a commit's base, and the growth of
-// that record was not closed (docs/shared-lun-snapshots.md S25).
+// merge record: the record makes it a commit's base, the controller did
+// not ask its growth closed, and it was not closed
+// (docs/shared-lun-snapshots.md S25).
 func growthOpen(item *crdv1alpha1.SharedLayer) bool {
 	rec := item.Spec.Merge
 
-	return rec != nil && rec.Role == crdv1alpha1.SharedLayerMergeRoleBase && item.Status.GrowthClosedEpoch < rec.Epoch
+	return rec != nil && rec.Role == crdv1alpha1.SharedLayerMergeRoleBase && !rec.CloseGrowth &&
+		item.Status.GrowthClosedEpoch < rec.Epoch
+}
+
+// closeGrowth closes the growth of a commit's base under its record once
+// the controller asked for it (S25), each step in a later update than the
+// one before: the LV's final size, then a raised writeGeneration, then
+// growthClosedEpoch with the record's epoch. No extension under the
+// record runs any more: growthOpen is false from the request on, and a
+// pass runs one command at a time. A pass that stops between the raise
+// and the epoch raises the generation once more on the next; a higher
+// generation only revives a daemon once more.
+func (c *Coordinator) closeGrowth(ctx context.Context, item *crdv1alpha1.SharedLayer, lvs lvSet) error {
+	rec := item.Spec.Merge
+	if rec == nil || rec.Role != crdv1alpha1.SharedLayerMergeRoleBase || !rec.CloseGrowth ||
+		item.Status.GrowthClosedEpoch >= rec.Epoch {
+		return nil
+	}
+
+	if info, ok := lvs[item.Spec.LVName]; ok && item.Status.PhysicalSizeKib != info.SizeKib {
+		err := c.setLayer(ctx, item, func(status *crdv1alpha1.SharedLayerStatus) {
+			status.PhysicalSizeKib = info.SizeKib
+		})
+		if err != nil {
+			return err
+		}
+	}
+
+	err := c.setLayer(ctx, item, func(status *crdv1alpha1.SharedLayerStatus) { status.WriteGeneration++ })
+	if err != nil {
+		return err
+	}
+
+	return c.setLayer(ctx, item, func(status *crdv1alpha1.SharedLayerStatus) {
+		status.GrowthClosedEpoch = max(status.GrowthClosedEpoch, rec.Epoch)
+	})
 }
 
 // extendBase grows the LV of a commit's base to what the writer the
@@ -77,6 +113,9 @@ func (c *Coordinator) extendBase(ctx context.Context, space *crdv1alpha1.SharedS
 		}
 
 		size = target
+		// The rest of the pass sees the LV at its new size.
+		info.SizeKib = size
+		lvs[item.Spec.LVName] = info
 	}
 
 	st := item.Status
