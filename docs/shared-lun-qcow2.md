@@ -196,6 +196,25 @@ What follows from it:
 | a thin pool per volume | faster, but snapshots and clones stay on the writer's node; snapshots written by the writer, not the coordinator; `thin_check` on takeover after a crash; three LVs per volume in the shared VG |
 | a zpool per volume | slowest writes, five times the CPU, ARC pressure, 150 ms write tails; an export and import on every move; per-pool kernel threads on every node |
 
+**Local storage (no shared LUN).** Whether blockstor should also offer qcow2 under DRBD on local disks, in place of a ZVOL or a thin LV under DRBD, is left open by the owner. What was measured: one node, an NVMe through a file on xfs behind a loop device, DRBD with one replica and no network, one run per point.
+
+Against a ZVOL under DRBD, qcow2 under DRBD measured:
+
+| | qcow2 + DRBD | ZVOL + DRBD |
+|---|---|---|
+| write, 4K QD128 | 77K IOPS | 50K IOPS |
+| write, 4K 4×128 | 111K IOPS | 41K IOPS |
+| write, QD1 with fsync | 3.4K IOPS | 2.4K IOPS |
+| CPU per write | 41 µs | 228 µs |
+| write p99 at QD128, on a ramdisk | 3.7 ms | 148 ms |
+| read, QD1 | 5.2K IOPS | 9.5K IOPS |
+| read, 4×128 | 149K IOPS | 320K IOPS, served from the ARC |
+| after a snapshot, QD1 with fsync | 1.3K IOPS | 2.6K IOPS |
+| after a snapshot, the first 15 s at 4×128 | 23K IOPS | 40K IOPS |
+| after the copy phase, from second 30 | 109K IOPS | 37K IOPS |
+
+Against a thin LV under DRBD there is no clean win: the thin LV is faster at QD1 with fsync and at QD1 reads, qcow2 at parallel writes and after a snapshot. What closes the question is a run on two nodes with DRBD over the network, on a bare NVMe, with volumes larger than the ARC.
+
 ## 3. The model
 
 ![qcow2 volume on a shared volume group: data path on the writer, a second consumer, the coordinator](img/shared-lun-qcow2.png)
