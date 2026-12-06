@@ -25,6 +25,7 @@ import (
 	"slices"
 
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	"github.com/cozystack/blockstor/pkg/naming"
 	"github.com/cozystack/blockstor/pkg/sharedlun/attach"
 	"github.com/cozystack/blockstor/pkg/store"
 )
@@ -161,7 +162,7 @@ func Recheck(ctx context.Context, shared store.SharedStore, m *Merge) error {
 		return err
 	}
 
-	idx := slices.IndexFunc(vols, func(v crdv1alpha1.SharedVolume) bool { return v.Name == m.Volume })
+	idx := slices.IndexFunc(vols, func(v crdv1alpha1.SharedVolume) bool { return naming.Same(v.Name, m.Volume) })
 	if idx < 0 {
 		return fmt.Errorf("%w: volume %s is gone", ErrMergeWaits, m.Volume)
 	}
