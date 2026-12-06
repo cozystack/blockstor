@@ -107,6 +107,59 @@ func clearArg(key uint64) prClear {
 	return prClear{Key: key}
 }
 
+// transientErrno: the errno of a command the device or its path cannot
+// take now. Besides EIO, a LUN whose transport gave up answers ENXIO (an
+// sd device that went transport-offline) or ENODEV (a device the error
+// handler has set offline): an outage of the LU, not a device that
+// cannot do reservations. ENOTTY is also what a device-mapper map
+// without a usable table answers, and EAGAIN and EBUSY one suspended.
+func transientErrno(errno syscall.Errno) bool {
+	return slices.Contains([]syscall.Errno{
+		syscall.ENOTTY, syscall.EAGAIN, syscall.EBUSY, syscall.EIO, syscall.ETIMEDOUT,
+		syscall.ENOLINK, syscall.ENXIO, syscall.ENODEV,
+	}, errno)
+}
+
+// The SCSI host statuses (include/scsi/scsi_status.h) of a command that
+// did not reach the LU or was cut off on the way: the path or the
+// transport failed, not the target's answer. DID_TRANSPORT_DISRUPTED
+// (0x0e) is what an iSCSI session in recovery answers, and is what the
+// stand's LU loss showed.
+const (
+	didNoConnect          = 0x01
+	didBusBusy            = 0x02
+	didTimeOut            = 0x03
+	didAbort              = 0x05
+	didReset              = 0x08
+	didSoftError          = 0x0b
+	didImmRetry           = 0x0c
+	didRequeue            = 0x0d
+	didTransportDisrupted = 0x0e
+	didTransportFailfast  = 0x0f
+	didTransportMarginal  = 0x14
+)
+
+// hostResult reads the host and driver status of an SG_IO command that
+// returned: a host status of a path or transport failure is
+// ErrTransient, like EIO, and any other host status, or a driver status
+// without a SCSI status, is a failure.
+func hostResult(host, driver uint16, status byte) error {
+	if host == 0 && (driver == 0 || status != 0) {
+		return nil
+	}
+
+	err := fmt.Errorf("SG_IO: host status 0x%x, driver status 0x%x", host, driver) //nolint:err113 // a device answer
+
+	if slices.Contains([]uint16{
+		didNoConnect, didBusBusy, didTimeOut, didAbort, didReset, didSoftError, didImmRetry, didRequeue,
+		didTransportDisrupted, didTransportFailfast, didTransportMarginal,
+	}, host) {
+		return fmt.Errorf("%w: %w", ErrTransient, err)
+	}
+
+	return err
+}
+
 // result reads the answer of a reservation ioctl: an errno saying the
 // device cannot do it is ErrNotSupported, RESERVATION CONFLICT is
 // ErrConflict, a path or I/O failure is ErrTransient (M3 of review r4),
@@ -117,8 +170,7 @@ func result(status uintptr, errno syscall.Errno) error {
 		return fmt.Errorf("%w: %w", ErrNotSupported, errno)
 	case errno == syscall.EINVAL:
 		return fmt.Errorf("%w: %w", ErrRefused, errno)
-	case errno == syscall.ENOTTY || errno == syscall.EAGAIN || errno == syscall.EBUSY ||
-		errno == syscall.EIO || errno == syscall.ETIMEDOUT || errno == syscall.ENOLINK:
+	case transientErrno(errno):
 		return fmt.Errorf("%w: %w", ErrTransient, errno)
 	case errno != 0:
 		return errno

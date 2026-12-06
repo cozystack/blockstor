@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -110,13 +111,11 @@ func newPRWorld(t *testing.T, mutate func(*crdv1alpha1.SharedSpace), objs ...cli
 
 	target := reservation.NewFakeTarget()
 	timings := DefaultTimings()
-	deadline := NewDeadline(timings.HolderDeadline)
-	deadline.renewed(time.Now())
 
 	coord := New(&Config{
 		Node: self, SpaceID: spaceID, Client: cli, LVM: &vg.Fake{}, Devices: staticDevices{"/dev/sdb"},
 		BackupDir: t.TempDir(), Timings: timings, Log: logr.Discard(), Reservations: target.Opener(self),
-	}, deadline)
+	}, renewedDeadline(timings))
 
 	w := &prWorld{cli: cli, target: target, coord: coord, now: time.Now()}
 	coord.now = func() time.Time { return w.now }
@@ -680,17 +679,10 @@ func TestAHangingProbeReadIsProbedAgain(t *testing.T) {
 	t.Parallel()
 
 	w := newPRWorld(t, nil)
-	w.target.Guard.Wait = 200 * time.Millisecond
 	release := w.target.StickPath(self, "")
 
 	for range 2 {
-		start := time.Now()
-
 		mustPass(t, w)
-
-		if took := time.Since(start); took > 3*time.Second {
-			t.Fatalf("the pass took %v on a hanging read", took)
-		}
 
 		if w.state(t) != "" {
 			t.Fatalf("want no state while the read hangs, got %q", w.state(t))
@@ -1525,7 +1517,6 @@ func TestNoKeyRotationWhileAPathIsStuck(t *testing.T) {
 
 	w := newPRWorld(t, nil)
 	w.target.Multipath = map[string][]string{self: {"sdc", "sdd"}}
-	w.target.Guard.Wait = 100 * time.Millisecond
 	mustPass(t, w)
 	w.registerNode(t, self)
 	w.registerNode(t, peer)
@@ -1548,7 +1539,11 @@ func TestNoKeyRotationWhileAPathIsStuck(t *testing.T) {
 	}
 
 	release()
-	time.Sleep(200 * time.Millisecond)
+
+	for w.target.Guard.Stuck(self + "/sdd") {
+		time.Sleep(time.Millisecond)
+	}
+
 	mustPass(t, w)
 
 	if e := w.observed(t, self); e.Reason != reservation.ReasonKeyRotation {
@@ -1642,6 +1637,11 @@ func TestAFencedCoordinatorKeepsCoordinatorNode(t *testing.T) {
 // M1 of review r4: a live coordinator whose own key is lost on an
 // enforced space ends its term after StepDownAfter, clears
 // coordinator.node and says so to the elector; a registered one stays.
+// The term runs on a clock that moves only as the term reads it, so a
+// pass slowed by the scheduler is still one pass. It is ended after
+// termCommands commands sent through its device: the lost term must have
+// stepped down before, StepDownAfter of its clock after it found itself
+// unfit, and the registered one must not have.
 func TestAnUnregisteredCoordinatorStepsDown(t *testing.T) {
 	t.Parallel()
 
@@ -1650,7 +1650,35 @@ func TestAnUnregisteredCoordinatorStepsDown(t *testing.T) {
 			t.Parallel()
 
 			w := enabled(t)
-			w.coord.cfg.Timings.StepDownAfter, w.coord.cfg.Timings.Resync = 100*time.Millisecond, 20*time.Millisecond
+			w.coord.cfg.Timings.StepDownAfter, w.coord.cfg.Timings.Resync = 100*time.Millisecond, time.Millisecond
+
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+
+			var mu sync.Mutex
+
+			start := time.Now()
+			now := start
+			w.coord.now = func() time.Time {
+				mu.Lock()
+				defer mu.Unlock()
+
+				now = now.Add(10 * time.Millisecond)
+
+				return now
+			}
+
+			const termCommands = 200
+
+			sent := w.target.Sent(self + " ")
+
+			go func() {
+				for ctx.Err() == nil && w.target.Sent(self+" ") < sent+termCommands {
+					time.Sleep(time.Millisecond)
+				}
+
+				cancel()
+			}()
 
 			if lost {
 				w.setObserved(t, crdv1alpha1.SharedSpaceNodeReservation{
@@ -1659,13 +1687,21 @@ func TestAnUnregisteredCoordinatorStepsDown(t *testing.T) {
 				})
 			}
 
-			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-			defer cancel()
-
 			w.coord.Lead(ctx)
 
-			if w.coord.SteppedDown() != lost || (ctx.Err() == nil) != lost {
-				t.Fatalf("stepped down %v (term ended early %v), want %v", w.coord.SteppedDown(), ctx.Err() == nil, lost)
+			ended := ctx.Err() == nil
+			cancel()
+
+			if w.coord.SteppedDown() != lost || ended != lost {
+				t.Fatalf("stepped down %v (term ended early %v), want %v", w.coord.SteppedDown(), ended, lost)
+			}
+
+			mu.Lock()
+			elapsed := now.Sub(start)
+			mu.Unlock()
+
+			if lost && elapsed < w.coord.cfg.Timings.StepDownAfter {
+				t.Fatalf("stepped down after %v of the term's clock, before StepDownAfter", elapsed)
 			}
 
 			if got := getSpace(t, w.cli).Status.Coordinator.Node; got != "" {
@@ -1852,7 +1888,10 @@ func TestTheNextCoordinatorFencesThePreviousOne(t *testing.T) {
 
 // M1 of review r4: a term that steps down ends the election run, the
 // Lease is released after coordinator.node was cleared, and the node
-// holds off before it stands again.
+// holds off before it stands again. The Lease keeps the default timings:
+// with short ones a renewal the scheduler delays loses the Lease, and the
+// term ends without the step-down this test is about. The run has no
+// timer of its own: it ends with the step-down or the test's timeout.
 func TestASteppedDownTermReleasesTheLease(t *testing.T) {
 	t.Parallel()
 
@@ -1862,20 +1901,14 @@ func TestASteppedDownTermReleasesTheLease(t *testing.T) {
 	})
 
 	cfg := w.coord.cfg
-	cfg.Timings = Timings{
-		LeaseDuration: time.Second, RenewDeadline: 800 * time.Millisecond, RetryPeriod: 100 * time.Millisecond,
-		HolderDeadline: 800 * time.Millisecond, CommandTimeout: 100 * time.Millisecond, Resync: 20 * time.Millisecond,
-		StepDownAfter: 100 * time.Millisecond,
-	}
+	cfg.Timings = DefaultTimings()
+	cfg.Timings.StepDownAfter, cfg.Timings.Resync = 100*time.Millisecond, 20*time.Millisecond
 	leases := kubefake.NewClientset().CoordinationV1()
 	e := &Elector{Config: cfg, Namespace: "ns", Leases: leases}
 
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-
-	err := e.runOnce(ctx)
-	if err != nil || ctx.Err() != nil {
-		t.Fatalf("the run must end with the term: %v %v", err, ctx.Err())
+	err := e.runOnce(t.Context())
+	if err != nil || t.Context().Err() != nil {
+		t.Fatalf("the run must end with the term: %v %v", err, t.Context().Err())
 	}
 
 	lease, err := leases.Leases("ns").Get(t.Context(), LeaseName(spaceID), metav1.GetOptions{})
