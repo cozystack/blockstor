@@ -82,10 +82,8 @@ func Restore(ctx context.Context, shared store.SharedStore, from string, target 
 	}
 
 	err = shared.SharedVolumes().Create(ctx, vol)
-	created := err == nil
-
 	if errors.Is(err, store.ErrAlreadyExists) {
-		created, err = ours(ctx, shared, name, from, chain)
+		err = ours(ctx, shared, name, from, chain)
 	}
 
 	if err != nil {
@@ -99,10 +97,10 @@ func Restore(ctx context.Context, shared store.SharedStore, from string, target 
 
 	refused := fmt.Errorf("%w: %w", ErrRestoreRefused, err)
 
-	var undoErr error
-	if created {
-		undoErr = takeBack(ctx, shared, name, from)
-	}
+	// The volume is this restore's, made now or by an earlier try that
+	// died before its undo; it is taken back unless a node was granted
+	// it since.
+	undoErr := takeBack(ctx, shared, name, from)
 
 	// A merge that holds the chain for another volume is cancelled and
 	// kept off it until the retry (S25, HolderPending).
@@ -219,33 +217,15 @@ func takeBack(ctx context.Context, shared store.SharedStore, name, from string) 
 
 // ours accepts a volume of that name only when an earlier try of this
 // restore created it.
-func ours(ctx context.Context, shared store.SharedStore, name, from string, chain []crdv1alpha1.SharedChainEntry,
-) (bool, error) {
+func ours(ctx context.Context, shared store.SharedStore, name, from string, chain []crdv1alpha1.SharedChainEntry) error {
 	found, err := shared.SharedVolumes().Get(ctx, name)
 	if err != nil {
-		return false, fmt.Errorf("read shared volume %s: %w", name, err)
+		return fmt.Errorf("read shared volume %s: %w", name, err)
 	}
 
 	if found.Labels[LabelRestoredFrom] != from || !found.DeletionTimestamp.IsZero() || !slices.Equal(found.Spec.Chain, chain) {
-		return false, fmt.Errorf("%w: shared volume %s exists and is not this restore's", ErrRestoreRefused, name)
+		return fmt.Errorf("%w: shared volume %s exists and is not this restore's", ErrRestoreRefused, name)
 	}
 
-	return neverGranted(ctx, shared, name)
-}
-
-// neverGranted reads the volume directly: one never granted to any node
-// is still the restore's to take back when its check is refused, as a
-// retry finds it after a call that died before its undo. One granted
-// since is in use, and stays.
-func neverGranted(ctx context.Context, shared store.SharedStore, name string) (bool, error) {
-	vol, err := shared.SharedVolumes().GetDirect(ctx, name)
-	if errors.Is(err, store.ErrNotFound) {
-		return false, nil
-	}
-
-	if err != nil {
-		return false, fmt.Errorf("read shared volume %s: %w", name, err)
-	}
-
-	return vol.Spec.Attach.Epoch == 0, nil
+	return nil
 }
