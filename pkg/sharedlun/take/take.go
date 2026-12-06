@@ -185,6 +185,11 @@ func Step(ctx context.Context, shared store.SharedStore, reports ReportsFunc, na
 		return Result{}, err
 	}
 
+	ready, err = cutReady(ctx, shared, name, cut)
+	if err != nil || !ready {
+		return Result{}, err
+	}
+
 	err = createLayer(ctx, shared, &vol, plan, frozen)
 	if err != nil {
 		return Result{}, err

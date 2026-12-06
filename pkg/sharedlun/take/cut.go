@@ -87,6 +87,39 @@ func (c *Cut) record() *crdv1alpha1.SharedVolumeCut {
 	}
 }
 
+// cutReady reports whether the volume name may write its switch of the
+// cut: every volume of the cut has its new top created or switched in
+// the cut already (S24: every new top is created before the suspend).
+// A volume that switched stays staged on its old top until all did, and
+// that top does not grow meanwhile; the switches are written together
+// so that the wait is the staging alone, not the creation of the other
+// tops. A volume outside a cut waits for nothing.
+func cutReady(ctx context.Context, shared store.SharedStore, name string, cut *Cut) (bool, error) {
+	if !cut.has(name) {
+		return true, nil
+	}
+
+	for _, other := range cut.Volumes {
+		vol, err := shared.SharedVolumes().Get(ctx, other)
+		if errors.Is(err, store.ErrNotFound) {
+			return false, fmt.Errorf("%w: the volume %s of the cut %s is gone", ErrFailed, other, cut.ID)
+		}
+
+		if err != nil {
+			return false, fmt.Errorf("read shared volume %s of the cut %s: %w", other, cut.ID, err)
+		}
+
+		switched := vol.Spec.Cut != nil && vol.Spec.Cut.ID == cut.ID
+		next, created := vol.Spec.NextTop, vol.Status.NextTop
+
+		if !switched && (next == nil || created == nil || created.ID != next.ID || created.LVUUID == "") {
+			return false, nil
+		}
+	}
+
+	return true, nil
+}
+
 // cutTaken reports whether the writer of vol says the cut ran: every
 // volume of it switched under one suspend. A cut cleared from the
 // record, a volume no longer written on the cut's node, or a cut the

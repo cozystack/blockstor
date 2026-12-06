@@ -63,10 +63,27 @@ func cutTakeFixture(t *testing.T) client.Client {
 		t.Fatal(err)
 	}
 
-	for _, obj := range []client.Object{node, res} {
+	// The cut's other volume, its new top created (S24).
+	other := &blockstoriov1alpha1.SharedVolume{
+		ObjectMeta: metav1.ObjectMeta{Name: store.SharedVolumeName("pvc-2", 0)},
+		Spec: blockstoriov1alpha1.SharedVolumeSpec{
+			SharedSpaceID: "san-a", ResourceDefinition: "pvc-2", Format: blockstoriov1alpha1.SharedVolumeFormatQcow2,
+			VirtualSizeKib: 1 << 20, PhysicalSizeKib: 4096, MaxPhysicalSizeKib: 1 << 21,
+			Attach:  blockstoriov1alpha1.SharedVolumeAttach{Epoch: 3, Nodes: []string{"n1"}, WriterNode: "n1"},
+			Top:     &blockstoriov1alpha1.SharedVolumeTop{ID: "0e0e0e0e", LVName: "bsl_0e0e0e0e", PhysicalSizeKib: 4096},
+			NextTop: &blockstoriov1alpha1.SharedVolumeTop{ID: "0f0f0f0f", LVName: "bsl_0f0f0f0f", PhysicalSizeKib: 4096},
+		},
+	}
+
+	for _, obj := range []client.Object{node, res, other} {
 		if err := cli.Create(t.Context(), obj); err != nil {
 			t.Fatal(err)
 		}
+	}
+
+	other.Status.NextTop = &blockstoriov1alpha1.SharedVolumeTopStatus{ID: "0f0f0f0f", LVUUID: "u2", PhysicalSizeKib: 4096}
+	if err := cli.Status().Update(t.Context(), other); err != nil {
+		t.Fatal(err)
 	}
 
 	cutReports(t, cli, 3, takeTop, nil)
