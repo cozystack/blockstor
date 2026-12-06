@@ -106,8 +106,8 @@ func (s *Server) handleSnapshotCreateMulti(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	cut, err := s.sharedCutOf(r.Context(), sharedRDs)
-	if !s.answerSharedCut(w, "", err) {
+	cut, ok := s.multiSharedCut(r.Context(), w, body.Snapshots, sharedRDs)
+	if !ok {
 		return
 	}
 
