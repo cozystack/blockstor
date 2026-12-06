@@ -92,7 +92,13 @@ func (s *Server) handleSnapshotCreateMulti(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	running, mixed, sharedRDs := s.sharedRunning(r.Context(), body.Snapshots)
+	running, mixed, sharedRDs, err := s.sharedRunning(r.Context(), body.Snapshots)
+	if err != nil {
+		writeStoreError(w, err)
+
+		return
+	}
+
 	if running > 0 && mixed {
 		writeError(w, http.StatusNotImplemented, errSharedGroupOnline.Error()+
 			"; a running qcow2 volume is not cut beside the suspend group of other pools")

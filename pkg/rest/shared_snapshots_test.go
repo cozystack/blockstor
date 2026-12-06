@@ -19,7 +19,9 @@ limitations under the License.
 package rest
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"slices"
 	"strings"
@@ -236,6 +238,40 @@ func TestASharedSnapshotOfAMergingVolumeIsAccepted(t *testing.T) {
 
 	if _, err := st.Snapshots().Get(t.Context(), "pvc-q", "s1"); err != nil {
 		t.Fatalf("the snapshot was not written: %v", err)
+	}
+}
+
+// failingVolumesStore fails every list of the shared volumes.
+type failingVolumesStore struct{ *store.InMemory }
+
+type failingVolumes struct{ store.SharedVolumeStore }
+
+var errListFailed = errors.New("the list failed")
+
+func (failingVolumes) List(context.Context) ([]crdv1alpha1.SharedVolume, error) {
+	return nil, errListFailed
+}
+
+func (f failingVolumesStore) SharedVolumes() store.SharedVolumeStore {
+	return failingVolumes{f.InMemory.SharedVolumes()}
+}
+
+// Review r1 minor 13: a multi-snapshot whose shared volumes cannot be read
+// is answered with the read's error, not taken as if none ran.
+func TestASharedMultiSnapshotThatCannotReadItsVolumesFails(t *testing.T) {
+	st := seedQcow2Definition(t, nil)
+
+	base, stop := startServerWithStore(t, failingVolumesStore{st})
+	defer stop()
+
+	code, body := sharedCall(t, http.MethodPost, base+"/v1/actions/snapshot/multi",
+		`{"snapshots":[{"resource_name":"pvc-q","name":"m1"}]}`)
+	if code < http.StatusInternalServerError || code == http.StatusNotImplemented {
+		t.Fatalf("%d %s", code, body)
+	}
+
+	if _, err := st.Snapshots().Get(t.Context(), "pvc-q", "m1"); err == nil {
+		t.Fatal("a snapshot was written")
 	}
 }
 

@@ -239,8 +239,9 @@ func (s *Server) sharedSnapshotVolumesRefusal(ctx context.Context, rd string, sn
 // sharedRunning counts the running volumes of the shared entries of a
 // batch, and returns those entries' definitions; mixed is true when the
 // batch has other entries too, which the suspend group cuts while a
-// running shared volume goes on writing.
-func (s *Server) sharedRunning(ctx context.Context, entries []multiSnapshotCreateEntry) (int, bool, []string) {
+// running shared volume goes on writing. An error is a read that failed:
+// it decides nothing about the batch.
+func (s *Server) sharedRunning(ctx context.Context, entries []multiSnapshotCreateEntry) (int, bool, []string, error) {
 	shared, ok := s.Store.(store.SharedStore)
 	running, mixed := 0, false
 
@@ -248,7 +249,11 @@ func (s *Server) sharedRunning(ctx context.Context, entries []multiSnapshotCreat
 
 	for i := range entries {
 		space, err := s.sharedSnapshotSpace(ctx, entries[i].ResourceName)
-		if err != nil || space == "" || !ok {
+		if err != nil {
+			return 0, false, nil, err
+		}
+
+		if space == "" || !ok {
 			mixed = true
 
 			continue
@@ -258,7 +263,7 @@ func (s *Server) sharedRunning(ctx context.Context, entries []multiSnapshotCreat
 
 		vols, err := shared.SharedVolumes().List(ctx)
 		if err != nil {
-			continue
+			return 0, false, nil, fmt.Errorf("list shared volumes: %w", err)
 		}
 
 		for j := range vols {
@@ -268,7 +273,7 @@ func (s *Server) sharedRunning(ctx context.Context, entries []multiSnapshotCreat
 		}
 	}
 
-	return running, mixed, rds
+	return running, mixed, rds, nil
 }
 
 // createSharedFromMulti is an entry of a multi-snapshot on a definition
