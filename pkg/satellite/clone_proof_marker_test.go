@@ -120,7 +120,7 @@ func TestForgetRestoreRecordRemovesCloneProof(t *testing.T) {
 	dir := t.TempDir()
 	rec := NewReconciler(ReconcilerConfig{StateDir: dir, NodeName: "n1"})
 
-	rec.recordRestoreClonedHere("pvc-clone", 0, true)
+	_ = rec.recordRestoreClonedHere("pvc-clone", 0, true)
 
 	marker := filepath.Join(dir, "pvc-clone_00000.cloned")
 	if _, err := os.Stat(marker); err != nil {
@@ -131,6 +131,42 @@ func TestForgetRestoreRecordRemovesCloneProof(t *testing.T) {
 
 	if _, err := os.Stat(marker); !os.IsNotExist(err) {
 		t.Fatalf("clone proof marker survived forgetRestoreRecord: %v", err)
+	}
+}
+
+// TestDeleteResourceClearsCloneProofBeforePoolCheck proves a delete that
+// cannot reach storage deletion yet still removes the durable clone proof,
+// so a later restore under the same name cannot inherit a false positive.
+func TestDeleteResourceClearsCloneProofBeforePoolCheck(t *testing.T) {
+	dir := t.TempDir()
+	rec := NewReconciler(ReconcilerConfig{
+		Providers: map[string]storage.Provider{},
+		StateDir:  dir,
+		NodeName:  "n1",
+	})
+
+	_ = rec.recordRestoreClonedHere("pvc-del", 0, true)
+
+	marker := filepath.Join(dir, "pvc-del_00000.cloned")
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("clone proof marker missing: %v", err)
+	}
+
+	resp, err := rec.DeleteResource(t.Context(), &intent.DeleteResourceRequest{
+		Name:          "pvc-del",
+		StoragePool:   "missing-pool",
+		VolumeNumbers: []int32{0},
+	})
+	if err != nil {
+		t.Fatalf("DeleteResource: %v", err)
+	}
+
+	if resp.GetOk() {
+		t.Fatal("DeleteResource Ok=true with an unregistered pool")
+	}
+
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("clone proof marker survived a pending delete: %v", err)
 	}
 }
 

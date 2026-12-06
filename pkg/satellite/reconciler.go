@@ -1076,7 +1076,8 @@ func (r *Reconciler) deleteResource(ctx context.Context, req *intent.DeleteResou
 		return &intent.DeleteResourceResponse{Ok: false, Message: err.Error()}, nil
 	}
 
-	if err := r.forgetResource(req.GetName(), req.GetVolumeNumbers()); err != nil {
+	err = r.forgetResource(req.GetName(), req.GetVolumeNumbers())
+	if err != nil {
 		//nolint:nilerr // surfaced as ok=false; error reserved for transport faults
 		return &intent.DeleteResourceResponse{Ok: false, Message: err.Error()}, nil
 	}
@@ -1127,6 +1128,17 @@ func (r *Reconciler) snapshotProviders(req *intent.DeleteSnapshotRequest) ([]sto
 // the finalizer over storage that is still on disk, so the delete stays
 // pending until the pool is back.
 func (r *Reconciler) deleteVolumes(ctx context.Context, req *intent.DeleteResourceRequest) error {
+	// Clear restore proof before storage deletion, including when the pool
+	// is empty or not registered yet. A marker left behind after a volume
+	// is gone would be a false clone proof for the next restore under the
+	// same name.
+	for _, n := range req.GetVolumeNumbers() {
+		err := r.forgetRestoreRecord(req.GetName(), n)
+		if err != nil {
+			return errors.Wrapf(err, "forget restore record %s/%d", req.GetName(), n)
+		}
+	}
+
 	pool := req.GetStoragePool()
 	if pool == "" {
 		return nil
@@ -2179,7 +2191,8 @@ func (r *Reconciler) reclaimVolumesForDiskless(ctx context.Context, dr *intent.D
 				dr.GetName(), vol.GetVolumeNumber())
 		}
 
-		if err := r.forgetRestoreRecord(dr.GetName(), vol.GetVolumeNumber()); err != nil {
+		err = r.forgetRestoreRecord(dr.GetName(), vol.GetVolumeNumber())
+		if err != nil {
 			return err
 		}
 	}
@@ -2491,11 +2504,16 @@ func (r *Reconciler) materializeVolume(ctx context.Context, provider storage.Pro
 			// data. Clear any stale blank-fallback marker so the
 			// legitimate all-clone restore fast-path keeps its skip, and
 			// reset the Bug 038 not-yet-materialised requeue budget.
-			if err := r.recordRestoreBlankFallback(rdName, vol.GetVolumeNumber(), false); err != nil {
-				return err
+			blankErr := r.recordRestoreBlankFallback(rdName, vol.GetVolumeNumber(), false)
+			if blankErr != nil {
+				return blankErr
 			}
 
-			r.recordRestoreClonedHere(rdName, vol.GetVolumeNumber(), !onDisk)
+			cloneErr := r.recordRestoreClonedHere(rdName, vol.GetVolumeNumber(), !onDisk)
+			if cloneErr != nil {
+				return cloneErr
+			}
+
 			r.clearRestoreSnapshotMissing(rdName, vol.GetVolumeNumber())
 		}
 
@@ -2532,8 +2550,9 @@ func (r *Reconciler) materializeVolume(ctx context.Context, provider storage.Pro
 		// DRBD SyncTargets the real restored peer.
 		r.clearRestoreSnapshotMissing(rdName, volNum)
 
-		if err := r.recordRestoreBlankFallback(rdName, volNum, true); err != nil {
-			return err
+		blankErr := r.recordRestoreBlankFallback(rdName, volNum, true)
+		if blankErr != nil {
+			return blankErr
 		}
 
 		return provider.CreateVolume(ctx, target) //nolint:wrapcheck // caller wraps
@@ -2572,18 +2591,24 @@ func (r *Reconciler) restoreTargetOnDisk(ctx context.Context, provider storage.P
 // received the snapshot into a volume that was not on disk before. The
 // first record stands: every later pass finds the volume on disk. A
 // positive clone is also persisted as a StateDir marker so a genuine
-// clone keeps its restore fast path across a satellite restart.
-func (r *Reconciler) recordRestoreClonedHere(rdName string, volNum int32, cloned bool) {
+// clone keeps its restore fast path across a satellite restart. If the
+// marker write failed earlier, a later pass retries persistence from the
+// retained positive record even though the volume is already on disk.
+func (r *Reconciler) recordRestoreClonedHere(rdName string, volNum int32, cloned bool) error {
 	r.mu.Lock()
 	key := restoreSeedKey(rdName, volNum)
 	if _, known := r.restoreClonedHere[key]; !known {
 		r.restoreClonedHere[key] = cloned
 	}
+
+	positive := r.restoreClonedHere[key]
 	r.mu.Unlock()
 
-	if cloned {
-		r.writeCloneProof(rdName, volNum)
+	if positive {
+		return r.writeCloneProof(rdName, volNum)
 	}
+
+	return nil
 }
 
 // forgetResource drops what this process holds about a resource deleted
@@ -2592,7 +2617,8 @@ func (r *Reconciler) forgetResource(rdName string, volNums []int32) error {
 	r.forgetPool(rdName)
 
 	for _, n := range volNums {
-		if err := r.forgetRestoreRecord(rdName, n); err != nil {
+		err := r.forgetRestoreRecord(rdName, n)
+		if err != nil {
 			return err
 		}
 	}
@@ -2661,8 +2687,9 @@ func (r *Reconciler) crossNodeClone(
 	shipper, ok := provider.(storage.SnapshotShipper)
 	if !ok {
 		// Provider can't receive a shipped snapshot — blank fallback.
-		if err := r.recordRestoreBlankFallback(rdName, volNum, true); err != nil {
-			return err
+		blankErr := r.recordRestoreBlankFallback(rdName, volNum, true)
+		if blankErr != nil {
+			return blankErr
 		}
 
 		return provider.CreateVolume(ctx, target) //nolint:wrapcheck // caller wraps
@@ -2675,8 +2702,9 @@ func (r *Reconciler) crossNodeClone(
 			// resort. Bug 397: blank fallback, this replica holds NO
 			// snapshot data, so resolveVolumeSeed must refuse the day0
 			// skip and let DRBD SyncTarget the real restored peer.
-			if err := r.recordRestoreBlankFallback(rdName, volNum, true); err != nil {
-				return err
+			blankErr := r.recordRestoreBlankFallback(rdName, volNum, true)
+			if blankErr != nil {
+				return blankErr
 			}
 
 			return provider.CreateVolume(ctx, target) //nolint:wrapcheck // caller wraps
@@ -2696,11 +2724,15 @@ func (r *Reconciler) crossNodeClone(
 	// Clear any stale blank record and persist positive clone proof only
 	// when the receive actually materialised a volume that was not on disk
 	// before. A blank CreateVolume fallback above never reaches this point.
-	if err := r.recordRestoreBlankFallback(rdName, volNum, false); err != nil {
-		return err
+	blankErr := r.recordRestoreBlankFallback(rdName, volNum, false)
+	if blankErr != nil {
+		return blankErr
 	}
 
-	r.recordRestoreClonedHere(rdName, volNum, !onDisk)
+	cloneErr := r.recordRestoreClonedHere(rdName, volNum, !onDisk)
+	if cloneErr != nil {
+		return cloneErr
+	}
 
 	return nil
 }
@@ -2779,18 +2811,30 @@ func (r *Reconciler) cloneProofPath(rdName string, volNum int32) string {
 	return filepath.Join(r.cfg.StateDir, fmt.Sprintf("%s_%05d.cloned", rdName, volNum))
 }
 
-func (r *Reconciler) writeCloneProof(rdName string, volNum int32) {
+func (r *Reconciler) writeCloneProof(rdName string, volNum int32) error {
 	if r.cfg.StateDir == "" {
-		return
+		return nil
 	}
 
-	// A blank fallback must never leave a positive proof behind, even if
-	// a caller races a stale clone record.
-	if r.isRestoreBlankFallback(rdName, volNum) {
-		return
+	// The blank check and the marker write must be atomic for this volume:
+	// a blank fallback recorded between the check and the write would
+	// otherwise leave a false positive proof behind.
+	r.mu.Lock()
+	blank := r.restoreBlankFallback[restoreSeedKey(rdName, volNum)]
+	if blank {
+		r.mu.Unlock()
+
+		return nil
 	}
 
-	_ = os.WriteFile(r.cloneProofPath(rdName, volNum), []byte("cloned\n"), resFilePerm)
+	err := os.WriteFile(r.cloneProofPath(rdName, volNum), []byte("cloned\n"), resFilePerm)
+	r.mu.Unlock()
+
+	if err != nil {
+		return errors.Wrapf(err, "write clone proof marker %s", r.cloneProofPath(rdName, volNum))
+	}
+
+	return nil
 }
 
 func (r *Reconciler) hasCloneProof(rdName string, volNum int32) bool {
