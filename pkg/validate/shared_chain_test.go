@@ -159,6 +159,11 @@ func TestSharedVolumeChainChange(t *testing.T) {
 			after:  chainSpec{top: top(b, 4096, false), attach: at(4)},
 		},
 		{
+			name: "first-top-without-an-append", msg: "a first top comes only",
+			before: chainSpec{attach: at(2)},
+			after:  chainSpec{top: top(b, 4096, true), attach: at(3)},
+		},
+		{
 			name: "top-removed", msg: "top.id changes only",
 			before: chainSpec{top: top(a, 4096, false), attach: at(3)},
 			after:  chainSpec{attach: at(4)},

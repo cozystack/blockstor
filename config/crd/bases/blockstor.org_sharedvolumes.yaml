@@ -449,6 +449,10 @@ spec:
                 chain
               rule: '!has(oldSelf.top) || (has(self.top) && (self.top.id == oldSelf.top.id
                 || (has(self.chain) && self.chain[self.chain.size() - 1].id == oldSelf.top.id)))'
+            - message: a first top comes only with the image it replaces appended
+                to the chain
+              rule: 'has(oldSelf.top) || !has(self.top) || (has(self.chain) && self.chain.size()
+                == (has(oldSelf.chain) ? oldSelf.chain.size() : 0) + 1)'
             - message: top and chain do not change while two nodes are attached
               rule: (has(self.top) == has(oldSelf.top) && (!has(self.top) || self.top.id
                 == oldSelf.top.id) && (has(self.chain) == has(oldSelf.chain) && (!has(self.chain)

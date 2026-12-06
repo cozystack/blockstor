@@ -171,6 +171,11 @@ func celChainCases() []celChainCase {
 			after:  st{top: celTop(lB, 4096, false), attach: epochAt(4)},
 		},
 		{
+			name: "first-top-without-an-append", msg: "a first top comes only",
+			before: st{attach: epochAt(2)},
+			after:  st{top: celTop(lB, 4096, true), attach: epochAt(3)},
+		},
+		{
 			name: "top-removed", msg: "top.id changes only",
 			before: st{top: celTop(lA, 4096, false), attach: epochAt(3)},
 			after:  st{attach: epochAt(4)},

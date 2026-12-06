@@ -149,6 +149,12 @@ func topChange(old, next *v1alpha1.SharedVolumeSpec, chainSame bool) error {
 		return fmt.Errorf("%w: top.id changes only together with the old top appended to the chain", ErrSharedChain)
 	}
 
+	// S36: the image a volume without a top writes, <rd>_<n>, goes
+	// into the chain with its first top, or nothing reads it again.
+	if old.Top == nil && next.Top != nil && len(next.Chain) != len(old.Chain)+1 {
+		return fmt.Errorf("%w: a first top comes only with the image it replaces appended to the chain", ErrSharedChain)
+	}
+
 	twoNodes := len(old.Attach.Nodes) >= MaxSharedAttachNodes || len(next.Attach.Nodes) >= MaxSharedAttachNodes
 	if (!topIDSame || !chainSame) && twoNodes {
 		return fmt.Errorf("%w: top and chain do not change while two nodes are attached", ErrSharedChain)
