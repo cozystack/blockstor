@@ -219,3 +219,53 @@ func TestDeleteResourceProceedsWhenKernelSlotAbsent(t *testing.T) {
 		t.Fatalf(".res still present after a proven-absent kernel slot: %v", err)
 	}
 }
+
+// TestDeleteResourceProceedsWhenStatusExitsNotConfigured pins the practical
+// absent case: drbdsetup status exits 10 with "No currently configured DRBD
+// found". IsLoaded reads that as absent, so the guard must not wedge when the
+// module/resource is gone.
+func TestDeleteResourceProceedsWhenStatusExitsNotConfigured(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	resPath := filepath.Join(dir, "pvc-leak.res")
+	if err := os.WriteFile(resPath, []byte("resource pvc-leak {}\n"), 0o600); err != nil {
+		t.Fatalf("write .res: %v", err)
+	}
+
+	fx := storage.NewFakeExec()
+	fx.Expect("drbdadm down pvc-leak", storage.FakeResponse{Err: errDownHeldOpen})
+	fx.Expect("drbdsetup down pvc-leak", storage.FakeResponse{Err: errSetupDownFail})
+	fx.Expect("drbdsetup status pvc-leak", storage.FakeResponse{
+		Err: errors.New("exit status 10: No currently configured DRBD found"),
+	})
+
+	prov := &deleteSpyProvider{}
+	rec := satellite.NewReconciler(satellite.ReconcilerConfig{
+		Adm:       drbd.NewAdm(fx),
+		Providers: map[string]storage.Provider{"thin1": prov},
+		StateDir:  dir,
+		NodeName:  "n1",
+	})
+
+	resp, err := rec.DeleteResource(t.Context(), &intent.DeleteResourceRequest{
+		Name:          "pvc-leak",
+		StoragePool:   "thin1",
+		VolumeNumbers: []int32{0},
+	})
+	if err != nil {
+		t.Fatalf("DeleteResource: %v", err)
+	}
+
+	if !resp.GetOk() {
+		t.Fatalf("DeleteResource Ok=false on exit-10 not-configured status: %s", resp.GetMessage())
+	}
+
+	if prov.deletes != 1 {
+		t.Fatalf("expected one DeleteVolume after exit-10 absent status, got %d", prov.deletes)
+	}
+
+	if _, err := os.Stat(resPath); !os.IsNotExist(err) {
+		t.Fatalf(".res still present after exit-10 absent status: %v", err)
+	}
+}

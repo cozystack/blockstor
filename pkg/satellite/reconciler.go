@@ -1054,27 +1054,8 @@ func (r *Reconciler) deleteResource(ctx context.Context, req *intent.DeleteResou
 			if setupErr != nil {
 				downMsg += "; drbdsetup down: " + setupErr.Error()
 
-				// Both teardown attempts failed. Do not release the
-				// finalizer / remove the .res and ownership markers over a
-				// kernel slot that may still be live: a leaked slot pins its
-				// minor/port and blocks the next replica that lands on them.
-				// Prove the slot is gone before cleanup proceeds. A status
-				// timeout is fail-closed; other non-zero status exits are
-				// read as absent by IsLoaded.
-				loaded, probeErr := r.cfg.Adm.IsLoaded(ctx, req.GetName())
-				if probeErr != nil {
-					//nolint:nilerr // surfaced as ok=false; error reserved for transport faults
-					return &intent.DeleteResourceResponse{
-						Ok:      false,
-						Message: downMsg + "; kernel probe: " + probeErr.Error(),
-					}, nil
-				}
-
-				if loaded {
-					return &intent.DeleteResourceResponse{
-						Ok:      false,
-						Message: downMsg + "; kernel slot still loaded after down",
-					}, nil
+				if resp := r.kernelSlotSurvivedResponse(ctx, req.GetName(), downMsg); resp != nil {
+					return resp, nil
 				}
 			}
 		}
@@ -1106,6 +1087,30 @@ func (r *Reconciler) deleteResource(ctx context.Context, req *intent.DeleteResou
 	r.clearUnresolvedPool(req.GetName())
 
 	return &intent.DeleteResourceResponse{Ok: true, Message: downMsg}, nil
+}
+
+// kernelSlotSurvivedResponse is the fail-closed guard after both teardown
+// attempts failed. It returns a pending-delete response when the kernel
+// slot is still loaded or the status probe timed out; nil means cleanup may
+// proceed. Other non-zero status exits are read as absent by IsLoaded, so a
+// missing module/resource does not wedge the delete.
+func (r *Reconciler) kernelSlotSurvivedResponse(ctx context.Context, name, downMsg string) *intent.DeleteResourceResponse {
+	loaded, probeErr := r.cfg.Adm.IsLoaded(ctx, name)
+	if probeErr != nil {
+		return &intent.DeleteResourceResponse{
+			Ok:      false,
+			Message: downMsg + "; kernel probe: " + probeErr.Error(),
+		}
+	}
+
+	if loaded {
+		return &intent.DeleteResourceResponse{
+			Ok:      false,
+			Message: downMsg + "; kernel slot still loaded after down",
+		}
+	}
+
+	return nil
 }
 
 // snapshotProviders is every diskful pool the request names, which is every
