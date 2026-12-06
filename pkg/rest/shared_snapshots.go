@@ -175,7 +175,8 @@ func (s *Server) refuseSharedSnapshotVolumes(w http.ResponseWriter, r *http.Requ
 	}
 
 	if refusal != nil {
-		writeSharedInUse(w, rd, "snapshot of resource definition '"+rd+"' refused: "+refusal.Error())
+		code, rc := sharedRefusalRc(rd, "snapshot of resource definition '"+rd+"' refused: "+refusal.Error(), refusal)
+		writeJSON(w, code, []apiv1.APICallRc{rc})
 
 		return true
 	}
@@ -220,8 +221,15 @@ func (s *Server) sharedSnapshotVolumesRefusal(ctx context.Context, rd string, sn
 		case err != nil:
 			return fmt.Errorf("read shared volume %s: %w", name, err)
 		default:
+			err = s.sealedChain(ctx, shared, &vol)
+			if err != nil && !errors.Is(err, take.ErrChainSealed) {
+				return err
+			}
+
 			// A merge is no refusal: the take cancels it (S23).
-			err = take.Shaped(&vol)
+			if err == nil {
+				err = take.Shaped(&vol)
+			}
 		}
 
 		if err == nil && vol.Spec.NextTop != nil {
@@ -234,6 +242,48 @@ func (s *Server) sharedSnapshotVolumesRefusal(ctx context.Context, rd string, sn
 	}
 
 	return nil
+}
+
+// sealedChain is take.Sealed on the snapshots' layers, read only for a
+// chain at its bound: a refusal wraps take.ErrChainSealed, any other
+// error is one of reading.
+func (s *Server) sealedChain(ctx context.Context, shared store.SharedStore, vol *crdv1alpha1.SharedVolume) error {
+	if len(vol.Spec.Chain) < crdv1alpha1.MaxChainEntries {
+		return nil
+	}
+
+	refs, err := shared.SnapshotLayers().List(ctx)
+	if err != nil {
+		return fmt.Errorf("list the layers of the snapshots: %w", err)
+	}
+
+	err = take.Sealed(vol, refs)
+	if err != nil {
+		return fmt.Errorf("snapshot of shared volume %s: %w", vol.Name, err)
+	}
+
+	return nil
+}
+
+// sharedRefusalRc answers a refusal of a shared snapshot's volumes:
+// FAIL_IN_USE, which linstor-csi retries, but for a chain no merge can
+// shorten (take.ErrChainSealed), FAIL_SNAPSHOTS_NOT_SUPPORTED with HTTP
+// 400: only deleting a snapshot clears it.
+func sharedRefusalRc(rd, message string, refusal error) (int, apiv1.APICallRc) {
+	if errors.Is(refusal, take.ErrChainSealed) {
+		return http.StatusBadRequest, apiv1.APICallRc{
+			RetCode: apiCallRcError | apiCallRcFailSnapshotsNotSupported,
+			Message: message,
+			ObjRefs: map[string]string{objRefRscDfn: rd},
+		}
+	}
+
+	return http.StatusConflict, apiv1.APICallRc{
+		RetCode: apiCallRcError | apiCallRcFailInUse,
+		Message: message,
+		Cause:   causeInUse,
+		ObjRefs: map[string]string{objRefRscDfn: rd},
+	}
 }
 
 // sharedRunning counts the running volumes of the shared entries of a
@@ -355,12 +405,9 @@ func (s *Server) createSharedFromMulti(ctx context.Context, entry *multiSnapshot
 	}
 
 	if refusal != nil {
-		return apiv1.APICallRc{
-			RetCode: apiCallRcError | apiCallRcFailInUse,
-			Message: entry.ResourceName + "/" + entry.Name + ": " + refusal.Error(),
-			Cause:   causeInUse,
-			ObjRefs: map[string]string{objRefRscDfn: entry.ResourceName},
-		}
+		_, rc := sharedRefusalRc(entry.ResourceName, entry.ResourceName+"/"+entry.Name+": "+refusal.Error(), refusal)
+
+		return rc
 	}
 
 	setSharedCut(snap, cut)

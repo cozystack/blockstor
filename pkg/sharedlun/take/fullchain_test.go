@@ -130,3 +130,46 @@ func TestARefusedChainFailsTheTake(t *testing.T) {
 		t.Fatalf("the refused switch: %v", err)
 	}
 }
+
+// Review r5 MINOR 9: a full chain whose every layer a snapshot names is
+// sealed: no merge can shorten it. One with a layer no snapshot names is
+// not, and neither is a chain short of the bound or under a pristine top.
+func TestAChainEverySnapshotNamesIsSealed(t *testing.T) {
+	t.Parallel()
+
+	named := func(chain []crdv1alpha1.SharedChainEntry) []store.SnapshotLayerRef {
+		refs := make([]store.SnapshotLayerRef, 0, len(chain))
+		for i, entry := range chain {
+			refs = append(refs, store.SnapshotLayerRef{Definition: "pvc-1", Snapshot: fmt.Sprintf("s%d", i), Layer: entry.Layer})
+		}
+
+		return refs
+	}
+
+	for name, tc := range map[string]struct {
+		pristine bool
+		chain    []crdv1alpha1.SharedChainEntry
+		refs     func([]crdv1alpha1.SharedChainEntry) []store.SnapshotLayerRef
+		sealed   bool
+	}{
+		"every layer named": {chain: fullChain(), refs: named, sealed: true},
+		"one layer hidden": {chain: fullChain(), refs: func(c []crdv1alpha1.SharedChainEntry) []store.SnapshotLayerRef {
+			return named(c)[1:]
+		}},
+		"short of the bound": {chain: fullChain()[1:], refs: named},
+		"pristine top":       {pristine: true, chain: fullChain(), refs: named},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			vol := &crdv1alpha1.SharedVolume{Spec: crdv1alpha1.SharedVolumeSpec{
+				Chain: tc.chain, Top: &crdv1alpha1.SharedVolumeTop{ID: "0000000c", Pristine: tc.pristine},
+			}}
+
+			err := take.Sealed(vol, tc.refs(tc.chain))
+			if errors.Is(err, take.ErrChainSealed) != tc.sealed || (!tc.sealed && err != nil) {
+				t.Fatalf("sealed %v, want %v", err, tc.sealed)
+			}
+		})
+	}
+}

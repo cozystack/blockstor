@@ -65,11 +65,9 @@ func (s *Server) cloneSharedSnapshotTarget(
 	}
 
 	if refusal != nil {
-		writeCloneRefused(w, http.StatusConflict, src.Name, cloneName, &apiv1.APICallRc{
-			RetCode: apiCallRcError | apiCallRcFailInUse,
-			Message: "clone of resource definition '" + src.Name + "' refused: " + refusal.Error(),
-			Cause:   causeInUse,
-		})
+		code, rc := sharedRefusalRc(src.Name, "clone of resource definition '"+src.Name+"' refused: "+refusal.Error(), refusal)
+		rc.ObjRefs = nil
+		writeCloneRefused(w, code, src.Name, cloneName, &rc)
 
 		return "", false
 	}

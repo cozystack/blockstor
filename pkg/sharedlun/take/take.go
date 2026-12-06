@@ -140,7 +140,7 @@ func Shaped(vol *crdv1alpha1.SharedVolume) error {
 	switch {
 	case chainFull(vol):
 		return fmt.Errorf("%w: the chain of shared volume %s holds %d layers, the most a chain may hold; "+
-			"retry once a merge has shortened it", ErrInUse, vol.Name, len(vol.Spec.Chain))
+			"retry once a merge of a layer no snapshot names has shortened it", ErrInUse, vol.Name, len(vol.Spec.Chain))
 	case vol.Spec.Format != crdv1alpha1.SharedVolumeFormatQcow2:
 		return fmt.Errorf("%w: shared volume %s is not qcow2", ErrFailed, vol.Name)
 	case !vol.DeletionTimestamp.IsZero():
@@ -151,6 +151,35 @@ func Shaped(vol *crdv1alpha1.SharedVolume) error {
 	}
 
 	return nil
+}
+
+// ErrChainSealed is a take of a full chain whose every layer a snapshot
+// names: no merge can shorten it, so no retry clears the refusal until a
+// snapshot of the volume is deleted (review r5 MINOR 9).
+var ErrChainSealed = errors.New("no merge can shorten the chain")
+
+// Sealed refuses, wrapping ErrChainSealed, a take of vol whose chain is
+// full and whose every layer a snapshot in refs names. A full chain with
+// a layer no snapshot names is not sealed: a merge may free a slot, and
+// Shaped answers it ErrInUse.
+func Sealed(vol *crdv1alpha1.SharedVolume, refs []store.SnapshotLayerRef) error {
+	if !chainFull(vol) {
+		return nil
+	}
+
+	named := make(map[string]bool, len(refs))
+	for _, ref := range refs {
+		named[naming.Key(ref.Layer)] = true
+	}
+
+	for _, entry := range vol.Spec.Chain {
+		if !named[naming.Key(entry.Layer)] {
+			return nil
+		}
+	}
+
+	return fmt.Errorf("%w: every one of the %d layers of the chain of shared volume %s is named by a snapshot, "+
+		"the most a chain may hold; delete snapshots of it to take another", ErrChainSealed, len(vol.Spec.Chain), vol.Name)
 }
 
 // chainFull reports whether the take of vol would add a layer to a chain

@@ -230,6 +230,75 @@ func TestSharedSnapshotCreateRefusals(t *testing.T) {
 	}
 }
 
+// Review r5 MINOR 9: a full chain whose every layer a snapshot names is
+// refused with FAIL_SNAPSHOTS_NOT_SUPPORTED, saying that snapshots must
+// be deleted: no merge can free a slot, so FAIL_IN_USE would only be
+// retried. A clone of it is refused the same way.
+func TestASharedSnapshotOfASealedChainIsRefusedForGood(t *testing.T) {
+	var chain []crdv1alpha1.SharedChainEntry
+
+	st := seedQcow2Definition(t, func(v *crdv1alpha1.SharedVolume) bool {
+		v.Spec.Top = &crdv1alpha1.SharedVolumeTop{ID: "0000000c", LVName: layer.LVName("0000000c")}
+		for i := range crdv1alpha1.MaxChainEntries {
+			id := fmt.Sprintf("1%07x", i)
+			v.Spec.Chain = append(v.Spec.Chain,
+				crdv1alpha1.SharedChainEntry{Layer: layer.ObjectName("san-a", id), ID: id, LVName: layer.LVName(id)})
+		}
+
+		chain = v.Spec.Chain
+
+		return true
+	})
+
+	ctx := t.Context()
+
+	if err := st.Snapshots().Create(ctx, &apiv1.Snapshot{Name: "old", ResourceName: "pvc-q"}); err != nil {
+		t.Fatal(err)
+	}
+
+	named := make([]crdv1alpha1.SnapshotSharedLayer, 0, len(chain))
+	for _, entry := range chain {
+		named = append(named, crdv1alpha1.SnapshotSharedLayer{Layer: entry.Layer})
+	}
+
+	if err := st.SnapshotLayers().Set(ctx, "pvc-q", "old", named); err != nil {
+		t.Fatal(err)
+	}
+
+	base, stop := startServerWithStore(t, st)
+	defer stop()
+
+	for path, body := range map[string]string{
+		"/v1/resource-definitions/pvc-q/snapshots": `{"name":"s1"}`,
+		"/v1/resource-definitions/pvc-q/clone":     `{"name":"pvc-c"}`,
+	} {
+		code, got := sharedCall(t, http.MethodPost, base+path, body)
+
+		// A clone answers its messages inside its own object.
+		var rcs []apiv1.APICallRc
+		if strings.HasPrefix(got, "{") {
+			var clone struct {
+				Messages []apiv1.APICallRc `json:"messages"`
+			}
+
+			_ = json.Unmarshal([]byte(got), &clone)
+			rcs = clone.Messages
+		} else {
+			_ = json.Unmarshal([]byte(got), &rcs)
+		}
+
+		if code != http.StatusBadRequest || len(rcs) == 0 ||
+			rcs[0].RetCode&apiCallRcFailSnapshotsNotSupported != apiCallRcFailSnapshotsNotSupported ||
+			!strings.Contains(rcs[0].Message, "delete snapshots") {
+			t.Fatalf("%s: %d %s", path, code, got)
+		}
+	}
+
+	if _, err := st.Snapshots().Get(ctx, "pvc-q", "s1"); err == nil {
+		t.Fatal("a refused snapshot was written")
+	}
+}
+
 // S23, review r1 M10: a snapshot of a volume with a merge in progress is
 // accepted; the take cancels the merge.
 func TestASharedSnapshotOfAMergingVolumeIsAccepted(t *testing.T) {
