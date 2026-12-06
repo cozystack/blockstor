@@ -113,43 +113,20 @@ type FakeTarget struct {
 // NewFakeTarget returns a target that supports type 7 and persists
 // through power loss.
 func NewFakeTarget() *FakeTarget {
-	t := &FakeTarget{
+	target := &FakeTarget{
 		regs:  map[string]uint64{},
 		ports: map[string]string{},
 		Caps:  Capabilities{PTPLCapable: true, PTPLActive: true, TypeMaskValid: true, WriteExclusiveAllRegistrants: true},
 	}
-	t.Guard = &PathGuard{expired: t.blockedOn}
+	target.Guard = &PathGuard{expired: target.blockedOn}
 
-	return t
+	return target
 }
 
 // blockedPath is closed once a command blocked on a stuck path.
 type blockedPath struct {
 	ch     chan struct{}
 	closed bool
-}
-
-// blockedOn answers the channel closed once a command blocks on path.
-func (t *FakeTarget) blockedOn(path string) <-chan struct{} {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-
-	return t.blockedPath(path).ch
-}
-
-// blockedPath is path's entry in blocked, made when missing; t.mu held.
-func (t *FakeTarget) blockedPath(path string) *blockedPath {
-	if t.blocked == nil {
-		t.blocked = map[string]*blockedPath{}
-	}
-
-	b := t.blocked[path]
-	if b == nil {
-		b = &blockedPath{ch: make(chan struct{})}
-		t.blocked[path] = b
-	}
-
-	return b
 }
 
 // StickPath makes every command on one path of a multipath node, or on
@@ -297,6 +274,29 @@ func (t *FakeTarget) RegisterAs(port string, key uint64) {
 	defer t.mu.Unlock()
 
 	t.regs[port] = key
+}
+
+// blockedOn answers the channel closed once a command blocks on path.
+func (t *FakeTarget) blockedOn(path string) <-chan struct{} {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	return t.blockedPath(path).ch
+}
+
+// blockedPath is path's entry in blocked, made when missing; t.mu held.
+func (t *FakeTarget) blockedPath(path string) *blockedPath {
+	if t.blocked == nil {
+		t.blocked = map[string]*blockedPath{}
+	}
+
+	b := t.blocked[path]
+	if b == nil {
+		b = &blockedPath{ch: make(chan struct{})}
+		t.blocked[path] = b
+	}
+
+	return b
 }
 
 // unregister removes port's registration; the holder's goes on to
