@@ -22,6 +22,9 @@ package qmp
 // keyNodeName is the QAPI member naming a node of the block graph.
 const keyNodeName = "node-name"
 
+// keyID is the QAPI member naming an export or a job.
+const keyID = "id"
+
 // ExportMode is how block-export-del treats an export still in use.
 type ExportMode string
 

@@ -76,7 +76,7 @@ func (c *Client) BlockExportAdd(ctx context.Context, opts any) error {
 // BlockExportDel asks for the deletion of an export. Deletion completes
 // asynchronously, with BLOCK_EXPORT_DELETED.
 func (c *Client) BlockExportDel(ctx context.Context, id string, mode ExportMode) error {
-	return c.Execute(ctx, "block-export-del", map[string]any{"id": id, "mode": mode}, nil)
+	return c.Execute(ctx, "block-export-del", map[string]any{keyID: id, "mode": mode}, nil)
 }
 
 // BlockdevAdd adds a node; opts marshals to BlockdevOptions.
