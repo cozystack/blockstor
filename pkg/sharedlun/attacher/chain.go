@@ -33,6 +33,18 @@ import (
 	"github.com/cozystack/blockstor/pkg/sharedlun/vg"
 )
 
+// chainActive reports whether this node maps the top of vol or a layer of
+// its chain, as the pass found the LVs.
+func chainActive(sp *space, vol *crdv1alpha1.SharedVolume) bool {
+	if vol.Spec.Top != nil && sp.lvs[vol.Spec.Top.LVName].Active {
+		return true
+	}
+
+	return slices.ContainsFunc(vol.Spec.Chain, func(entry crdv1alpha1.SharedChainEntry) bool {
+		return sp.lvs[entry.LVName].Active
+	})
+}
+
 // topLV is the LV of a volume's top (docs/shared-lun-snapshots.md S3):
 // spec.top's, <rd>_<n> for a volume without one. With the object gone,
 // it is the LV whose tags name the volume as its top, if this node maps

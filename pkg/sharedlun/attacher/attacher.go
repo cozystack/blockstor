@@ -649,8 +649,11 @@ func (a *Attacher) reportIdle(ctx context.Context, res *crdv1alpha1.Resource, sp
 	// A node whose last release was confirmed has nothing of the volume
 	// to let go: it confirms the epoch without reading the chain (review
 	// r4 MINOR 3). One with no report yet may have mapped before it
-	// could write one, and lets go once.
-	if prev.State == crdv1alpha1.ResourceSharedStateInactive && prev.ObservedEpoch <= prev.ReleasedEpoch {
+	// could write one, and lets go once. A layer of the chain still
+	// active was mapped since, by a standby whose report did not land,
+	// and is let go (review r5 MINOR 3).
+	if prev.State == crdv1alpha1.ResourceSharedStateInactive && prev.ObservedEpoch <= prev.ReleasedEpoch &&
+		!chainActive(sp, vol) {
 		return true, a.report(ctx, res, vn, inactive(epoch, epoch), nil)
 	}
 

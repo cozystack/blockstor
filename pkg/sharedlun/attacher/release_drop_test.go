@@ -241,3 +241,28 @@ func TestANodeThatHoldsNothingConfirmsWithoutTheChain(t *testing.T) {
 		t.Fatalf("a node that holds nothing read the chain: %v", e.lvm.Commands())
 	}
 }
+
+// Review r5 MINOR 3: a node whose last release was confirmed but which
+// maps a layer of the chain again, a standby whose report never landed,
+// lets it go instead of confirming the epoch over it.
+func TestANodeThatMapsTheChainAgainLetsItGo(t *testing.T) {
+	t.Parallel()
+
+	e, _ := newThinEnv(t, crdv1alpha1.SharedVolumeAttach{Epoch: 3})
+	chained(t, e)
+
+	if got := e.syncThin(t); got.ReleasedEpoch != 3 {
+		t.Fatalf("the first pass: %+v", got)
+	}
+
+	e.setLV(func(lv *vg.LVInfo) { lv.Active, lv.ReadOnly = true, true })
+	nextEpoch(t, e)
+
+	if got := e.syncThin(t); got.ObservedEpoch != 4 || got.ReleasedEpoch != 4 {
+		t.Fatalf("the next epoch: %+v", got)
+	}
+
+	if lv, _ := e.lvm.LV(lvName); lv.Active {
+		t.Fatalf("a layer of the chain stays mapped: %v", e.lvm.Commands())
+	}
+}
