@@ -176,6 +176,57 @@ func TestNextTop(t *testing.T) {
 	}
 }
 
+// Review r4 MINOR 6: status.nextTop goes with the spec.nextTop that
+// named it, abandoned or replaced by another, so an ask under the same
+// id later is not read as created.
+func TestAnAbandonedNextTopLeavesTheStatus(t *testing.T) {
+	t.Parallel()
+
+	for name, then := range map[string]*crdv1alpha1.SharedVolumeTop{
+		"abandoned": nil,
+		"replaced":  {ID: idC, LVName: layer.LVName(idC), PhysicalSizeKib: 2048, Pristine: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			lvm := vg.NewFake()
+			lvm.SetLV(&vg.LVInfo{Name: "pvc-1_00000", UUID: "u-first", SizeKib: 4096, Tags: []string{vg.TagQcow2}})
+
+			cli := newClient(t, initialised(lvm), volume("pvc-1", qcow2, ready, func(v *crdv1alpha1.SharedVolume) {
+				v.Spec.NextTop = &crdv1alpha1.SharedVolumeTop{ID: idB, LVName: layer.LVName(idB), PhysicalSizeKib: 2048, Pristine: true}
+			}))
+			c, _ := coordinatorWith(t, cli, lvm)
+
+			if err := c.pass(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+
+			got := getVolume(t, cli, "pvc-1")
+			if got.Status.NextTop == nil || got.Status.NextTop.ID != idB {
+				t.Fatalf("not created: %+v", got.Status)
+			}
+
+			got.Spec.NextTop = then
+			if err := cli.Update(t.Context(), &got); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := c.pass(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+
+			got = getVolume(t, cli, "pvc-1")
+			if then == nil && got.Status.NextTop != nil {
+				t.Fatalf("the abandoned next top stayed: %+v", got.Status.NextTop)
+			}
+
+			if then != nil && (got.Status.NextTop == nil || got.Status.NextTop.ID != idC) {
+				t.Fatalf("the replaced next top: %+v", got.Status.NextTop)
+			}
+		})
+	}
+}
+
 // S31: a next top that cannot be created is reported False with the
 // reason, for the controller to fail the snapshot; the volume stays.
 func TestNextTopCreateFails(t *testing.T) {

@@ -167,10 +167,17 @@ func (c *Coordinator) settleTop(ctx context.Context, space *crdv1alpha1.SharedSp
 // format of an empty image of the volume's virtual size with no backing
 // in its header (5.1), the rename and the top's tags. status.nextTop
 // says it is ready. Nothing maps it until the controller makes it the
-// top.
+// top. A status.nextTop that spec.nextTop no longer names is cleared
+// first, so a next top asked for again under the same id is created
+// anew, not taken for the one recorded before (review r4 MINOR 6).
 func (c *Coordinator) createNextTop(ctx context.Context, space *crdv1alpha1.SharedSpace, devs []string,
 	vol *crdv1alpha1.SharedVolume, lvs lvSet,
 ) error {
+	err := c.clearStaleNextTop(ctx, vol)
+	if err != nil {
+		return err
+	}
+
 	next := vol.Spec.NextTop
 	if next == nil || (vol.Status.NextTop != nil && vol.Status.NextTop.ID == next.ID) {
 		return nil
@@ -198,6 +205,21 @@ func (c *Coordinator) createNextTop(ctx context.Context, space *crdv1alpha1.Shar
 	}
 
 	return c.finishNextTop(ctx, space, devs, vol, renamed)
+}
+
+// clearStaleNextTop clears a status.nextTop that spec.nextTop no longer
+// names.
+func (c *Coordinator) clearStaleNextTop(ctx context.Context, vol *crdv1alpha1.SharedVolume) error {
+	stale, next := vol.Status.NextTop, vol.Spec.NextTop
+	if stale == nil || (next != nil && stale.ID == next.ID) {
+		return nil
+	}
+
+	return c.setVolume(ctx, vol, func(status *crdv1alpha1.SharedVolumeStatus) {
+		if status.NextTop != nil && status.NextTop.ID == stale.ID {
+			status.NextTop = nil
+		}
+	})
 }
 
 // makeNextTop creates, formats and renames the next top's LV.
