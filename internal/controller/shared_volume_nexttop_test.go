@@ -36,8 +36,9 @@ const nextTopGrace = 3 * time.Minute
 
 // S31, review r3 M5: the next top of a snapshot deleted mid-take, which
 // no take abandons, leaves the record once the grace passed, not before;
-// one a live take drives stays, and a live take of another next top does
-// not hold it.
+// so does one whose take failed or was aborted without abandoning it.
+// One a live take drives stays, and a live take of another next top
+// does not hold it.
 func TestTheSweepClearsANextTopNoTakeDrives(t *testing.T) {
 	t.Parallel()
 
@@ -66,6 +67,30 @@ func TestTheSweepClearsANextTopNoTakeDrives(t *testing.T) {
 				t.Helper()
 
 				snap.Annotations[blockstoriov1alpha1.SnapshotAnnotationSharedTakePrefix+"0"] = takeTop + ":0b0b0b0b"
+				if err := cli.Update(t.Context(), snap); err != nil {
+					t.Fatal(err)
+				}
+			},
+			swept: true,
+		},
+		// Review r4 MINOR 5: a take that ended without abandoning its
+		// next top drives it no more.
+		"failed": {
+			change: func(t *testing.T, cli client.Client, snap *blockstoriov1alpha1.Snapshot) {
+				t.Helper()
+
+				snap.Status.Flags = append(snap.Status.Flags, blockstoriov1alpha1.SnapshotStatusFlagFailed)
+				if err := cli.Status().Update(t.Context(), snap); err != nil {
+					t.Fatal(err)
+				}
+			},
+			swept: true,
+		},
+		"aborted": {
+			change: func(t *testing.T, cli client.Client, snap *blockstoriov1alpha1.Snapshot) {
+				t.Helper()
+
+				snap.Spec.AbortReason = "aborted by the test"
 				if err := cli.Update(t.Context(), snap); err != nil {
 					t.Fatal(err)
 				}
