@@ -167,3 +167,61 @@ func TestSharedLayerReferencedStays(t *testing.T) {
 		t.Errorf("b lost its finalizer")
 	}
 }
+
+// 7.2: the controller drains a layer's releasing once the volume
+// confirmed the drop, and keeps the layer until then; a volume that is
+// gone confirms it.
+func TestSharedLayerReleasingDrains(t *testing.T) {
+	t.Parallel()
+
+	held := readyLayer("0000000a", blockstoriov1alpha1.SharedLayerPhaseReady)
+	held.Spec.Releasing = []blockstoriov1alpha1.SharedLayerRelease{{Volume: "pvc-9-00000", SinceEpoch: 4}}
+
+	cli := layerClient(t, held)
+	r := &controllerpkg.SharedLayerReconciler{Client: cli, Shared: storek8s.New(cli), Store: storek8s.New(cli)}
+	req := reconcile.Request{NamespacedName: client.ObjectKey{Name: layer.ObjectName("san-a", "0000000a")}}
+
+	_, err := r.Reconcile(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	item, ok := getLayer(t, cli, "0000000a")
+	if !ok || len(item.Spec.Releasing) != 0 {
+		t.Fatalf("layer %+v", item.Spec)
+	}
+
+	// Unreferenced now, the layer goes on the next pass.
+	_, err = r.Reconcile(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if item, _ = getLayer(t, cli, "0000000a"); !item.Spec.RemoveConfirmed {
+		t.Fatalf("layer %+v", item.Spec)
+	}
+
+	vol := &blockstoriov1alpha1.SharedVolume{
+		ObjectMeta: metav1.ObjectMeta{Name: "pvc-1-00000"},
+		Spec: blockstoriov1alpha1.SharedVolumeSpec{
+			SharedSpaceID: "san-a", ResourceDefinition: "pvc-1", Format: blockstoriov1alpha1.SharedVolumeFormatQcow2,
+			Top:    &blockstoriov1alpha1.SharedVolumeTop{ID: "0000000c", LVName: layer.LVName("0000000c"), PhysicalSizeKib: 4096},
+			Attach: blockstoriov1alpha1.SharedVolumeAttach{Epoch: 4, Nodes: []string{"n1"}, WriterNode: "n1"},
+		},
+	}
+	pending := readyLayer("0000000b", blockstoriov1alpha1.SharedLayerPhaseReady)
+	pending.Spec.Releasing = []blockstoriov1alpha1.SharedLayerRelease{{Volume: vol.Name, SinceEpoch: 4}}
+
+	cli = layerClient(t, vol, pending)
+	r = &controllerpkg.SharedLayerReconciler{Client: cli, Shared: storek8s.New(cli), Store: storek8s.New(cli)}
+
+	res, err := r.Reconcile(t.Context(), reconcile.Request{NamespacedName: client.ObjectKey{Name: pending.Name}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	item, _ = getLayer(t, cli, "0000000b")
+	if len(item.Spec.Releasing) != 1 || item.Spec.Removing || res.RequeueAfter == 0 {
+		t.Fatalf("an unconfirmed drop: %+v, %+v", item.Spec, res)
+	}
+}

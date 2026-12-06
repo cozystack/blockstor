@@ -88,6 +88,19 @@ func (r *SharedLayerReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return ctrl.Result{}, err
 	}
 
+	// A layer a volume still releases is referenced: nothing else
+	// moves it until the drop is confirmed (7.2).
+	if r.Store != nil && len(item.Spec.Releasing) > 0 {
+		left, err := layer.DrainReleasing(ctx, r.Shared, &item, func(ctx context.Context,
+			vol *blockstoriov1alpha1.SharedVolume,
+		) (attach.Reports, error) {
+			return volumeReports(ctx, r.Store, vol)
+		})
+		if err != nil || left {
+			return ctrl.Result{RequeueAfter: sharedLayerSettlePoll}, err
+		}
+	}
+
 	if !lost && item.Status.Phase != blockstoriov1alpha1.SharedLayerPhaseReady {
 		return r.settle(ctx, &item)
 	}
