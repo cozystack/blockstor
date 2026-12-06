@@ -35,10 +35,6 @@ const (
 	idBytes = 4
 	// LVPrefix starts the name of every LV this phase creates.
 	LVPrefix = "bsl_"
-	// BackingPrefix starts the backing string written into a header
-	// (S4). No QEMU protocol resolves it, so an image opened without an
-	// explicit backing fails instead of following its header.
-	BackingPrefix = "blockstor-layer:"
 )
 
 // NewID returns a random layer id, 8 hex digits, read from r; nil means
@@ -73,9 +69,6 @@ func SplitObjectName(name string) (string, string, bool) {
 
 	return name[:i], name[i+1:], true
 }
-
-// Backing is the backing string of the layer id.
-func Backing(id string) string { return BackingPrefix + id }
 
 // NodeNames are the block graph's node names of a layer (S4): they derive
 // from the id, so they stay valid when a top is frozen.

@@ -243,8 +243,8 @@ func (v *volume) verifyGraph(ctx context.Context, running *liveGraph) error {
 // graph's spec; empty when it does not. Every image is found by the
 // names of its nodes, not by the filename of its qcow2 node: QEMU names
 // a qcow2 node whose backing is not the one of its header by a json:
-// description of the whole chain, and no header here names a backing
-// (S4). The backing depth of each qcow2 node places it in the chain.
+// description of the whole chain, and a header's backing link is never
+// read (S4). The backing depth of each qcow2 node places it in the chain.
 func graphProblem(running *liveGraph, exports []qmp.BlockExportInfo, nodes []qmp.BlockNode) string {
 	spec := &running.spec
 

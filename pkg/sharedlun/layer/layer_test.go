@@ -87,10 +87,6 @@ func TestNamesAndIDs(t *testing.T) {
 		t.Errorf("SplitObjectName = %q %q %v", gotSpace, gotID, ok)
 	}
 
-	if got := layer.Backing(id); got != "blockstor-layer:7f3c9e1a" {
-		t.Errorf("Backing = %q", got)
-	}
-
 	proto, format := layer.NodeNames(id)
 	if proto != "proto-7f3c9e1a" || format != "fmt-7f3c9e1a" {
 		t.Errorf("NodeNames = %q %q", proto, format)
