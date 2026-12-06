@@ -315,7 +315,18 @@ func (f *Fake) LVRefresh(_ context.Context, _ string, _ []string, name string) e
 		return fmt.Errorf("refresh %s: %w", name, ErrKilled)
 	}
 
-	return f.record("lvchange --refresh " + name)
+	err := f.record("lvchange --refresh " + name)
+
+	// A refresh is made without the read-only list: the mapping follows
+	// the LV's permission (docs/shared-lun-snapshots.md S5).
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if lv, ok := f.lvs[name]; ok && lv.Active && err == nil {
+		f.mapReadOnly(name, f.readOnly[name])
+	}
+
+	return err
 }
 
 // LVKill implements LVM. Like the real one it leaves an open LV active

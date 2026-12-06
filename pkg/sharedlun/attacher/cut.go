@@ -35,6 +35,17 @@ import (
 // maxCutMessage is the longest message a cut's report carries.
 const maxCutMessage = 1024
 
+// cutSpec is the cut the volume's switch is put into; nil switches
+// alone.
+func (a *Attacher) cutSpec(ctx context.Context, vol *crdv1alpha1.SharedVolume) (*supervisor.CutSpec, error) {
+	spec, inCut, err := a.cutOf(ctx, vol)
+	if err != nil || !inCut {
+		return nil, err
+	}
+
+	return &spec, nil
+}
+
 // cutOf is the cut the writer puts vol's switch into
 // (docs/shared-lun-snapshots.md S24): the volume's spec.cut, on this
 // node, before its deadline, with the cut's volumes named as the pod

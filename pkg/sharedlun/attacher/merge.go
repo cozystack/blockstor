@@ -1,0 +1,226 @@
+/*
+Copyright 2026 Cozystack contributors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package attacher
+
+import (
+	"context"
+	"fmt"
+	"slices"
+
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	"github.com/cozystack/blockstor/pkg/qsd/supervisor"
+	"github.com/cozystack/blockstor/pkg/sharedlun/layer"
+	"github.com/cozystack/blockstor/pkg/sharedlun/thin"
+)
+
+// mergePlan is the merge the writer runs (docs/shared-lun-snapshots.md
+// 8.2), once its records allow it.
+type mergePlan struct {
+	spec supervisor.MergeSpec
+	// written are the frozen layers the job writes: a commit's base, and
+	// the frozen layer above its top, whose header the commit rewrites.
+	written []crdv1alpha1.SharedChainEntry
+}
+
+// supervisorSpec is the merge as the pod runs it; nil runs none.
+func (p *mergePlan) supervisorSpec() *supervisor.MergeSpec {
+	if p == nil {
+		return nil
+	}
+
+	spec := p.spec
+
+	return &spec
+}
+
+// base is the id of a commit's base, empty for a stream.
+func (p *mergePlan) base() string {
+	if p == nil || p.spec.Kind != supervisor.MergeCommit {
+		return ""
+	}
+
+	return p.spec.Layer
+}
+
+// touched is a layer a merge touches and the role its record names.
+type touched struct {
+	id   string
+	role crdv1alpha1.SharedLayerMergeRole
+}
+
+// mergeOf is the volume's spec.merge as the writer runs it, nil when it
+// runs none (S25, who runs it): the volume names a merge, and the record
+// on every layer the merge touches names this node, the volume, its role
+// on the layer, and an epoch not newer than the one the writer holds.
+// Any other node, or the same node at an older grant, runs nothing.
+func (a *Attacher) mergeOf(ctx context.Context, vol *crdv1alpha1.SharedVolume) (*mergePlan, error) {
+	want := vol.Spec.Merge
+	if want == nil {
+		return nil, nil //nolint:nilnil // no merge is no plan
+	}
+
+	plan := &mergePlan{spec: supervisor.MergeSpec{Kind: string(want.Kind), Layer: want.Layer, Into: want.Into}}
+	roles := []touched{{id: want.Layer, role: crdv1alpha1.SharedLayerMergeRoleStreamed}}
+
+	if want.Kind == crdv1alpha1.SharedVolumeMergeCommit {
+		roles = []touched{
+			{id: want.Layer, role: crdv1alpha1.SharedLayerMergeRoleBase},
+			{id: want.Into, role: crdv1alpha1.SharedLayerMergeRoleTop},
+		}
+
+		chain := vol.Spec.Chain
+
+		if i := slices.IndexFunc(chain, func(e crdv1alpha1.SharedChainEntry) bool { return e.ID == want.Layer }); i >= 0 {
+			plan.written = append(plan.written, chain[i])
+		}
+
+		if i := slices.IndexFunc(chain, func(e crdv1alpha1.SharedChainEntry) bool { return e.ID == want.Into }); i >= 0 &&
+			i+1 < len(chain) {
+			roles = append(roles, touched{id: chain[i+1].ID, role: crdv1alpha1.SharedLayerMergeRoleAbove})
+			plan.written = append(plan.written, chain[i+1])
+		}
+	}
+
+	for _, layerRole := range roles {
+		ok, err := a.recordAllows(ctx, vol, layerRole)
+		if err != nil || !ok {
+			return nil, err
+		}
+	}
+
+	return plan, nil
+}
+
+// prepareMerge is the merge the writer runs and the sizes of its
+// refreshed mappings of the layers the merge writes.
+func (a *Attacher) prepareMerge(ctx context.Context, sp *space, vol *crdv1alpha1.SharedVolume,
+	prev *crdv1alpha1.ResourceSharedStatus,
+) (*mergePlan, map[string]int64, error) {
+	plan, err := a.mergeOf(ctx, vol)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	refreshed, err := a.refreshWritten(ctx, sp, plan, prev)
+
+	return plan, refreshed, err
+}
+
+// recordAllows reports whether the record on the touched layer lets this
+// node run the volume's merge.
+func (a *Attacher) recordAllows(ctx context.Context, vol *crdv1alpha1.SharedVolume, want touched) (bool, error) {
+	var held crdv1alpha1.SharedLayer
+
+	err := a.Reader.Get(ctx, client.ObjectKey{Name: layer.ObjectName(vol.Spec.SharedSpaceID, want.id)}, &held)
+	if apierrors.IsNotFound(err) {
+		return false, nil
+	}
+
+	if err != nil {
+		return false, fmt.Errorf("read the layer %s: %w", want.id, err)
+	}
+
+	rec := held.Spec.Merge
+
+	return rec != nil && rec.Node == a.Node && rec.Volume == vol.Name && rec.Role == want.role &&
+		rec.Epoch <= vol.Spec.Attach.Epoch, nil
+}
+
+// refreshWritten refreshes this node's mapping of every layer the merge
+// writes once the coordinator made the LV writable (S5) or extended it:
+// a refresh without the read-only list maps it read-write at its current
+// size. It returns the size each mapping has after a refresh made while
+// the LV was writable; a layer still read-only is not in it.
+func (a *Attacher) refreshWritten(ctx context.Context, sp *space, plan *mergePlan,
+	prev *crdv1alpha1.ResourceSharedStatus,
+) (map[string]int64, error) {
+	out := map[string]int64{}
+	if plan == nil {
+		return out, nil
+	}
+
+	for _, entry := range plan.written {
+		logical, ok := sp.lvs[entry.LVName]
+		if !ok || !logical.Active || logical.Killed || logical.ReadOnly {
+			continue
+		}
+
+		before := layerOf(prev, entry.ID).RefreshedSizeKib
+		if logical.SizeKib > before {
+			err := a.LVM.LVRefresh(ctx, sp.vgName, sp.devs, entry.LVName)
+			if err != nil {
+				return nil, fmt.Errorf("refresh the layer %s/%s: %w", sp.vgName, entry.LVName, err)
+			}
+		}
+
+		out[entry.ID] = logical.SizeKib
+	}
+
+	return out, nil
+}
+
+// layerOf is the writer's last report of a layer it writes.
+func layerOf(prev *crdv1alpha1.ResourceSharedStatus, id string) crdv1alpha1.ResourceSharedLayerStatus {
+	if i := slices.IndexFunc(prev.Layers, func(l crdv1alpha1.ResourceSharedLayerStatus) bool { return l.ID == id }); i >= 0 {
+		return prev.Layers[i]
+	}
+
+	return crdv1alpha1.ResourceSharedLayerStatus{ID: id}
+}
+
+// layerReports are the writer's reports of the layers the merge writes
+// (4.1): the size each mapping was refreshed to, and for a commit's base
+// the growth request and the allocation, apart from the top's.
+func layerReports(plan *mergePlan, prev *crdv1alpha1.ResourceSharedStatus, usage *thin.Usage,
+	refreshed map[string]int64,
+) []crdv1alpha1.ResourceSharedLayerStatus {
+	if plan == nil {
+		return nil
+	}
+
+	var out []crdv1alpha1.ResourceSharedLayerStatus
+
+	for _, entry := range plan.written {
+		last := layerOf(prev, entry.ID)
+		report := crdv1alpha1.ResourceSharedLayerStatus{
+			ID: entry.ID, RefreshedSizeKib: refreshed[entry.ID],
+		}
+
+		if entry.ID == plan.base() {
+			report.RequestedPhysicalSizeKib, report.AllocatedKib = last.RequestedPhysicalSizeKib, last.AllocatedKib
+
+			for _, growth := range usage.Layers {
+				if growth.ID != entry.ID {
+					continue
+				}
+
+				if growth.Requested > growth.LVSize {
+					report.RequestedPhysicalSizeKib = max(report.RequestedPhysicalSizeKib, ceilKib(growth.Requested))
+				}
+
+				report.AllocatedKib = max(report.AllocatedKib, ceilKib(growth.Highest))
+			}
+		}
+
+		out = append(out, report)
+	}
+
+	return out
+}

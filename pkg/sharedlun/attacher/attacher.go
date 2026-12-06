@@ -971,20 +971,19 @@ func (a *Attacher) keepThin(ctx context.Context, res *crdv1alpha1.Resource, sp *
 		return err
 	}
 
+	plan, refreshed, err := a.prepareMerge(ctx, sp, vol, &prev)
+	if err != nil {
+		return err
+	}
+
 	allocatedKib, err := a.allocated(ctx, vol)
 	if err != nil {
 		return err
 	}
 
-	var cut *supervisor.CutSpec
-
-	spec, inCut, err := a.cutOf(ctx, vol)
+	cut, err := a.cutSpec(ctx, vol)
 	if err != nil {
 		return err
-	}
-
-	if inCut {
-		cut = &spec
 	}
 
 	// The permit and the request to serve follow the activation (8.2):
@@ -993,6 +992,7 @@ func (a *Attacher) keepThin(ctx context.Context, res *crdv1alpha1.Resource, sp *
 		Definition: rdName, Number: vn, Image: "/dev/" + sp.vgName + "/" + logical.Name,
 		VirtualBytes: vol.Spec.VirtualSizeKib * kib, Policy: policy(sp, vol), Allocated: allocatedKib * kib,
 		Backing: backing(sp, vol), DMUUID: consumerUUID(sp.vgUUID, vol), Cut: cut,
+		Merge: plan.supervisorSpec(), MergeAllocated: layerOf(&prev, plan.base()).AllocatedKib * kib,
 	})
 	if err != nil {
 		return fmt.Errorf("serve %s/%s: %w", sp.vgName, logical.Name, err)
@@ -1016,6 +1016,7 @@ func (a *Attacher) keepThin(ctx context.Context, res *crdv1alpha1.Resource, sp *
 	}
 
 	report := activeReport(&prev, vol, vn, logical.SizeKib, &usage, allocatedKib)
+	report.Layers = layerReports(plan, &prev, &usage, refreshed)
 
 	// Reported as a local STORAGE-only volume, as for raw (D38): the
 	// device and the size the consumer sees, no DRBD disk state, and as

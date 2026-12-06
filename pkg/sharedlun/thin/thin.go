@@ -97,6 +97,11 @@ type Volume struct {
 	// Cut puts the switch to Image into a cut of a group snapshot
 	// (docs/shared-lun-snapshots.md S24); nil switches alone.
 	Cut *supervisor.CutSpec
+	// Merge is the merge the daemon runs (8.2); nil runs none.
+	Merge *supervisor.MergeSpec
+	// MergeAllocated is the allocation of a commit's base last
+	// reported, in bytes: the seed of its growth loop.
+	MergeAllocated int64
 }
 
 // Device is the state of a volume's consumer device on this node.
@@ -134,6 +139,11 @@ type Usage struct {
 	// Cut is how the cut of the volume's switch stands (S24); nil when
 	// it has none, or the pod does not say.
 	Cut *supervisor.CutStatus
+	// Merge is the daemon's merge job (8.2); nil without one.
+	Merge *supervisor.MergeStatus
+	// Layers is the growth of the frozen layers the daemon writes: a
+	// commit's base.
+	Layers []supervisor.LayerGrowth
 }
 
 // Exporter drives this node's qcow2 volumes.
@@ -193,6 +203,9 @@ func spec(vol *Volume) *supervisor.VolumeSpec {
 		Policy:    vol.Policy,
 		Allocated: vol.Allocated,
 		Cut:       vol.Cut,
+		Merge:     vol.Merge,
+
+		MergeAllocated: vol.MergeAllocated,
 	}
 }
 
@@ -216,6 +229,7 @@ func (e *Exporter) Observe(ctx context.Context, rdName string, vn int32) (Usage,
 
 	usage.Holder = crdv1alpha1.ResourceSharedHolder(st.Holder)
 	usage.Graph, usage.Cut = st.Graph, st.Cut
+	usage.Merge, usage.Layers = st.Merge, st.Layers
 
 	return usage, nil
 }

@@ -75,6 +75,9 @@ type fakeThin struct {
 	recordPasses int
 	// records are the names Records answers.
 	records []string
+	// layers is what the pod says about the growth of the layers the
+	// daemon writes.
+	layers []supervisor.LayerGrowth
 }
 
 func (f *fakeThin) Refuse(context.Context, string, int32) error {
@@ -134,7 +137,7 @@ func (f *fakeThin) Observe(context.Context, string, int32) (thin.Usage, error) {
 
 	usage := thin.Usage{
 		Requested: f.want, Allocated: f.allocated, Standby: f.standby, Waiting: f.waiting, Holder: f.holder,
-		Graph: f.graph, Cut: f.cut,
+		Graph: f.graph, Cut: f.cut, Layers: f.layers,
 	}
 
 	if usage.Graph == nil && !f.oldPod && f.got != nil {
