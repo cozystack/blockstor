@@ -30,6 +30,7 @@ package csidriver
 import (
 	"context"
 	"net"
+	"net/http"
 	"testing"
 	"time"
 
@@ -86,6 +87,10 @@ func newFakeCtrlClient(t *testing.T) client.Client {
 	return fake.NewClientBuilder().WithScheme(scheme).Build()
 }
 
+// stopWait bounds the stop of a test's REST server: past the 5s that
+// net/http waits for a connection that never sent a request.
+const stopWait = 10 * time.Second
+
 // startRESTServer launches a real `pkg/rest` server bound to a
 // random localhost port and returns its base URL. The caller
 // MUST defer the returned stop func. Mirrors the
@@ -128,12 +133,22 @@ func startRESTServer(t *testing.T, st store.Store) (string, func()) {
 		time.Sleep(50 * time.Millisecond)
 	}
 
+	// A client's transport may dial a connection it then never uses:
+	// a request waiting for a connection takes one that came back to
+	// the pool, and the new one goes there idle. The server's shutdown
+	// waits up to 5s for a connection that never sent a request, so the
+	// clients' idle connections are closed first, and the bound covers
+	// one still being dialed.
 	stop := func() {
+		if tr, ok := http.DefaultTransport.(*http.Transport); ok {
+			tr.CloseIdleConnections()
+		}
+
 		cancel()
 		select {
 		case <-errCh:
-		case <-time.After(2 * time.Second):
-			t.Errorf("REST server did not stop within 2s after cancel")
+		case <-time.After(stopWait):
+			t.Errorf("REST server did not stop within %s after cancel", stopWait)
 		}
 	}
 
