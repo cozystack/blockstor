@@ -680,17 +680,10 @@ func TestAHangingProbeReadIsProbedAgain(t *testing.T) {
 	t.Parallel()
 
 	w := newPRWorld(t, nil)
-	w.target.Guard.Wait = 200 * time.Millisecond
 	release := w.target.StickPath(self, "")
 
 	for range 2 {
-		start := time.Now()
-
 		mustPass(t, w)
-
-		if took := time.Since(start); took > 3*time.Second {
-			t.Fatalf("the pass took %v on a hanging read", took)
-		}
 
 		if w.state(t) != "" {
 			t.Fatalf("want no state while the read hangs, got %q", w.state(t))
@@ -1525,7 +1518,6 @@ func TestNoKeyRotationWhileAPathIsStuck(t *testing.T) {
 
 	w := newPRWorld(t, nil)
 	w.target.Multipath = map[string][]string{self: {"sdc", "sdd"}}
-	w.target.Guard.Wait = 100 * time.Millisecond
 	mustPass(t, w)
 	w.registerNode(t, self)
 	w.registerNode(t, peer)
@@ -1548,7 +1540,11 @@ func TestNoKeyRotationWhileAPathIsStuck(t *testing.T) {
 	}
 
 	release()
-	time.Sleep(200 * time.Millisecond)
+
+	for w.target.Guard.Stuck(self + "/sdd") {
+		time.Sleep(time.Millisecond)
+	}
+
 	mustPass(t, w)
 
 	if e := w.observed(t, self); e.Reason != reservation.ReasonKeyRotation {

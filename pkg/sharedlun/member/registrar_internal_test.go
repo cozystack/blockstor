@@ -523,7 +523,6 @@ func TestAKeyRotationMovesThePathsWithoutAKill(t *testing.T) {
 
 			w := newRegWorld(t, 1, nil)
 			w.runner.Swept.Mark("san-a")
-			w.target.Guard.Wait = 100 * time.Millisecond
 			must(t, w.register(t))
 			w.mapLV(t, "pvc-1_00000", true)
 

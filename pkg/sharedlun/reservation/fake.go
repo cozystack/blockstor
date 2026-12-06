@@ -93,6 +93,13 @@ type FakeTarget struct {
 	// return until the channel is closed, as on a path whose iSCSI
 	// session is in recovery (StickPath).
 	StuckPaths map[string]chan struct{}
+	// OnStuck, when set, runs outside the target's lock as a command
+	// blocks on a stuck path, with the path, before the guard gives the
+	// command up: a test reads what the caller reported before it.
+	OnStuck func(path string)
+	// blocked is, per path, closed once a command blocked on the stuck
+	// path: the guard gives the command up then (PathGuard.expired).
+	blocked map[string]*blockedPath
 	// Guard runs the commands of the multipath paths this target's
 	// openers open; a test shortens its Wait.
 	Guard *PathGuard
@@ -106,12 +113,43 @@ type FakeTarget struct {
 // NewFakeTarget returns a target that supports type 7 and persists
 // through power loss.
 func NewFakeTarget() *FakeTarget {
-	return &FakeTarget{
+	t := &FakeTarget{
 		regs:  map[string]uint64{},
 		ports: map[string]string{},
 		Caps:  Capabilities{PTPLCapable: true, PTPLActive: true, TypeMaskValid: true, WriteExclusiveAllRegistrants: true},
-		Guard: &PathGuard{},
 	}
+	t.Guard = &PathGuard{expired: t.blockedOn}
+
+	return t
+}
+
+// blockedPath is closed once a command blocked on a stuck path.
+type blockedPath struct {
+	ch     chan struct{}
+	closed bool
+}
+
+// blockedOn answers the channel closed once a command blocks on path.
+func (t *FakeTarget) blockedOn(path string) <-chan struct{} {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	return t.blockedPath(path).ch
+}
+
+// blockedPath is path's entry in blocked, made when missing; t.mu held.
+func (t *FakeTarget) blockedPath(path string) *blockedPath {
+	if t.blocked == nil {
+		t.blocked = map[string]*blockedPath{}
+	}
+
+	b := t.blocked[path]
+	if b == nil {
+		b = &blockedPath{ch: make(chan struct{})}
+		t.blocked[path] = b
+	}
+
+	return b
 }
 
 // StickPath makes every command on one path of a multipath node, or on
@@ -136,6 +174,7 @@ func (t *FakeTarget) StickPath(node, path string) func() {
 	return sync.OnceFunc(func() {
 		t.mu.Lock()
 		delete(t.StuckPaths, key)
+		delete(t.blocked, key)
 		t.mu.Unlock()
 		close(ch)
 	})
@@ -579,6 +618,20 @@ func (d *fakeDevice) begin(command string, args ...uint64) (string, error) {
 	// A command on a stuck path is logged as sent and waits for the
 	// path, outside the lock.
 	if stuck := d.t.StuckPaths[d.name()]; stuck != nil {
+		onStuck, blocked := d.t.OnStuck, d.t.blockedPath(d.name())
+		d.t.mu.Unlock()
+
+		if onStuck != nil {
+			onStuck(d.name())
+		}
+
+		d.t.mu.Lock()
+
+		if !blocked.closed {
+			blocked.closed = true
+			close(blocked.ch)
+		}
+
 		d.t.mu.Unlock()
 		<-stuck
 		d.t.mu.Lock()
