@@ -21,6 +21,8 @@ package layer
 import (
 	"sync"
 	"time"
+
+	"github.com/cozystack/blockstor/pkg/naming"
 )
 
 // ExtensionHoldMax caps the hold of a commit whose base keeps missing
@@ -38,7 +40,7 @@ const ExtensionHoldMax = 2 * time.Hour
 type ExtensionWaits struct {
 	mu       sync.Mutex
 	since    map[Merge]time.Time
-	timeouts map[string]extensionTimeouts
+	timeouts map[timeoutKey]extensionTimeouts
 }
 
 // extensionTimeouts counts the timeouts in a row of a volume's commits
@@ -60,7 +62,7 @@ func (w *ExtensionWaits) Expired(m *Merge, step MergeStep, now time.Time) bool {
 	w.forget(now)
 
 	if step == MergeStarted || step == MergeRunning || step == MergeRecorded {
-		delete(w.timeouts, timeoutKey(m))
+		delete(w.timeouts, timeoutKeyOf(m))
 	}
 
 	if step != MergeWaitingForExtension {
@@ -92,10 +94,10 @@ func (w *ExtensionWaits) HoldFor(m *Merge, now time.Time) (time.Duration, int) {
 	defer w.mu.Unlock()
 
 	if w.timeouts == nil {
-		w.timeouts = map[string]extensionTimeouts{}
+		w.timeouts = map[timeoutKey]extensionTimeouts{}
 	}
 
-	key := timeoutKey(m)
+	key := timeoutKeyOf(m)
 	got := w.timeouts[key]
 	got.count++
 	got.last = now
@@ -130,6 +132,12 @@ func (w *ExtensionWaits) forget(now time.Time) {
 	}
 }
 
-func timeoutKey(m *Merge) string {
-	return m.Volume + "/" + m.Layer
+// timeoutKey is the volume and the layer whose commits' timeouts are
+// counted together, as keys.
+type timeoutKey struct {
+	volume, layer string
+}
+
+func timeoutKeyOf(m *Merge) timeoutKey {
+	return timeoutKey{volume: naming.Key(m.Volume), layer: naming.Key(m.Layer)}
 }
