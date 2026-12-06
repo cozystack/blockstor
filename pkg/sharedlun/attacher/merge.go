@@ -37,6 +37,9 @@ type mergePlan struct {
 	// written are the frozen layers the job writes: a commit's base, and
 	// the frozen layer above its top, whose header the commit rewrites.
 	written []crdv1alpha1.SharedChainEntry
+	// generations are the writeGeneration of the touched layers, read
+	// directly with their records.
+	generations map[string]int64
 }
 
 // supervisorSpec is the merge as the pod runs it; nil runs none.
@@ -76,7 +79,10 @@ func (a *Attacher) mergeOf(ctx context.Context, vol *crdv1alpha1.SharedVolume) (
 		return nil, nil //nolint:nilnil // no merge is no plan
 	}
 
-	plan := &mergePlan{spec: supervisor.MergeSpec{Kind: string(want.Kind), Layer: want.Layer, Into: want.Into}}
+	plan := &mergePlan{
+		spec:        supervisor.MergeSpec{Kind: string(want.Kind), Layer: want.Layer, Into: want.Into},
+		generations: map[string]int64{},
+	}
 	roles := []touched{{id: want.Layer, role: crdv1alpha1.SharedLayerMergeRoleStreamed}}
 
 	if want.Kind == crdv1alpha1.SharedVolumeMergeCommit {
@@ -99,10 +105,12 @@ func (a *Attacher) mergeOf(ctx context.Context, vol *crdv1alpha1.SharedVolume) (
 	}
 
 	for _, layerRole := range roles {
-		ok, err := a.recordAllows(ctx, vol, layerRole)
+		held, ok, err := a.recordAllows(ctx, vol, layerRole)
 		if err != nil || !ok {
 			return nil, err
 		}
+
+		plan.generations[layerRole.id] = held.Status.WriteGeneration
 	}
 
 	return plan, nil
@@ -124,23 +132,56 @@ func (a *Attacher) prepareMerge(ctx context.Context, sp *space, vol *crdv1alpha1
 }
 
 // recordAllows reports whether the record on the touched layer lets this
-// node run the volume's merge.
-func (a *Attacher) recordAllows(ctx context.Context, vol *crdv1alpha1.SharedVolume, want touched) (bool, error) {
+// node run the volume's merge, and returns the layer as read directly.
+func (a *Attacher) recordAllows(ctx context.Context, vol *crdv1alpha1.SharedVolume, want touched,
+) (*crdv1alpha1.SharedLayer, bool, error) {
 	var held crdv1alpha1.SharedLayer
 
 	err := a.Reader.Get(ctx, client.ObjectKey{Name: layer.ObjectName(vol.Spec.SharedSpaceID, want.id)}, &held)
 	if apierrors.IsNotFound(err) {
-		return false, nil
+		return nil, false, nil
 	}
 
 	if err != nil {
-		return false, fmt.Errorf("read the layer %s: %w", want.id, err)
+		return nil, false, fmt.Errorf("read the layer %s: %w", want.id, err)
 	}
 
 	rec := held.Spec.Merge
 
-	return rec != nil && rec.Node == a.Node && rec.Volume == vol.Name && rec.Role == want.role &&
+	return &held, rec != nil && rec.Node == a.Node && rec.Volume == vol.Name && rec.Role == want.role &&
 		rec.Epoch <= vol.Spec.Attach.Epoch, nil
+}
+
+// generations are the writeGeneration of the volume's frozen layers, by
+// id (S25): from the cache, but for the layers of the merge, read
+// directly with their records. A cache that lags names an older
+// generation, which at worst revives the daemon once more before a
+// commit; a generation is never lowered.
+func (a *Attacher) generations(ctx context.Context, vol *crdv1alpha1.SharedVolume, plan *mergePlan) map[string]int64 {
+	out := map[string]int64{}
+
+	for _, entry := range vol.Spec.Chain {
+		var item crdv1alpha1.SharedLayer
+
+		err := a.Client.Get(ctx, client.ObjectKey{Name: entry.Layer}, &item)
+		if err == nil && item.Status.WriteGeneration > 0 {
+			out[entry.ID] = item.Status.WriteGeneration
+		}
+	}
+
+	if plan != nil {
+		for id, gen := range plan.generations {
+			if gen > 0 {
+				out[id] = gen
+			}
+		}
+	}
+
+	if len(out) == 0 {
+		return nil
+	}
+
+	return out
 }
 
 // refreshWritten refreshes this node's mapping of every layer the merge

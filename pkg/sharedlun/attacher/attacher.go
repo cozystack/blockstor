@@ -991,7 +991,7 @@ func (a *Attacher) keepThin(ctx context.Context, res *crdv1alpha1.Resource, sp *
 	path, err := a.Thin.Attach(ctx, &thin.Volume{
 		Definition: rdName, Number: vn, Image: "/dev/" + sp.vgName + "/" + logical.Name,
 		VirtualBytes: vol.Spec.VirtualSizeKib * kib, Policy: policy(sp, vol), Allocated: allocatedKib * kib,
-		Backing: backing(sp, vol), DMUUID: consumerUUID(sp.vgUUID, vol), Cut: cut,
+		Backing: backing(sp, vol), DMUUID: consumerUUID(sp.vgUUID, vol), Cut: cut, Generations: a.generations(ctx, vol, plan),
 		Merge: plan.supervisorSpec(), MergeAllocated: layerOf(&prev, plan.base()).AllocatedKib * kib,
 	})
 	if err != nil {

@@ -134,6 +134,28 @@ func TestAttachGrantsThePermitFirst(t *testing.T) {
 	}
 }
 
+// 8.2, S25: the merge the writer runs, the seed of its base's growth
+// and the layers' generations reach the pod.
+func TestAttachHandsOnTheMerge(t *testing.T) {
+	t.Parallel()
+
+	exp, p := setup(t)
+	merge := &supervisor.MergeSpec{Kind: supervisor.MergeCommit, Layer: "0000000a", Into: "0000000b"}
+
+	_, err := exp.Attach(t.Context(), &thin.Volume{
+		Definition: "pvc-1", Number: 0, Image: "/dev/san_a/pvc-1_00000", VirtualBytes: 10 * gib,
+		Merge: merge, MergeAllocated: gib, Generations: map[string]int64{"0000000a": 2},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got := p.specs[0]
+	if got.Merge == nil || *got.Merge != *merge || got.MergeAllocated != gib || got.Generations["0000000a"] != 2 {
+		t.Fatalf("spec %+v", got)
+	}
+}
+
 // 9.2, step 2: the permit is gone before the pod is asked to stand by,
 // and the spec is the image's, so that the pod can give the image up or
 // create the device; the status shows a standby and waiting requests.

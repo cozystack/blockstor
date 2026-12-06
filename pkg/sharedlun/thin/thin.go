@@ -102,6 +102,9 @@ type Volume struct {
 	// MergeAllocated is the allocation of a commit's base last
 	// reported, in bytes: the seed of its growth loop.
 	MergeAllocated int64
+	// Generations are the writeGeneration of the chain's frozen layers,
+	// by layer id (S25).
+	Generations map[string]int64
 }
 
 // Device is the state of a volume's consumer device on this node.
@@ -205,7 +208,7 @@ func spec(vol *Volume) *supervisor.VolumeSpec {
 		Cut:       vol.Cut,
 		Merge:     vol.Merge,
 
-		MergeAllocated: vol.MergeAllocated,
+		MergeAllocated: vol.MergeAllocated, Generations: vol.Generations,
 	}
 }
 

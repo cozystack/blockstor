@@ -3,6 +3,8 @@
 package attacher_test
 
 import (
+	"context"
+	"maps"
 	"testing"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -169,6 +171,78 @@ func TestTheWriterGrowsACommitsBase(t *testing.T) {
 
 	if got = e.syncThin(t); got.Layers[0].RefreshedSizeKib != 8192 {
 		t.Fatalf("after the extend: %+v", got.Layers)
+	}
+}
+
+// setGeneration writes the layer's status.writeGeneration.
+func (e *env) setGeneration(t *testing.T, id string, gen int64) {
+	t.Helper()
+
+	var item crdv1alpha1.SharedLayer
+
+	err := e.cli.Get(t.Context(), client.ObjectKey{Name: layer.ObjectName("san-a", id)}, &item)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	item.Status.WriteGeneration = gen
+
+	err = e.cli.Status().Update(t.Context(), &item)
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// laggingLayers is a cache whose layers still carry an older
+// writeGeneration.
+type laggingLayers struct {
+	client.Client
+
+	gen int64
+}
+
+func (l laggingLayers) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	err := l.Client.Get(ctx, key, obj, opts...)
+	if item, ok := obj.(*crdv1alpha1.SharedLayer); ok && err == nil {
+		item.Status.WriteGeneration = l.gen
+	}
+
+	return err //nolint:wrapcheck // the fake's error as is
+}
+
+// S25: the writer hands the pod the generation of every frozen layer of
+// the chain, from the cache, but read directly for the layers of the
+// merge it runs: a cache that lags would let a daemon that opened the
+// base before a raise run a commit into it.
+func TestTheWriterHandsThePodTheLayersGenerations(t *testing.T) {
+	t.Parallel()
+
+	for _, runs := range []bool{false, true} {
+		e, fake := newThinEnv(t, crdv1alpha1.SharedVolumeAttach{Epoch: 3, Nodes: []string{self}, WriterNode: self})
+		chained(t, e)
+
+		records := map[string]*crdv1alpha1.SharedLayerMerge{layerA: nil, layerB: nil}
+		if runs {
+			records = map[string]*crdv1alpha1.SharedLayerMerge{
+				layerA: record(self, 3, crdv1alpha1.SharedLayerMergeRoleBase),
+				layerB: record(self, 3, crdv1alpha1.SharedLayerMergeRoleTop),
+			}
+		}
+
+		commitAIntoB(t, e, records)
+		e.setGeneration(t, layerA, 2)
+		e.setGeneration(t, layerB, 5)
+		e.att.Client = laggingLayers{Client: e.cli, gen: 1}
+		e.syncThin(t)
+
+		want := map[string]int64{layerA: 1, layerB: 1}
+		if runs {
+			want = map[string]int64{layerA: 2, layerB: 5}
+		}
+
+		if got := fake.got.Generations; !maps.Equal(got, want) {
+			t.Fatalf("merge %v: generations %v, want %v", runs, got, want)
+		}
 	}
 }
 
