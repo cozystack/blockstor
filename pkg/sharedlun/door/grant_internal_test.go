@@ -76,3 +76,37 @@ func TestGrantableChecksTheChain(t *testing.T) {
 		}
 	}
 }
+
+// S22, review r2 MINOR 13: the check reads the layers directly, so a
+// removal a lagging cache does not show yet still refuses the grant.
+func TestGrantableSeesARemovalTheCacheLags(t *testing.T) {
+	t.Parallel()
+
+	st := store.NewInMemory()
+
+	err := st.SharedLayers().Create(t.Context(), &crdv1alpha1.SharedLayer{
+		ObjectMeta: metav1.ObjectMeta{Name: "san-a.0000000a"},
+		Spec:       crdv1alpha1.SharedLayerSpec{SharedSpaceID: "san-a", ID: "0000000a", LVName: "bsl_0000000a", VirtualSizeKib: 1},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	st.LagSharedReads()
+
+	_, err = st.SharedLayers().Update(t.Context(), "san-a.0000000a", func(l *crdv1alpha1.SharedLayer) (bool, error) {
+		l.Spec.Removing = true
+
+		return true, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	vol := &crdv1alpha1.SharedVolume{ObjectMeta: metav1.ObjectMeta{Name: "pvc-1-00000"}}
+	vol.Spec.Chain = []crdv1alpha1.SharedChainEntry{{Layer: "san-a.0000000a", ID: "0000000a", LVName: "bsl_0000000a"}}
+
+	if err := grantable(t.Context(), st, vol); !errors.Is(err, attach.ErrNotReady) {
+		t.Fatalf("a layer being removed was granted: %v", err)
+	}
+}

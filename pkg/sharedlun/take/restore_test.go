@@ -158,6 +158,9 @@ func TestARetriedRestoreTakesBackItsVolume(t *testing.T) {
 				t.Fatal(err)
 			}
 
+			// The cache lags behind the grant and the removal below.
+			st.LagSharedReads()
+
 			if granted {
 				_, err := st.SharedVolumes().UpdateAttach(t.Context(), restored,
 					func(*crdv1alpha1.SharedVolume) (crdv1alpha1.SharedVolumeAttach, bool, error) {
@@ -183,7 +186,7 @@ func TestARetriedRestoreTakesBackItsVolume(t *testing.T) {
 				t.Fatalf("the retry: %v", err)
 			}
 
-			_, err = st.SharedVolumes().Get(t.Context(), restored)
+			_, err = st.SharedVolumes().GetDirect(t.Context(), restored)
 			if gone := errors.Is(err, store.ErrNotFound); gone == granted {
 				t.Fatalf("gone %v: %v", gone, err)
 			}
@@ -284,6 +287,9 @@ func TestUnrestoreTakesBackOnlyItsOwnUngrantedVolume(t *testing.T) {
 				t.Fatal(err)
 			}
 
+			// The cache lags behind the grant below.
+			st.LagSharedReads()
+
 			if tc.granted {
 				_, err := st.SharedVolumes().UpdateAttach(t.Context(), restored,
 					func(*crdv1alpha1.SharedVolume) (crdv1alpha1.SharedVolumeAttach, bool, error) {
@@ -298,7 +304,7 @@ func TestUnrestoreTakesBackOnlyItsOwnUngrantedVolume(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			_, err := st.SharedVolumes().Get(t.Context(), restored)
+			_, err := st.SharedVolumes().GetDirect(t.Context(), restored)
 			if gone := errors.Is(err, store.ErrNotFound); gone != tc.gone {
 				t.Fatalf("gone %v: %v", gone, err)
 			}
