@@ -63,20 +63,33 @@ func TestForwardStep(t *testing.T) {
 
 // S23: the graph read back is the recorded one only with the export on
 // the top, the top writable over the whole chain, and every layer open
-// read-only.
+// read-only at its place in the chain. QEMU describes a qcow2 node over
+// a backing its header does not name by a json: filename, so images are
+// told by their protocol nodes.
 func TestGraphProblem(t *testing.T) {
 	t.Parallel()
 
-	spec := daemon.Spec{Name: vname, Image: topN, Backing: []daemon.Layer{{ID: idT, Image: topT}}}
+	running := &liveGraph{
+		spec:     daemon.Spec{Name: vname, Image: topN, Backing: []daemon.Layer{{ID: idA, Image: lyrA}, {ID: idT, Image: topT}}},
+		protocol: "proto-top1", format: "fmt-top1",
+		layers: []nodePair{
+			{protocol: daemon.LayerProtocol(idA), format: daemon.LayerFormat(idA)},
+			{protocol: daemon.NodeProtocol, format: daemon.NodeFormat},
+		},
+	}
 	exports := []qmp.BlockExportInfo{{ID: daemon.ExportID, NodeName: "fmt-top1"}}
 	nodes := func() []qmp.BlockNode {
 		return []qmp.BlockNode{
-			{NodeName: "fmt-top1", Driver: driverQcow2, File: topN, BackingDepth: 1},
-			{NodeName: daemon.NodeFormat, Driver: driverQcow2, File: topT, ReadOnly: true},
+			{NodeName: "fmt-top1", Driver: driverQcow2, File: `json:{"backing": {}}`, BackingDepth: 2},
+			{NodeName: "proto-top1", Driver: daemon.DriverHostDevice, File: topN},
+			{NodeName: daemon.NodeFormat, Driver: driverQcow2, File: `json:{"backing": {}}`, ReadOnly: true, BackingDepth: 1},
+			{NodeName: daemon.NodeProtocol, Driver: daemon.DriverHostDevice, File: topT},
+			{NodeName: daemon.LayerFormat(idA), Driver: driverQcow2, File: lyrA, ReadOnly: true},
+			{NodeName: daemon.LayerProtocol(idA), Driver: daemon.DriverHostDevice, File: lyrA, ReadOnly: true},
 		}
 	}
 
-	if p := graphProblem(&spec, "fmt-top1", exports, nodes()); p != "" {
+	if p := graphProblem(running, exports, nodes()); p != "" {
 		t.Fatalf("the recorded graph: %s", p)
 	}
 
@@ -88,19 +101,31 @@ func TestGraphProblem(t *testing.T) {
 		{"the export on the old top", []qmp.BlockExportInfo{{ID: daemon.ExportID, NodeName: daemon.NodeFormat}}, nil},
 		{"the export shutting down", []qmp.BlockExportInfo{{ID: daemon.ExportID, NodeName: "fmt-top1", ShuttingDown: true}}, nil},
 		{"the top read-only", exports, func(n []qmp.BlockNode) { n[0].ReadOnly = true }},
-		{"the top on another image", exports, func(n []qmp.BlockNode) { n[0].File = lyrA }},
-		{"the top over no chain", exports, func(n []qmp.BlockNode) { n[0].BackingDepth = 0 }},
-		{"the old top writable", exports, func(n []qmp.BlockNode) { n[1].ReadOnly = false }},
-		{"the old top raw", exports, func(n []qmp.BlockNode) { n[1].Driver = "raw" }},
+		{"the top on another image", exports, func(n []qmp.BlockNode) { n[1].File = lyrA }},
+		{"the top over a shorter chain", exports, func(n []qmp.BlockNode) { n[0].BackingDepth = 1 }},
+		{"the old top writable", exports, func(n []qmp.BlockNode) { n[2].ReadOnly = false }},
+		{"the old top raw", exports, func(n []qmp.BlockNode) { n[2].Driver = "raw" }},
+		{"the old top out of place", exports, func(n []qmp.BlockNode) { n[2].BackingDepth = 0 }},
+		{"the old top on another image", exports, func(n []qmp.BlockNode) { n[3].File = lyrB }},
+		{"the bottom layer writable", exports, func(n []qmp.BlockNode) { n[4].ReadOnly = false }},
+		{"no bottom layer", exports, func(n []qmp.BlockNode) { n[4].NodeName = "gone" }},
+		{"no protocol node of the top", exports, func(n []qmp.BlockNode) { n[1].NodeName = "gone" }},
 	} {
 		got := nodes()
 		if tc.mutate != nil {
 			tc.mutate(got)
 		}
 
-		if p := graphProblem(&spec, "fmt-top1", tc.exports, got); p == "" {
+		if p := graphProblem(running, tc.exports, got); p == "" {
 			t.Errorf("%s: no problem", tc.name)
 		}
+	}
+
+	short := *running
+	short.layers = short.layers[:1]
+
+	if p := graphProblem(&short, exports, nodes()); p == "" {
+		t.Error("a layer without nodes: no problem")
 	}
 }
 

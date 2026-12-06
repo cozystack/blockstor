@@ -62,11 +62,20 @@ type liveGraph struct {
 	// writes: the spec's names at the start, the overlay's after a
 	// switch, while the old top keeps the names it had (S4).
 	protocol, format string
+	// layers are the nodes of spec.Backing, bottom to top: proto-<id>
+	// and fmt-<id> for a layer the daemon was started over, the names a
+	// top had for one it was switched away from.
+	layers []nodePair
 	// switches counts the switches of this daemon; it names the
 	// overlays, which no layer id can be (8 hex digits).
 	switches int
 	// verified: the graph is the spec.
 	verified bool
+}
+
+// nodePair is the protocol and the qcow2 node of one image.
+type nodePair struct {
+	protocol, format string
 }
 
 // live is the graph of the running image daemon, nil when none runs.
@@ -80,8 +89,14 @@ func (v *volume) live() *liveGraph {
 
 // startedGraph records the graph of a daemon just started from the record.
 func (v *volume) startedGraph() {
+	layers := make([]nodePair, 0, len(v.rec.Spec.Backing))
+	for _, frozen := range v.rec.Spec.Backing {
+		layers = append(layers, nodePair{protocol: daemon.LayerProtocol(frozen.ID), format: daemon.LayerFormat(frozen.ID)})
+	}
+
 	v.graph = liveGraph{
-		handle: v.handle, spec: v.rec.Spec.Spec, protocol: daemon.NodeProtocol, format: daemon.NodeFormat, verified: true,
+		handle: v.handle, spec: v.rec.Spec.Spec, protocol: daemon.NodeProtocol, format: daemon.NodeFormat,
+		layers: layers, verified: true,
 	}
 }
 
@@ -178,6 +193,7 @@ func (v *volume) switchTop(ctx context.Context, running *liveGraph) error {
 		return errors.Wrapf(err, "qsd: switch %s to its new top", next.Name)
 	}
 
+	running.layers = append(running.layers, nodePair{protocol: running.protocol, format: running.format})
 	running.spec, running.protocol, running.format, running.verified = next, protocol, format, false
 	running.switches++
 
@@ -202,7 +218,7 @@ func (v *volume) verifyGraph(ctx context.Context, running *liveGraph) error {
 		return errors.Wrap(err, "qsd: read the graph back")
 	}
 
-	problem := graphProblem(&running.spec, running.format, exports, nodes)
+	problem := graphProblem(running, exports, nodes)
 	if problem != "" {
 		return errors.Wrapf(ErrGraphDiffers, "%s: %s", running.spec.Name, problem)
 	}
@@ -212,31 +228,67 @@ func (v *volume) verifyGraph(ctx context.Context, running *liveGraph) error {
 	return nil
 }
 
-// graphProblem says how the graph read back differs from spec with its
-// top on the node format; empty when it does not.
-func graphProblem(spec *daemon.Spec, format string, exports []qmp.BlockExportInfo, nodes []qmp.BlockNode) string {
+// graphProblem says how the graph read back differs from the running
+// graph's spec; empty when it does not. Every image is found by the
+// names of its nodes, not by the filename of its qcow2 node: QEMU names
+// a qcow2 node whose backing is not the one of its header by a json:
+// description of the whole chain, and no header here names a backing
+// (S4). The backing depth of each qcow2 node places it in the chain.
+func graphProblem(running *liveGraph, exports []qmp.BlockExportInfo, nodes []qmp.BlockNode) string {
+	spec := &running.spec
+
 	if !slices.ContainsFunc(exports, func(e qmp.BlockExportInfo) bool {
-		return e.ID == daemon.ExportID && e.NodeName == format && !e.ShuttingDown
+		return e.ID == daemon.ExportID && e.NodeName == running.format && !e.ShuttingDown
 	}) {
-		return "the export is not on " + format
+		return "the export is not on " + running.format
 	}
 
-	top := slices.IndexFunc(nodes, func(n qmp.BlockNode) bool { return n.NodeName == format })
-	if top < 0 {
-		return "no node " + format
+	if len(running.layers) != len(spec.Backing) {
+		return "the daemon knows " + strconv.Itoa(len(running.layers)) + " layers of " + strconv.Itoa(len(spec.Backing))
 	}
 
-	if n := nodes[top]; n.Driver != driverQcow2 || n.File != spec.Image || n.ReadOnly || n.BackingDepth != len(spec.Backing) {
-		return "the top is " + n.Driver + " on " + n.File + " over " + strconv.Itoa(n.BackingDepth) +
-			" images, read-only " + strconv.FormatBool(n.ReadOnly)
+	byName := make(map[string]qmp.BlockNode, len(nodes))
+	for _, n := range nodes {
+		byName[n.NodeName] = n
 	}
 
-	for _, frozen := range spec.Backing {
-		if !slices.ContainsFunc(nodes, func(n qmp.BlockNode) bool {
-			return n.Driver == driverQcow2 && n.File == frozen.Image && n.ReadOnly
-		}) {
-			return "the layer " + frozen.Image + " is not open read-only"
+	top := nodePair{protocol: running.protocol, format: running.format}
+	if problem := imageProblem(byName, top, spec.Image, len(spec.Backing), false); problem != "" {
+		return "the top " + problem
+	}
+
+	for i, frozen := range spec.Backing {
+		if problem := imageProblem(byName, running.layers[i], frozen.Image, i, true); problem != "" {
+			return "the layer " + frozen.Image + " " + problem
 		}
+	}
+
+	return ""
+}
+
+// imageProblem says how the nodes of one image differ from a qcow2 node
+// over a protocol node on image, at depth images over nothing, opened
+// read-only or writable as readOnly says. A protocol node under a
+// read-only qcow2 node may stay writable: QEMU reopens only the old top's
+// qcow2 node at a switch.
+func imageProblem(nodes map[string]qmp.BlockNode, pair nodePair, image string, depth int, readOnly bool) string {
+	proto, ok := nodes[pair.protocol]
+	if !ok {
+		return "has no node " + pair.protocol
+	}
+
+	if proto.File != image {
+		return "is on " + proto.File
+	}
+
+	n, ok := nodes[pair.format]
+	if !ok {
+		return "has no node " + pair.format
+	}
+
+	if n.Driver != driverQcow2 || n.ReadOnly != readOnly || n.BackingDepth != depth {
+		return "is " + n.Driver + " over " + strconv.Itoa(n.BackingDepth) + " images, read-only " +
+			strconv.FormatBool(n.ReadOnly)
 	}
 
 	return ""

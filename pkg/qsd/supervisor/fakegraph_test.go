@@ -159,8 +159,13 @@ func (q *fakeQMP) QueryNamedBlockNodes(context.Context) ([]qmp.BlockNode, error)
 		node := q.nodes[n]
 		file := node.file
 
+		// QEMU names a qcow2 node whose backing is not its header's,
+		// and no header here names one, by a json: description.
 		if node.driver == "qcow2" {
 			file = q.nodes[node.file].file
+			if node.backing != "" {
+				file = `json:{"backing": ` + node.backing + `, "file": ` + file + `}`
+			}
 		}
 
 		depth := 0
