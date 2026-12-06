@@ -98,22 +98,12 @@ func (r *SharedSnapshotReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		return r.fail(ctx, &snap, plans, nil, err)
 	}
 
-	layers, done, err := r.step(ctx, &snap, plans, cut)
+	layers, done, err := r.stepInTime(ctx, &snap, plans, cut)
 	if err != nil {
 		return r.fail(ctx, &snap, plans, cut, err)
 	}
 
 	if !done {
-		err = r.cutFailed(ctx, &snap, cut)
-		if err != nil {
-			return r.fail(ctx, &snap, plans, cut, err)
-		}
-
-		if r.now().After(snap.CreationTimestamp.Add(sharedTakeDeadline)) {
-			return r.fail(ctx, &snap, plans, cut,
-				fmt.Errorf("%w: the take did not complete in %s", take.ErrFailed, sharedTakeDeadline))
-		}
-
 		return ctrl.Result{RequeueAfter: sharedTakePoll}, nil
 	}
 
@@ -130,6 +120,26 @@ func (r *SharedSnapshotReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	// The cut leaves the records once the snapshot holds the take; one
 	// left behind by a crash here is swept past its deadline.
 	return ctrl.Result{}, r.clearCut(ctx, &snap, plans, cut)
+}
+
+// stepInTime is a step of the take, which fails once a cut of it fails
+// or the take outlives its deadline. The deadline holds whatever the
+// step answers: a step that keeps failing in a way no retry mends ends
+// with it too (review r4 M2).
+func (r *SharedSnapshotReconciler) stepInTime(ctx context.Context, snap *blockstoriov1alpha1.Snapshot,
+	plans map[int32]take.Plan, cut *take.Cut,
+) ([]blockstoriov1alpha1.SnapshotSharedLayer, bool, error) {
+	layers, done, err := r.step(ctx, snap, plans, cut)
+	if err == nil && !done {
+		err = r.cutFailed(ctx, snap, cut)
+	}
+
+	if (err != nil || !done) && r.now().After(snap.CreationTimestamp.Add(sharedTakeDeadline)) {
+		return nil, false, errors.Join(
+			fmt.Errorf("%w: the take did not complete in %s", take.ErrFailed, sharedTakeDeadline), err)
+	}
+
+	return layers, done, err
 }
 
 // sharedCut is the cut the snapshot's volumes switch in (S24); nil when

@@ -43,6 +43,7 @@ import (
 	"github.com/cozystack/blockstor/pkg/sharedlun/thin"
 	"github.com/cozystack/blockstor/pkg/sharedlun/vg"
 	"github.com/cozystack/blockstor/pkg/store"
+	"github.com/cozystack/blockstor/pkg/validate"
 )
 
 // ErrFailed: the take of a volume cannot complete; the snapshot fails.
@@ -132,10 +133,14 @@ func Takeable(vol *crdv1alpha1.SharedVolume) error {
 }
 
 // Shaped refuses a volume the take cannot serve whatever it waits for:
-// one not in qcow2, being deleted or attached on two nodes (S7). A merge
-// is no refusal: the take cancels it (S23).
+// one not in qcow2, being deleted, attached on two nodes (S7), or whose
+// chain cannot take another layer (review r4 M2). A merge is no
+// refusal: the take cancels it (S23).
 func Shaped(vol *crdv1alpha1.SharedVolume) error {
 	switch {
+	case chainFull(vol):
+		return fmt.Errorf("%w: the chain of shared volume %s holds %d layers, the most a chain may hold; "+
+			"retry once a merge has shortened it", ErrInUse, vol.Name, len(vol.Spec.Chain))
 	case vol.Spec.Format != crdv1alpha1.SharedVolumeFormatQcow2:
 		return fmt.Errorf("%w: shared volume %s is not qcow2", ErrFailed, vol.Name)
 	case !vol.DeletionTimestamp.IsZero():
@@ -146,6 +151,18 @@ func Shaped(vol *crdv1alpha1.SharedVolume) error {
 	}
 
 	return nil
+}
+
+// chainFull reports whether the take of vol would add a layer to a chain
+// that holds the most it may. A pristine top over a chain adds none: the
+// take names the layer under it (S9).
+func chainFull(vol *crdv1alpha1.SharedVolume) bool {
+	n := len(vol.Spec.Chain)
+	if top := vol.Spec.Top; top != nil && top.Pristine && n > 0 {
+		return false
+	}
+
+	return n >= crdv1alpha1.MaxChainEntries
 }
 
 // Result is where a step left the take: Layer is the layer the snapshot
@@ -523,6 +540,12 @@ func switchTop(ctx context.Context, shared store.SharedStore, reports ReportsFun
 
 		return next, true, nil
 	})
+	// A chain the store refuses stays refused: the take fails rather
+	// than try the same write again (review r4 M2).
+	if errors.Is(err, validate.ErrSharedChain) && !errors.Is(err, ErrFailed) && !errors.Is(err, ErrInUse) {
+		err = fmt.Errorf("%w: %w", ErrFailed, err)
+	}
+
 	if err != nil {
 		return Result{}, fmt.Errorf("switch the top of %s: %w", name, err)
 	}

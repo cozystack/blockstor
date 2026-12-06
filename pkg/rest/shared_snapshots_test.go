@@ -22,6 +22,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"slices"
 	"strings"
@@ -190,6 +191,20 @@ func TestSharedSnapshotCreateRefusals(t *testing.T) {
 			want: "pending",
 		},
 		"no volume": {mutate: func(*crdv1alpha1.SharedVolume) bool { return false }, want: "not created yet"},
+		// Review r4 M2: a take could never switch a full chain.
+		"full chain": {
+			mutate: func(v *crdv1alpha1.SharedVolume) bool {
+				v.Spec.Top = &crdv1alpha1.SharedVolumeTop{ID: "0000000c", LVName: layer.LVName("0000000c")}
+				for i := range crdv1alpha1.MaxChainEntries {
+					id := fmt.Sprintf("1%07x", i)
+					v.Spec.Chain = append(v.Spec.Chain,
+						crdv1alpha1.SharedChainEntry{Layer: layer.ObjectName("san-a", id), ID: id, LVName: layer.LVName(id)})
+				}
+
+				return true
+			},
+			want: "the most a chain may hold",
+		},
 	}
 
 	for name, c := range cases {
