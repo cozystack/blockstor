@@ -25,6 +25,8 @@ import (
 	"time"
 
 	"github.com/cockroachdb/errors"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -33,6 +35,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
+	"sigs.k8s.io/controller-runtime/pkg/metrics"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	"sigs.k8s.io/controller-runtime/pkg/source"
 
@@ -312,6 +315,16 @@ func (r *ResourceReconciler) enqueueForSharedVolume(_ context.Context, obj clien
 	}}
 }
 
+// sharedSweepUnswept counts, per space, the passes of the orphan sweep in
+// a row that did not sweep it, skipped or failed: one that keeps
+// growing is a node whose key waits on a sweep that never runs (D23).
+//
+//nolint:gochecknoglobals // Prometheus collectors are package-scoped by convention (pkg/rest/metrics.go).
+var sharedSweepUnswept = promauto.With(metrics.Registry).NewGaugeVec(prometheus.GaugeOpts{
+	Name: "blockstor_shared_sweep_unswept_passes",
+	Help: "Passes of the orphan sweep in a row that did not sweep the shared space, skipped or failed.",
+}, []string{"space"})
+
 // sharedSweeper is what a pass of the orphan sweep runs.
 type sharedSweeper interface {
 	ReportLostLeftovers(ctx context.Context) error
@@ -353,10 +366,12 @@ func sweepShared(ctx context.Context, c client.Reader, att sharedSweeper, node s
 		err = att.Sweep(ctx, pool.Spec.SharedSpaceID)
 		if err != nil {
 			logger.Info("sweep", "space", pool.Spec.SharedSpaceID, "err", err.Error())
+			sharedSweepUnswept.WithLabelValues(pool.Spec.SharedSpaceID).Inc()
 
 			continue
 		}
 
+		sharedSweepUnswept.WithLabelValues(pool.Spec.SharedSpaceID).Set(0)
 		swept.Mark(pool.Spec.SharedSpaceID)
 	}
 }
