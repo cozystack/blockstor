@@ -36,8 +36,9 @@ type spKey struct {
 }
 
 type inMemoryStoragePools struct {
-	mu sync.RWMutex
-	m  map[spKey]apiv1.StoragePool
+	mu     sync.RWMutex
+	m      map[spKey]apiv1.StoragePool
+	prober PoolProber
 }
 
 // List returns all pools sorted (node, pool).
@@ -124,7 +125,7 @@ func (s *inMemoryStoragePools) Get(_ context.Context, node, pool string) (apiv1.
 func withDerivedState(sp *apiv1.StoragePool) {
 	if sp.State == "" {
 		if sp.PoolMissing {
-			sp.State = "Faulty"
+			sp.State = poolStateFaulty
 		} else {
 			sp.State = "Ok"
 		}
@@ -132,6 +133,11 @@ func withDerivedState(sp *apiv1.StoragePool) {
 
 	if sp.PoolMissing && len(sp.Reports) == 0 {
 		sp.Reports = []apiv1.APICallRc{poolMissingReport(sp.NodeName, sp.StoragePoolName)}
+	}
+
+	if sp.Lost != nil {
+		sp.State = poolStateFaulty
+		sp.Reports = []apiv1.APICallRc{apiv1.LostReport(sp.NodeName, sp.StoragePoolName, sp.Lost)}
 	}
 
 	if sp.FreeSpaceMgrName == "" {

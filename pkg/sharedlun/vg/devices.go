@@ -205,6 +205,23 @@ func (s *SysfsDevices) Scan(ctx context.Context) (map[string][]string, error) {
 	return found, nil
 }
 
+// ScanFresh reads the label of every candidate device now, past every
+// remembered device, and returns by PV UUID the topmost devices that
+// carry one, with the devices whose read did not return within ProbeWait
+// (docs/storage-pool-lost.md 4.4). Nothing is remembered from it.
+func (s *SysfsDevices) ScanFresh(ctx context.Context) (map[string][]string, []string, error) {
+	found, stuck, err := s.scan(ctx, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	for uuid, devs := range found {
+		found[uuid] = s.topmost(devs, stuck)
+	}
+
+	return found, stuck, nil
+}
+
 // scan reads the label of every candidate device, all side by side, and
 // names the devices whose read did not return. With want set it looks for
 // those PV UUIDs only and skips a device known to carry another PV

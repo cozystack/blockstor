@@ -221,6 +221,15 @@ func (n *node) Info(_ context.Context, dmName string) (dm.Info, error) {
 	return dm.Info{}, dm.ErrNotFound
 }
 
+func (n *node) SetUUID(_ context.Context, dmName, uuid string) error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+
+	n.dms[dmName].UUID = uuid
+
+	return nil
+}
+
 func (n *node) Table(_ context.Context, dmName string) (string, error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()

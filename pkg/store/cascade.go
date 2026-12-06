@@ -247,6 +247,11 @@ func CascadeOrphansForLostNode(ctx context.Context, st Store, node string) error
 		return err
 	}
 
+	err = DropLostLeftovers(ctx, st, node)
+	if err != nil {
+		return err
+	}
+
 	return cascadeOrphans(ctx, st, node)
 }
 

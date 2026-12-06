@@ -1,0 +1,63 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/*
+Copyright 2026 Cozystack contributors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package v1
+
+import "time"
+
+// HeaderRequesterHint carries who a client says is calling, when the
+// connection itself does not tell: `blockstor sp lost` over a kube
+// port-forward names the kubeconfig user. The apiserver records it
+// marked as client-supplied and unverified; the port-forward's entry in
+// the kube-apiserver audit log is the authoritative identity.
+const HeaderRequesterHint = "X-Blockstor-Requester-Hint"
+
+// StorageLost is the record of an `sp lost` call on a pool, an internal
+// carrier of StoragePool.Lost, not on the wire.
+type StorageLost struct {
+	At        time.Time
+	Requester string
+	// Pool is the pool the call named, as <node>/<pool>.
+	Pool string
+}
+
+// PoolProbe is a satellite's answer to a probe request, an internal
+// carrier of StoragePool.Probe, not on the wire.
+type PoolProbe struct {
+	Token          string
+	ObservedAt     time.Time
+	BackingPresent bool
+	VGUUID         string
+	Active         []string
+	Unknown        string
+}
+
+// LostReport is the ApiCallRc a lost pool carries in its reports, so
+// that `linstor sp l` shows it Faulty and says why.
+func LostReport(node, pool string, lost *StorageLost) APICallRc {
+	return APICallRc{
+		RetCode: APICallRcMaskError | APICallRcMaskStorPool | APICallRcFailStorPoolConfigurationError,
+		Message: "storage pool " + pool + " on node " + node + " was declared lost at " +
+			lost.At.UTC().Format(time.RFC3339) + " (" + lost.Pool + ")",
+		Cause: "`sp lost` declared the pool's storage gone. Nothing is placed, created or attached on it again; " +
+			"deletions of its volumes complete without the storage.",
+		Correc: "Delete the resources and snapshots that use the pool; the pool goes once it is empty. " +
+			"Then create it again on new storage (docs/storage-pool-lost.md).",
+		ObjRefs: map[string]string{"Node": node, "StorPool": pool},
+	}
+}

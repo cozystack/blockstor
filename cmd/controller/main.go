@@ -239,6 +239,7 @@ func main() {
 	if err := (&controller.StoragePoolReconciler{
 		Client: mgr.GetClient(),
 		Scheme: mgr.GetScheme(),
+		Store:  st,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "storagepool")
 		os.Exit(1)
@@ -471,6 +472,7 @@ func addRESTServer(mgr ctrl.Manager, st *storek8s.Store, ready *readyState, rest
 		ResourceReadyWait:  rest.DefaultResourceReadyWait,
 		ResourceDeployWait: rest.DefaultResourceDeployWait,
 		SharedProbeWait:    rest.DefaultSharedProbeWait,
+		Events:             mgr.GetEventRecorder("blockstor-controller"),
 	}); err != nil {
 		setupLog.Error(err, "Failed to register REST API server")
 		os.Exit(1)
