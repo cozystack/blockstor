@@ -174,16 +174,19 @@ func Recheck(ctx context.Context, shared store.SharedStore, m *Merge) error {
 		return err
 	}
 
+	// A take that came after the plan goes first (S23).
+	if vol.Spec.NextTop != nil {
+		return fmt.Errorf("%w: volume %s has a take pending", ErrMergeWaits, m.Volume)
+	}
+
 	read := map[string]*crdv1alpha1.SharedLayer{}
 	for i := range layers {
 		read[layers[i].Name] = &layers[i]
 	}
 
-	for _, rec := range m.Records() {
-		item, ok := read[rec.Layer]
-		if !ok || item.Spec.Removing || !m.Holds(item.Spec.Merge, rec.Role) {
-			return fmt.Errorf("%w: layer %s is gone, removing or not held by the merge", ErrMergeWaits, rec.Layer)
-		}
+	err = recordsStand(read, m)
+	if err != nil {
+		return err
 	}
 
 	graph := Build(vols, layers, snaps)
@@ -207,6 +210,20 @@ func Recheck(ctx context.Context, shared store.SharedStore, m *Merge) error {
 
 	if !attach.Enforced(&space) {
 		return fmt.Errorf("%w: FenceNotEnforced: the fence of %s is not enforced", ErrMergeWaits, space.Name)
+	}
+
+	return nil
+}
+
+// recordsStand: every layer m holds is there, Ready, not being removed and
+// held by m's record.
+func recordsStand(read map[string]*crdv1alpha1.SharedLayer, m *Merge) error {
+	for _, rec := range m.Records() {
+		item, ok := read[rec.Layer]
+		if !ok || item.Spec.Removing || !m.Holds(item.Spec.Merge, rec.Role) ||
+			item.Status.Phase != crdv1alpha1.SharedLayerPhaseReady {
+			return fmt.Errorf("%w: layer %s is gone, removing, not Ready or not held by the merge", ErrMergeWaits, rec.Layer)
+		}
 	}
 
 	return nil

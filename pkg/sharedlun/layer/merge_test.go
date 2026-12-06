@@ -208,6 +208,29 @@ func TestTheRecheckRefusesABrokenSegment(t *testing.T) {
 			}
 		}},
 		{name: "an unenforced fence", vol: func(v *crdv1alpha1.SharedVolume) { v.Spec.SharedSpaceID = "san-b" }},
+		{name: "a layer no longer Ready", before: func(t *testing.T, mem *store.InMemory) {
+			t.Helper()
+
+			err := mem.SharedLayers().PatchStatus(context.Background(), layer.ObjectName(space, "0000000b"),
+				func(s *crdv1alpha1.SharedLayerStatus) { s.Phase = crdv1alpha1.SharedLayerPhaseFreezing })
+			if err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "a take pending", before: func(t *testing.T, mem *store.InMemory) {
+			t.Helper()
+
+			_, err := mem.SharedVolumes().UpdateChain(context.Background(), "vm-a-0001",
+				func(fresh *crdv1alpha1.SharedVolume) (store.ChainWrite, bool, error) {
+					next := store.ChainOf(fresh)
+					next.NextTop = &crdv1alpha1.SharedVolumeTop{ID: "0e0e0e0e", LVName: layer.LVName("0e0e0e0e")}
+
+					return next, true, nil
+				})
+			if err != nil {
+				t.Fatal(err)
+			}
+		}},
 		{name: "a record taken away", before: func(t *testing.T, mem *store.InMemory) {
 			t.Helper()
 
