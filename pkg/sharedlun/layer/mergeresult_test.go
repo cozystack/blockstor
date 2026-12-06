@@ -275,6 +275,11 @@ func (s staleMergeVolumes) Get(context.Context, string) (crdv1alpha1.SharedVolum
 	return *s.before.DeepCopy(), nil
 }
 
+// GetDirect is as stale: the move lands after the read.
+func (s staleMergeVolumes) GetDirect(context.Context, string) (crdv1alpha1.SharedVolume, error) {
+	return *s.before.DeepCopy(), nil
+}
+
 type staleMergeStore struct {
 	*store.InMemory
 

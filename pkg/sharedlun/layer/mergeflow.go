@@ -134,11 +134,13 @@ func HeldMerge(volume string, layers []crdv1alpha1.SharedLayer) (*Merge, bool) {
 // taken at the volume's current epoch, with no spec.merge written, is
 // started; any other goes to the clear, and so does one a hold reached
 // before it started. reports are the reports of the volume's nodes, now
-// the time the holds are compared with.
+// the time the holds are compared with. The volume is read directly: a
+// cache that has not seen the spec.merge written would take a running
+// merge for one not started and clear its records.
 func StepMerge(ctx context.Context, shared store.SharedStore, reports attach.Reports, m *Merge,
 	now time.Time,
 ) (MergeState, error) {
-	vol, err := shared.SharedVolumes().Get(ctx, m.Volume)
+	vol, err := shared.SharedVolumes().GetDirect(ctx, m.Volume)
 	if errors.Is(err, store.ErrNotFound) {
 		return closeRecords(ctx, shared, m, nil)
 	}

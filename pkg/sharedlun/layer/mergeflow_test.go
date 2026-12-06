@@ -497,7 +497,8 @@ func TestAHoldIsNeverShortened(t *testing.T) {
 	}
 }
 
-// staleVolumes serves Get from a copy taken earlier, as a lagging cache.
+// staleVolumes serves the reads from a copy taken earlier: a write that
+// lands after the read and before the step's own write.
 type staleVolumes struct {
 	store.SharedVolumeStore
 
@@ -505,6 +506,10 @@ type staleVolumes struct {
 }
 
 func (s *staleVolumes) Get(context.Context, string) (crdv1alpha1.SharedVolume, error) {
+	return s.seen, nil
+}
+
+func (s *staleVolumes) GetDirect(context.Context, string) (crdv1alpha1.SharedVolume, error) {
 	return s.seen, nil
 }
 
@@ -534,7 +539,7 @@ func bumpEpoch(t *testing.T, mem *store.InMemory, merge *crdv1alpha1.SharedVolum
 }
 
 // S25: the volume's spec.merge is written only at the records' epoch on
-// a fresh read, whatever a lagging cache still shows.
+// a fresh read in its own write, whatever the step read before it.
 func TestAStartChecksTheFreshVolume(t *testing.T) {
 	t.Parallel()
 
@@ -677,4 +682,21 @@ func TestCancelForSeesRecordsTheCacheMisses(t *testing.T) {
 	if err != nil || !held {
 		t.Fatalf("records the cache misses: %v, %v", held, err)
 	}
+}
+
+// Review r1 minor 4: a merge whose spec.merge a lagging cache has not
+// seen yet is running, not one to start again or to clear.
+func TestAStartedMergeIsRunningUnderALaggingCache(t *testing.T) {
+	t.Parallel()
+
+	mem := mergeStore(t)
+	merge := takeCommit(t, mem)
+
+	step(t, mem, observed(3, 0), merge, layer.MergeRechecked)
+	layerStatus(t, mem, "0000000a", func(s *crdv1alpha1.SharedLayerStatus) { s.Permission = crdv1alpha1.SharedLayerPermissionReadWrite })
+
+	mem.LagSharedReads()
+
+	step(t, mem, observed(3, 0), merge, layer.MergeStarted)
+	step(t, mem, observed(4, 0), merge, layer.MergeRunning)
 }
