@@ -20,10 +20,14 @@ package member
 
 import (
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	"github.com/cozystack/blockstor/pkg/sharedlun/attach"
 )
 
 // Stand finding (E15 d, e): a path whose iSCSI session is in recovery
@@ -36,7 +40,6 @@ func TestAStuckPathDoesNotHoldThePass(t *testing.T) {
 	t.Parallel()
 
 	w := newMultipathWorld(t)
-	w.target.Guard.Wait = time.Second // the healthy paths get it too, also under load
 	w.target.PathBound = map[string]time.Duration{node: 215 * time.Second}
 
 	release := w.target.StickPath(node, "sdd")
@@ -45,15 +48,9 @@ func TestAStuckPathDoesNotHoldThePass(t *testing.T) {
 	before := w.target.Sent(node + "/sdd ")
 
 	for pass := range 3 {
-		start := time.Now()
-
 		err := w.register(t)
 		if err != nil {
 			t.Fatalf("pass %d: %v", pass, err)
-		}
-
-		if took := time.Since(start); took > 3*time.Second {
-			t.Fatalf("pass %d took %v on a stuck path", pass, took)
 		}
 
 		e := w.entry(t)
@@ -87,7 +84,6 @@ func TestAHangingDeviceDoesNotHoldThePass(t *testing.T) {
 
 			w := newRegWorld(t, 1, nil)
 			w.runner.Swept.Mark("san-a")
-			w.target.Guard.Wait = 200 * time.Millisecond
 
 			if registered {
 				err := w.register(t)
@@ -103,14 +99,8 @@ func TestAHangingDeviceDoesNotHoldThePass(t *testing.T) {
 			now := time.Now()
 			w.runner.now = func() time.Time { return now }
 
-			for pass := range CheckFailingAfter {
-				start := time.Now()
-
+			for range CheckFailingAfter {
 				_ = w.register(t)
-
-				if took := time.Since(start); took > 3*time.Second {
-					t.Fatalf("pass %d took %v on a hanging device", pass, took)
-				}
 
 				now = now.Add(time.Hour) // past any register backoff
 			}
@@ -134,35 +124,38 @@ func TestAHangingDeviceDoesNotHoldThePass(t *testing.T) {
 }
 
 // The bound is reported before the pass's first command: it is in the
-// entry while the pass still waits on a stuck path; with every path
-// stuck, the check reaches no decision and keeps the registration.
+// entry when the pass's first command blocks on a stuck path; with every
+// path stuck, the check reaches no decision and keeps the registration.
 func TestTheBoundIsReportedBeforeAnyCommand(t *testing.T) {
 	t.Parallel()
 
 	w := newMultipathWorld(t)
-	w.target.Guard.Wait = 2 * time.Second
 	w.target.PathBound = map[string]time.Duration{node: 215 * time.Second}
+
+	// The bound in the entry as the pass's first command blocks.
+	boundAtFirst := make(chan int32, 1)
+
+	var once sync.Once
+
+	w.target.OnStuck = func(string) {
+		once.Do(func() {
+			var spc crdv1alpha1.SharedSpace
+			_ = w.cli.Get(t.Context(), client.ObjectKey{Name: "san-a"}, &spc)
+			e, _ := attach.Observed(&spc, node)
+			boundAtFirst <- e.PathCommandBoundSeconds
+		})
+	}
 
 	for _, path := range []string{"sdc", "sdd"} {
 		t.Cleanup(w.target.StickPath(node, path))
 	}
 
-	done := make(chan error, 1)
-	start := time.Now()
+	err := w.runner.register(t.Context(), "san-a")
 
-	go func() { done <- w.runner.register(t.Context(), "san-a") }()
-
-	// The pass waits on a stuck path for the guard's 2 s at least; the
-	// bound must be in the entry well before.
-	for w.entry(t).PathCommandBoundSeconds != 215 {
-		if time.Since(start) > time.Second {
-			t.Fatal("the bound was not reported before the pass's commands")
-		}
-
-		time.Sleep(5 * time.Millisecond)
+	if bound := <-boundAtFirst; bound != 215 {
+		t.Fatalf("the bound was not reported before the pass's commands: %d", bound)
 	}
 
-	err := <-done
 	if err == nil {
 		t.Fatal("with every path stuck the check must reach no decision")
 	}

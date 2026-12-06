@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -342,7 +343,12 @@ func TestALostKeyRegistersInTheSamePass(t *testing.T) {
 				w.runner.NextEpochWait = time.Minute
 			}
 
+			// The backoff is held on a clock that stands still, so it
+			// is still pending when the pass registers, however long
+			// the pass took to get there.
 			if tc.failed {
+				now := time.Now()
+				w.runner.now = func() time.Time { return now }
 				w.runner.backoff("san-a", true)
 			}
 
@@ -397,10 +403,14 @@ type hangingKill struct {
 
 	release chan struct{}
 	kills   atomic.Int32
+	// entered is closed as the first kill starts.
+	entered chan struct{}
+	once    sync.Once
 }
 
 func (h *hangingKill) LVKill(ctx context.Context, vgName string, devs []string, name string) error {
 	h.kills.Add(1)
+	h.once.Do(func() { close(h.entered) })
 	<-h.release
 
 	return h.Fake.LVKill(ctx, vgName, devs, name) //nolint:wrapcheck // the fake's own answer
@@ -410,7 +420,10 @@ func (h *hangingKill) LVKill(ctx context.Context, vgName string, devs []string, 
 // within its bound. The kill of the node's mappings before it registers
 // runs LVM commands that read the LUN; one that hangs holds the pass for
 // KillWait only, the entry says why the node is not registered, no second
-// kill starts while it hangs, and the node registers once it returned.
+// kill starts while it hangs, and the node registers once it returned. A
+// pass that returns while the kill still hangs did not wait for it; the
+// kills are counted once the first one started, whenever the scheduler
+// ran it.
 func TestAHangingKillHoldsThePassForItsWaitOnly(t *testing.T) {
 	t.Parallel()
 
@@ -418,7 +431,7 @@ func TestAHangingKillHoldsThePassForItsWaitOnly(t *testing.T) {
 	w.runner.Swept.Mark("san-a")
 	w.mapLV(t, "pvc-1_00000", false)
 
-	lvm := &hangingKill{Fake: w.lvm, release: make(chan struct{})}
+	lvm := &hangingKill{Fake: w.lvm, release: make(chan struct{}), entered: make(chan struct{})}
 	w.runner.LVM = lvm
 	w.runner.KillWait = 100 * time.Millisecond
 
@@ -431,11 +444,9 @@ func TestAHangingKillHoldsThePassForItsWaitOnly(t *testing.T) {
 	})
 
 	for pass := range 2 {
-		start := time.Now()
-
 		err := w.register(t)
-		if !errors.Is(err, errKillPending) || time.Since(start) > 5*time.Second {
-			t.Fatalf("pass %d: want errKillPending within the wait, got %v after %v", pass, err, time.Since(start))
+		if !errors.Is(err, errKillPending) {
+			t.Fatalf("pass %d: want errKillPending while the kill hangs, got %v", pass, err)
 		}
 
 		if e := w.entry(t); e.State != crdv1alpha1.SharedSpaceNodeUnregistered ||
@@ -447,6 +458,8 @@ func TestAHangingKillHoldsThePassForItsWaitOnly(t *testing.T) {
 			t.Fatalf("pass %d: registered before the mappings were killed", pass)
 		}
 	}
+
+	<-lvm.entered
 
 	if n := lvm.kills.Load(); n != 1 {
 		t.Fatalf("want one kill while it hangs, got %d", n)
@@ -524,7 +537,6 @@ func TestAKeyRotationMovesThePathsWithoutAKill(t *testing.T) {
 
 			w := newRegWorld(t, 1, nil)
 			w.runner.Swept.Mark("san-a")
-			w.target.Guard.Wait = 100 * time.Millisecond
 			must(t, w.register(t))
 			w.mapLV(t, "pvc-1_00000", true)
 

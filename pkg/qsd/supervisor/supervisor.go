@@ -231,6 +231,9 @@ type Supervisor struct {
 	actors   sync.WaitGroup
 	// checkedAt is when the stall check last ran, in Unix nanoseconds.
 	checkedAt atomic.Int64
+	// actorEnded, nil outside tests, runs between the end of a volume's
+	// actor and the removal of the volume.
+	actorEnded func()
 }
 
 // Start loads the recorded volumes and brings each up concurrently: an
@@ -631,13 +634,23 @@ func (s *Supervisor) spawn(rec *Record) *volume {
 	vol.publish()
 
 	s.actors.Go(func() {
-		vol.run(s.ctx)
+		last := vol.run(s.ctx)
+
+		if s.actorEnded != nil {
+			s.actorEnded()
+		}
 
 		s.mu.Lock()
 		if s.volumes[rec.Spec.Name] == vol {
 			delete(s.volumes, rec.Spec.Name)
 		}
 		s.mu.Unlock()
+
+		// The request that ended the actor is answered once the volume
+		// is gone: a handover's caller then finds it in no status.
+		if last != nil {
+			last()
+		}
 
 		// After the removal, so that a caller that sees it finds a
 		// new actor.
@@ -884,12 +897,16 @@ func (v *volume) call(ctx context.Context, req request) result {
 	}
 }
 
-func (v *volume) run(ctx context.Context) {
+// run is the actor's loop. It returns the answer to the request that
+// ended it, for spawn to send once the volume is removed.
+func (v *volume) run(ctx context.Context) func() {
 	defer v.disown()
 	defer v.stopWatcher()
 	defer v.stopArming()
 
 	v.adopt()
+
+	var last func()
 
 	for !v.done {
 		var exited <-chan struct{}
@@ -904,12 +921,16 @@ func (v *volume) run(ctx context.Context) {
 
 		select {
 		case <-ctx.Done():
-			return
+			return nil
 		case req := <-v.reqs:
 			res := v.handleRequest(ctx, &req)
 			v.publish()
 
-			if req.reply != nil {
+			switch {
+			case req.reply == nil:
+			case v.done:
+				last = func() { req.reply <- res }
+			default:
 				req.reply <- res
 			}
 		case <-exited:
@@ -920,6 +941,8 @@ func (v *volume) run(ctx context.Context) {
 
 		v.publish()
 	}
+
+	return last
 }
 
 func (v *volume) handleRequest(ctx context.Context, req *request) result {

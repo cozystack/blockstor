@@ -49,6 +49,12 @@ type PathGuard struct {
 	// Wait is PathCommandWait when zero.
 	Wait time.Duration
 
+	// expired, when set, answers per path a channel closed once a command
+	// on the path is known not to return: the command is given up then,
+	// before Wait. The fake target sets it, so a stuck path is left behind
+	// as its command blocks, whatever the scheduler does to a timer.
+	expired func(path string) <-chan struct{}
+
 	mu sync.Mutex
 	// busy holds, per path, the command in flight.
 	busy map[string]*pathCall
@@ -116,12 +122,19 @@ func (g *PathGuard) run(path string, command func() error) error {
 		done <- err
 	}()
 
+	var expired <-chan struct{}
+	if g.expired != nil {
+		expired = g.expired(path)
+	}
+
 	timer := time.NewTimer(g.wait())
 	defer timer.Stop()
 
 	select {
 	case err := <-done:
 		return err
+	case <-expired:
+		return fmt.Errorf("%w: the command blocked", ErrPathStuck)
 	case <-timer.C:
 		return fmt.Errorf("%w: no answer within %v", ErrPathStuck, g.wait())
 	}

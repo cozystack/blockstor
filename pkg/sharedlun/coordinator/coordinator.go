@@ -237,10 +237,10 @@ func (c *Coordinator) stepDownDue(ctx context.Context) bool {
 	}
 
 	if c.unfitSince.IsZero() {
-		c.unfitSince = time.Now()
+		c.unfitSince = c.clock()
 	}
 
-	if time.Since(c.unfitSince) < c.cfg.Timings.stepDownAfter() {
+	if c.clock().Sub(c.unfitSince) < c.cfg.Timings.stepDownAfter() {
 		return false
 	}
 

@@ -312,16 +312,19 @@ func drainGraph(full *Spec, stalled bool) []map[string]any {
 	}
 
 	null := map[string]any{keyDriver: "null-co", keyNodeName: NodeProtocol, "size": full.Size}
-	rules := []map[string]any{fail("read_aio", ""), fail("write_aio", ""), fail("flush_to_os", "flush")}
+	debug := map[string]any{keyDriver: "blkdebug", keyNodeName: NodeDebug, "image": NodeProtocol}
 
+	// An empty inject-error is no list to QEMU but an unknown option,
+	// and the daemon does not start: a stalled drain leaves it out.
 	if stalled {
 		null["latency-ns"] = stalledLatency.Nanoseconds()
-		rules = []map[string]any{}
+	} else {
+		debug["inject-error"] = []map[string]any{fail("read_aio", ""), fail("write_aio", ""), fail("flush_to_os", "flush")}
 	}
 
 	return []map[string]any{
 		null,
-		{keyDriver: "blkdebug", keyNodeName: NodeDebug, "image": NodeProtocol, "inject-error": rules},
+		debug,
 		{keyDriver: "raw", keyNodeName: NodeFormat, keyFile: NodeDebug},
 	}
 }

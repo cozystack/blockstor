@@ -21,6 +21,7 @@ package supervisor_test
 import (
 	"context"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/cozystack/blockstor/pkg/qsd/daemon"
@@ -111,6 +112,52 @@ func TestASurgeHandsAnArmedDeviceOverWithItsRequests(t *testing.T) {
 
 	if got := r.failedOrChanged(mark); len(got) > 0 {
 		t.Fatalf("calls %v", got)
+	}
+}
+
+// 5.6: the older pod answers a handover only once the volume is gone
+// from it, so a newer pod is never ready while the older one still lists
+// the volume.
+func TestAHandOutAnswersOnceTheVolumeIsGone(t *testing.T) {
+	r, old := newArmedStandbyRig(t)
+
+	entered, release := make(chan struct{}), make(chan struct{})
+
+	var once sync.Once
+
+	supervisor.SetActorEnded(old.sup, func() {
+		once.Do(func() { close(entered) })
+		<-release
+	})
+
+	next := r.bootPod(2, false, handTo(old, 2))
+
+	// Registered last, it runs first: the pods' shutdowns wait for the
+	// held actor.
+	var released sync.Once
+
+	unblock := func() { released.Do(func() { close(release) }) }
+	t.Cleanup(unblock)
+
+	eventually(t, "the older pod's actor ended", func() bool {
+		select {
+		case <-entered:
+			return true
+		default:
+			return false
+		}
+	})
+
+	never(t, "the newer pod ready while the older one lists the volume", func() bool {
+		return next.sup.Ready() && len(old.sup.Statuses(context.Background())) != 0
+	})
+
+	unblock()
+
+	eventually(t, "the newer pod ready", next.sup.Ready)
+
+	if got := old.sup.Statuses(context.Background()); len(got) != 0 {
+		t.Fatalf("the old pod still has %+v", got)
 	}
 }
 

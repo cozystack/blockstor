@@ -183,6 +183,12 @@ func TestHolderPendingAndArmAtStart(t *testing.T) {
 	r := newRig(t)
 	r.holderPoll = time.Hour
 	r.reboot()
+
+	// The watch's first pass runs at its start; it has to have read its
+	// devices, none yet, before the standby, or it reads that one. The
+	// pass checks the locks' visibility after it read the devices.
+	eventually(t, "the first pass of the holder watch", func() bool { return r.sup.LockHealth().Reason != "not checked yet" })
+
 	r.standby()
 
 	if got := r.status().Holder; got != supervisor.HolderPending {

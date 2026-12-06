@@ -295,7 +295,13 @@ func newHarness(t *testing.T, behave behaviour) *harness {
 		Launcher:     h.launcher,
 		Bus:          &vdpa.Bus{Exec: h.exec, SysRoot: h.sys, DevRoot: h.dev, Poll: time.Millisecond},
 		StartTimeout: 2 * time.Second,
-		StopTimeout:  200 * time.Millisecond,
+	}
+
+	// Only a daemon that withholds its exit or the export's deletion
+	// waits out the bound; every other one is answered, and a short
+	// bound would fail a slow run before the answer arrives.
+	if behave.ignoreQuit || behave.noDeleteEvent {
+		h.mgr.StopTimeout = 200 * time.Millisecond
 	}
 	h.spec = daemon.Spec{Name: "bsq-v", Image: "/dev/vg/lv", Size: 1 << 30}
 

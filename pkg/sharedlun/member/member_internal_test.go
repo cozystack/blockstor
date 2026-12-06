@@ -20,6 +20,7 @@ package member
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -29,6 +30,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	kubefake "k8s.io/client-go/kubernetes/fake"
+	clienttesting "k8s.io/client-go/testing"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
@@ -175,6 +177,9 @@ func (b busy) LVMBusy([]string) (bool, string, error) { return bool(b), "42: lvc
 
 // D30: a node does not stand while an LVM command of an earlier run of it
 // is alive on the host; once none is, it clears its old claim and stands.
+// The claim is read when the candidate first reaches for the Lease: the
+// term it starts claims the space again once it holds the Lease, so a read
+// after sync races that term.
 func TestRunnerStandsOnlyWhenIdle(t *testing.T) {
 	t.Parallel()
 
@@ -201,13 +206,34 @@ func TestRunnerStandsOnlyWhenIdle(t *testing.T) {
 			})
 			cli := newClient(t, pool, sp)
 
+			// The claim as it stands when the candidate first reaches
+			// for the Lease, before any term of it runs.
+			claimAtStand := make(chan string, 1)
+
+			var once sync.Once
+
+			leases := kubefake.NewClientset()
+			leases.PrependReactor("*", "leases", func(clienttesting.Action) (bool, runtime.Object, error) {
+				once.Do(func() {
+					var stored crdv1alpha1.SharedSpace
+					_ = cli.Get(context.Background(), client.ObjectKey{Name: "san-a"}, &stored)
+					claimAtStand <- stored.Status.Coordinator.Node
+				})
+
+				return false, nil, nil
+			})
+
 			r := &Runner{
 				Member:    Member{Node: "node-a", Client: cli, LVM: lun(), Devices: devices{"pv-uuid": {"/dev/sdb"}}, Log: logr.Discard()},
 				Processes: busy(tc.busy), Timings: coordinator.DefaultTimings(), Interval: time.Hour,
-				Namespace: "default", Leases: kubefake.NewClientset().CoordinationV1(), BackupDir: t.TempDir(),
+				Namespace: "default", Leases: leases.CoordinationV1(), BackupDir: t.TempDir(),
 			}
 
 			ctx, cancel := context.WithCancel(t.Context())
+
+			// The term writes into BackupDir: it has to be gone before
+			// the test's cleanup removes the directory.
+			defer r.candidates.Wait()
 			defer cancel()
 
 			r.sync(ctx)
@@ -216,11 +242,23 @@ func TestRunnerStandsOnlyWhenIdle(t *testing.T) {
 			_, stood := r.running["san-a"]
 			r.mu.Unlock()
 
-			var stored crdv1alpha1.SharedSpace
-			_ = cli.Get(t.Context(), client.ObjectKey{Name: "san-a"}, &stored)
+			if stood != tc.stood {
+				t.Fatalf("stood %v, want %v", stood, tc.stood)
+			}
 
-			if stood != tc.stood || (stored.Status.Coordinator.Node == "") != tc.stood {
-				t.Fatalf("stood %v, coordinator.node %q", stood, stored.Status.Coordinator.Node)
+			if !tc.stood {
+				var stored crdv1alpha1.SharedSpace
+				_ = cli.Get(t.Context(), client.ObjectKey{Name: "san-a"}, &stored)
+
+				if stored.Status.Coordinator.Node != "node-a" {
+					t.Fatalf("a busy node cleared its claim: coordinator.node %q", stored.Status.Coordinator.Node)
+				}
+
+				return
+			}
+
+			if claim := <-claimAtStand; claim != "" {
+				t.Fatalf("stood with its old claim in place: coordinator.node %q", claim)
 			}
 		})
 	}

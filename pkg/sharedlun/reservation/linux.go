@@ -290,9 +290,8 @@ func (d *blockDevice) scsi() scsiReader {
 }
 
 // sgio runs one SCSI command through SG_IO. EINVAL and EOPNOTSUPP say the
-// device cannot pass SCSI commands; ENOTTY is also what a device-mapper
-// map without a usable table answers, so it is transient, and so are
-// EAGAIN and EBUSY.
+// device cannot pass SCSI commands; the errnos and host statuses of a
+// path or LU outage are transient (transientErrno, hostResult).
 func (d *blockDevice) sgio(cdb, buf []byte, toDevice bool, timeout time.Duration) (byte, []byte, int, error) {
 	direction := int32(sgDxferFromDev)
 	if toDevice {
@@ -324,16 +323,16 @@ func (d *blockDevice) sgio(cdb, buf []byte, toDevice bool, timeout time.Duration
 			return 0, nil, 0, fmt.Errorf("%w: SG_IO: %w", ErrNotSupported, errno)
 		}
 
-		if errno == unix.ENOTTY || errno == unix.EAGAIN || errno == unix.EBUSY {
+		if transientErrno(errno) {
 			return 0, nil, 0, fmt.Errorf("%w: SG_IO: %w", ErrTransient, errno)
 		}
 
 		return 0, nil, 0, fmt.Errorf("SG_IO: %w", errno)
 	}
 
-	if hdr.HostStatus != 0 || (hdr.DriverStatus != 0 && hdr.Status == 0) {
-		return 0, nil, 0, fmt.Errorf("SG_IO: host status 0x%x, driver status 0x%x", //nolint:err113 // a device answer
-			hdr.HostStatus, hdr.DriverStatus)
+	err := hostResult(hdr.HostStatus, hdr.DriverStatus, hdr.Status)
+	if err != nil {
+		return 0, nil, 0, err
 	}
 
 	return hdr.Status, sense[:hdr.SbLenWr], int(hdr.Resid), nil
