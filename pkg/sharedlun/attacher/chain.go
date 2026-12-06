@@ -189,9 +189,15 @@ func (a *Attacher) refreshShort(ctx context.Context, sp *space, frozen *vg.LVInf
 }
 
 // unmapChain unmaps the layers of the volume's chain that no other
-// volume this node holds lists (S13, C17), on a direct read.
+// volume this node holds lists (S13, C17), on a direct read. Without the
+// volume's object its chain is not known, and every closed layer no held
+// volume lists goes.
 func (a *Attacher) unmapChain(ctx context.Context, sp *space, vol *crdv1alpha1.SharedVolume) error {
-	if vol == nil || len(vol.Spec.Chain) == 0 {
+	if vol == nil {
+		return a.unmapDropped(ctx, sp, nil)
+	}
+
+	if len(vol.Spec.Chain) == 0 {
 		return nil
 	}
 
@@ -208,6 +214,54 @@ func (a *Attacher) unmapChain(ctx context.Context, sp *space, vol *crdv1alpha1.S
 		err = a.LVM.LVDeactivate(ctx, sp.vgName, sp.devs, entry.LVName)
 		if err != nil {
 			return fmt.Errorf("deactivate the layer %s/%s: %w", sp.vgName, entry.LVName, err)
+		}
+	}
+
+	return nil
+}
+
+// unmapDropped unmaps the frozen layers this node maps that no volume it
+// holds lists any more and that nothing has open: the layers a merge's
+// result dropped from vol's chain once its daemon runs the new graph
+// (7.2, C17), before the report that confirms their release. Without
+// vol, as when the volume's object is gone, every such layer goes. A
+// layer a daemon still has open, as another volume's whose graph has not
+// switched yet, stays. The direct read of the held chains is made only
+// when there is a candidate.
+func (a *Attacher) unmapDropped(ctx context.Context, sp *space, vol *crdv1alpha1.SharedVolume) error {
+	var candidates []string
+
+	for name, logical := range sp.lvs {
+		if !logical.Active || logical.Open || !hasTagPrefix(&logical, layer.TagLayerPrefix) {
+			continue
+		}
+
+		if vol != nil && slices.ContainsFunc(vol.Spec.Chain, func(e crdv1alpha1.SharedChainEntry) bool { return e.LVName == name }) {
+			continue
+		}
+
+		candidates = append(candidates, name)
+	}
+
+	if len(candidates) == 0 {
+		return nil
+	}
+
+	needed, err := a.heldLayers(ctx, sp.shared.Name, "")
+	if err != nil {
+		return err
+	}
+
+	slices.Sort(candidates)
+
+	for _, name := range candidates {
+		if needed[name] {
+			continue
+		}
+
+		err = a.LVM.LVDeactivate(ctx, sp.vgName, sp.devs, name)
+		if err != nil {
+			return fmt.Errorf("deactivate the dropped layer %s/%s: %w", sp.vgName, name, err)
 		}
 	}
 

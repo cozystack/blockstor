@@ -826,6 +826,13 @@ func (a *Attacher) standby(ctx context.Context, res *crdv1alpha1.Resource, sp *s
 		return err
 	}
 
+	// The standby's record names the new chain: what it dropped goes
+	// (7.2).
+	err = a.unmapDropped(ctx, sp, vol)
+	if err != nil {
+		return err
+	}
+
 	usage, err := a.Thin.Observe(ctx, rdName, vn)
 	if err != nil {
 		return fmt.Errorf("watch %s/%s: %w", sp.vgName, logical.Name, err)
@@ -979,7 +986,6 @@ func (a *Attacher) keepThin(ctx context.Context, res *crdv1alpha1.Resource, sp *
 ) error {
 	rdName := res.Spec.ResourceDefinitionName
 	prev := sharedOf(res, vn)
-	epoch := vol.Spec.Attach.Epoch
 
 	err := a.mapOrRefresh(ctx, sp, vol, &logical, &prev)
 	if err != nil {
@@ -1022,12 +1028,9 @@ func (a *Attacher) keepThin(ctx context.Context, res *crdv1alpha1.Resource, sp *
 		a.Log.Info("the qsd pod does not run the image", "resource", rdName, "volume", vn, "reason", usage.Blocked)
 	}
 
-	behind := graphBehind(&usage, &prev, "/dev/"+sp.vgName+"/"+logical.Name, topID(vol))
-	if behind != "" {
-		a.Log.Info("not reporting the epoch: the daemon does not run the recorded graph", "resource", rdName,
-			"volume", vn, "epoch", epoch, "reason", behind)
-
-		return nil
+	runs, err := a.runsTheGraph(ctx, sp, vol, &usage, &prev, "/dev/"+sp.vgName+"/"+logical.Name, rdName, vn)
+	if !runs || err != nil {
+		return err
 	}
 
 	report := activeReport(&prev, vol, vn, logical.SizeKib, &usage, allocatedKib)
@@ -1042,6 +1045,24 @@ func (a *Attacher) keepThin(ctx context.Context, res *crdv1alpha1.Resource, sp *
 		VolumeNumber: vn, StoragePool: res.Spec.StoragePool, DevicePath: path,
 		AppliedSizeKib: vol.Spec.VirtualSizeKib, AllocatedKib: logical.SizeKib,
 	})
+}
+
+// runsTheGraph says whether the writer's daemon runs the volume's
+// recorded graph, so that its report may name the epoch; once it does,
+// the layers the new graph dropped are unmapped before that report
+// (7.2, C17).
+func (a *Attacher) runsTheGraph(ctx context.Context, sp *space, vol *crdv1alpha1.SharedVolume,
+	usage *thin.Usage, prev *crdv1alpha1.ResourceSharedStatus, image, rdName string, vn int32,
+) (bool, error) {
+	behind := graphBehind(usage, prev, image, topID(vol))
+	if behind != "" {
+		a.Log.Info("not reporting the epoch: the daemon does not run the recorded graph", "resource", rdName,
+			"volume", vn, "epoch", vol.Spec.Attach.Epoch, "reason", behind)
+
+		return false, nil
+	}
+
+	return true, a.unmapDropped(ctx, sp, vol)
 }
 
 // graphBehind says why the writer's report must not name the volume's
