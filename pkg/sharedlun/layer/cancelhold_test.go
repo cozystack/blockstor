@@ -5,6 +5,7 @@ package layer_test
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -171,10 +172,20 @@ func TestTheWaitForAnExtensionIsBounded(t *testing.T) {
 	}
 }
 
+// timedOut is a timeout of m's wait at now, held off: the hold it gets
+// and which timeout in a row it is.
+func timedOut(waits *layer.ExtensionWaits, m *layer.Merge, now time.Time) (time.Duration, int) {
+	hold, count := waits.HoldFor(m)
+	waits.TimedOut(m, now)
+
+	return hold, count
+}
+
 // Review r3 MINOR 2: a commit whose base keeps missing its extension is
 // held off longer after each timeout in a row, up to a cap; one that
 // got past the wait starts again from the shortest hold, and another
-// layer's count is its own.
+// layer's count is its own. A hold not written is not counted (review
+// r4 MINOR 8).
 func TestTheHoldAfterAnExtensionTimeoutGrows(t *testing.T) {
 	t.Parallel()
 
@@ -183,10 +194,14 @@ func TestTheHoldAfterAnExtensionTimeoutGrows(t *testing.T) {
 	m := commitAB()
 	now := mergeNow()
 
+	if got, count := waits.HoldFor(m); got != layer.ExtensionHoldFor || count != 1 {
+		t.Fatalf("before any timeout: %s (count %d)", got, count)
+	}
+
 	for i, want := range []time.Duration{
 		layer.ExtensionHoldFor, 2 * layer.ExtensionHoldFor, 4 * layer.ExtensionHoldFor,
 	} {
-		if got, count := waits.HoldFor(m, now); got != want || count != i+1 {
+		if got, count := timedOut(&waits, m, now); got != want || count != i+1 {
 			t.Fatalf("timeout %d: held for %s (count %d), want %s", i+1, got, count, want)
 		}
 	}
@@ -194,28 +209,63 @@ func TestTheHoldAfterAnExtensionTimeoutGrows(t *testing.T) {
 	other := *m
 	other.Layer = layer.ObjectName(space, "0000000c")
 
-	if got, _ := waits.HoldFor(&other, now); got != layer.ExtensionHoldFor {
+	if got, _ := timedOut(&waits, &other, now); got != layer.ExtensionHoldFor {
 		t.Fatalf("another layer took the count: %s", got)
 	}
 
 	for range 10 {
-		waits.HoldFor(m, now)
+		timedOut(&waits, m, now)
 	}
 
-	if got, _ := waits.HoldFor(m, now); got != layer.ExtensionHoldMax {
+	if got, _ := waits.HoldFor(m); got != layer.ExtensionHoldMax {
 		t.Fatalf("past the cap: %s", got)
 	}
 
 	waits.Expired(m, layer.MergeStarted, now)
 
-	if got, count := waits.HoldFor(m, now); got != layer.ExtensionHoldFor || count != 1 {
+	if got, count := waits.HoldFor(m); got != layer.ExtensionHoldFor || count != 1 {
 		t.Fatalf("after a start: %s (count %d)", got, count)
 	}
+
+	timedOut(&waits, m, now)
 
 	later := now.Add(2*(layer.ExtensionWait+layer.ExtensionHoldMax) + time.Second)
 	waits.Expired(m, layer.MergeWaitingForExtension, later)
 
-	if got, count := waits.HoldFor(m, later); got != layer.ExtensionHoldFor || count != 1 {
+	if got, count := waits.HoldFor(m); got != layer.ExtensionHoldFor || count != 1 {
 		t.Fatalf("after a long quiet: %s (count %d)", got, count)
+	}
+}
+
+// Review r4 MINOR 8: every step past the wait clears the count, and the
+// count is the volume's and the layer's, whatever the case of their
+// names.
+func TestTheTimeoutsOfALayerAreClearedPastTheWait(t *testing.T) {
+	t.Parallel()
+
+	now := mergeNow()
+
+	for _, step := range []layer.MergeStep{layer.MergeStarted, layer.MergeRunning, layer.MergeRecorded} {
+		var waits layer.ExtensionWaits
+
+		m := commitAB()
+		timedOut(&waits, m, now)
+		waits.Expired(m, step, now)
+
+		if _, count := waits.HoldFor(m); count != 1 {
+			t.Fatalf("after %v: the next timeout is number %d", step, count)
+		}
+	}
+
+	var waits layer.ExtensionWaits
+
+	m := commitAB()
+	timedOut(&waits, m, now)
+
+	upper := *m
+	upper.Volume, upper.Layer = strings.ToUpper(m.Volume), strings.ToUpper(m.Layer)
+
+	if _, count := waits.HoldFor(&upper); count != 2 {
+		t.Fatalf("the same volume and layer under other case: timeout number %d", count)
 	}
 }

@@ -85,11 +85,31 @@ func (w *ExtensionWaits) Expired(m *Merge, step MergeStep, now time.Time) bool {
 	return now.Sub(since) >= ExtensionWait
 }
 
-// HoldFor records a timeout of m's wait at now and returns how long m
-// is to be held off: ExtensionHoldFor, doubled for each earlier timeout
-// in a row of the volume's commits of that layer, up to
-// ExtensionHoldMax (review r3 MINOR 2), and the count.
-func (w *ExtensionWaits) HoldFor(m *Merge, now time.Time) (time.Duration, int) {
+// HoldFor returns how long a timeout of m's wait holds m off:
+// ExtensionHoldFor, doubled for each earlier timeout in a row of the
+// volume's commits of that layer, up to ExtensionHoldMax (review r3
+// MINOR 2), and which timeout in a row it is. It counts nothing:
+// TimedOut does, once the hold is written (review r4 MINOR 8).
+func (w *ExtensionWaits) HoldFor(m *Merge) (time.Duration, int) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	count := w.timeouts[timeoutKeyOf(m)].count + 1
+
+	hold := ExtensionHoldFor
+	for range count - 1 {
+		if hold >= ExtensionHoldMax/2 {
+			return ExtensionHoldMax, count
+		}
+
+		hold *= 2
+	}
+
+	return hold, count
+}
+
+// TimedOut counts a timeout of m's wait, held off at now.
+func (w *ExtensionWaits) TimedOut(m *Merge, now time.Time) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
@@ -102,17 +122,6 @@ func (w *ExtensionWaits) HoldFor(m *Merge, now time.Time) (time.Duration, int) {
 	got.count++
 	got.last = now
 	w.timeouts[key] = got
-
-	hold := ExtensionHoldFor
-	for range got.count - 1 {
-		if hold >= ExtensionHoldMax/2 {
-			return ExtensionHoldMax, got.count
-		}
-
-		hold *= 2
-	}
-
-	return hold, got.count
 }
 
 // forget drops the waits that began more than twice the bound ago and

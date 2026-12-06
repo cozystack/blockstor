@@ -90,7 +90,7 @@ func (r *SharedMergeReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	// next step clears its records: a snapshot or a join does not wait
 	// on it (review r2 N2).
 	if r.extension.Expired(merge, state.Step, now) {
-		hold, timeouts := r.extension.HoldFor(merge, now)
+		hold, timeouts := r.extension.HoldFor(merge)
 		logf.FromContext(ctx).Info("the base of the merge was not extended in time", "volume", req.Name, "layer", merge.Layer,
 			"timeoutsInARow", timeouts, "heldFor", hold)
 
@@ -98,6 +98,10 @@ func (r *SharedMergeReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		if err != nil {
 			return ctrl.Result{}, fmt.Errorf("hold the merge of %s off: %w", req.Name, err)
 		}
+
+		// Counted once the hold stands: a retry of a failed write is
+		// the same timeout, not the next (review r4 MINOR 8).
+		r.extension.TimedOut(merge, now)
 
 		return ctrl.Result{RequeueAfter: sharedMergeNext}, nil
 	}
