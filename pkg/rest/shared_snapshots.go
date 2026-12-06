@@ -266,9 +266,10 @@ func (s *Server) sealedChain(ctx context.Context, shared store.SharedStore, vol 
 }
 
 // sharedRefusalRc answers a refusal of a shared snapshot's volumes:
-// FAIL_IN_USE, which linstor-csi retries, but for a chain no merge can
-// shorten (take.ErrChainSealed), FAIL_SNAPSHOTS_NOT_SUPPORTED with HTTP
-// 400: only deleting a snapshot clears it.
+// FAIL_IN_USE, a state that passes, but for a chain no merge can shorten
+// (take.ErrChainSealed) FAIL_SNAPSHOTS_NOT_SUPPORTED with HTTP 400: no
+// retry clears it, only deleting a snapshot does. The CSI snapshotter
+// retries either; the code and the message tell the operator which.
 func sharedRefusalRc(rd, message string, refusal error) (int, apiv1.APICallRc) {
 	if errors.Is(refusal, take.ErrChainSealed) {
 		return http.StatusBadRequest, apiv1.APICallRc{

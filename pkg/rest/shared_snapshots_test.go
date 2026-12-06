@@ -268,11 +268,17 @@ func TestASharedSnapshotOfASealedChainIsRefusedForGood(t *testing.T) {
 	base, stop := startServerWithStore(t, st)
 	defer stop()
 
-	for path, body := range map[string]string{
-		"/v1/resource-definitions/pvc-q/snapshots": `{"name":"s1"}`,
-		"/v1/resource-definitions/pvc-q/clone":     `{"name":"pvc-c"}`,
+	for path, call := range map[string]struct {
+		body string
+		code int
+	}{
+		"/v1/resource-definitions/pvc-q/snapshots": {`{"name":"s1"}`, http.StatusBadRequest},
+		"/v1/resource-definitions/pvc-q/clone":     {`{"name":"pvc-c"}`, http.StatusBadRequest},
+		// linstor-csi takes its snapshots through the multi action, which
+		// answers a refused entry in its list of messages.
+		"/v1/actions/snapshot/multi": {`{"snapshots":[{"resource_name":"pvc-q","name":"s1"}]}`, http.StatusCreated},
 	} {
-		code, got := sharedCall(t, http.MethodPost, base+path, body)
+		code, got := sharedCall(t, http.MethodPost, base+path, call.body)
 
 		// A clone answers its messages inside its own object.
 		var rcs []apiv1.APICallRc
@@ -287,7 +293,7 @@ func TestASharedSnapshotOfASealedChainIsRefusedForGood(t *testing.T) {
 			_ = json.Unmarshal([]byte(got), &rcs)
 		}
 
-		if code != http.StatusBadRequest || len(rcs) == 0 ||
+		if code != call.code || len(rcs) == 0 ||
 			rcs[0].RetCode&apiCallRcFailSnapshotsNotSupported != apiCallRcFailSnapshotsNotSupported ||
 			!strings.Contains(rcs[0].Message, "delete snapshots") {
 			t.Fatalf("%s: %d %s", path, code, got)
