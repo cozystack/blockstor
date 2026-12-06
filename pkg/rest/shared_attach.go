@@ -29,7 +29,6 @@ import (
 	"github.com/cozystack/blockstor/pkg/sharedlun/attach"
 	"github.com/cozystack/blockstor/pkg/sharedlun/door"
 	"github.com/cozystack/blockstor/pkg/store"
-	"github.com/cozystack/blockstor/pkg/validate"
 )
 
 // DefaultSharedAttachWait bounds how long a make-available on a shared
@@ -61,9 +60,10 @@ func (s *Server) sharedAttachWait() time.Duration {
 // was answered.
 func (s *Server) sharedMakeAvailable(w http.ResponseWriter, r *http.Request, rdName, node string, dualPrimary bool) bool {
 	ctx := r.Context()
-	// A second consumer of a raw volume is served (8.3); of a qcow2
-	// volume, it needs the forwarding of 8.4, which is not there yet.
-	opts := attach.Options{DualPrimary: dualPrimary, SecondConsumerRaw: true}
+	// A second consumer is served: of a raw volume as a second mapping
+	// (docs/shared-lun.md 8.3), of a qcow2 volume as a standby device
+	// that takes the image in turns (docs/shared-lun-qcow2.md 9).
+	opts := attach.Options{DualPrimary: dualPrimary, SecondConsumerRaw: true, SecondConsumerQcow2: true}
 
 	deadline := time.Now().Add(s.sharedAttachWait())
 
@@ -73,7 +73,11 @@ func (s *Server) sharedMakeAvailable(w http.ResponseWriter, r *http.Request, rdN
 	)
 
 	for {
-		got, made, err := door.Activate(ctx, s.Store, rdName, node, opts)
+		// A move asks the active node for a fresh report (D59); its
+		// wait leaves the call half of its bound for the device.
+		observeBy := time.Now().Add(min(time.Until(deadline)/2, door.ObserveWait))
+
+		got, made, err := door.Activate(ctx, s.Store, rdName, node, opts, observeBy)
 		created = created || made
 		granted = got
 
@@ -194,7 +198,14 @@ func writeSharedAttachError(w http.ResponseWriter, rdName, node string, err erro
 			Message: fmt.Sprintf("Resource '%s' cannot be attached on '%s' yet: %v", rdName, node, err),
 			ObjRefs: refs,
 		}})
-	case errors.Is(err, door.ErrNoPool), errors.Is(err, validate.ErrSharedQcow2NotServed):
+	case errors.Is(err, door.ErrQSDFault):
+		writeJSON(w, http.StatusConflict, []apiv1.APICallRc{{
+			RetCode: apiCallRcError | apiv1.APICallRcFailStorPoolConfigurationError,
+			Message: fmt.Sprintf("Resource '%s' cannot be attached on '%s': %v", rdName, node, err),
+			Cause:   "The node's blockstor-qsd pod is missing, does not answer, or lacks the kernel modules vdpa, vduse and virtio_vdpa.",
+			ObjRefs: refs,
+		}})
+	case errors.Is(err, door.ErrNoPool):
 		writeJSON(w, http.StatusBadRequest, []apiv1.APICallRc{{
 			RetCode: apiCallRcError | apiCallRcFailInvldStorPoolName,
 			Message: fmt.Sprintf("Resource '%s' cannot be attached on '%s': %v", rdName, node, err),

@@ -20,6 +20,7 @@ package controllers_test
 
 import (
 	"context"
+	"errors"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -33,6 +34,8 @@ import (
 
 	blockstoriov1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
+	"github.com/cozystack/blockstor/pkg/qsd/server"
+	"github.com/cozystack/blockstor/pkg/qsd/supervisor"
 	"github.com/cozystack/blockstor/pkg/satellite/controllers"
 	"github.com/cozystack/blockstor/pkg/sharedlun/member"
 	"github.com/cozystack/blockstor/pkg/sharedlun/vg"
@@ -123,6 +126,166 @@ func TestSharedPoolChecksTheVolumeGroup(t *testing.T) {
 
 			if len(lvm.Writes()) != 0 {
 				t.Fatalf("the pool check wrote %v", lvm.Writes())
+			}
+		})
+	}
+}
+
+type fakeVisibility struct {
+	seen supervisor.Visibility
+	err  error
+
+	health    server.Health
+	healthErr error
+}
+
+func (f fakeVisibility) Visibility(context.Context) (supervisor.Visibility, error) {
+	return f.seen, f.err
+}
+
+func (f fakeVisibility) Health(context.Context) (server.Health, error) {
+	return f.health, f.healthErr
+}
+
+var errNoPod = errors.New("dial unix: no such file")
+
+// Implementation review r1, M2 and m7: a qcow2 pool says on its node
+// whether the qsd pod sees QEMU's locks and counts flushes.
+func TestQcow2PoolReportsTheQSDSignals(t *testing.T) {
+	t.Parallel()
+
+	visible := supervisor.LockHealth{Visible: true}
+	counted := supervisor.FlushHealth{Counted: true}
+
+	for name, tc := range map[string]struct {
+		pod            fakeVisibility
+		locks, flushes string
+	}{
+		"all seen":        {fakeVisibility{seen: supervisor.Visibility{Locks: visible, Flushes: counted}}, "Visible", "Counted"},
+		"no hostPID":      {fakeVisibility{seen: supervisor.Visibility{Locks: supervisor.LockHealth{Reason: "not the host's"}, Flushes: counted}}, "NotVisible", "Counted"},
+		"unreadable":      {fakeVisibility{seen: supervisor.Visibility{Locks: supervisor.LockHealth{Visible: true, Unknown: 2}, Flushes: counted}}, "Unreadable", "Counted"},
+		"no debugfs":      {fakeVisibility{seen: supervisor.Visibility{Locks: visible, Flushes: supervisor.FlushHealth{Reason: "debugfs"}}}, "Visible", "NoDebugfs"},
+		"pod unreachable": {fakeVisibility{err: errNoPod, healthErr: errNoPod}, "QSDUnreachable", "QSDUnreachable"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			pool := &blockstoriov1alpha1.StoragePool{
+				ObjectMeta: metav1.ObjectMeta{Name: "thin.n1", Finalizers: []string{controllers.StoragePoolFinalizer}},
+				Spec: blockstoriov1alpha1.StoragePoolSpec{
+					NodeName: "n1", PoolName: "thin", ProviderKind: apiv1.StoragePoolKindSharedLVMQcow2, SharedSpaceID: "san-a",
+					Props: map[string]string{"StorDriver/LvmVg": "san_a"},
+				},
+			}
+			space := &blockstoriov1alpha1.SharedSpace{
+				ObjectMeta: metav1.ObjectMeta{Name: "san-a"},
+				Spec:       blockstoriov1alpha1.SharedSpaceSpec{VGName: "san_a"},
+				Status:     blockstoriov1alpha1.SharedSpaceStatus{VGUUID: "vg-uuid", PVUUIDs: []string{"pv-uuid"}},
+			}
+
+			cli := fake.NewClientBuilder().WithScheme(newStoragePoolScheme(t)).
+				WithStatusSubresource(&blockstoriov1alpha1.StoragePool{}).WithObjects(pool, space).Build()
+
+			lvm := vg.NewFake()
+			lvm.VGName, lvm.UUID, lvm.SizeKib = "san_a", "vg-uuid", 1<<20
+
+			reconciler := &controllers.StoragePoolReconciler{Client: cli, Config: controllers.Config{
+				NodeName: "n1", Apply: newSatelliteReconcilerForTests(), Exec: storage.NewFakeExec(),
+				SharedLVM: lvm, SharedDevices: lunDevices{"pv-uuid": "/dev/sdb"}, QSDVisibility: tc.pod,
+			}}
+
+			_, err := reconciler.Reconcile(t.Context(), ctrl.Request{NamespacedName: types.NamespacedName{Name: "thin.n1"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var got blockstoriov1alpha1.StoragePool
+			_ = cli.Get(t.Context(), client.ObjectKey{Name: "thin.n1"}, &got)
+
+			locks := meta.FindStatusCondition(got.Status.Conditions, controllers.StoragePoolConditionQEMULocks)
+			flushes := meta.FindStatusCondition(got.Status.Conditions, controllers.StoragePoolConditionFlushCounting)
+
+			if locks == nil || locks.Reason != tc.locks || flushes == nil || flushes.Reason != tc.flushes {
+				t.Fatalf("conditions %+v", got.Status.Conditions)
+			}
+
+			if (locks.Status == metav1.ConditionTrue) != (tc.locks == "Visible") {
+				t.Fatalf("locks %+v", locks)
+			}
+		})
+	}
+}
+
+var errUnhealthy = errors.New("qsd: GET /v1/health: 503")
+
+// Holistic review r1: a qcow2 pool on a node whose qsd pod is missing,
+// or reports missing kernel modules, is Faulty, so that the placer does
+// not put a qcow2 volume there and `sp l` shows why.
+func TestQcow2PoolIsFaultyWithoutAHealthyQSD(t *testing.T) {
+	t.Parallel()
+
+	healthy := fakeVisibility{seen: supervisor.Visibility{Locks: supervisor.LockHealth{Visible: true}}}
+	modules := healthy
+	modules.health = server.Health{Error: "kernel modules not loaded: vduse"}
+	modules.healthErr = errUnhealthy
+	gone := fakeVisibility{err: errNoPod, healthErr: errNoPod}
+
+	for name, tc := range map[string]struct {
+		pod    controllers.QSDVisibility
+		reason string
+	}{
+		"healthy":        {healthy, "Healthy"},
+		"no modules":     {modules, "Unhealthy"},
+		"pod is missing": {gone, "QSDUnreachable"},
+		"not configured": {nil, "NoQSD"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			pool := &blockstoriov1alpha1.StoragePool{
+				ObjectMeta: metav1.ObjectMeta{Name: "thin.n1", Finalizers: []string{controllers.StoragePoolFinalizer}},
+				Spec: blockstoriov1alpha1.StoragePoolSpec{
+					NodeName: "n1", PoolName: "thin", ProviderKind: apiv1.StoragePoolKindSharedLVMQcow2, SharedSpaceID: "san-a",
+					Props: map[string]string{"StorDriver/LvmVg": "san_a"},
+				},
+			}
+			space := &blockstoriov1alpha1.SharedSpace{
+				ObjectMeta: metav1.ObjectMeta{Name: "san-a"},
+				Spec:       blockstoriov1alpha1.SharedSpaceSpec{VGName: "san_a"},
+				Status:     blockstoriov1alpha1.SharedSpaceStatus{VGUUID: "vg-uuid", PVUUIDs: []string{"pv-uuid"}},
+			}
+
+			cli := fake.NewClientBuilder().WithScheme(newStoragePoolScheme(t)).
+				WithStatusSubresource(&blockstoriov1alpha1.StoragePool{}).WithObjects(pool, space).Build()
+
+			lvm := vg.NewFake()
+			lvm.VGName, lvm.UUID, lvm.SizeKib = "san_a", "vg-uuid", 1<<20
+
+			reconciler := &controllers.StoragePoolReconciler{Client: cli, Config: controllers.Config{
+				NodeName: "n1", Apply: newSatelliteReconcilerForTests(), Exec: storage.NewFakeExec(),
+				SharedLVM: lvm, SharedDevices: lunDevices{"pv-uuid": "/dev/sdb"}, QSDVisibility: tc.pod,
+			}}
+
+			_, err := reconciler.Reconcile(t.Context(), ctrl.Request{NamespacedName: types.NamespacedName{Name: "thin.n1"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var got blockstoriov1alpha1.StoragePool
+			_ = cli.Get(t.Context(), client.ObjectKey{Name: "thin.n1"}, &got)
+
+			cond := meta.FindStatusCondition(got.Status.Conditions, controllers.StoragePoolConditionQSD)
+			if cond == nil || cond.Reason != tc.reason {
+				t.Fatalf("conditions %+v", got.Status.Conditions)
+			}
+
+			want := tc.reason != "Healthy"
+			if got.Status.PoolMissing != want || (cond.Status == metav1.ConditionTrue) == want {
+				t.Fatalf("PoolMissing %v, condition %+v; want faulty %v", got.Status.PoolMissing, cond, want)
+			}
+
+			if got.Status.TotalCapacity != 1<<20 {
+				t.Fatalf("capacity %d", got.Status.TotalCapacity)
 			}
 		})
 	}

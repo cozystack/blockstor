@@ -46,6 +46,10 @@ const (
 	// replaced with the error target and removed, without a graceful
 	// close (D23).
 	Kill
+	// Standby: a member of a qcow2 volume that is not the writer: the
+	// consumer's device without the image, no permit, the LV inactive
+	// (docs/shared-lun-qcow2.md 9.1, 9.2).
+	Standby
 )
 
 // String names the action for logs.
@@ -61,6 +65,8 @@ func (a Action) String() string {
 		return "release"
 	case Kill:
 		return "kill"
+	case Standby:
+		return "standby"
 	default:
 		return fmt.Sprintf("action(%d)", int(a))
 	}
@@ -81,7 +87,8 @@ type Local struct {
 //   - fenced, or in no list while it holds a mapping: kill;
 //   - in releasing: let go once the device is closed;
 //   - in nodes: keep a mapping it has; map only while releasing is empty
-//     and the LV exists, and for qcow2 only as the writer;
+//     and the LV exists; for qcow2 open the image only as the writer, and
+//     stand by as the other member;
 //   - otherwise nothing is mapped and nothing is done.
 func Decide(vol *v1alpha1.SharedVolume, node string, local Local) Action {
 	cur := &vol.Spec.Attach
@@ -118,9 +125,12 @@ func decideMember(vol *v1alpha1.SharedVolume, node string, local Local) Action {
 	cur := &vol.Spec.Attach
 
 	if vol.Spec.Format == v1alpha1.SharedVolumeFormatQcow2 && !naming.Same(cur.WriterNode, node) {
-		// A member that is not the writer only forwards (8.4); until
-		// that is served it maps nothing.
-		return killIfMapped(local)
+		// A member that is not the writer has a standby device (9.1).
+		if vol.Status.Phase != v1alpha1.SharedVolumePhaseReady || !vol.DeletionTimestamp.IsZero() {
+			return Wait
+		}
+
+		return Standby
 	}
 
 	if local.Mapped {
@@ -132,6 +142,48 @@ func decideMember(vol *v1alpha1.SharedVolume, node string, local Local) Action {
 	}
 
 	return Activate
+}
+
+// MoveWriter is the controller's write of 9.2, step 3: the writer of a
+// two-node qcow2 volume moves to the other member once that member asks
+// for the image (TakeoverAsked) and the writer reports that it gave the
+// image up, both at the current epoch. The move never comes first: a
+// writer that still has the image open, or whose report is older than
+// the epoch, keeps it, so two nodes never hold the image at once.
+func MoveWriter(vol *v1alpha1.SharedVolume, reports Reports) Change {
+	cur := &vol.Spec.Attach
+	same := Change{Attach: *cur.DeepCopy()}
+
+	if cur.WriterNode == "" {
+		return same
+	}
+
+	writer, _ := reports.Lookup(cur.WriterNode)
+
+	var holder v1alpha1.ResourceSharedHolder
+	if writer.Shared != nil {
+		holder = writer.Shared.Holder
+	}
+
+	if !TakeoverAsked(vol, cur.WriterNode, holder, reports) {
+		return same
+	}
+
+	if !writer.Online || writer.Shared == nil || writer.Shared.ObservedEpoch != cur.Epoch ||
+		writer.Shared.State != v1alpha1.ResourceSharedStateActive || writer.Shared.ImageOpenEpoch != nil {
+		return same
+	}
+
+	next := cur.DeepCopy()
+	next.Epoch = cur.Epoch + 1
+
+	for _, node := range cur.Nodes {
+		if !naming.Same(node, cur.WriterNode) {
+			next.WriterNode = node
+		}
+	}
+
+	return Change{Attach: *next, Changed: true}
 }
 
 // ErrHeldElsewhere refuses an activation while another attachment may

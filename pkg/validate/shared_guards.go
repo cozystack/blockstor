@@ -225,12 +225,7 @@ func SharedReplicaCreate(replica *apiv1.Resource, pool *apiv1.StoragePool, stack
 		return fmt.Errorf("%w (shared space %s)", ErrSharedDiskless, pool.SharedSpaceID)
 	}
 
-	err := SharedPoolKindServed(pool.ProviderKind)
-	if err != nil {
-		return fmt.Errorf("pool %s on %s: %w", pool.StoragePoolName, pool.NodeName, err)
-	}
-
-	err = SharedLayerStack(stack)
+	err := SharedLayerStack(stack)
 	if err != nil {
 		return err
 	}
@@ -277,11 +272,6 @@ func AutoplaceShared(filter *apiv1.AutoSelectFilter, pools []apiv1.StoragePool) 
 		switch {
 		case pool.ProviderKind == apiv1.StoragePoolKindDiskless:
 		case apiv1.IsSharedPoolKind(pool.ProviderKind) && (byName || byKind):
-			err := SharedPoolKindServed(pool.ProviderKind)
-			if err != nil {
-				return false, fmt.Errorf("pool %s on %s: %w", pool.StoragePoolName, pool.NodeName, err)
-			}
-
 			shared = append(shared, pool.StoragePoolName)
 		case byName || (len(named) == 0 && (len(filter.ProviderList) == 0 || byKind)):
 			local = append(local, pool.StoragePoolName)

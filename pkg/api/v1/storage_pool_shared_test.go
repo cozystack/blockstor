@@ -26,7 +26,7 @@ import (
 func TestIsSharedPoolKind(t *testing.T) {
 	t.Parallel()
 
-	for _, kind := range []string{StoragePoolKindSharedLVM, StoragePoolKindSharedLVMThin} {
+	for _, kind := range []string{StoragePoolKindSharedLVM, StoragePoolKindSharedLVMQcow2} {
 		if !IsSharedPoolKind(kind) {
 			t.Errorf("IsSharedPoolKind(%q) = false", kind)
 		}
@@ -67,8 +67,8 @@ func TestStoragePoolWireMappingSharedKinds(t *testing.T) {
 	t.Parallel()
 
 	cases := map[string]string{
-		StoragePoolKindSharedLVM:     StoragePoolKindLVM,
-		StoragePoolKindSharedLVMThin: StoragePoolKindLVMThin,
+		StoragePoolKindSharedLVM:      StoragePoolKindLVM,
+		StoragePoolKindSharedLVMQcow2: StoragePoolKindLVMThin,
 	}
 
 	for kind, wire := range cases {
@@ -117,6 +117,50 @@ func TestStoragePoolWireMappingSharedKinds(t *testing.T) {
 		if pool.ProviderKind != kind {
 			t.Errorf("marshalling changed the Go value's kind to %q", pool.ProviderKind)
 		}
+	}
+}
+
+// A shared pool names its volume group as the driver pool, so the python
+// client prints "<vg>" and not "<vg>/" for a qcow2 pool read as
+// LVM_THIN with no thin pool. A name the pool carries is kept, and the
+// Go value's props are not touched.
+func TestStoragePoolWireNamesTheVolumeGroup(t *testing.T) {
+	t.Parallel()
+
+	for _, kind := range []string{StoragePoolKindSharedLVM, StoragePoolKindSharedLVMQcow2} {
+		props := map[string]string{"StorDriver/LvmVg": "lio_a"}
+		pool := StoragePool{StoragePoolName: "san", NodeName: "node-a", ProviderKind: kind, Props: props}
+
+		wire, _ := wireFields(t, pool)["props"].(map[string]any)
+		if wire["StorDriver/StorPoolName"] != "lio_a" || wire["StorDriver/LvmVg"] != "lio_a" {
+			t.Errorf("%s: wire props %v, want the volume group as the driver pool", kind, wire)
+		}
+
+		if _, set := wire["StorDriver/ThinPool"]; set {
+			t.Errorf("%s: a thin pool on the wire: %v", kind, wire)
+		}
+
+		if _, set := props["StorDriver/StorPoolName"]; set || len(props) != 1 {
+			t.Errorf("%s: marshalling changed the Go value's props: %v", kind, props)
+		}
+
+		pool.Props = map[string]string{"StorDriver/LvmVg": "lio_a", "StorDriver/StorPoolName": "given"}
+
+		wire, _ = wireFields(t, pool)["props"].(map[string]any)
+		if wire["StorDriver/StorPoolName"] != "given" {
+			t.Errorf("%s: the pool's own name was replaced: %v", kind, wire)
+		}
+	}
+
+	// A local LVM_THIN pool keeps its props as they are.
+	local := StoragePool{
+		StoragePoolName: "thin", NodeName: "node-a", ProviderKind: StoragePoolKindLVMThin,
+		Props: map[string]string{"StorDriver/LvmVg": "vg", "StorDriver/ThinPool": "tp"},
+	}
+
+	wire, _ := wireFields(t, local)["props"].(map[string]any)
+	if _, set := wire["StorDriver/StorPoolName"]; set {
+		t.Errorf("a local pool got a driver pool name: %v", wire)
 	}
 }
 

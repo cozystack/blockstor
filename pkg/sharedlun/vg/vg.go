@@ -51,6 +51,8 @@ const (
 	TagVolumePrefix = "blockstor_vol:"
 	// TagFormatPrefix is followed by raw or qcow2.
 	TagFormatPrefix = "blockstor_fmt:"
+	// TagQcow2 marks the LV of a qcow2 volume: it holds the image.
+	TagQcow2 = TagFormatPrefix + "qcow2"
 )
 
 // ErrNoDevices is returned when a command would run with an empty accept
@@ -101,6 +103,33 @@ type LVInfo struct {
 // HasTag reports whether the LV carries tag.
 func (lv *LVInfo) HasTag(tag string) bool {
 	return slices.Contains(lv.Tags, tag)
+}
+
+// Owner reads the definition and volume number from the LV's tags.
+func (lv *LVInfo) Owner() (string, int32, bool) {
+	var (
+		rdName string
+		vn     int64 = -1
+	)
+
+	for _, tag := range lv.Tags {
+		if name, ok := strings.CutPrefix(tag, TagDefinitionPrefix); ok {
+			rdName = name
+		}
+
+		if num, ok := strings.CutPrefix(tag, TagVolumePrefix); ok {
+			parsed, err := strconv.ParseInt(num, 10, 32)
+			if err == nil {
+				vn = parsed
+			}
+		}
+	}
+
+	if rdName == "" || vn < 0 {
+		return "", 0, false
+	}
+
+	return rdName, int32(vn), true
 }
 
 // Initializer holds the commands that put a volume group on a blank LUN

@@ -255,6 +255,13 @@ type Runner struct {
 	Processes coordinator.Processes
 	Timings   coordinator.Timings
 	BackupDir string
+	// Images formats the qcow2 image of a new thin volume; with nil, the
+	// coordinator of this node parks such volumes as NotServed.
+	Images coordinator.Images
+	// Thin kills the qcow2 data path of a volume on this node before its
+	// LV is killed (8.4 of the qcow2 design); nil: no qsd pod runs here,
+	// so no daemon has an image open.
+	Thin ThinKiller
 	// Interval is how often the pools are looked at.
 	Interval time.Duration
 	// Reservations opens the LUN for the persistent reservation of
@@ -553,7 +560,7 @@ func (r *Runner) candidate(ctx context.Context, spaceID string) bool {
 func (r *Runner) config(spaceID string) coordinator.Config {
 	return coordinator.Config{
 		Node: r.Node, SpaceID: spaceID, Client: r.Client, LVM: r.LVM, Devices: r.Devices,
-		BackupDir: r.BackupDir, Timings: r.Timings, Log: r.Log.WithValues("space", spaceID),
+		BackupDir: r.BackupDir, Timings: r.Timings, Images: r.Images, Log: r.Log.WithValues("space", spaceID),
 		Reservations: r.Reservations, Reader: r.Reader, Events: r.Events,
 	}
 }

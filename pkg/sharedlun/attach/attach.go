@@ -31,6 +31,9 @@ import (
 	"slices"
 	"strings"
 
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
 	"github.com/cozystack/blockstor/api/v1alpha1"
 	"github.com/cozystack/blockstor/pkg/naming"
 	"github.com/cozystack/blockstor/pkg/sharedlun/reservation"
@@ -118,7 +121,7 @@ type Options struct {
 	// (stage 4).
 	SecondConsumerRaw bool
 	// SecondConsumerQcow2 serves the second consumer of a qcow2 volume
-	// (stage 6, 8.4).
+	// as a standby device (docs/shared-lun-qcow2.md 9).
 	SecondConsumerQcow2 bool
 	// ObservedSince is the epoch the caller asked the active node to
 	// report under, after the call arrived; zero when it asked nothing.
@@ -126,6 +129,17 @@ type Options struct {
 	// an idle report made before the call may predate the consumer that
 	// opened the device since (MovableFrom).
 	ObservedSince int64
+}
+
+// notCreated is why the volume's LV is not created yet, as the
+// coordinator recorded it, for the error of an attach that waits.
+func notCreated(vol *v1alpha1.SharedVolume) string {
+	cond := meta.FindStatusCondition(vol.Status.Conditions, v1alpha1.SharedVolumeConditionCreated)
+	if cond == nil || cond.Status != metav1.ConditionFalse {
+		return ""
+	}
+
+	return fmt.Sprintf(" (%s: %s)", cond.Reason, cond.Message)
 }
 
 // Change is the outcome of a call: the attach value to write, and
@@ -142,7 +156,7 @@ func MakeAvailable(vol *v1alpha1.SharedVolume, node string, reports Reports, opt
 	same := Change{Attach: *cur.DeepCopy()}
 
 	if vol.Status.Phase != v1alpha1.SharedVolumePhaseReady || !vol.DeletionTimestamp.IsZero() {
-		return same, fmt.Errorf("%w: shared volume %s is %q", ErrNotReady, vol.Name, vol.Status.Phase)
+		return same, fmt.Errorf("%w: shared volume %s is %q%s", ErrNotReady, vol.Name, vol.Status.Phase, notCreated(vol))
 	}
 
 	err := blockedByUnfenced(cur, node, reports)
@@ -241,6 +255,33 @@ func besideOne(vol *v1alpha1.SharedVolume, next *v1alpha1.SharedVolumeAttach, no
 	next.Nodes = []string{other, node}
 
 	return nil
+}
+
+// MoveShaped reports whether a make-available of vol on node would move
+// it, were the active node's last report taken at its word: a qcow2
+// volume active on one other node, online and idle by that report. The
+// door then asks that node for a report made after the call (D59).
+func MoveShaped(vol *v1alpha1.SharedVolume, node string, reports Reports) bool {
+	cur := &vol.Spec.Attach
+	if vol.Spec.Format != v1alpha1.SharedVolumeFormatQcow2 || len(cur.Nodes) != 1 || InNodes(cur, node) ||
+		Releasing(cur, node) {
+		return false
+	}
+
+	other := cur.Nodes[0]
+	rep, ok := reports.Lookup(other)
+
+	return ok && rep.Online && !otherInUse(cur, reports, other)
+}
+
+// AskReport is the write that asks the active node of vol for a report
+// made after the call: the epoch one higher, nothing else changed (6.1
+// allows it). The node reports under it on its next pass.
+func AskReport(vol *v1alpha1.SharedVolume) Change {
+	next := vol.Spec.Attach.DeepCopy()
+	next.Epoch++
+
+	return Change{Attach: *next, Changed: true}
 }
 
 // MovableFrom reports whether node, the one active node of a volume with

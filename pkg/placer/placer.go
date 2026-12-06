@@ -1256,7 +1256,12 @@ func (p *Placer) candidatePools(ctx context.Context, rdName string, filter *apiv
 		return nil, candidateGates{}, errors.Wrap(err, "get controller props")
 	}
 
-	out, gates := applyCapacityAndOversubGates(all, filter, excludedTargets, ctrlProps, minFreeKib)
+	floors, err := physicalFloors(ctx, p.store, all, minFreeKib)
+	if err != nil {
+		return nil, candidateGates{}, err
+	}
+
+	out, gates := applyCapacityAndOversubGates(all, filter, excludedTargets, ctrlProps, minFreeKib, floors)
 
 	weights, err := p.loadWeights(ctx)
 	if err != nil {
@@ -1278,7 +1283,7 @@ func (p *Placer) candidatePools(ctx context.Context, rdName string, filter *apiv
 // the surviving pool slice plus the closest-miss witnesses for the
 // FreeCapacity floor (Bug 35) and the three over-subscription ratio
 // caps (scenarios 7.W09 / 7.W10 / 7.W11).
-func applyCapacityAndOversubGates(all []apiv1.StoragePool, filter *apiv1.AutoSelectFilter, disabled map[string]struct{}, ctrlProps map[string]string, minFreeKib int64) ([]apiv1.StoragePool, candidateGates) {
+func applyCapacityAndOversubGates(all []apiv1.StoragePool, filter *apiv1.AutoSelectFilter, disabled map[string]struct{}, ctrlProps map[string]string, minFreeKib int64, floors map[string]int64) ([]apiv1.StoragePool, candidateGates) {
 	out := make([]apiv1.StoragePool, 0, len(all))
 	gates := candidateGates{}
 
@@ -1294,8 +1299,18 @@ func applyCapacityAndOversubGates(all []apiv1.StoragePool, filter *apiv1.AutoSel
 		// FreeCapacity among rejected pools so the caller can render
 		// the actionable 409 ("required N KiB, max free M KiB").
 		// This is the hard floor that protects against the 0-KiB-free
-		// pool race seen in 7.15 e2e.
-		if minFreeKib > 0 && pool.FreeCapacity < minFreeKib {
+		// pool race seen in 7.15 e2e. A qcow2 pool takes from its
+		// volume group only the volume's initial allocation; its
+		// virtual size is the over-subscription gate's (QN5).
+		floor := minFreeKib
+
+		if pool.ProviderKind == apiv1.StoragePoolKindSharedLVMQcow2 {
+			if initial, ok := floors[pool.SharedSpaceID]; ok {
+				floor = initial
+			}
+		}
+
+		if minFreeKib > 0 && pool.FreeCapacity < floor {
 			if pool.FreeCapacity > gates.maxFreeBelow {
 				gates.maxFreeBelow = pool.FreeCapacity
 			}

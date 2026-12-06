@@ -70,7 +70,7 @@ type SharedVolumeFence struct {
 //
 // +kubebuilder:validation:XValidation:rule="!has(self.writerNode) || self.writerNode.size() == 0 || (has(self.nodes) && self.writerNode in self.nodes)",message="writerNode must be empty or a member of nodes"
 // +kubebuilder:validation:XValidation:rule="self == oldSelf || self.epoch == oldSelf.epoch + 1",message="every change of attach must set epoch to the old epoch plus one"
-// +kubebuilder:validation:XValidation:rule="!has(oldSelf.writerNode) || oldSelf.writerNode.size() == 0 || (has(self.writerNode) && self.writerNode == oldSelf.writerNode) || !has(self.nodes) || !(oldSelf.writerNode in self.nodes)",message="writerNode may change only when the old writer leaves nodes in the same write"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.writerNode) || oldSelf.writerNode.size() == 0 || (has(self.writerNode) && self.writerNode == oldSelf.writerNode) || !has(self.nodes) || !(oldSelf.writerNode in self.nodes) || (has(oldSelf.nodes) && self.nodes.size() == 2 && self.nodes == oldSelf.nodes && has(self.writerNode) && self.writerNode in self.nodes)",message="writerNode may change only when the old writer leaves nodes in the same write, or to the other member of two unchanged nodes"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.nodes) || oldSelf.nodes.all(n, (has(self.nodes) && n in self.nodes) || (has(self.releasing) && self.releasing.exists(r, r.node == n && r.sinceEpoch == self.epoch)) || (has(self.fenced) && self.fenced.exists(f, f.node == n && f.epoch == self.epoch)))",message="a node that leaves nodes must enter releasing with sinceEpoch equal to the new epoch, or fenced"
 type SharedVolumeAttach struct {
 	// epoch is incremented by one on every change of this struct.
@@ -168,6 +168,25 @@ const SharedVolumeFinalizer = "blockstor.org/shared-volume"
 // be created yet, for example a qcow2 volume before thin volumes are
 // served.
 const SharedVolumeConditionCreated = "Created"
+
+const (
+	// SharedVolumeConditionImageFull is True while a qcow2 volume's LV is
+	// at its cap and the image has written past the size of a fully
+	// allocated image: leaked clusters take the headroom, and the image
+	// cannot grow until `qemu-img check -r leaks` frees them
+	// (docs/shared-lun-qcow2.md 4.3).
+	SharedVolumeConditionImageFull = "ImageFull"
+	// SharedVolumeConditionContended is True while the image of a qcow2
+	// volume changes hands between nodes more than a few times a minute
+	// (docs/shared-lun-qcow2.md 9.5). Absent on a volume that was never
+	// contended.
+	SharedVolumeConditionContended = "Contended"
+	// SharedVolumeConditionExtendFailed is True while the coordinator
+	// cannot grow the volume's LV to the size it needs, for example
+	// because the volume group is full (docs/shared-lun-qcow2.md 7.4).
+	// Absent on a volume whose extension never failed.
+	SharedVolumeConditionExtendFailed = "ExtendFailed"
+)
 
 // SharedVolumePhase is the lifecycle phase of a shared volume.
 // +kubebuilder:validation:Enum=Creating;Ready;Deleting;Failed

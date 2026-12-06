@@ -1,0 +1,296 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/*
+Copyright 2026 Cozystack contributors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+// Package thin is the satellite's side of a qcow2 volume's data path on
+// the node that has its image (docs/shared-lun-qcow2.md 5.3, 8.2-8.4).
+// The blockstor-qsd pod of the node owns the daemon, the consumer's
+// device and the growth loop; this package writes the permit that lets
+// it open the image and drives it over its socket. The order of the
+// steps against the volume's lock and the LV's activation is the
+// attacher's.
+package thin
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"slices"
+	"time"
+
+	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	"github.com/cozystack/blockstor/pkg/qsd/client"
+	"github.com/cozystack/blockstor/pkg/qsd/daemon"
+	"github.com/cozystack/blockstor/pkg/qsd/hostdev"
+	"github.com/cozystack/blockstor/pkg/qsd/supervisor"
+	"github.com/cozystack/blockstor/pkg/sharedlun/vg"
+)
+
+// Poll is how often an attached qcow2 volume is looked at: the growth
+// request and the allocation reach the API through this poll (5.3).
+const Poll = time.Second
+
+const devPrefix = hostdev.DMPrefix
+
+// DMName is the consumer device of a volume, bs-<definition>_<number>.
+func DMName(rdName string, vn int32) string { return devPrefix + vg.LVName(rdName, vn) }
+
+// DevicePath is the path the consumer opens.
+func DevicePath(rdName string, vn int32) string { return supervisor.MapperDir + DMName(rdName, vn) }
+
+// VDUSEName is the name of the volume's daemon, VDUSE device and permit.
+func VDUSEName(rdName string, vn int32) string {
+	return daemon.VDUSEName(daemon.DefaultPrefix, vg.LVName(rdName, vn))
+}
+
+// QSD is the blockstor-qsd pod of this node (pkg/qsd/client).
+type QSD interface {
+	Put(ctx context.Context, spec *supervisor.VolumeSpec) (string, error)
+	Standby(ctx context.Context, spec *supervisor.VolumeSpec) (string, error)
+	Stop(ctx context.Context, name string) error
+	Kill(ctx context.Context, name string) error
+	Refuse(ctx context.Context, name string) error
+	List(ctx context.Context) ([]supervisor.Status, error)
+}
+
+// Permits are the permit files of the pod's state directory
+// (pkg/qsd/permit).
+type Permits interface {
+	Grant(name string) error
+	Revoke(name string) error
+}
+
+// Volume is one qcow2 volume on the node that has its image.
+type Volume struct {
+	Definition string
+	Number     int32
+	// Image is the LV's path.
+	Image string
+	// VirtualBytes is the size the consumer sees (spec.virtualSizeKib).
+	VirtualBytes int64
+	// Policy is the growth policy, cap included.
+	Policy supervisor.Policy
+	// Allocated is the allocation last reported, in bytes: the seed of
+	// the growth loop after a reboot.
+	Allocated int64
+}
+
+// Device is the state of a volume's consumer device on this node.
+type Device struct {
+	Exists bool
+	Open   bool
+	// Killed: the daemon was killed and the pod tears the volume down
+	// behind a drain daemon, which fails every request and holds the
+	// device until its consumer closes it (8.4).
+	Killed bool
+}
+
+// Usage is what the growth loop reports of a volume, in bytes.
+type Usage struct {
+	// Requested is the LV size the image needs; zero when it asks for
+	// nothing.
+	Requested int64
+	// Allocated is how far into the LV the image has written.
+	Allocated int64
+	// Blocked says why no daemon runs although one is asked for.
+	Blocked string
+	// Standby: the node has the consumer's device without the image.
+	Standby bool
+	// Waiting: requests wait on the standby device for the image (9.2).
+	Waiting bool
+	// WaitingSince is when they started to wait; zero while none do.
+	WaitingSince time.Time
+	// Holder is what the holders of the consumer's device hold on it
+	// by QEMU's image locks (QN8); empty when the pod does not say.
+	Holder crdv1alpha1.ResourceSharedHolder
+}
+
+// Exporter drives this node's qcow2 volumes.
+type Exporter struct {
+	QSD     QSD
+	Permits Permits
+}
+
+// Attach writes the volume's permit and asks the pod to serve it, or to
+// grow it to a larger virtual size; it returns the consumer's device.
+// The node holds the volume's lock and the LV is active (8.2).
+func (e *Exporter) Attach(ctx context.Context, vol *Volume) (string, error) {
+	name := VDUSEName(vol.Definition, vol.Number)
+
+	err := e.Permits.Grant(name)
+	if err != nil {
+		return "", fmt.Errorf("grant the permit of %s: %w", vol.Image, err)
+	}
+
+	path, err := e.QSD.Put(ctx, spec(vol))
+	if err != nil {
+		return "", fmt.Errorf("serve %s: %w", vol.Image, err)
+	}
+
+	return path, nil
+}
+
+// Standby gives the node the consumer's device without the image
+// (docs/shared-lun-qcow2.md 9.2): the permit goes first, then the pod
+// keeps or creates the device and closes the image if it had it open.
+// It returns once no daemon of the pod has the image open; the caller
+// deactivates the LV after it.
+func (e *Exporter) Standby(ctx context.Context, vol *Volume) (string, error) {
+	name := VDUSEName(vol.Definition, vol.Number)
+
+	err := e.Permits.Revoke(name)
+	if err != nil {
+		return "", fmt.Errorf("revoke the permit of %s: %w", name, err)
+	}
+
+	path, err := e.QSD.Standby(ctx, spec(vol))
+	if err != nil {
+		return "", fmt.Errorf("stand by %s: %w", vol.Image, err)
+	}
+
+	return path, nil
+}
+
+func spec(vol *Volume) *supervisor.VolumeSpec {
+	return &supervisor.VolumeSpec{
+		Spec: daemon.Spec{
+			Name: VDUSEName(vol.Definition, vol.Number), Image: vol.Image, Driver: daemon.DriverHostDevice,
+			Size: vol.VirtualBytes,
+		},
+		DMName:    DMName(vol.Definition, vol.Number),
+		Policy:    vol.Policy,
+		Allocated: vol.Allocated,
+	}
+}
+
+// Observe reads the volume's growth state from the pod.
+func (e *Exporter) Observe(ctx context.Context, rdName string, vn int32) (Usage, error) {
+	st, found, err := e.status(ctx, rdName, vn)
+	if err != nil || !found {
+		return Usage{}, err
+	}
+
+	usage := Usage{
+		Allocated: st.Highest, Blocked: st.Blocked, Standby: st.Kind == supervisor.KindStandby, Waiting: st.Waiting,
+	}
+	if st.Requested > st.LVSize {
+		usage.Requested = st.Requested
+	}
+
+	if st.WaitingSince != nil {
+		usage.WaitingSince = *st.WaitingSince
+	}
+
+	usage.Holder = crdv1alpha1.ResourceSharedHolder(st.Holder)
+
+	return usage, nil
+}
+
+// ErrNotRefused: the pod kept the device armed, because a holder has
+// QEMU's write lock on it when the refuse ran.
+var ErrNotRefused = errors.New("thin: the device is held with QEMU's write lock and stays armed")
+
+// Refuse turns the volume's armed standby device back to refusing: what
+// waits on it fails (9.2). The bound on a request that waits without a
+// holder that may write.
+func (e *Exporter) Refuse(ctx context.Context, rdName string, vn int32) error {
+	name := VDUSEName(rdName, vn)
+
+	err := e.QSD.Refuse(ctx, name)
+
+	var answer *client.Error
+	if errors.As(err, &answer) && answer.Status == http.StatusConflict {
+		return fmt.Errorf("%w: %s: %s", ErrNotRefused, name, answer.Message)
+	}
+
+	if err != nil {
+		return fmt.Errorf("refuse on %s: %w", name, err)
+	}
+
+	return nil
+}
+
+// Device reports whether the consumer device exists and is open.
+func (e *Exporter) Device(ctx context.Context, rdName string, vn int32) (Device, error) {
+	st, found, err := e.status(ctx, rdName, vn)
+	if err != nil || !found || st.DevicePath == "" {
+		return Device{}, err
+	}
+
+	return Device{Exists: true, Open: st.OpenCount > 0, Killed: st.Kind == supervisor.KindTeardown}, nil
+}
+
+// Detach is the orderly close of 8.3: the permit goes, then the pod
+// removes the device, flushes and closes the image. The caller checked
+// the device is not open and deactivates the LV afterwards.
+func (e *Exporter) Detach(ctx context.Context, rdName string, vn int32) error {
+	name := VDUSEName(rdName, vn)
+
+	err := e.Permits.Revoke(name)
+	if err != nil {
+		return fmt.Errorf("revoke the permit of %s: %w", name, err)
+	}
+
+	err = e.QSD.Stop(ctx, name)
+	if err != nil {
+		return fmt.Errorf("stop %s: %w", name, err)
+	}
+
+	return nil
+}
+
+// Kill takes the image away at once (8.4): the permit goes, the daemon
+// is killed without a flush, and the consumer's device fails every
+// request until it is closed. It reports whether the device is still
+// open; no daemon has the image open either way.
+func (e *Exporter) Kill(ctx context.Context, rdName string, vn int32) (bool, error) {
+	name := VDUSEName(rdName, vn)
+
+	err := e.Permits.Revoke(name)
+	if err != nil {
+		return true, fmt.Errorf("revoke the permit of %s: %w", name, err)
+	}
+
+	err = e.QSD.Kill(ctx, name)
+	if err != nil {
+		return true, fmt.Errorf("kill %s: %w", name, err)
+	}
+
+	st, found, err := e.status(ctx, rdName, vn)
+	if err != nil {
+		return true, err
+	}
+
+	return found && st.OpenCount > 0, nil
+}
+
+func (e *Exporter) status(ctx context.Context, rdName string, vn int32) (supervisor.Status, bool, error) {
+	list, err := e.QSD.List(ctx)
+	if err != nil {
+		return supervisor.Status{}, false, fmt.Errorf("list the volumes of the qsd pod: %w", err)
+	}
+
+	name := VDUSEName(rdName, vn)
+
+	idx := slices.IndexFunc(list, func(st supervisor.Status) bool { return st.Name == name })
+	if idx < 0 {
+		return supervisor.Status{}, false, nil
+	}
+
+	return list[idx], true, nil
+}

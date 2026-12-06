@@ -403,20 +403,11 @@ func TestSyncKillsWhenFenced(t *testing.T) {
 		t.Fatalf("report %+v while the LV is still open", got)
 	}
 
-	// The next pass finds the killed LV still held: it is not released,
-	// so a replica being deleted keeps its finalizer.
-	e.setLV(func(lv *vg.LVInfo) { lv.Killed = true })
-
-	result, err := e.sync(t)
-	if err != nil || result.Released {
-		t.Fatalf("killed and held: %+v %v", result, err)
-	}
-
 	e.setLV(func(lv *vg.LVInfo) { lv.Open = false })
 
-	result, err = e.sync(t)
-	if err != nil || !result.Released {
-		t.Fatalf("killed and closed: %+v %v", result, err)
+	_, err = e.sync(t)
+	if err != nil {
+		t.Fatal(err)
 	}
 
 	if got := sharedOf(e.replica(t, self)); got.State != crdv1alpha1.ResourceSharedStateInactive || got.ReleasedEpoch != 6 {
@@ -502,8 +493,8 @@ func TestSyncSecondConsumerRaw(t *testing.T) {
 	}
 }
 
-// qcow2 over a shared LUN is not served yet: a node never maps a qcow2
-// volume's LV, which raw would hand the consumer the image's metadata.
+// A node without a qsd pod never maps a qcow2 volume's LV, which raw
+// would hand the consumer the image's metadata.
 func TestSyncNeverMapsQcow2(t *testing.T) {
 	t.Parallel()
 

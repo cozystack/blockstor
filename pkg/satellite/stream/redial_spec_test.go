@@ -161,12 +161,13 @@ func TestSatelliteFlagsLackControllerBindAddress(t *testing.T) {
 	// The stream-tls-* files are the mutual TLS of the snapshot stream
 	// between satellites; they carry no controller address either.
 	// resource-workers is how many local resources are applied at once.
-	// The drbd-workaround* flags tune the satellite's local DRBD
+	// qsd-state-dir is the local directory shared with the blockstor-qsd
+	// pod (its socket and permits). The drbd-workaround* flags tune the satellite's local DRBD
 	// workarounds; no address either.
 	want := []string{
 		"node-name", "state-dir", "health-probe-bind-address", "controller-namespace",
 		"stream-tls-cert-file", "stream-tls-key-file", "stream-tls-ca-file", "resource-workers",
-		"drbd-workarounds-interval", "drbd-workaround-stalled-resync", "drbd-workaround-stalled-resync-passes",
+		"qsd-state-dir", "drbd-workarounds-interval", "drbd-workaround-stalled-resync", "drbd-workaround-stalled-resync-passes",
 		"drbd-workaround-stalled-resync-min-rate", "drbd-workaround-stalled-resync-act",
 		"drbd-workaround-idle-primary", "drbd-workaround-forced-io-failures", "drbd-workaround-stale-loop-devices",
 	}

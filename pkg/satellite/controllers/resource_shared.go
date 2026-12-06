@@ -20,22 +20,145 @@ package controllers
 
 import (
 	"context"
+	"path/filepath"
 	"slices"
 	"time"
 
 	"github.com/cockroachdb/errors"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	blockstoriov1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/naming"
+	qsdclient "github.com/cozystack/blockstor/pkg/qsd/client"
+	"github.com/cozystack/blockstor/pkg/qsd/permit"
+	"github.com/cozystack/blockstor/pkg/qsd/server"
 	"github.com/cozystack/blockstor/pkg/sharedlun/attacher"
 	"github.com/cozystack/blockstor/pkg/sharedlun/member"
+	"github.com/cozystack/blockstor/pkg/sharedlun/thin"
 )
+
+// qsdClient is the node's blockstor-qsd pod, or nil when the satellite
+// was not given its state directory.
+func qsdClient(cfg *Config) *qsdclient.Client {
+	if cfg.QSDStateDir == "" {
+		return nil
+	}
+
+	return qsdclient.New(filepath.Join(cfg.QSDStateDir, server.SocketName))
+}
+
+// thinPath is the qcow2 data path of this node, or nil when qcow2
+// volumes are not served here.
+func thinPath(cfg *Config) attacher.Thin {
+	pod := qsdClient(cfg)
+	if pod == nil {
+		return nil
+	}
+
+	return &thin.Exporter{QSD: pod, Permits: permit.In(cfg.QSDStateDir)}
+}
+
+// QSDChanges is the change feed of the node's qsd pod.
+type QSDChanges interface {
+	Changes(ctx context.Context, since uint64) (uint64, error)
+}
+
+// qsdRetry is how long the feed waits after the pod did not answer.
+const qsdRetry = time.Second
+
+// qsdTriggerBuffer is the capacity of the channel the feed wakes the
+// shared replicas through.
+const qsdTriggerBuffer = 64
+
+// watchQSD wakes this node's shared replicas whenever the qsd pod says
+// that something changed (docs/shared-lun-qcow2.md 9.3): a standby
+// device armed, requests started waiting on it, a daemon gave the image
+// up. The satellite then writes its report at once instead of on the
+// next poll. It returns the runnable of the feed, or nil without a pod.
+func (r *ResourceReconciler) watchQSD(bldr *builder.Builder) (*builder.Builder, func(context.Context) error) {
+	pod := qsdClient(&r.Config)
+	if pod == nil {
+		return bldr, nil
+	}
+
+	trigger := make(chan event.GenericEvent, qsdTriggerBuffer)
+	bldr = bldr.WatchesRawSource(source.Channel(trigger, &handler.EnqueueRequestForObject{}))
+
+	return bldr, func(ctx context.Context) error {
+		r.FollowQSD(ctx, pod, trigger)
+
+		return nil
+	}
+}
+
+// FollowQSD long-polls feed and sends every shared replica of this node
+// to trigger on each change, until ctx ends.
+func (r *ResourceReconciler) FollowQSD(ctx context.Context, feed QSDChanges, trigger chan<- event.GenericEvent) {
+	logger := log.FromContext(ctx).WithName("qsd-changes")
+
+	var seq uint64
+
+	for ctx.Err() == nil {
+		next, err := feed.Changes(ctx, seq)
+		if err != nil {
+			if ctx.Err() == nil {
+				logger.V(1).Info("the qsd pod did not answer", "err", err.Error())
+
+				select {
+				case <-ctx.Done():
+				case <-time.After(qsdRetry):
+				}
+			}
+
+			continue
+		}
+
+		if next == seq {
+			continue
+		}
+
+		seq = next
+
+		r.wakeShared(ctx, trigger)
+	}
+}
+
+// wakeShared sends every live shared replica of this node to trigger.
+func (r *ResourceReconciler) wakeShared(ctx context.Context, trigger chan<- event.GenericEvent) {
+	var list blockstoriov1alpha1.ResourceList
+
+	err := r.List(ctx, &list)
+	if err != nil {
+		return
+	}
+
+	for i := range list.Items {
+		res := &list.Items[i]
+		if !naming.Same(res.Spec.NodeName, r.Config.NodeName) {
+			continue
+		}
+
+		shared, err := r.sharedPoolOf(ctx, res)
+		if err != nil || !shared {
+			continue
+		}
+
+		select {
+		case trigger <- event.GenericEvent{Object: res}:
+		case <-ctx.Done():
+			return
+		}
+	}
+}
 
 // sharedSweepInterval is how often the satellite looks for mappings of
 // its shared spaces' LVs that nothing accounts for (D23).
@@ -50,7 +173,7 @@ func sharedAttacher(cli client.Client, cfg *Config) *attacher.Attacher {
 
 	return &attacher.Attacher{
 		Node: cfg.NodeName, Client: cli, Reader: reader, LVM: cfg.SharedLVM, Devices: cfg.SharedDevices,
-		Exec: sharedExec(cfg), Log: log.Log.WithName("shared-attach"),
+		Exec: sharedExec(cfg), Thin: thinPath(cfg), Log: log.Log.WithName("shared-attach"),
 	}
 }
 
@@ -89,12 +212,24 @@ func (r *ResourceReconciler) sharedPoolOf(ctx context.Context, res *blockstoriov
 // after attacher.Poll, since the open count and the LV size change
 // without any object changing.
 func (r *ResourceReconciler) reconcileShared(ctx context.Context, res *blockstoriov1alpha1.Resource) (ctrl.Result, error) {
-	_, err := sharedAttacher(r.Client, &r.Config).Sync(ctx, res)
+	result, err := sharedAttacher(r.Client, &r.Config).Sync(ctx, res)
 	if err != nil {
 		return ctrl.Result{}, errors.Wrapf(err, "attach %s", res.Name)
 	}
 
-	return ctrl.Result{RequeueAfter: attacher.Poll}, nil
+	return ctrl.Result{RequeueAfter: sharedRequeue(result)}, nil
+}
+
+// sharedRequeue is when to look at a live shared replica again: the
+// attacher's own period when it asks for one, as for a thin volume whose
+// growth requests and allocation travel through this poll (5.3), else
+// attacher.Poll.
+func sharedRequeue(result attacher.Result) time.Duration {
+	if result.Requeue > 0 {
+		return result.Requeue
+	}
+
+	return attacher.Poll
 }
 
 // deleteShared lets a replica of a shared pool go once nothing of it is

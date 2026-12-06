@@ -509,7 +509,7 @@ func TestTheTopologyKeyFollowsADirectRead(t *testing.T) {
 	pool := &blockstoriov1alpha1.StoragePool{
 		ObjectMeta: metav1.ObjectMeta{Name: "san.n2"},
 		Spec: blockstoriov1alpha1.StoragePoolSpec{
-			NodeName: "n2", PoolName: "san", ProviderKind: apiv1.StoragePoolKindSharedLVMThin, SharedSpaceID: "san-a",
+			NodeName: "n2", PoolName: "san", ProviderKind: apiv1.StoragePoolKindSharedLVMQcow2, SharedSpaceID: "san-a",
 		},
 	}
 

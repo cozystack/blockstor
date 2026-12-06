@@ -153,7 +153,7 @@ type diskfulPeer struct {
 	deleting bool
 	evicted  bool
 	// pool, when set, is the peer's storage pool; "san" is seeded as a
-	// SHARED_LVM_THIN pool on the peer's node.
+	// SHARED_LVM_QCOW2 pool on the peer's node.
 	pool string
 }
 
@@ -238,7 +238,7 @@ func reconcileDisklessAttach(
 			_ = st.StoragePools().Create(ctx, &apiv1.StoragePool{
 				StoragePoolName: "san",
 				NodeName:        p.node,
-				ProviderKind:    apiv1.StoragePoolKindSharedLVMThin,
+				ProviderKind:    apiv1.StoragePoolKindSharedLVMQcow2,
 				SharedSpaceID:   "san-a",
 			})
 		}

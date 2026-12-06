@@ -22,6 +22,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/sharedlun/attach"
@@ -72,7 +73,7 @@ func sharedActivate(ctx context.Context, run *runContext, rdName, node string, i
 	if inactive {
 		err = door.Deactivate(ctx, run.Store, rdName, node)
 	} else {
-		_, _, err = door.Activate(ctx, run.Store, rdName, node, attach.Options{})
+		_, _, err = door.Activate(ctx, run.Store, rdName, node, attach.Options{}, time.Time{})
 	}
 
 	if errors.Is(err, door.ErrNotShared) {
