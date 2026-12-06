@@ -49,6 +49,7 @@ var ErrVolumeDefinitionNotDeleting = errors.New("volume definition is not flagge
 // whose confirmations the first one's replicas would then have to repeat.
 //
 // It returns the definition as stored and whether this call set the flag.
+// It also deletes the volume's SharedVolume, if it has one.
 func MarkVolumeDefinitionDeleted(ctx context.Context, st Store, rdName string, vn int32) (apiv1.VolumeDefinition, bool, error) {
 	var (
 		out    apiv1.VolumeDefinition
@@ -70,6 +71,12 @@ func MarkVolumeDefinitionDeleted(ctx context.Context, st Store, rdName string, v
 	})
 	if err != nil {
 		return apiv1.VolumeDefinition{}, false, fmt.Errorf("flag volume definition %s/%d DELETE: %w", rdName, vn, err)
+	}
+
+	// docs/shared-lun.md D12: the volume's shared LV goes with it.
+	err = DeleteSharedVolumes(ctx, st, rdName, vn)
+	if err != nil {
+		return out, marked, err
 	}
 
 	return out, marked, nil

@@ -31,10 +31,12 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	blockstoriov1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/conflict"
 	"github.com/cozystack/blockstor/pkg/finalizers"
 	"github.com/cozystack/blockstor/pkg/naming"
 	"github.com/cozystack/blockstor/pkg/satellite"
+	"github.com/cozystack/blockstor/pkg/sharedlun/member"
 	"github.com/cozystack/blockstor/pkg/storage"
 )
 
@@ -67,6 +69,9 @@ type StoragePoolReconciler struct {
 	// conflicts retries a pass that lost an optimistic-concurrency
 	// race and counts such races per object.
 	conflicts conflict.Retrier
+
+	// sharedChecks bounds the checks of the node's shared pools.
+	sharedChecks member.PoolChecks
 }
 
 // Reconcile runs one pass and retries one that lost an
@@ -139,7 +144,11 @@ func (r *StoragePoolReconciler) ReconcilePass(ctx context.Context, req ctrl.Requ
 	// push path — the satellite now writes capacity directly
 	// via the apiserver. Best-effort: a transient PoolStatus
 	// error logs + the next requeue retries.
-	r.writeCapacity(ctx, &pool, provider)
+	if apiv1.IsSharedPoolKind(pool.Spec.ProviderKind) {
+		r.writeSharedCapacity(ctx, &pool)
+	} else {
+		r.writeCapacity(ctx, &pool, provider)
+	}
 
 	// Reschedule for capacity refresh. The c-r manager fires
 	// Reconcile on any CRD event AND after the requeue

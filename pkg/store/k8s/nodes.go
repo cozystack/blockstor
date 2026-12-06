@@ -441,6 +441,7 @@ func crdToWireNode(crd *crdv1alpha1.Node) apiv1.Node {
 		Props:                props,
 		ConnectionStatus:     crd.Status.ConnectionStatus,
 		SatelliteIncarnation: crd.Status.SatelliteIncarnation,
+		ServedProviders:      crd.Status.StorageProviders,
 	}
 
 	flags := make([]string, 0, len(crd.Spec.Flags)+len(crd.Status.Flags))

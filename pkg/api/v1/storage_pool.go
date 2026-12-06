@@ -18,6 +18,16 @@ limitations under the License.
 
 package v1
 
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"regexp"
+	"strings"
+	"sync/atomic"
+)
+
 // StoragePool mirrors the upstream `StoragePool` shape.
 // Field tags match upstream JSON exactly so golinstor unmarshals it.
 type StoragePool struct {
@@ -32,13 +42,18 @@ type StoragePool struct {
 	// SharedSpaceID groups pools that physically share a backing LUN.
 	// Empty = local pool (default). Pools sharing the same value
 	// contribute one free-capacity figure to cluster totals (instead
-	// of summing) and are treated as anti-affine by the autoplacer.
+	// of summing). On the old kinds they are anti-affine for the
+	// autoplacer; on the shared kinds (IsSharedPoolKind) it names the
+	// SharedSpace and the autoplacer keeps a definition inside it.
 	// Wire field name matches upstream LINSTOR (`shared_space`).
 	SharedSpaceID    string      `json:"shared_space,omitempty"`
 	Reports          []APICallRc `json:"reports,omitempty"`
 	SupportsSnapshot bool        `json:"supports_snapshots,omitempty"`
-	ExternalLocking  bool        `json:"external_locking,omitempty"`
-	UUID             string      `json:"uuid,omitempty"`
+	// ExternalLocking is LINSTOR's "something outside arbitrates" flag
+	// (cLVM, lvmlockd). blockstor has no such mode: true is refused on
+	// create and modify, and the wire always shows false.
+	ExternalLocking bool   `json:"external_locking,omitempty"`
+	UUID            string `json:"uuid,omitempty"`
 
 	// State is the per-pool health string upstream LINSTOR exposes on
 	// the wire (`Ok` / `Faulty` / `Error`). The Python CLI's
@@ -54,6 +69,12 @@ type StoragePool struct {
 	// the upstream wire; we tag it `json:"-"` to keep responses byte-
 	// compatible. Mirrors the CRD's Status.PoolMissing.
 	PoolMissing bool `json:"-"`
+
+	// Deleting is an internal carrier, not on the wire: the pool's
+	// object is terminating and waits for its satellite's finalizer.
+	// Such a pool no longer counts as the node's pool of a shared space
+	// (docs/shared-lun.md D26).
+	Deleting bool `json:"-"`
 }
 
 // APICallRc is the upstream `ApiCallRc` envelope. We define a minimal subset
@@ -86,6 +107,11 @@ const (
 	// as severity ERROR and renders the state column as "Error".
 	APICallRcMaskError int64 = -0x4000_0000_0000_0000
 
+	// APICallRcMaskWarn is upstream `ApiConsts.MASK_WARN`
+	// (`0x8000_0000_0000_0000L`), the sign bit alone. The Python CLI's
+	// `get_replies_state` renders an entry with it as "Warning".
+	APICallRcMaskWarn int64 = -0x8000_0000_0000_0000
+
 	// APICallRcMaskStorPool is upstream `ApiConsts.MASK_STOR_POOL`
 	// (`0x0000_0000_0014_0000L`). Tags the entry as "subject =
 	// StoragePool" so audit-log greppers can route it.
@@ -111,7 +137,169 @@ const (
 	StoragePoolKindDiskless   = "DISKLESS"
 	StoragePoolKindOpenflex   = "OPENFLEX_TARGET" // explicitly out-of-scope (501)
 	StoragePoolKindRemoteSPDK = "REMOTE_SPDK"     // explicitly out-of-scope (501)
+
+	// StoragePoolKindSharedLVM and StoragePoolKindSharedLVMThin are an LVM
+	// volume group on a LUN several nodes see: thick LVs, and qcow2 images
+	// on LVs (docs/shared-lun.md). They are blockstor's own kinds; LINSTOR
+	// clients see them as LVM and LVM_THIN with shared_space set, see
+	// WireProviderKind.
+	StoragePoolKindSharedLVM     = "SHARED_LVM"
+	StoragePoolKindSharedLVMThin = "SHARED_LVM_THIN"
 )
+
+// IsSharedPoolKind reports whether kind is one of the shared-LUN pool
+// kinds. On those kinds a volume belongs to the shared space and not to a
+// node: a replica is an attachment, deleting or toggling it must never
+// remove the LV, and every existing path that treats a pool's volume as
+// the node's own has to ask this first.
+//
+// A pool of an old kind that only carries a sharedSpaceID is not shared
+// in this sense: there the id is an anti-affinity label.
+func IsSharedPoolKind(kind string) bool {
+	return kind == StoragePoolKindSharedLVM || kind == StoragePoolKindSharedLVMThin
+}
+
+// DefaultSharedSpaceTopologyNamespace is the node property namespace the
+// shared-space property of D26 lives in unless the operator says
+// otherwise: the one piraeus-operator, and so Cozystack, starts
+// linstor-csi with (`--property-namespace=Aux/topology`).
+const DefaultSharedSpaceTopologyNamespace = "Aux/topology"
+
+// SharedSpaceTopologyNamespaceEnv overrides the default namespace in every
+// binary; the controller and the apiserver also take it as the flag
+// --csi-topology-namespace.
+const SharedSpaceTopologyNamespaceEnv = "BLOCKSTOR_CSI_TOPOLOGY_NAMESPACE"
+
+// SharedSpaceKeyDomain is the topology key's prefix: a node of space <id>
+// has the segment `shared-space.blockstor.org/<id>`.
+const SharedSpaceKeyDomain = "shared-space.blockstor.org"
+
+// ErrSharedSpaceTopologyNamespace refuses a namespace that is not a
+// property path.
+var ErrSharedSpaceTopologyNamespace = errors.New("invalid CSI topology namespace")
+
+// topologyNamespacePattern is a property path: non-empty components of
+// letters, digits, '.', '_' and '-' joined by single slashes.
+var topologyNamespacePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)*$`)
+
+// sharedSpaceTopologyNamespace is the namespace in use; nil is the default.
+// It is process-wide because every door reaches the property through
+// SharedSpaceNodeProp, and set once at start-up from a flag.
+var sharedSpaceTopologyNamespace atomic.Pointer[string] //nolint:gochecknoglobals // see above
+
+// ValidateSharedSpaceTopologyNamespace checks a namespace for
+// SetSharedSpaceTopologyNamespace. linstor-csi strips `<its namespace>/`
+// from every node property below it and uses the rest as the topology
+// key, so the namespace must be a plain property path, and with it equal
+// to the driver's the key `shared-space.blockstor.org/<id>` is a valid
+// label key. Whether it equals the driver's cannot be seen from here.
+func ValidateSharedSpaceTopologyNamespace(namespace string) error {
+	if !topologyNamespacePattern.MatchString(namespace) {
+		return fmt.Errorf("%w %q: want a property path such as %s, equal to linstor-csi's --property-namespace",
+			ErrSharedSpaceTopologyNamespace, namespace, DefaultSharedSpaceTopologyNamespace)
+	}
+
+	return nil
+}
+
+// SetSharedSpaceTopologyNamespace sets the namespace the shared-space node
+// property is written under, once at start-up.
+func SetSharedSpaceTopologyNamespace(namespace string) error {
+	err := ValidateSharedSpaceTopologyNamespace(namespace)
+	if err != nil {
+		return err
+	}
+
+	sharedSpaceTopologyNamespace.Store(&namespace)
+
+	return nil
+}
+
+// SharedSpaceTopologyNamespaceDefault is the namespace a binary starts
+// with: SharedSpaceTopologyNamespaceEnv when set, else
+// DefaultSharedSpaceTopologyNamespace.
+func SharedSpaceTopologyNamespaceDefault() string {
+	if ns := os.Getenv(SharedSpaceTopologyNamespaceEnv); ns != "" {
+		return ns
+	}
+
+	return DefaultSharedSpaceTopologyNamespace
+}
+
+// SharedSpaceTopologyNamespace returns the namespace in use.
+func SharedSpaceTopologyNamespace() string {
+	if ns := sharedSpaceTopologyNamespace.Load(); ns != nil {
+		return *ns
+	}
+
+	return DefaultSharedSpaceTopologyNamespace
+}
+
+// SharedSpaceNodeProp returns the node property that says a node belongs
+// to the shared space id (docs/shared-lun.md 10.4, D26, D53):
+// `<namespace>/shared-space.blockstor.org/<id>`, set to "true" on every
+// node with a pool of the space.
+func SharedSpaceNodeProp(id string) string {
+	return SharedSpaceTopologyNamespace() + "/" + SharedSpaceKeyDomain + "/" + id
+}
+
+// IsSharedSpaceNodeProp reports whether key is the property of space id
+// under any namespace: the current one or one the node was registered
+// under before (Aux, before D53, or a namespace since changed).
+func IsSharedSpaceNodeProp(key, id string) bool {
+	return id != "" && strings.HasSuffix(key, "/"+SharedSpaceKeyDomain+"/"+id)
+}
+
+// NodeInSharedSpace reports whether a node with props belongs to the
+// shared space id. A property under another namespace still counts, so a
+// node stays in its space until the property is rewritten.
+func NodeInSharedSpace(props map[string]string, id string) bool {
+	for key, value := range props {
+		if value == "true" && IsSharedSpaceNodeProp(key, id) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// WireProviderKind is the provider kind LINSTOR clients see for kind:
+// the shared kinds read as LVM and LVM_THIN, which with shared_space set
+// is how LINSTOR itself presents shared storage. Every other kind is
+// returned unchanged.
+func WireProviderKind(kind string) string {
+	switch kind {
+	case StoragePoolKindSharedLVM:
+		return StoragePoolKindLVM
+	case StoragePoolKindSharedLVMThin:
+		return StoragePoolKindLVMThin
+	}
+
+	return kind
+}
+
+// storagePoolWire has StoragePool's fields without its methods, so that
+// MarshalJSON can encode the value it built without calling itself.
+type storagePoolWire StoragePool
+
+// MarshalJSON renders a pool the way LINSTOR clients read it. For the
+// shared kinds that is the mapping of docs/shared-lun.md 4.2: provider
+// kind LVM or LVM_THIN, external_locking false (blockstor arbitrates, no
+// external lock manager), supports_snapshots false. shared_space and
+// free_space_mgr_name carry the shared space id as they do for any pool
+// with one. The Go value keeps the real kind, so code inside blockstor,
+// the native CLI and kubectl still tell the kinds apart.
+//
+//nolint:gocritic // hugeParam: a value receiver is what makes a StoragePool value, not only a pointer, marshal this way
+func (sp StoragePool) MarshalJSON() ([]byte, error) {
+	if IsSharedPoolKind(sp.ProviderKind) {
+		sp.ProviderKind = WireProviderKind(sp.ProviderKind)
+		sp.ExternalLocking = false
+		sp.SupportsSnapshot = false
+	}
+
+	return json.Marshal(storagePoolWire(sp)) //nolint:wrapcheck // a marshaller returns the encoder's error as is
+}
 
 // DfltDisklessStorPoolName matches upstream LINSTOR's canonical
 // per-satellite diskless storage pool name. The autoplacer's

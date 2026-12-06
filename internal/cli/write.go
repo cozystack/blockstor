@@ -473,6 +473,13 @@ func resourceDefinitionDelete(ctx context.Context, run *runContext) error {
 		return fmt.Errorf("delete replicas of %s: %w", name, err)
 	}
 
+	// docs/shared-lun.md D12: the definition's deletion removes its
+	// shared volumes.
+	err = store.DeleteSharedVolumes(ctx, run.Store, name, -1)
+	if err != nil {
+		return fmt.Errorf("delete resource definition %s: %w", name, err)
+	}
+
 	err = run.Store.ResourceDefinitions().Delete(ctx, name)
 	if err != nil && !isNotFound(err) {
 		return fmt.Errorf("delete resource definition %s: %w", name, err)

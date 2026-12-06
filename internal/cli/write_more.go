@@ -585,6 +585,11 @@ func resourceCreate(ctx context.Context, run *runContext) error {
 			return poolErr
 		}
 
+		sharedErr := refuseSharedReplicaCreate(ctx, run, res)
+		if sharedErr != nil {
+			return sharedErr
+		}
+
 		if !run.Flags.Diskless {
 			slotErr := checkPeerSlotFor(ctx, run, rdName, node)
 			if slotErr != nil {
@@ -737,6 +742,13 @@ func resourceDelete(ctx context.Context, run *runContext) error {
 		}
 	}
 
+	// docs/shared-lun.md D12: the explicit delete of the last replica
+	// removes the shared volumes.
+	err = store.DeleteSharedVolumesWithLastReplica(ctx, run.Store, rdName)
+	if err != nil {
+		return fmt.Errorf("delete the shared volumes of %s: %w", rdName, err)
+	}
+
 	return nil
 }
 
@@ -868,7 +880,12 @@ func snapshotCreate(ctx context.Context, run *runContext) error {
 		Nodes:        run.Flags.Positionals[:count-2],
 	}
 
-	err := hydrateSnapshot(ctx, run, snap)
+	err := refuseSharedSnapshot(ctx, run, snap.ResourceName)
+	if err != nil {
+		return err
+	}
+
+	err = hydrateSnapshot(ctx, run, snap)
 	if err != nil {
 		return err
 	}

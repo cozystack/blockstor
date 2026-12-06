@@ -1458,6 +1458,20 @@ func allowed() map[string]string {
 			"reads back the keys of the same map it ranges over",
 		"pkg/store/clone_snapshot.go: out.InUse[snaps[i].Name]": "" +
 			"keys are shown in the operator's message; filled and read from one listing",
+		"pkg/sharedlun/attacher/attacher.go: local[vg.LVName(res.Spec.ResourceDefinitionName, vn)]": "" +
+			"LV names on the shared VG, made by vg.LVName and read back from the same VG",
+		"pkg/sharedlun/attacher/attacher.go: out[res.Spec.NodeName]": "" +
+			"attach.Reports keep the node as spelled; they are read only through Reports.Lookup, which uses naming.Same",
+		"pkg/sharedlun/door/door.go: out[res.NodeName]": "" +
+			"attach.Reports keep the node as spelled; they are read only through Reports.Lookup, which uses naming.Same",
+		"pkg/sharedlun/door/door.go: out[name]": "" +
+			"attach.Reports keep the node as spelled; they are read only through Reports.Lookup, which uses naming.Same",
+		"pkg/sharedlun/coordinator/reservations.go: Name: node": "" +
+			"the Kubernetes Node of the satellite, whose name is its own key; the blockstor Node is read under naming.Key",
+		"pkg/sharedlun/vg/fake.go: f.lvs[name]": "" +
+			"the test fake's LVs, keyed by the LV names its callers create",
+		"pkg/sharedlun/vg/fake.go: f.Fail[name]": "" +
+			"the test fake's failures, keyed by the command names a test sets",
 	}
 }
 

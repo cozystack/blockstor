@@ -78,6 +78,15 @@ func (s *Server) handleNodeStoragePoolModify(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
+	// docs/shared-lun.md D6: GET always shows external_locking false, so
+	// a round-tripped body never sends true; a body that does asks for a
+	// mode blockstor does not have.
+	if body.ExternalLocking {
+		writeError(w, http.StatusBadRequest, validate.ErrExternalLocking.Error())
+
+		return
+	}
+
 	patch := body.GenericPropsModify
 
 	// Bug 373 (P1 data-availability): refuse any patch that touches
@@ -180,6 +189,8 @@ func (s *Server) handleNodeStoragePoolDelete(w http.ResponseWriter, r *http.Requ
 	force := isForce(r)
 	ctx := r.Context()
 
+	var deleted apiv1.StoragePool
+
 	(&deleteWithRollback[apiv1.StoragePool]{
 		refuseIfReferenced: func() bool {
 			// Bug 152 escape hatch (mirrors Bug 92 node delete,
@@ -198,7 +209,10 @@ func (s *Server) handleNodeStoragePoolDelete(w http.ResponseWriter, r *http.Requ
 			return s.refuseSPDeleteIfReferenced(w, r, node, pool)
 		},
 		capture: func() (apiv1.StoragePool, bool) {
-			return s.captureStoragePool(ctx, node, pool)
+			captured, ok := s.captureStoragePool(ctx, node, pool)
+			deleted = captured
+
+			return captured, ok
 		},
 		remove: func() error {
 			return s.Store.StoragePools().Delete(ctx, node, pool)
@@ -227,6 +241,15 @@ func (s *Server) handleNodeStoragePoolDelete(w http.ResponseWriter, r *http.Requ
 			}})
 		},
 		writeSuccess: func() {
+			// docs/shared-lun.md D26: the node property goes with the
+			// node's last pool of the space.
+			err := s.dropSharedNodeProp(ctx, &deleted)
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "storage pool deleted, "+err.Error())
+
+				return
+			}
+
 			writeJSON(w, http.StatusOK, []apiv1.APICallRc{{
 				RetCode: maskInfo,
 				Message: "storage pool deleted: " + pool + " on " + node,
@@ -487,6 +510,8 @@ func (s *Server) listFilteredStoragePools(ctx context.Context, nodeFilter, poolF
 		out = append(out, pools[i])
 	}
 
+	store.DecorateSharedPools(ctx, s.Store, out)
+
 	return out, nil
 }
 
@@ -510,7 +535,10 @@ func (s *Server) handleNodeStoragePoolGet(w http.ResponseWriter, r *http.Request
 	// response — the store cache stays un-redacted.
 	redactSensitiveProps(sp.Props)
 
-	writeJSON(w, http.StatusOK, sp)
+	pools := []apiv1.StoragePool{sp}
+	store.DecorateSharedPools(r.Context(), s.Store, pools)
+
+	writeJSON(w, http.StatusOK, pools[0])
 }
 
 // isKnownStoragePoolKind mirrors the set of apiv1.StoragePoolKind*
@@ -527,7 +555,9 @@ func isKnownStoragePoolKind(kind string) bool {
 		apiv1.StoragePoolKindZFSThin,
 		apiv1.StoragePoolKindFile,
 		apiv1.StoragePoolKindFileThin,
-		apiv1.StoragePoolKindDiskless:
+		apiv1.StoragePoolKindDiskless,
+		apiv1.StoragePoolKindSharedLVM,
+		apiv1.StoragePoolKindSharedLVMThin:
 		return true
 	default:
 		return false
@@ -608,6 +638,12 @@ func (s *Server) handleNodeStoragePoolCreate(w http.ResponseWriter, r *http.Requ
 	// exact symptom). Permissive when the satellite hasn't published
 	// a discovery list yet — mid-bootstrap or older-build satellites
 	// MUST NOT deadlock fresh clusters.
+	if apiv1.IsSharedPoolKind(body.ProviderKind) {
+		s.createSharedStoragePool(r.Context(), w, &nodeObj, &body)
+
+		return
+	}
+
 	if refusalMsg, refused := refuseUnknownBackingStorage(&nodeObj, &body); refused {
 		writeJSON(w, http.StatusBadRequest, []apiv1.APICallRc{{
 			RetCode: apiCallRcError | apiCallRcFailInvldStorPoolName,
@@ -625,23 +661,22 @@ func (s *Server) handleNodeStoragePoolCreate(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	createErr := s.Store.StoragePools().Create(r.Context(), &body)
-	if createErr == nil {
+	s.writeStoragePoolCreate(w, &body, node, s.Store.StoragePools().Create(r.Context(), &body))
+}
+
+// writeStoragePoolCreate answers a storage-pool create by its outcome.
+func (s *Server) writeStoragePoolCreate(w http.ResponseWriter, body *apiv1.StoragePool, node string, createErr error) {
+	switch {
+	case createErr == nil:
 		writeJSON(w, http.StatusCreated, []apiv1.APICallRc{{
 			RetCode: maskInfo,
 			Message: "storage pool created: " + body.StoragePoolName + " on " + node,
 		}})
-
-		return
+	case errors.Is(createErr, store.ErrAlreadyExists):
+		s.refuseDuplicateStoragePool(w, body, node)
+	default:
+		writeStoreError(w, createErr)
 	}
-
-	if errors.Is(createErr, store.ErrAlreadyExists) {
-		s.refuseDuplicateStoragePool(w, &body, node)
-
-		return
-	}
-
-	writeStoreError(w, createErr)
 }
 
 // decodeStoragePoolCreate parses the POST body, normalises NodeName
@@ -685,7 +720,7 @@ func decodeStoragePoolCreate(w http.ResponseWriter, r *http.Request, node string
 	// lockstep so a CLI-typed name lands canonical regardless of which
 	// path created it. The legacy `lvm-thin` hyphenated form is NOT
 	// accepted — see TestSPCreateLVMThinHyphenRejected for the rationale.
-	normalized, ok := normalizeProviderKind(body.ProviderKind)
+	normalized, ok := normalizeStoragePoolKind(body.ProviderKind)
 	if !ok {
 		writeError(w, http.StatusBadRequest, "unknown provider_kind: "+body.ProviderKind)
 
@@ -700,7 +735,31 @@ func decodeStoragePoolCreate(w http.ResponseWriter, r *http.Request, node string
 		return apiv1.StoragePool{}, false
 	}
 
+	// docs/shared-lun.md D6 and 4.1: external_locking is refused on every
+	// kind, and the shared kinds need a shared space id. `LVM` / `LVM_THIN`
+	// with shared_space keep today's meaning, an anti-affinity label; they
+	// are not mapped to the shared kinds (N1 is not decided).
+	sharedErr := validate.StoragePoolCreate(body.ProviderKind, body.SharedSpaceID, body.ExternalLocking)
+	if sharedErr != nil {
+		writeError(w, http.StatusBadRequest, sharedErr.Error())
+
+		return apiv1.StoragePool{}, false
+	}
+
 	return body, true
+}
+
+// normalizeStoragePoolKind is normalizeProviderKind plus the shared kinds,
+// which only a storage-pool create names: `ps cdp` initialises a device
+// and does not take them (a shared LUN is initialised by the coordinator,
+// docs/shared-lun.md 4.3).
+func normalizeStoragePoolKind(raw string) (string, bool) {
+	upper := strings.ToUpper(strings.TrimSpace(raw))
+	if apiv1.IsSharedPoolKind(upper) {
+		return upper, true
+	}
+
+	return normalizeProviderKind(raw)
 }
 
 // refuseDuplicateStoragePool rejects a POST against an SP that already
@@ -895,7 +954,9 @@ func expandStorPoolNameAlias(body *apiv1.StoragePool) {
 	}
 
 	switch body.ProviderKind {
-	case apiv1.StoragePoolKindLVM:
+	case apiv1.StoragePoolKindLVM, apiv1.StoragePoolKindSharedLVM, apiv1.StoragePoolKindSharedLVMThin:
+		// A shared thin pool names the bare VG: its thin volumes are
+		// qcow2 images on plain LVs, there is no thin pool LV.
 		setPropIfEmpty(body.Props, propLvmVG, alias)
 	case apiv1.StoragePoolKindLVMThin:
 		expandLVMThinAlias(body.Props, alias)
@@ -984,7 +1045,8 @@ const (
 // Mirrors the Bug 89 nil-Free fall-through.
 func refuseUnknownBackingStorage(nodeObj *apiv1.Node, body *apiv1.StoragePool) (string, bool) {
 	switch body.ProviderKind {
-	case apiv1.StoragePoolKindLVM, apiv1.StoragePoolKindLVMThin:
+	case apiv1.StoragePoolKindLVM, apiv1.StoragePoolKindLVMThin,
+		apiv1.StoragePoolKindSharedLVM, apiv1.StoragePoolKindSharedLVMThin:
 		return checkAdvertised(nodeObj, nodePropDiscoveredVGs,
 			body.Props[propLvmVG], "VG", body.ProviderKind)
 	case apiv1.StoragePoolKindZFS:

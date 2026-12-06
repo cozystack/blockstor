@@ -72,6 +72,7 @@ func (s *Server) handleResourcesView(w http.ResponseWriter, r *http.Request) {
 	out := make([]apiv1.ResourceWithVolumes, 0, len(resList))
 
 	vdSizes := vdSizeIndex(r.Context(), s, resList)
+	kinds := s.providerKinds()
 
 	for i := range resList {
 		if !filter.admits(&resList[i]) {
@@ -82,7 +83,7 @@ func (s *Server) handleResourcesView(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 
-		rwv, buildErr := s.buildResourceView(r.Context(), &resList[i], vdSizes[naming.Key(resList[i].Name)])
+		rwv, buildErr := s.buildResourceView(r.Context(), &resList[i], vdSizes[naming.Key(resList[i].Name)], kinds)
 		if buildErr != nil {
 			writeError(w, http.StatusInternalServerError, buildErr.Error())
 
@@ -146,13 +147,14 @@ func (s *Server) handleResourcesView(w http.ResponseWriter, r *http.Request) {
 // re-stamp, an RD created with `--layer-list DRBD,LUKS,STORAGE`
 // silently emits the default chain, so operators see plaintext while
 // believing they have encryption.
-func (s *Server) buildResourceView(ctx context.Context, rsc *apiv1.Resource, vdSizes map[int32]int64) (apiv1.ResourceWithVolumes, error) {
+func (s *Server) buildResourceView(ctx context.Context, rsc *apiv1.Resource, vdSizes map[int32]int64, kinds *providerKinds) (apiv1.ResourceWithVolumes, error) {
 	annotated := annotateSyncProgress(rsc.Volumes)
 
 	// Bug 137: a replica the satellite reports no storage for (a
 	// diskless or TIE_BREAKER one, or one not built yet) still lists a
 	// volume per parent-RD VolumeDefinition, as LINSTOR's view does.
 	annotated = ensureVolumesForView(annotated, s.placeholderPool(ctx, rsc), vdSizes)
+	kinds.stamp(ctx, rsc, annotated)
 
 	eff, rd, err := effectivePropsAndRDForResource(ctx, s.Client, s.Store, rsc)
 	if err != nil {

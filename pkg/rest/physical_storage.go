@@ -33,6 +33,7 @@ import (
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/naming"
 	"github.com/cozystack/blockstor/pkg/store"
+	"github.com/cozystack/blockstor/pkg/validate"
 )
 
 // Canonical upstream-LINSTOR `DeviceProviderKind` enum values. Mirrors
@@ -135,6 +136,14 @@ type physicalStorageCreateRequest struct {
 type physicalStorageCreatePoolDetails struct {
 	Name  string            `json:"name,omitempty"`
 	Props map[string]string `json:"props,omitempty"`
+
+	// SharedSpace and ExternalLocking are LINSTOR's shared-pool knobs.
+	// A shared space on an LVM or LVM_THIN device pool claims the space
+	// and has the coordinator initialise the one device; external
+	// locking is refused, blockstor has no lock manager mode
+	// (docs/shared-lun.md 4.3, D6).
+	SharedSpace     string `json:"shared_space,omitempty"`
+	ExternalLocking bool   `json:"external_locking,omitempty"`
 }
 
 // handlePhysicalStorageCreate is the Phase 10.7 attach trigger.
@@ -292,14 +301,23 @@ func decodePhysicalStorageCreateRequest(w http.ResponseWriter, r *http.Request) 
 	}
 
 	normalized, ok := normalizeProviderKind(req.ProviderKind)
-	if !ok {
+	if !ok && !apiv1.IsSharedPoolKind(strings.ToUpper(strings.TrimSpace(req.ProviderKind))) {
 		writeError(w, http.StatusBadRequest,
 			"provider_kind: unknown value "+req.ProviderKind)
 
 		return req, false
 	}
 
-	req.ProviderKind = normalized
+	if ok {
+		req.ProviderKind = normalized
+	}
+
+	err := refuseSharedDevicePool(&req)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+
+		return req, false
+	}
 
 	if len(req.DevicePaths) == 0 {
 		writeError(w, http.StatusBadRequest, "device_paths is required")
@@ -364,7 +382,7 @@ func writePhysicalStorageBusyDevice(w http.ResponseWriter, node string, dev *api
 // vdoRequested=true appends the Bug 326 "VDO not implemented" advisory
 // so callers that set `vdo_enable=true` learn the request landed
 // without VDO setup.
-func writePhysicalStorageCreateAccepted(w http.ResponseWriter, node string, vdoRequested bool) {
+func writePhysicalStorageCreateAccepted(w http.ResponseWriter, node string, vdoRequested bool, extra ...apiv1.APICallRc) {
 	w.Header().Set("Location", "/v1/nodes/"+node+"/physical-storage")
 
 	entries := []apiv1.APICallRc{
@@ -384,6 +402,8 @@ func writePhysicalStorageCreateAccepted(w http.ResponseWriter, node string, vdoR
 			Message: physicalStorageVdoNotImplementedNotice,
 		})
 	}
+
+	entries = append(entries, extra...)
 
 	writeJSON(w, http.StatusAccepted, entries)
 }
@@ -885,4 +905,33 @@ func normalizeProviderKind(raw string) (string, bool) {
 	default:
 		return "", false
 	}
+}
+
+// refuseSharedDevicePool refuses a `ps cdp` that would make a shared
+// pool, a shared kind or a shared space (D55: `sp create` is the only
+// door), and external locking.
+func refuseSharedDevicePool(req *physicalStorageCreateRequest) error {
+	shared := apiv1.IsSharedPoolKind(strings.ToUpper(strings.TrimSpace(req.ProviderKind)))
+	if req.WithStoragePool != nil {
+		if req.WithStoragePool.ExternalLocking {
+			return validate.ErrExternalLocking
+		}
+
+		shared = shared || req.WithStoragePool.SharedSpace != ""
+	}
+
+	if !shared {
+		return nil
+	}
+
+	device, spaceID := "", ""
+	if len(req.DevicePaths) == 1 {
+		device = req.DevicePaths[0]
+	}
+
+	if req.WithStoragePool != nil {
+		spaceID = req.WithStoragePool.SharedSpace
+	}
+
+	return validate.SharedDevicePoolRefusal(req.PoolName, device, spaceID) //nolint:wrapcheck // the refusal is the answer
 }

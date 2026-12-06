@@ -1,0 +1,717 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/*
+Copyright 2026 Cozystack contributors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+// Package attacher is the satellite's side of the attach gate
+// (docs/shared-lun.md 6.1, 6.2, D23): it maps and unmaps this node's LVs
+// of a shared space as SharedVolume.spec.attach permits, and reports
+// what it did, epoch by epoch, in the node's Resource status.
+//
+// It never trusts its cache for a permission: before it maps it writes
+// its intent, waits for the write to be acknowledged, and reads the
+// SharedVolume and the definition's other attachments directly from the
+// API server.
+package attacher
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/go-logr/logr"
+	"k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	"github.com/cozystack/blockstor/pkg/naming"
+	"github.com/cozystack/blockstor/pkg/sharedlun/attach"
+	"github.com/cozystack/blockstor/pkg/sharedlun/coordinator"
+	"github.com/cozystack/blockstor/pkg/sharedlun/vg"
+	"github.com/cozystack/blockstor/pkg/store"
+	"github.com/cozystack/blockstor/pkg/validate"
+)
+
+// Poll is how often a replica in a shared pool is looked at again: the
+// open count and an extended LV change without any object changing.
+const Poll = 5 * time.Second
+
+// ErrNotSharedPool is returned for a replica whose pool is not of a
+// shared kind.
+var ErrNotSharedPool = errors.New("not a shared pool")
+
+// errNotPermitted is the direct read's answer when the attach value no
+// longer permits the mapping the node wrote its intent for.
+var errNotPermitted = errors.New("not permitted")
+
+// Attacher maps and unmaps this node's LVs of the shared spaces.
+type Attacher struct {
+	// Node is this node's name.
+	Node string
+	// Client reads through the cache and writes the Resource status.
+	Client client.Client
+	// Reader reads directly from the API server.
+	Reader client.Reader
+	// LVM runs the commands, with the accept list of D8.
+	LVM vg.LVM
+	// Devices resolves the space's PVs to this node's device paths.
+	Devices coordinator.DeviceResolver
+	// Exec runs blkid and mkfs for the first activation of a filesystem
+	// volume (format). Nil formats nothing.
+	Exec Runner
+	// Log is the logger.
+	Log logr.Logger
+}
+
+// Result says what the caller does next.
+type Result struct {
+	// Released is true once nothing of the replica is mapped and its
+	// node is in no volume's attach.nodes: a replica being deleted may
+	// then drop its finalizer.
+	Released bool
+}
+
+// space is what the commands need about the replica's shared space.
+type space struct {
+	vgName string
+	devs   []string
+}
+
+// Sync brings this node's mappings of res's volumes in line with the
+// attach values, and reports.
+func (a *Attacher) Sync(ctx context.Context, res *crdv1alpha1.Resource) (Result, error) {
+	sp, err := a.spaceOf(ctx, res)
+	if err != nil {
+		return Result{}, err
+	}
+
+	lvs, err := a.LVM.LVs(ctx, sp.vgName, sp.devs)
+	if err != nil {
+		return Result{}, fmt.Errorf("list the LVs of %s: %w", sp.vgName, err)
+	}
+
+	local := map[string]vg.LVInfo{}
+	for i := range lvs {
+		local[lvs[i].Name] = lvs[i]
+	}
+
+	numbers, err := a.volumeNumbers(ctx, res)
+	if err != nil {
+		return Result{}, err
+	}
+
+	released := true
+
+	for _, vn := range numbers {
+		done, err := a.syncVolume(ctx, res, sp, local[vg.LVName(res.Spec.ResourceDefinitionName, vn)], vn)
+		if err != nil {
+			return Result{}, err
+		}
+
+		released = released && done
+	}
+
+	// inUse is the open count of any of the replica's devices (6.1).
+	open := false
+
+	for _, vn := range numbers {
+		open = open || local[vg.LVName(res.Spec.ResourceDefinitionName, vn)].Open
+	}
+
+	if res.Status.InUse != open {
+		next := res.DeepCopy()
+		next.Status.InUse = open
+
+		err = a.Client.Status().Update(ctx, next)
+		if err != nil {
+			return Result{}, fmt.Errorf("report inUse of %s: %w", res.Name, err)
+		}
+
+		*res = *next
+	}
+
+	return Result{Released: released}, nil
+}
+
+// Sweep kills the mappings of space's LVs on this node that no object
+// permits and no Resource of this node accounts for (D23): left by a
+// node whose Resource was deleted while it was away, or by a crash
+// between a map and its report. It must run only after the informers
+// synced; every decision rests on a direct read.
+func (a *Attacher) Sweep(ctx context.Context, spaceID string) error {
+	var shared crdv1alpha1.SharedSpace
+
+	err := a.Client.Get(ctx, client.ObjectKey{Name: spaceID}, &shared)
+	if err != nil {
+		return fmt.Errorf("get shared space %s: %w", spaceID, err)
+	}
+
+	devs, err := a.Devices.Resolve(ctx, shared.Status.PVUUIDs)
+	if err != nil {
+		return fmt.Errorf("resolve the PVs of %s: %w", spaceID, err)
+	}
+
+	lvs, err := a.LVM.LVs(ctx, shared.Spec.VGName, devs)
+	if err != nil {
+		return fmt.Errorf("list the LVs of %s: %w", shared.Spec.VGName, err)
+	}
+
+	var errs []error
+
+	for i := range lvs {
+		if !lvs[i].Active {
+			continue
+		}
+
+		kill, err := a.orphan(ctx, &lvs[i])
+		if err != nil {
+			errs = append(errs, err)
+
+			continue
+		}
+
+		if kill {
+			a.Log.Info("killing a mapping no object permits", "lv", lvs[i].Name)
+
+			err = a.LVM.LVKill(ctx, shared.Spec.VGName, devs, lvs[i].Name)
+			if err != nil {
+				errs = append(errs, fmt.Errorf("kill %s/%s: %w", shared.Spec.VGName, lvs[i].Name, err))
+			}
+		}
+	}
+
+	return errors.Join(errs...)
+}
+
+// orphan reports whether an active LV is mapped here without permission
+// and without a Resource of this node to account for it.
+func (a *Attacher) orphan(ctx context.Context, logical *vg.LVInfo) (bool, error) {
+	rdName, vn, ok := ownerOf(logical)
+	if !ok {
+		return false, nil
+	}
+
+	var res crdv1alpha1.Resource
+
+	err := a.Reader.Get(ctx, client.ObjectKey{Name: naming.Key(rdName + "." + a.Node)}, &res)
+	if err == nil {
+		return false, nil // Sync handles it.
+	}
+
+	if !apierrors.IsNotFound(err) {
+		return false, fmt.Errorf("read the resource of %s on %s: %w", rdName, a.Node, err)
+	}
+
+	vol, found, err := a.volume(ctx, rdName, vn)
+	if err != nil {
+		return false, err
+	}
+
+	if !found {
+		return true, nil
+	}
+
+	if logical.HasTag(vg.TagCreating) && naming.Same(vol.Status.CreatingNode, a.Node) {
+		return false, nil
+	}
+
+	return attach.Decide(vol, a.Node, attach.Local{Mapped: true, Open: logical.Open}) == attach.Kill, nil
+}
+
+// ownerOf reads the definition and volume number from an LV's tags.
+func ownerOf(logical *vg.LVInfo) (string, int32, bool) {
+	var (
+		rdName string
+		vn     int64 = -1
+	)
+
+	for _, tag := range logical.Tags {
+		if name, ok := strings.CutPrefix(tag, vg.TagDefinitionPrefix); ok {
+			rdName = name
+		}
+
+		if num, ok := strings.CutPrefix(tag, vg.TagVolumePrefix); ok {
+			parsed, err := strconv.ParseInt(num, 10, 32)
+			if err == nil {
+				vn = parsed
+			}
+		}
+	}
+
+	if rdName == "" || vn < 0 {
+		return "", 0, false
+	}
+
+	return rdName, int32(vn), true
+}
+
+// syncVolume handles one volume; it reports whether nothing of it is
+// mapped here and this node is out of its attach.nodes.
+func (a *Attacher) syncVolume(ctx context.Context, res *crdv1alpha1.Resource, sp space, logical vg.LVInfo, vn int32) (bool, error) {
+	rdName := res.Spec.ResourceDefinitionName
+	lvName := vg.LVName(rdName, vn)
+	have := attach.Local{Mapped: logical.Active, Open: logical.Open}
+
+	vol, found, err := a.volume(ctx, rdName, vn)
+	if err != nil {
+		return false, err
+	}
+
+	if !found {
+		// No object permits a mapping: the direct read confirmed it.
+		if have.Mapped {
+			return false, a.kill(ctx, res, sp, lvName, vn, 0)
+		}
+
+		return true, a.report(ctx, res, vn, inactive(0, 0), nil)
+	}
+
+	epoch := vol.Spec.Attach.Epoch
+	member := attach.InNodes(&vol.Spec.Attach, a.Node)
+
+	// The coordinator of the space maps an LV it creates; on its own
+	// node that mapping is its work, not an attachment (D23).
+	if logical.HasTag(vg.TagCreating) && naming.Same(vol.Status.CreatingNode, a.Node) {
+		return !member, nil
+	}
+
+	// B1 of review r3: a killed mapping (the error target) is no
+	// attachment, whatever the node's permission. While its device is
+	// open the node reports Deactivating without a device; once closed
+	// the LV is deactivated, and a permitted node maps it again through
+	// the activation of 6.1, with its checks.
+	stop, err := a.settleKilled(ctx, res, sp, &logical, vn, epoch)
+	if err != nil {
+		return false, err
+	}
+
+	// A killed LV still held open is mapped here: a replica being
+	// deleted keeps its finalizer until the holder lets go.
+	if stop {
+		return false, nil
+	}
+
+	have = attach.Local{Mapped: logical.Active, Open: logical.Open}
+
+	switch attach.Decide(vol, a.Node, have) {
+	case attach.Activate:
+		return false, a.activate(ctx, res, sp, logical, vn)
+	case attach.Release:
+		return !member, a.release(ctx, res, sp, lvName, vn, epoch)
+	case attach.Kill:
+		return !member, a.kill(ctx, res, sp, lvName, vn, epoch)
+	case attach.Keep, attach.Wait:
+	}
+
+	if have.Mapped {
+		return false, a.keep(ctx, res, sp, logical, vn, epoch)
+	}
+
+	prev := sharedOf(res, vn)
+	report := inactive(epoch, prev.ReleasedEpoch)
+
+	if !member {
+		report.ReleasedEpoch = max(prev.ReleasedEpoch, epoch)
+	}
+
+	return !member, a.report(ctx, res, vn, report, nil)
+}
+
+// activate is the intent-before-action sequence of 6.1.
+func (a *Attacher) activate(ctx context.Context, res *crdv1alpha1.Resource, sp space, logical vg.LVInfo, vn int32) error {
+	rdName := res.Spec.ResourceDefinitionName
+
+	vol, found, err := a.volume(ctx, rdName, vn)
+	if err != nil || !found {
+		return err
+	}
+
+	epoch := vol.Spec.Attach.Epoch
+	prev := sharedOf(res, vn)
+
+	// A qcow2 volume is not served: mapping its LV raw would hand the
+	// consumer the image's metadata as data.
+	if vol.Spec.Format == crdv1alpha1.SharedVolumeFormatQcow2 {
+		a.Log.Info("not mapping", "resource", rdName, "volume", vn, "reason", validate.ErrSharedQcow2NotServed.Error())
+
+		return a.report(ctx, res, vn, inactive(epoch, prev.ReleasedEpoch), nil)
+	}
+
+	intent := crdv1alpha1.ResourceSharedStatus{
+		VolumeNumber: vn, ObservedEpoch: epoch, State: crdv1alpha1.ResourceSharedStateActivating,
+		ReleasedEpoch: prev.ReleasedEpoch, RefreshedSizeKib: prev.RefreshedSizeKib,
+	}
+
+	err = a.report(ctx, res, vn, &intent, nil)
+	if err != nil {
+		return err
+	}
+
+	// The intent is acknowledged; now the direct read.
+	vol, found, err = a.volume(ctx, rdName, vn)
+	if err != nil {
+		return err
+	}
+
+	refusal := a.mayMap(ctx, vol, found, epoch)
+	if refusal != nil {
+		a.Log.Info("not mapping", "resource", rdName, "volume", vn, "reason", refusal.Error())
+
+		return a.report(ctx, res, vn, inactive(epoch, prev.ReleasedEpoch), nil)
+	}
+
+	lvName := vg.LVName(rdName, vn)
+
+	err = a.LVM.LVActivate(ctx, sp.vgName, sp.devs, lvName)
+	if err != nil {
+		return fmt.Errorf("activate %s/%s: %w", sp.vgName, lvName, err)
+	}
+
+	// The device is reported only once it carries its filesystem; a
+	// failed format leaves the intent in place and keep retries it.
+	err = a.format(ctx, res, sp, vol, logical, vn)
+	if err != nil {
+		return err
+	}
+
+	return a.reportActive(ctx, res, sp, logical, vn, epoch, prev.ReleasedEpoch)
+}
+
+// mayMap checks, on a direct read made after the intent was acknowledged,
+// that this node may still map at epoch and nobody else holds the volume.
+func (a *Attacher) mayMap(ctx context.Context, vol *crdv1alpha1.SharedVolume, found bool, epoch int64) error {
+	if !found {
+		return fmt.Errorf("%w: the SharedVolume is gone", errNotPermitted)
+	}
+
+	if vol.Spec.Attach.Epoch != epoch {
+		return fmt.Errorf("%w: the attach moved from epoch %d to %d", errNotPermitted, epoch, vol.Spec.Attach.Epoch)
+	}
+
+	if attach.Decide(vol, a.Node, attach.Local{}) != attach.Activate {
+		return fmt.Errorf("%w: epoch %d does not let this node map", errNotPermitted, epoch)
+	}
+
+	var shared crdv1alpha1.SharedSpace
+
+	err := a.Reader.Get(ctx, client.ObjectKey{Name: vol.Spec.SharedSpaceID}, &shared)
+	if err != nil {
+		return fmt.Errorf("%w: read shared space %s: %w", errNotPermitted, vol.Spec.SharedSpaceID, err)
+	}
+
+	err = attach.Registered(&shared, a.Node)
+	if err != nil {
+		return fmt.Errorf("%w: %w", errNotPermitted, err)
+	}
+
+	reports, err := a.reports(ctx, vol)
+	if err != nil {
+		return err
+	}
+
+	return attach.NobodyElse(vol, a.Node, reports) //nolint:wrapcheck // the refusal is logged as is
+}
+
+// keep reports a mapping this node may keep, refreshing it first when
+// the LV grew (6.2).
+func (a *Attacher) keep(ctx context.Context, res *crdv1alpha1.Resource, sp space, logical vg.LVInfo, vn int32, epoch int64) error {
+	if sharedOf(res, vn).State != crdv1alpha1.ResourceSharedStateActive {
+		vol, found, err := a.volume(ctx, res.Spec.ResourceDefinitionName, vn)
+		if err != nil {
+			return err
+		}
+
+		if found {
+			err = a.format(ctx, res, sp, vol, logical, vn)
+			if err != nil {
+				return err
+			}
+		}
+	}
+
+	return a.reportActive(ctx, res, sp, logical, vn, epoch, sharedOf(res, vn).ReleasedEpoch)
+}
+
+// reportActive refreshes the mapping when the LV is larger than what the
+// node last reported, then reports Active with the device.
+func (a *Attacher) reportActive(ctx context.Context, res *crdv1alpha1.Resource, sp space, logical vg.LVInfo, vn int32,
+	epoch, releasedEpoch int64,
+) error {
+	prev := sharedOf(res, vn)
+	refreshed := prev.RefreshedSizeKib
+
+	if refreshed != 0 && logical.SizeKib > refreshed {
+		err := a.LVM.LVRefresh(ctx, sp.vgName, sp.devs, logical.Name)
+		if err != nil {
+			return fmt.Errorf("refresh %s/%s: %w", sp.vgName, logical.Name, err)
+		}
+	}
+
+	report := crdv1alpha1.ResourceSharedStatus{
+		VolumeNumber: vn, ObservedEpoch: epoch, State: crdv1alpha1.ResourceSharedStateActive,
+		ReleasedEpoch: releasedEpoch, RefreshedSizeKib: logical.SizeKib,
+	}
+
+	// The volume is reported as the satellite reports a local
+	// STORAGE-only one (stampVolumeStatus): a device and the size it
+	// applied, no DRBD disk state, so `linstor r l` shows it Created.
+	return a.report(ctx, res, vn, &report, &crdv1alpha1.ResourceVolumeStatus{
+		VolumeNumber: vn, StoragePool: res.Spec.StoragePool, DevicePath: "/dev/" + sp.vgName + "/" + logical.Name,
+		AppliedSizeKib: logical.SizeKib,
+	})
+}
+
+// settleKilled handles a killed mapping: open, it is reported
+// Deactivating and the sync stops (true); closed, it is deactivated and
+// logical says so.
+func (a *Attacher) settleKilled(ctx context.Context, res *crdv1alpha1.Resource, sp space, logical *vg.LVInfo,
+	vn int32, epoch int64,
+) (bool, error) {
+	if !logical.Active || !logical.Killed {
+		return false, nil
+	}
+
+	if logical.Open {
+		return true, a.reportKilled(ctx, res, vn, epoch)
+	}
+
+	err := a.LVM.LVDeactivate(ctx, sp.vgName, sp.devs, logical.Name)
+	if err != nil {
+		return false, fmt.Errorf("deactivate the killed %s/%s: %w", sp.vgName, logical.Name, err)
+	}
+
+	logical.Active, logical.Killed = false, false
+
+	return false, nil
+}
+
+// reportKilled reports a killed mapping whose device is still open:
+// Deactivating, without a device path.
+func (a *Attacher) reportKilled(ctx context.Context, res *crdv1alpha1.Resource, vn int32, epoch int64) error {
+	prev := sharedOf(res, vn)
+
+	return a.report(ctx, res, vn, &crdv1alpha1.ResourceSharedStatus{
+		VolumeNumber: vn, ObservedEpoch: epoch, State: crdv1alpha1.ResourceSharedStateDeactivating,
+		ReleasedEpoch: prev.ReleasedEpoch,
+	}, nil)
+}
+
+// release closes gracefully: the node is in releasing and the device is
+// not open.
+func (a *Attacher) release(ctx context.Context, res *crdv1alpha1.Resource, sp space, lvName string, vn int32, epoch int64) error {
+	prev := sharedOf(res, vn)
+
+	err := a.LVM.LVDeactivate(ctx, sp.vgName, sp.devs, lvName)
+	if err != nil {
+		return fmt.Errorf("deactivate %s/%s: %w", sp.vgName, lvName, err)
+	}
+
+	return a.report(ctx, res, vn, inactive(epoch, max(prev.ReleasedEpoch, epoch)), nil)
+}
+
+// kill takes the mapping away from a node that was overruled (D23). An
+// open device keeps the LV active with the error target until its holder
+// closes it; the node reports Deactivating meanwhile.
+func (a *Attacher) kill(ctx context.Context, res *crdv1alpha1.Resource, sp space, lvName string, vn int32, epoch int64) error {
+	prev := sharedOf(res, vn)
+
+	a.Log.Info("killing a mapping this node is not permitted", "resource", res.Spec.ResourceDefinitionName,
+		"volume", vn, "epoch", epoch)
+
+	err := a.LVM.LVKill(ctx, sp.vgName, sp.devs, lvName)
+	if err != nil {
+		report := crdv1alpha1.ResourceSharedStatus{
+			VolumeNumber: vn, ObservedEpoch: epoch, State: crdv1alpha1.ResourceSharedStateDeactivating,
+			ReleasedEpoch: prev.ReleasedEpoch,
+		}
+
+		reportErr := a.report(ctx, res, vn, &report, nil)
+
+		return errors.Join(fmt.Errorf("kill %s/%s: %w", sp.vgName, lvName, err), reportErr)
+	}
+
+	return a.report(ctx, res, vn, inactive(epoch, max(prev.ReleasedEpoch, epoch)), nil)
+}
+
+func inactive(epoch, releasedEpoch int64) *crdv1alpha1.ResourceSharedStatus {
+	return &crdv1alpha1.ResourceSharedStatus{
+		ObservedEpoch: epoch, State: crdv1alpha1.ResourceSharedStateInactive, ReleasedEpoch: releasedEpoch,
+	}
+}
+
+// report writes the volume's report, its device (nil: none) and inUse,
+// when they changed. A successful return is the acknowledgement 6.1 waits
+// for.
+func (a *Attacher) report(ctx context.Context, res *crdv1alpha1.Resource, vn int32, report *crdv1alpha1.ResourceSharedStatus,
+	device *crdv1alpha1.ResourceVolumeStatus,
+) error {
+	shared := *report
+	shared.VolumeNumber = vn
+	next := res.DeepCopy()
+
+	idx := slices.IndexFunc(next.Status.Shared, func(s crdv1alpha1.ResourceSharedStatus) bool { return s.VolumeNumber == vn })
+	if idx < 0 {
+		next.Status.Shared = append(next.Status.Shared, shared)
+	} else {
+		next.Status.Shared[idx] = shared
+	}
+
+	next.Status.Volumes = slices.DeleteFunc(next.Status.Volumes, func(v crdv1alpha1.ResourceVolumeStatus) bool {
+		return v.VolumeNumber == vn
+	})
+	if device != nil {
+		next.Status.Volumes = append(next.Status.Volumes, *device)
+		slices.SortFunc(next.Status.Volumes, func(x, y crdv1alpha1.ResourceVolumeStatus) int {
+			return int(x.VolumeNumber - y.VolumeNumber)
+		})
+	}
+
+	if equality.Semantic.DeepEqual(next.Status, res.Status) {
+		return nil
+	}
+
+	err := a.Client.Status().Update(ctx, next)
+	if err != nil {
+		return fmt.Errorf("report volume %d of %s: %w", vn, res.Name, err)
+	}
+
+	*res = *next
+
+	return nil
+}
+
+// spaceOf finds the shared space of the replica's pool on this node.
+func (a *Attacher) spaceOf(ctx context.Context, res *crdv1alpha1.Resource) (space, error) {
+	var pools crdv1alpha1.StoragePoolList
+
+	err := a.Client.List(ctx, &pools)
+	if err != nil {
+		return space{}, fmt.Errorf("list storage pools: %w", err)
+	}
+
+	idx := slices.IndexFunc(pools.Items, func(p crdv1alpha1.StoragePool) bool {
+		return naming.Same(p.Spec.NodeName, a.Node) && naming.Same(p.Spec.PoolName, res.Spec.StoragePool)
+	})
+	if idx < 0 || pools.Items[idx].Spec.SharedSpaceID == "" {
+		return space{}, fmt.Errorf("%w: %s on %s", ErrNotSharedPool, res.Spec.StoragePool, a.Node)
+	}
+
+	var sp crdv1alpha1.SharedSpace
+
+	err = a.Client.Get(ctx, client.ObjectKey{Name: pools.Items[idx].Spec.SharedSpaceID}, &sp)
+	if err != nil {
+		return space{}, fmt.Errorf("get shared space %s: %w", pools.Items[idx].Spec.SharedSpaceID, err)
+	}
+
+	devs, err := a.Devices.Resolve(ctx, sp.Status.PVUUIDs)
+	if err != nil {
+		return space{}, fmt.Errorf("resolve the PVs of %s: %w", sp.Name, err)
+	}
+
+	return space{vgName: sp.Spec.VGName, devs: devs}, nil
+}
+
+// volumeNumbers are the definition's volumes, read directly, and every
+// volume the replica has reported on, so a volume whose definition went
+// is still unmapped.
+func (a *Attacher) volumeNumbers(ctx context.Context, res *crdv1alpha1.Resource) ([]int32, error) {
+	var out []int32
+
+	var rd crdv1alpha1.ResourceDefinition
+
+	err := a.Reader.Get(ctx, client.ObjectKey{Name: naming.Key(res.Spec.ResourceDefinitionName)}, &rd)
+	if err != nil && !apierrors.IsNotFound(err) {
+		return nil, fmt.Errorf("get definition %s: %w", res.Spec.ResourceDefinitionName, err)
+	}
+
+	for i := range rd.Spec.VolumeDefinitions {
+		out = append(out, rd.Spec.VolumeDefinitions[i].VolumeNumber)
+	}
+
+	for i := range res.Status.Shared {
+		out = append(out, res.Status.Shared[i].VolumeNumber)
+	}
+
+	slices.Sort(out)
+
+	return slices.Compact(out), nil
+}
+
+// volume reads a SharedVolume directly.
+func (a *Attacher) volume(ctx context.Context, rdName string, vn int32) (*crdv1alpha1.SharedVolume, bool, error) {
+	var vol crdv1alpha1.SharedVolume
+
+	err := a.Reader.Get(ctx, client.ObjectKey{Name: store.SharedVolumeName(rdName, vn)}, &vol)
+	if apierrors.IsNotFound(err) {
+		return nil, false, nil
+	}
+
+	if err != nil {
+		return nil, false, fmt.Errorf("read shared volume %s: %w", store.SharedVolumeName(rdName, vn), err)
+	}
+
+	return &vol, true, nil
+}
+
+// reports lists the definition's attachments directly. Node liveness is
+// not needed for NobodyElse.
+func (a *Attacher) reports(ctx context.Context, vol *crdv1alpha1.SharedVolume) (attach.Reports, error) {
+	var list crdv1alpha1.ResourceList
+
+	err := a.Reader.List(ctx, &list)
+	if err != nil {
+		return nil, fmt.Errorf("list resources: %w", err)
+	}
+
+	out := attach.Reports{}
+
+	for i := range list.Items {
+		res := &list.Items[i]
+		if !naming.Same(res.Spec.ResourceDefinitionName, vol.Spec.ResourceDefinition) {
+			continue
+		}
+
+		report := attach.Report{
+			Node: res.Spec.NodeName, Present: true, NodeExists: true, Online: true,
+			Deleting: !res.DeletionTimestamp.IsZero(), InUse: res.Status.InUse,
+		}
+
+		for j := range res.Status.Shared {
+			if res.Status.Shared[j].VolumeNumber == vol.Spec.VolumeNumber {
+				report.Shared = &res.Status.Shared[j]
+			}
+		}
+
+		out[res.Spec.NodeName] = report
+	}
+
+	return out, nil
+}
+
+func sharedOf(res *crdv1alpha1.Resource, vn int32) crdv1alpha1.ResourceSharedStatus {
+	for i := range res.Status.Shared {
+		if res.Status.Shared[i].VolumeNumber == vn {
+			return res.Status.Shared[i]
+		}
+	}
+
+	return crdv1alpha1.ResourceSharedStatus{VolumeNumber: vn}
+}

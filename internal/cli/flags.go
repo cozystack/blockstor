@@ -129,6 +129,7 @@ var valueFlags = map[string]struct{}{ //nolint:gochecknoglobals // static flag t
 	"--node-type":           {},
 	"--port":                {},
 	"--pool-name":           {},
+	"--shared-space":        {},
 	"--provider-kind":       {},
 	"--controllers":         {},
 	"--output-fmt":          {},
