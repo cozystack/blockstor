@@ -224,15 +224,20 @@ func (g *Guards) take(ctx context.Context, spaceID string, wait time.Duration) (
 	}, true
 }
 
+// passTimeout bounds a pass of a sync or of a sweep: SyncTimeout, or
+// DefaultSyncTimeout when unset.
+func (a *Attacher) passTimeout() time.Duration {
+	if a.SyncTimeout > 0 {
+		return a.SyncTimeout
+	}
+
+	return DefaultSyncTimeout
+}
+
 // pass bounds a sync's pass by SyncTimeout and holds the space's guard
 // for it; the release gives both back.
 func (a *Attacher) pass(ctx context.Context, spaceID string) (context.Context, func(), error) {
-	timeout := a.SyncTimeout
-	if timeout <= 0 {
-		timeout = DefaultSyncTimeout
-	}
-
-	ctx, cancel := context.WithTimeout(ctx, timeout)
+	ctx, cancel := context.WithTimeout(ctx, a.passTimeout())
 
 	unshare, err := a.Guards.share(ctx, spaceID)
 	if err != nil {

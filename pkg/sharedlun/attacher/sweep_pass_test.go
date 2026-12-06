@@ -180,6 +180,37 @@ func TestASyncPassIsBounded(t *testing.T) {
 	}
 }
 
+// Review r4 MINOR 1: a sweep's pass is bounded like a sync's, so a read
+// that hangs on the LUN gives the space's guard back.
+func TestASweepPassIsBounded(t *testing.T) {
+	t.Parallel()
+
+	e, _ := newThinEnv(t, crdv1alpha1.SharedVolumeAttach{Epoch: 3, Nodes: []string{self}, WriterNode: self})
+
+	gate := &listGate{LVM: e.att.LVM, entered: make(chan struct{}), release: make(chan struct{})}
+	e.att.LVM = gate
+	e.att.Guards = &attacher.Guards{}
+	e.att.SyncTimeout = 50 * time.Millisecond
+
+	swept := make(chan error, 1)
+
+	go func() { swept <- e.att.Sweep(t.Context(), "san-a") }()
+
+	select {
+	case err := <-swept:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("a hung sweep: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		close(gate.release)
+		t.Fatal("the sweep is not bounded")
+	}
+
+	if _, err := e.att.Sync(t.Context(), e.replica(t, self)); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // Review r2 N1: a sweep reads the held chains and the recorded graphs
 // once a pass, not once a layer.
 func TestASweepReadsWhatIsHeldOnceAPass(t *testing.T) {

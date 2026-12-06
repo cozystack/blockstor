@@ -264,6 +264,12 @@ func (a *Attacher) Sweep(ctx context.Context, spaceID string) error {
 
 	defer release()
 
+	// The pass holds the guard alone: its reads are bounded like a
+	// sync's, so a read that hangs on the LUN gives the guard back
+	// (review r4 MINOR 1). Its kills run detached from it.
+	ctx, cancel := context.WithTimeout(ctx, a.passTimeout())
+	defer cancel()
+
 	var shared crdv1alpha1.SharedSpace
 
 	err := a.Client.Get(ctx, client.ObjectKey{Name: spaceID}, &shared)
