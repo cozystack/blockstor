@@ -433,3 +433,14 @@ func TestRecordsUniteThePodsGraphs(t *testing.T) {
 		t.Fatalf("err %v", err)
 	}
 }
+
+// Review r5 MINOR 5: a Resource keeps the spelling of the definition's
+// name its client sent, the SharedVolume the one it was created with;
+// both name the same daemon.
+func TestTheDaemonsNameIgnoresTheSpelling(t *testing.T) {
+	t.Parallel()
+
+	if a, b := thin.VDUSEName("PVC-Q", 3), thin.VDUSEName("pvc-q", 3); a != b {
+		t.Fatalf("%s != %s", a, b)
+	}
+}

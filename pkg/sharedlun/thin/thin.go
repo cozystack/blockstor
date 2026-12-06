@@ -55,8 +55,11 @@ func DMName(rdName string, vn int32) string { return devPrefix + vg.LVName(rdNam
 func DevicePath(rdName string, vn int32) string { return supervisor.MapperDir + DMName(rdName, vn) }
 
 // VDUSEName is the name of the volume's daemon, VDUSE device and permit.
+// It is the same for every spelling of the definition's name: a
+// Resource keeps the spelling its client sent, which need not be the
+// SharedVolume's (review r5 MINOR 5).
 func VDUSEName(rdName string, vn int32) string {
-	return daemon.VDUSEName(daemon.DefaultPrefix, vg.LVName(rdName, vn))
+	return daemon.VDUSEName(daemon.DefaultPrefix, vg.LVName(naming.Key(rdName), vn))
 }
 
 // QSD is the blockstor-qsd pod of this node (pkg/qsd/client).
