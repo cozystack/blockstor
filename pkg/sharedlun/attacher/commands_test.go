@@ -204,3 +204,41 @@ func TestTheChainsCommandsRunDetached(t *testing.T) {
 		}
 	}
 }
+
+// Review r5 MINOR 4: the kill of a fenced node, a table swapped under a
+// device that is still open, runs detached from the pass, and so does
+// the deactivation once the device closed.
+func TestAFencedKillRunsDetached(t *testing.T) {
+	t.Parallel()
+
+	e := newEnv(t, crdv1alpha1.SharedVolumeAttach{
+		Epoch: 6, Nodes: []string{other}, Fenced: []crdv1alpha1.SharedVolumeFence{{Node: self, Epoch: 6}},
+	}, nil)
+	e.setLV(func(lv *vg.LVInfo) { lv.Active, lv.Open = true, true })
+
+	rec := &deadlines{LVM: e.att.LVM, left: map[string]time.Duration{}}
+	e.att.LVM = rec
+	e.att.SyncTimeout = time.Minute
+
+	_, _ = e.sync(t)
+
+	e.setLV(func(lv *vg.LVInfo) { lv.Open = false })
+
+	if _, err := e.sync(t); err != nil {
+		t.Fatal(err)
+	}
+
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+
+	for _, cmd := range []string{"kill " + lvName, "deactivate " + lvName} {
+		left, ran := rec.left[cmd]
+		if !ran {
+			t.Fatalf("no %s: %v", cmd, rec.left)
+		}
+
+		if left <= 2*time.Minute {
+			t.Errorf("%s ran on the pass's deadline: %s left", cmd, left)
+		}
+	}
+}
