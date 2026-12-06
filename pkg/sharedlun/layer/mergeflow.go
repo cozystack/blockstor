@@ -154,7 +154,14 @@ func StepMerge(ctx context.Context, shared store.SharedStore, reports attach.Rep
 	case vol.Spec.Merge == nil && vol.Spec.Attach.Epoch == m.Epoch:
 		return startMerge(ctx, shared, &vol, layers, m, now)
 	case vol.Spec.Merge != nil && sameMerge(vol.Spec.Merge, &vol, layers, m):
-		if writerGone(&vol, reports, m) {
+		lost, err := unfenced(ctx, shared, &vol, m)
+		if err != nil {
+			return MergeState{}, err
+		}
+
+		// A commit's space that lost its enforced fence cancels it as
+		// any cancel does (7.3).
+		if lost || writerGone(&vol, reports, m) {
 			return MergeState{Step: MergeCancelled}, CancelMerge(ctx, shared, m.Volume)
 		}
 
@@ -205,8 +212,24 @@ func startMerge(ctx context.Context, shared store.SharedStore, vol *crdv1alpha1.
 		return MergeState{Step: MergeWaitingForPermissions}, nil
 	}
 
-	want := volumeMerge(vol, layers, m)
+	lost, err := unfenced(ctx, shared, vol, m)
+	if err != nil {
+		return MergeState{}, err
+	}
 
+	if lost {
+		state, err := closeRecords(ctx, shared, m, layers)
+		state.Waits = waits(WaitFenceNotEnforced, "the fence of %s is not enforced", vol.Spec.SharedSpaceID)
+
+		return state, err
+	}
+
+	return MergeState{Step: MergeStarted}, writeMerge(ctx, shared, volumeMerge(vol, layers, m), m)
+}
+
+// writeMerge writes the volume's spec.merge under a new epoch, on a fresh
+// copy still attached as the records were taken.
+func writeMerge(ctx context.Context, shared store.SharedStore, want *crdv1alpha1.SharedVolumeMerge, m *Merge) error {
 	_, err := shared.SharedVolumes().UpdateChain(ctx, m.Volume, func(fresh *crdv1alpha1.SharedVolume) (store.ChainWrite, bool, error) {
 		next := store.ChainOf(fresh)
 
@@ -223,10 +246,10 @@ func startMerge(ctx context.Context, shared store.SharedStore, vol *crdv1alpha1.
 		return next, true, nil
 	})
 	if err != nil {
-		return MergeState{}, fmt.Errorf("start the merge of %s: %w", m.Volume, err)
+		return fmt.Errorf("start the merge of %s: %w", m.Volume, err)
 	}
 
-	return MergeState{Step: MergeStarted}, nil
+	return nil
 }
 
 // CancelMerge clears the volume's spec.merge under a new epoch (S23,
@@ -532,4 +555,20 @@ func askClose(ctx context.Context, shared store.SharedStore, m *Merge) error {
 	}
 
 	return nil
+}
+
+// unfenced: m is a commit and its space's fence is not enforced by a
+// held reservation (7.3); a stream writes only the volume's top and runs
+// on any space.
+func unfenced(ctx context.Context, shared store.SharedStore, vol *crdv1alpha1.SharedVolume, m *Merge) (bool, error) {
+	if m.Kind != crdv1alpha1.SharedVolumeMergeCommit {
+		return false, nil
+	}
+
+	space, err := shared.SharedSpaces().Get(ctx, vol.Spec.SharedSpaceID)
+	if err != nil {
+		return false, fmt.Errorf("read the space %s: %w", vol.Spec.SharedSpaceID, err)
+	}
+
+	return !attach.Enforced(&space), nil
 }
