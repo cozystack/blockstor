@@ -154,7 +154,7 @@ status:
   growthClosedEpoch: 14            # the merge record's epoch after which the coordinator extends no more (S25)
   permission: r                    # r | rw: what the coordinator last set (S5)
   dependants: {volumes: 1, layers: 1, snapshots: 1}   # direct; computed by the controller, for display
-  conditions: []                   # Hidden, MergeWaiting
+  conditions: []                   # Hidden, MergeWaiting (its reasons below)
 ---
 apiVersion: blockstor.org/v1alpha1
 kind: SharedVolume                 # phase 1 and 2; new fields only
@@ -177,6 +177,7 @@ status:
     id: c41d0f77
     lvUUID: 4bT0aa-...
     physicalSizeKib: 7340032
+  conditions: []                   # ChainDeep beyond MaxChainDepth (S17)
 ---
 apiVersion: blockstor.org/v1alpha1
 kind: Snapshot                     # existing; new spec field for shared pools
@@ -186,6 +187,8 @@ spec:
 ```
 
 On each node's `Resource`, every growth field of phase 2 (`requestedPhysicalSizeKib`, `allocatedKib`, `refreshedSizeKib` in `status.shared[]`) gains the id of the top it was measured on, `topID`; the coordinator and the controller ignore a value whose `topID` is not the volume's current one (S21). Growth of a layer that is not the top, the base of an intermediate commit (8.2), is reported in a list of its own, `status.shared[].layers[]` with `{id, requestedPhysicalSizeKib, allocatedKib, refreshedSizeKib}`, so the top's and the base's requests never share a slot; the coordinator serves the top's request first, since a paused guest costs more than a paused job.
+
+The writer reports the job of the volume's `spec.merge` in `status.shared[].merge`: `{kind, layer, into, state, message}`, with `state` one of `Running`, `Paused`, `Done` and `Failed` and a message of at most 1024 characters. It reports only a job whose kind and layer ids match the volume's `spec.merge`, so a report never describes a merge the record no longer asks for. The controller records the result (8.2, after the job) on `Done` at the epoch of the records.
 
 **Decision (S2): a frozen layer is an object of its own, `SharedLayer`, and not a `SharedVolume`.** Phase 2 kept `SharedVolume` "one LV" so that a layer could later be an object of that shape (its 13.1). The shape is close, and the lifecycle is not: a layer has no attach permission, no writer, no growth and no epoch of its own, it outlives the definition that made it, and it is removed by its references instead of by a definition's deletion. Reusing `SharedVolume` with a role field would put the attach machinery and its CEL rules on objects that must never use them. Cost: one more CRD, and the coordinator's create, remove and permission paths take a second kind.
 
@@ -366,6 +369,8 @@ A hidden layer with no direct dependants and no holders is removed by S22. A hid
 - the space's fence is enforced by a held reservation (7.3).
 
 Otherwise the hidden layer stays, with `MergeWaiting` and the reason, until the segment becomes linear (the other volumes go) or a later phase takes it (section 21).
+
+`MergeWaiting` is `True` while the merge of a hidden layer waits, with one of these reasons: `Dependants` (more than one direct dependant), `SegmentShared` (a layer of a commit's segment has another holder, or C has a second reader), `NotAttached` (the volume has no writer), `TwoNodes` (a second node is attached), `Freezing` (a layer of the merge is not `Ready` yet), `Merging` (another merge holds a layer, or the volume's own merge runs), `SnapshotPending` (the volume's `nextTop` is set), `HolderPending` (a hold of S25 that has not expired), `FenceNotEnforced` (a commit on a space without an enforced fence, 7.3) and `NoSpace` (below). It is `False` with the reason `Scheduled` once the records are taken and `Merging` while the layer's own record stands, and it goes once nothing is left to merge. A waiting layer is looked at again every 30 seconds.
 
 With that restriction the only process that opens H, C or O is the daemon of V's writer, the one that runs the commit. No second node of V can be attached during the job (S3's CEL rule, S25's cancel). No other daemon has H open with caches from before the commit, and no other daemon has to drop C from a running graph: the case where another volume's daemon would switch from C over H to H through `blockdev-reopen` and read H through an L1 table and L2 entries cached before the commit cannot arise. Section 21 keeps the recipe for the day this restriction is lifted.
 
@@ -633,7 +638,7 @@ Stacked on phase 2, numbered as phase 1's stage 6 so that stage numbers mean the
 
 Known gap of stage 6.3, left for later stages: a cut across running volumes written on several nodes answers 501 (S24, section 21). A take that times out after the writer switched no longer leaves its layer `Freezing` for good: the layer controller settles it once the writers report past it (5.2).
 
-Stage 6.4 so far: the supervisor runs, follows, pauses and resumes the job of a volume's `spec.merge` (8.2, what the supervisor does with a job). H grows under a commit: the supervisor watches H like a top and holds the job at H's second mark, the writer hands the pod the merge only under the records of S25 that name it, refreshes its mapping of the layers the job writes and reports H's growth in `layers[]`, and the coordinator extends H while H's record keeps its growth open, up to the volume's cap. The controller drives a merge from its records: it marks them `rechecked` after the re-check on a direct read, waits for the coordinator to raise the permissions, writes `spec.merge`, and on the end asks the base's growth closed with `closeGrowth`, waits for `growthClosedEpoch` and clears the records; the coordinator raises and returns the permissions, raises `status.writeGeneration` and closes the growth. A snapshot's take, a second node's join and a refused restore cancel the merge first, and a refused restore sets the `HolderPending` hold on the layers of the chain. The scheduler that takes the records, the `MergeWaiting` conditions, the result, the removal of a hold when the restore's write stands, and the cancel on a lost fence enforcement are not written yet.
+Stage 6.4 so far: the supervisor runs, follows, pauses and resumes the job of a volume's `spec.merge` (8.2, what the supervisor does with a job). H grows under a commit: the supervisor watches H like a top and holds the job at H's second mark, the writer hands the pod the merge only under the records of S25 that name it, refreshes its mapping of the layers the job writes and reports H's growth in `layers[]`, and the coordinator extends H while H's record keeps its growth open, up to the volume's cap. The controller drives a merge from its records: it marks them `rechecked` after the re-check on a direct read, waits for the coordinator to raise the permissions, writes `spec.merge`, and on the end asks the base's growth closed with `closeGrowth`, waits for `growthClosedEpoch` and clears the records; the coordinator raises and returns the permissions, raises `status.writeGeneration` and closes the growth. A snapshot's take, a second node's join and a refused restore cancel the merge first, and a refused restore sets the `HolderPending` hold on the layers of the chain. The layer controller plans the merge of a hidden layer from its cache, takes the records and says in `MergeWaiting` why a merge waits; the writer reports the job on its `Resource`, and on the job's `Done` the controller records the result in the order of 8.2 (snapshots repointed, O's backing, the chain under a new epoch with the dropped layer's `releasing`), then closes the growth and clears the records. A layer's `releasing` drains on its volumes' confirmations (7.2). A hold goes at its deadline or once the restore's write stands, and a space that loses its enforced fence cancels its running commits and starts none. A volume deeper than `MaxChainDepth` carries `ChainDeep` and the gauge `blockstor_shared_volume_chain_depth` (S17). The extension of H by the `block-status` estimate before a commit (8.2, before the job) is not written yet: H grows during the job by its own round trip only.
 
 Until stage 6.4, deleting a snapshot or a volume leaves hidden layers that only go when nothing depends on them; that is safe and costs space, and the stage that makes it cheap follows. After stage 6.4, hidden layers of volumes that are never attached stay until section 21.
 
