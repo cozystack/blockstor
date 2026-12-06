@@ -111,13 +111,11 @@ func newPRWorld(t *testing.T, mutate func(*crdv1alpha1.SharedSpace), objs ...cli
 
 	target := reservation.NewFakeTarget()
 	timings := DefaultTimings()
-	deadline := NewDeadline(timings.HolderDeadline)
-	deadline.renewed(time.Now())
 
 	coord := New(&Config{
 		Node: self, SpaceID: spaceID, Client: cli, LVM: &vg.Fake{}, Devices: staticDevices{"/dev/sdb"},
 		BackupDir: t.TempDir(), Timings: timings, Log: logr.Discard(), Reservations: target.Opener(self),
-	}, deadline)
+	}, renewedDeadline(timings))
 
 	w := &prWorld{cli: cli, target: target, coord: coord, now: time.Now()}
 	coord.now = func() time.Time { return w.now }

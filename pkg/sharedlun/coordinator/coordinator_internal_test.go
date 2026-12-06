@@ -108,14 +108,22 @@ func volume(name string, mutate ...func(*crdv1alpha1.SharedVolume)) *crdv1alpha1
 func leading(t *testing.T, cli client.Client, lvm vg.LVM) *Coordinator {
 	t.Helper()
 
-	timings := DefaultTimings()
-	deadline := NewDeadline(timings.HolderDeadline)
-	deadline.renewed(time.Now())
-
 	return New(&Config{
 		Node: self, SpaceID: spaceID, Client: cli, LVM: lvm, Devices: staticDevices{"/dev/sdb"},
-		BackupDir: t.TempDir(), Keep: 3, Timings: timings, Log: logr.Discard(),
-	}, deadline)
+		BackupDir: t.TempDir(), Keep: 3, Timings: DefaultTimings(), Log: logr.Discard(),
+	}, renewedDeadline(DefaultTimings()))
+}
+
+// renewedDeadline is a holder's deadline renewed on a clock that stands
+// still: a test's commands are allowed however long the test runs, as
+// under a Lease renewed on time. A test of the deadline sets its own.
+func renewedDeadline(timings Timings) *Deadline {
+	at := time.Now()
+	deadline := NewDeadline(timings.HolderDeadline)
+	deadline.now = func() time.Time { return at }
+	deadline.renewed(at)
+
+	return deadline
 }
 
 func getVolume(t *testing.T, cli client.Client, name string) crdv1alpha1.SharedVolume {
