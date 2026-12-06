@@ -45,6 +45,8 @@ func TestGrantableChecksTheChain(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+
+		ready(t, st, "san-a."+id)
 	}
 
 	err := layers.PatchStatus(t.Context(), "san-a.0000000b", func(s *crdv1alpha1.SharedLayerStatus) {
@@ -103,10 +105,87 @@ func TestGrantableSeesARemovalTheCacheLags(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// A volume granted before: its grant checks the chain alone.
 	vol := &crdv1alpha1.SharedVolume{ObjectMeta: metav1.ObjectMeta{Name: "pvc-1-00000"}}
 	vol.Spec.Chain = []crdv1alpha1.SharedChainEntry{{Layer: "san-a.0000000a", ID: "0000000a", LVName: "bsl_0000000a"}}
+	vol.Spec.Attach.Epoch = 3
 
 	if err := grantable(t.Context(), st, vol); !errors.Is(err, attach.ErrNotReady) {
 		t.Fatalf("a layer being removed was granted: %v", err)
+	}
+}
+
+// ready marks the layer name Ready.
+func ready(t *testing.T, st *store.InMemory, name string) {
+	t.Helper()
+
+	err := st.SharedLayers().PatchStatus(t.Context(), name, func(s *crdv1alpha1.SharedLayerStatus) {
+		s.Phase = crdv1alpha1.SharedLayerPhaseReady
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// S22, review r2 MINOR 12: the first grant of a volume runs the
+// reference check of its chain, so a restore whose check was refused
+// and whose take-back failed is not attached; a layer held by a merge of
+// another volume refuses it, as one not Ready does. A volume granted
+// before is not checked again.
+func TestTheFirstGrantChecksTheReferences(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		mutate func(*crdv1alpha1.SharedLayer)
+		ready  bool
+		epoch  int64
+		ok     bool
+	}{
+		"checked":            {ready: true, ok: true},
+		"held by a merge":    {mutate: mergedFor("pvc-9-00000"), ready: true},
+		"held by its merge":  {mutate: mergedFor("pvc-1-00000"), ready: true, ok: true},
+		"not ready":          {},
+		"granted before":     {mutate: mergedFor("pvc-9-00000"), ready: true, epoch: 3, ok: true},
+		"granted, not ready": {epoch: 3, ok: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			st := store.NewInMemory()
+			item := &crdv1alpha1.SharedLayer{
+				ObjectMeta: metav1.ObjectMeta{Name: "san-a.0000000a"},
+				Spec:       crdv1alpha1.SharedLayerSpec{SharedSpaceID: "san-a", ID: "0000000a", LVName: "bsl_0000000a", VirtualSizeKib: 1},
+			}
+
+			if tc.mutate != nil {
+				tc.mutate(item)
+			}
+
+			if err := st.SharedLayers().Create(t.Context(), item); err != nil {
+				t.Fatal(err)
+			}
+
+			if tc.ready {
+				ready(t, st, item.Name)
+			}
+
+			vol := &crdv1alpha1.SharedVolume{ObjectMeta: metav1.ObjectMeta{Name: "pvc-1-00000"}}
+			vol.Spec.Chain = []crdv1alpha1.SharedChainEntry{{Layer: item.Name, ID: "0000000a", LVName: "bsl_0000000a"}}
+			vol.Spec.Attach.Epoch = tc.epoch
+
+			err := grantable(t.Context(), st, vol)
+			if (err == nil) != tc.ok || (err != nil && !errors.Is(err, attach.ErrNotReady)) {
+				t.Fatalf("%v", err)
+			}
+		})
+	}
+}
+
+// mergedFor holds the layer by a merge of the volume named.
+func mergedFor(volume string) func(*crdv1alpha1.SharedLayer) {
+	return func(l *crdv1alpha1.SharedLayer) {
+		l.Spec.Merge = &crdv1alpha1.SharedLayerMerge{
+			Node: "n1", Volume: volume, Epoch: 1, Role: crdv1alpha1.SharedLayerMergeRoleBase,
+		}
 	}
 }

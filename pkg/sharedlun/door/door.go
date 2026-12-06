@@ -451,6 +451,27 @@ func grantable(ctx context.Context, vols store.SharedStore, vol *crdv1alpha1.Sha
 		return fmt.Errorf("%w: shared volume %s: %w", attach.ErrNotReady, vol.Name, err)
 	}
 
+	return firstGrantable(ctx, vols, vol)
+}
+
+// firstGrantable runs the reference check of S22 on the chain of a
+// volume never granted, a restore's among them: one whose check was
+// refused, and whose take-back failed, is not attached on the strength
+// of its record alone.
+func firstGrantable(ctx context.Context, vols store.SharedStore, vol *crdv1alpha1.SharedVolume) error {
+	if vol.Spec.Attach.Epoch != 0 {
+		return nil
+	}
+
+	err := layer.CheckReferences(ctx, vols, &layer.Check{Chain: vol.Spec.Chain, Volume: vol.Name})
+	if errors.Is(err, layer.ErrReferenceRefused) {
+		return fmt.Errorf("%w: shared volume %s: %w", attach.ErrNotReady, vol.Name, err)
+	}
+
+	if err != nil {
+		return fmt.Errorf("shared volume %s: %w", vol.Name, err)
+	}
+
 	return nil
 }
 
