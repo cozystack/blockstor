@@ -220,7 +220,8 @@ func (s *Server) sharedSnapshotVolumesRefusal(ctx context.Context, rd string, sn
 		case err != nil:
 			return fmt.Errorf("read shared volume %s: %w", name, err)
 		default:
-			err = take.Takeable(&vol)
+			// A merge is no refusal: the take cancels it (S23).
+			err = take.Shaped(&vol)
 		}
 
 		if err == nil && vol.Spec.NextTop != nil {

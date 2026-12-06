@@ -68,7 +68,7 @@ type ReportsFunc func(ctx context.Context, vol *crdv1alpha1.SharedVolume) (attac
 // crypto/rand). A volume Takeable refuses is refused, except for a merge,
 // which the take cancels first (S25).
 func NewPlan(vol *crdv1alpha1.SharedVolume, random io.Reader) (Plan, error) {
-	err := shaped(vol)
+	err := Shaped(vol)
 	if err != nil {
 		return Plan{}, err
 	}
@@ -115,9 +115,10 @@ func ParsePlan(value string) (Plan, bool) {
 }
 
 // Takeable refuses a volume the take cannot serve: one not in qcow2,
-// being deleted, attached on two nodes (S7) or with a merge (S23).
+// being deleted, attached on two nodes (S7) or with a merge (S23). A
+// request is checked by Shaped only: the take cancels the merge first.
 func Takeable(vol *crdv1alpha1.SharedVolume) error {
-	err := shaped(vol)
+	err := Shaped(vol)
 	if err != nil {
 		return err
 	}
@@ -129,9 +130,10 @@ func Takeable(vol *crdv1alpha1.SharedVolume) error {
 	return nil
 }
 
-// shaped refuses a volume the take cannot serve whatever it waits for:
-// one not in qcow2, being deleted or attached on two nodes (S7).
-func shaped(vol *crdv1alpha1.SharedVolume) error {
+// Shaped refuses a volume the take cannot serve whatever it waits for:
+// one not in qcow2, being deleted or attached on two nodes (S7). A merge
+// is no refusal: the take cancels it (S23).
+func Shaped(vol *crdv1alpha1.SharedVolume) error {
 	switch {
 	case vol.Spec.Format != crdv1alpha1.SharedVolumeFormatQcow2:
 		return fmt.Errorf("%w: shared volume %s is not qcow2", ErrFailed, vol.Name)
@@ -205,7 +207,7 @@ func Step(ctx context.Context, shared store.SharedStore, reports ReportsFunc, na
 func switchable(ctx context.Context, shared store.SharedStore, reports ReportsFunc, vol *crdv1alpha1.SharedVolume,
 	plan Plan,
 ) (bool, error) {
-	err := shaped(vol)
+	err := Shaped(vol)
 	if err != nil {
 		return false, err
 	}

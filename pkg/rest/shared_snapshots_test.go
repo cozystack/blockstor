@@ -213,6 +213,31 @@ func TestSharedSnapshotCreateRefusals(t *testing.T) {
 	}
 }
 
+// S23, review r1 M10: a snapshot of a volume with a merge in progress is
+// accepted; the take cancels the merge.
+func TestASharedSnapshotOfAMergingVolumeIsAccepted(t *testing.T) {
+	st := seedQcow2Definition(t, func(v *crdv1alpha1.SharedVolume) bool {
+		v.Spec.Merge = &crdv1alpha1.SharedVolumeMerge{
+			Kind: crdv1alpha1.SharedVolumeMergeCommit, Layer: layer.ObjectName("san-a", "0000000a"),
+			Into: layer.ObjectName("san-a", "0000000b"),
+		}
+
+		return true
+	})
+
+	base, stop := startServerWithStore(t, st)
+	defer stop()
+
+	code, body := sharedCall(t, http.MethodPost, base+"/v1/resource-definitions/pvc-q/snapshots", `{"name":"s1"}`)
+	if code != http.StatusCreated && code != http.StatusOK {
+		t.Fatalf("%d %s", code, body)
+	}
+
+	if _, err := st.Snapshots().Get(t.Context(), "pvc-q", "s1"); err != nil {
+		t.Fatalf("the snapshot was not written: %v", err)
+	}
+}
+
 // S24, 13.1: a multi-snapshot of a definition in a shared qcow2 pool is
 // a shared snapshot taken outside the suspend group, with its node list
 // ignored; an attached volume refuses its entry FAIL_IN_USE and writes
