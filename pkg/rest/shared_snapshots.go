@@ -301,7 +301,8 @@ func (s *Server) multiSharedCut(ctx context.Context, w http.ResponseWriter, entr
 // whose entry the batch takes: an entry its volumes refuse (FAIL_IN_USE)
 // is left out of the cut, or its siblings would wait for a volume that
 // never stages (S24). An entry that fails on its own create is left out
-// too. An error is a read that failed.
+// too, as is one whose snapshot exists already, which its create would
+// refuse (a retried batch). An error is a read that failed.
 func (s *Server) sharedTakenRDs(ctx context.Context, entries []multiSnapshotCreateEntry, rds []string) ([]string, error) {
 	var taken []string
 
@@ -309,6 +310,15 @@ func (s *Server) sharedTakenRDs(ctx context.Context, entries []multiSnapshotCrea
 		entry := &entries[i]
 		if entry.Name == "" || !slices.ContainsFunc(rds, func(rd string) bool { return naming.Same(rd, entry.ResourceName) }) {
 			continue
+		}
+
+		_, err := s.Store.Snapshots().Get(ctx, entry.ResourceName, entry.Name)
+		if err == nil {
+			continue
+		}
+
+		if !errors.Is(err, store.ErrNotFound) {
+			return nil, fmt.Errorf("read snapshot %s/%s: %w", entry.ResourceName, entry.Name, err)
 		}
 
 		snap := apiv1.Snapshot{Name: entry.Name, ResourceName: entry.ResourceName, VolumeDefinitions: entry.VolumeDefs}

@@ -180,6 +180,70 @@ func TestABatchCutsOnlyTheEntriesItTakes(t *testing.T) {
 	}
 }
 
+// S24, review r2 MINOR 9: an entry whose snapshot exists already, as in a
+// retried batch, is refused at its create, so it is left out of the cut
+// of the others too.
+func TestABatchLeavesAnExistingSnapshotOutOfItsCut(t *testing.T) {
+	st := seedQcow2Definition(t, runningOn("n1"))
+	addRunningVolume(t, st)
+
+	ctx := t.Context()
+
+	err := st.ResourceDefinitions().Create(ctx, &apiv1.ResourceDefinition{Name: "pvc-w", LayerStack: []string{apiv1.LayerKindStorage}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = st.VolumeDefinitions().Create(ctx, "pvc-w", &apiv1.VolumeDefinition{VolumeNumber: 0, SizeKib: 1 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = st.Resources().Create(ctx, &apiv1.Resource{Name: "pvc-w", NodeName: "n1", Props: map[string]string{apiv1.KeyStorPoolName: "san"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	running := &crdv1alpha1.SharedVolume{}
+	running.Name = store.SharedVolumeName("pvc-w", 0)
+	running.Spec = crdv1alpha1.SharedVolumeSpec{
+		SharedSpaceID: "san-a", ResourceDefinition: "pvc-w", Format: crdv1alpha1.SharedVolumeFormatQcow2, VirtualSizeKib: 1 << 20,
+		Attach: crdv1alpha1.SharedVolumeAttach{Epoch: 3, Nodes: []string{"n1"}, WriterNode: "n1"},
+		Top:    &crdv1alpha1.SharedVolumeTop{ID: "0000000d", LVName: "bsl_0000000d", PhysicalSizeKib: 4096},
+	}
+
+	if err := st.SharedVolumes().Create(ctx, running); err != nil {
+		t.Fatal(err)
+	}
+
+	err = st.Snapshots().Create(ctx, &apiv1.Snapshot{
+		Name: "m1", ResourceName: "pvc-w", SharedSpaceID: "san-a",
+		VolumeDefinitions: []apiv1.SnapshotVolumeDef{{VolumeNumber: 0, SizeKib: 1 << 20}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	base, stop := startServerWithStore(t, st)
+	defer stop()
+
+	_, body := sharedCall(t, http.MethodPost, base+"/v1/actions/snapshot/multi",
+		`{"snapshots":[{"resource_name":"pvc-q","name":"m1"},{"resource_name":"pvc-w","name":"m1"}]}`)
+	if !strings.Contains(body, "snapshot created: pvc-q/m1") {
+		t.Fatalf("batch: %s", body)
+	}
+
+	stored, err := st.Snapshots().Get(ctx, "pvc-q", "m1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cut, err := take.ParseCut(stored.Annotations[crdv1alpha1.SnapshotAnnotationSharedCut])
+	if err != nil || !slices.Equal(cut.Volumes, []string{store.SharedVolumeName("pvc-q", 0), store.SharedVolumeName("pvc-q", 1)}) {
+		t.Fatalf("the cut %+v, %v", cut, err)
+	}
+}
+
 // S24: volumes running on several nodes cannot be held by the suspend
 // of one, and a running qcow2 volume is not cut beside a suspend group:
 // both answer 501 and write nothing.
