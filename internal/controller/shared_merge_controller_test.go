@@ -1,0 +1,194 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package controller_test
+
+import (
+	"testing"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+
+	blockstoriov1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	controllerpkg "github.com/cozystack/blockstor/internal/controller"
+	"github.com/cozystack/blockstor/pkg/sharedlun/layer"
+	"github.com/cozystack/blockstor/pkg/store"
+	storek8s "github.com/cozystack/blockstor/pkg/store/k8s"
+)
+
+const (
+	mergeBase = "0000000b"
+	mergeTop  = "0000000c"
+)
+
+// mergeFixture is volume pvc-1 over B and C, written on n1 alone at
+// epoch 3, on a space whose fence is enforced, with the records of a
+// commit of C into B taken.
+func mergeFixture(t *testing.T) (client.Client, *layer.Merge) {
+	t.Helper()
+
+	base := readyLayer(mergeBase, blockstoriov1alpha1.SharedLayerPhaseReady)
+	top := readyLayer(mergeTop, blockstoriov1alpha1.SharedLayerPhaseReady)
+	top.Spec.Backing = base.Name
+
+	cli := takeFixture(t, func(v *blockstoriov1alpha1.SharedVolume) {
+		v.Spec.Attach = blockstoriov1alpha1.SharedVolumeAttach{Epoch: 3, Nodes: []string{"n1"}, WriterNode: "n1"}
+		v.Spec.Chain = []blockstoriov1alpha1.SharedChainEntry{
+			{Layer: base.Name, ID: mergeBase, LVName: layer.LVName(mergeBase)},
+			{Layer: top.Name, ID: mergeTop, LVName: layer.LVName(mergeTop)},
+		}
+	})
+
+	var space blockstoriov1alpha1.SharedSpace
+	if err := cli.Get(t.Context(), client.ObjectKey{Name: "san-a"}, &space); err != nil {
+		t.Fatal(err)
+	}
+
+	space.Spec.ReservationsEnforced = true
+
+	objs := []client.Object{
+		base, top, &blockstoriov1alpha1.Node{ObjectMeta: metav1.ObjectMeta{Name: "n1"}},
+		&blockstoriov1alpha1.Resource{
+			ObjectMeta: metav1.ObjectMeta{Name: "pvc-1.n1"},
+			Spec:       blockstoriov1alpha1.ResourceSpec{ResourceDefinitionName: "pvc-1", NodeName: "n1", StoragePool: "san"},
+		},
+	}
+
+	if err := cli.Update(t.Context(), &space); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, obj := range objs {
+		if err := cli.Create(t.Context(), obj); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	merge := &layer.Merge{
+		Volume: store.SharedVolumeName("pvc-1", 0), Node: "n1", Epoch: 3, Kind: blockstoriov1alpha1.SharedVolumeMergeCommit,
+		Layer: base.Name, Into: top.Name,
+	}
+
+	if err := layer.TakeRecords(t.Context(), storek8s.New(cli), merge); err != nil {
+		t.Fatal(err)
+	}
+
+	return cli, merge
+}
+
+func reconcileMerge(t *testing.T, cli client.Client) reconcile.Result {
+	t.Helper()
+
+	r := &controllerpkg.SharedMergeReconciler{Client: cli, Shared: storek8s.New(cli), Store: storek8s.New(cli)}
+
+	res, err := r.Reconcile(t.Context(), reconcile.Request{NamespacedName: client.ObjectKey{Name: store.SharedVolumeName("pvc-1", 0)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return res
+}
+
+func mergeLayer(t *testing.T, cli client.Client, id string) blockstoriov1alpha1.SharedLayer {
+	t.Helper()
+
+	var item blockstoriov1alpha1.SharedLayer
+	if err := cli.Get(t.Context(), client.ObjectKey{Name: layer.ObjectName("san-a", id)}, &item); err != nil {
+		t.Fatal(err)
+	}
+
+	return item
+}
+
+func mergeLayerStatus(t *testing.T, cli client.Client, id string, mutate func(*blockstoriov1alpha1.SharedLayerStatus)) {
+	t.Helper()
+
+	item := mergeLayer(t, cli, id)
+	mutate(&item.Status)
+
+	if err := cli.Status().Update(t.Context(), &item); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// S25 over the controller: the records are re-checked and marked, the
+// volume's spec.merge is written once the coordinator recorded rw on the
+// base, and after a cancel the records go only once the writer reported
+// the cancel's epoch and the base's growth closed.
+func TestSharedMergeRunsTheFlowOfACommit(t *testing.T) {
+	t.Parallel()
+
+	cli, _ := mergeFixture(t)
+	writerReports(t, cli, 3, takeTop)
+
+	reconcileMerge(t, cli)
+
+	if rec := mergeLayer(t, cli, mergeBase).Spec.Merge; rec == nil || !rec.Rechecked {
+		t.Fatalf("base record %+v", rec)
+	}
+
+	if res := reconcileMerge(t, cli); res.RequeueAfter == 0 || takeVolume(t, cli).Spec.Merge != nil {
+		t.Fatalf("started before the permissions: %+v, %+v", res, takeVolume(t, cli).Spec.Merge)
+	}
+
+	mergeLayerStatus(t, cli, mergeBase, func(s *blockstoriov1alpha1.SharedLayerStatus) {
+		s.Permission = blockstoriov1alpha1.SharedLayerPermissionReadWrite
+	})
+	reconcileMerge(t, cli)
+
+	vol := takeVolume(t, cli)
+	if vol.Spec.Merge == nil || vol.Spec.Merge.Layer != mergeBase || vol.Spec.Merge.Into != mergeTop || vol.Spec.Attach.Epoch != 4 {
+		t.Fatalf("volume %+v", vol.Spec)
+	}
+
+	if err := layer.CancelMerge(t.Context(), storek8s.New(cli), vol.Name); err != nil {
+		t.Fatal(err)
+	}
+
+	writerReports(t, cli, 4, takeTop)
+	reconcileMerge(t, cli)
+
+	if mergeLayer(t, cli, mergeBase).Spec.Merge.CloseGrowth {
+		t.Fatal("the growth was asked closed before the writer saw the cancel")
+	}
+
+	writerReports(t, cli, 5, takeTop)
+	reconcileMerge(t, cli)
+
+	if !mergeLayer(t, cli, mergeBase).Spec.Merge.CloseGrowth {
+		t.Fatal("the growth was not asked closed")
+	}
+
+	mergeLayerStatus(t, cli, mergeBase, func(s *blockstoriov1alpha1.SharedLayerStatus) { s.GrowthClosedEpoch = 3 })
+
+	if res := reconcileMerge(t, cli); res.RequeueAfter == 0 {
+		t.Fatalf("result %+v", res)
+	}
+
+	if mergeLayer(t, cli, mergeBase).Spec.Merge != nil || mergeLayer(t, cli, mergeTop).Spec.Merge != nil {
+		t.Fatal("records left")
+	}
+
+	if res := reconcileMerge(t, cli); res.RequeueAfter != 0 {
+		t.Fatalf("a volume without records is requeued: %+v", res)
+	}
+}
+
+// S25 over the controller: the records of a volume that is gone are
+// closed without any report.
+func TestSharedMergeClosesTheRecordsOfAGoneVolume(t *testing.T) {
+	t.Parallel()
+
+	cli, _ := mergeFixture(t)
+	vol := takeVolume(t, cli)
+
+	if err := cli.Delete(t.Context(), &vol); err != nil {
+		t.Fatal(err)
+	}
+
+	reconcileMerge(t, cli)
+
+	if !mergeLayer(t, cli, mergeBase).Spec.Merge.CloseGrowth {
+		t.Fatal("the growth of a gone volume's base was not asked closed")
+	}
+}

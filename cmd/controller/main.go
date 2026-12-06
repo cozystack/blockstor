@@ -409,6 +409,12 @@ func setupSharedVolumes(mgr ctrl.Manager, st store.Store) {
 		os.Exit(1)
 	}
 
+	err = (&controller.SharedMergeReconciler{Client: mgr.GetClient(), Shared: shared, Store: st}).SetupWithManager(mgr)
+	if err != nil {
+		setupLog.Error(err, "Failed to create controller", "controller", "shared-merge")
+		os.Exit(1)
+	}
+
 	err = (&controller.SharedSpaceLostReconciler{Client: mgr.GetClient()}).SetupWithManager(mgr)
 	if err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "shared-space-lost")
