@@ -94,8 +94,9 @@ type Attacher struct {
 	// Guards order the orphan sweep of a space against this node's
 	// syncs of that space (D23); nil orders nothing.
 	Guards *Guards
-	// SyncTimeout bounds a sync's pass, and so how long it holds its
-	// space's guard; DefaultSyncTimeout when zero.
+	// SyncTimeout bounds the reads and calls of a sync's pass;
+	// DefaultSyncTimeout when zero. See DefaultSyncTimeout for what it
+	// does not bound.
 	SyncTimeout time.Duration
 	// SweepWait bounds how long a sweep waits for the running syncs of
 	// its space to leave, new ones held behind it; DefaultSweepWait when
@@ -123,8 +124,13 @@ const DefaultSweepWait = 20 * time.Second
 // that waits for its sweep may go on.
 var ErrSweepSkipped = errors.New("the sweep's pass was skipped")
 
-// DefaultSyncTimeout bounds a sync's pass: past it, the commands and
-// calls of the pass are cancelled, and the next pass starts again.
+// DefaultSyncTimeout bounds the reads and calls of a sync's pass: past
+// it they are cancelled, and the next pass starts again. A command that
+// changes a mapping or a device is not cancelled with its pass (lvm): it
+// runs to its own bound, and a command stuck in the kernel (D state) is
+// waited for whatever the bound, so neither bounds how long a pass holds
+// its space's guard. The sweep's wait (SweepWait) is what bounds the cost
+// of such a pass to the sweep.
 const DefaultSyncTimeout = 2 * time.Minute
 
 // Thin is the writer node's data path of a thin volume (pkg/sharedlun/thin).
@@ -313,7 +319,7 @@ func (a *Attacher) sweepLV(ctx context.Context, sp *space, logical *vg.LVInfo, h
 	vgName, devs := sp.vgName, sp.devs
 
 	if logical.Killed && !logical.Open && hasTagPrefix(logical, layer.TagLayerPrefix) {
-		err := a.LVM.LVDeactivate(ctx, vgName, devs, logical.Name)
+		err := a.lvm().LVDeactivate(ctx, vgName, devs, logical.Name)
 		if err != nil {
 			return fmt.Errorf("deactivate the killed layer %s/%s: %w", vgName, logical.Name, err)
 		}
@@ -335,7 +341,7 @@ func (a *Attacher) sweepLV(ctx context.Context, sp *space, logical *vg.LVInfo, h
 		}
 	}
 
-	err = a.LVM.LVKill(ctx, vgName, devs, logical.Name)
+	err = a.lvm().LVKill(ctx, vgName, devs, logical.Name)
 	if err != nil {
 		return fmt.Errorf("kill %s/%s: %w", vgName, logical.Name, err)
 	}
@@ -548,7 +554,7 @@ func (a *Attacher) settleKilledThin(ctx context.Context, res *crdv1alpha1.Resour
 	}
 
 	if logical.Active {
-		err := a.LVM.LVKill(ctx, sp.vgName, sp.devs, logical.Name)
+		err := a.lvm().LVKill(ctx, sp.vgName, sp.devs, logical.Name)
 		if err != nil && !errors.Is(err, vg.ErrKilledButActive) {
 			return have, true, fmt.Errorf("deactivate the killed %s/%s: %w", sp.vgName, logical.Name, err)
 		}
@@ -878,7 +884,7 @@ func (a *Attacher) standby(ctx context.Context, res *crdv1alpha1.Resource, sp *s
 	}
 
 	if logical.Active {
-		err = a.LVM.LVDeactivate(ctx, sp.vgName, sp.devs, logical.Name)
+		err = a.lvm().LVDeactivate(ctx, sp.vgName, sp.devs, logical.Name)
 		if err != nil {
 			return fmt.Errorf("deactivate %s/%s: %w", sp.vgName, logical.Name, err)
 		}
@@ -999,7 +1005,7 @@ func (a *Attacher) mapOrRefresh(ctx context.Context, sp *space, vol *crdv1alpha1
 	}
 
 	if prev.RefreshedSizeKib != 0 && logical.SizeKib > prev.RefreshedSizeKib {
-		err := a.LVM.LVRefresh(ctx, sp.vgName, sp.devs, logical.Name)
+		err := a.lvm().LVRefresh(ctx, sp.vgName, sp.devs, logical.Name)
 		if err != nil {
 			return fmt.Errorf("refresh %s/%s: %w", sp.vgName, logical.Name, err)
 		}
@@ -1221,7 +1227,7 @@ func (a *Attacher) reportActive(ctx context.Context, res *crdv1alpha1.Resource, 
 	refreshed := prev.RefreshedSizeKib
 
 	if refreshed != 0 && logical.SizeKib > refreshed {
-		err := a.LVM.LVRefresh(ctx, sp.vgName, sp.devs, logical.Name)
+		err := a.lvm().LVRefresh(ctx, sp.vgName, sp.devs, logical.Name)
 		if err != nil {
 			return fmt.Errorf("refresh %s/%s: %w", sp.vgName, logical.Name, err)
 		}
@@ -1255,7 +1261,7 @@ func (a *Attacher) settleKilled(ctx context.Context, res *crdv1alpha1.Resource, 
 		return true, a.reportKilled(ctx, res, vn, epoch)
 	}
 
-	err := a.LVM.LVDeactivate(ctx, sp.vgName, sp.devs, logical.Name)
+	err := a.lvm().LVDeactivate(ctx, sp.vgName, sp.devs, logical.Name)
 	if err != nil {
 		return false, fmt.Errorf("deactivate the killed %s/%s: %w", sp.vgName, logical.Name, err)
 	}
@@ -1294,7 +1300,7 @@ func (a *Attacher) release(ctx context.Context, res *crdv1alpha1.Resource, sp *s
 		}
 	}
 
-	err := a.LVM.LVDeactivate(ctx, sp.vgName, sp.devs, lvName)
+	err := a.lvm().LVDeactivate(ctx, sp.vgName, sp.devs, lvName)
 	if err != nil {
 		return fmt.Errorf("deactivate %s/%s: %w", sp.vgName, lvName, err)
 	}
@@ -1340,7 +1346,7 @@ func (a *Attacher) kill(ctx context.Context, res *crdv1alpha1.Resource, sp *spac
 		}
 	}
 
-	err := a.LVM.LVKill(ctx, sp.vgName, sp.devs, lvName)
+	err := a.lvm().LVKill(ctx, sp.vgName, sp.devs, lvName)
 	if err == nil && stillOpen {
 		report := crdv1alpha1.ResourceSharedStatus{
 			VolumeNumber: vn, ObservedEpoch: epoch, State: crdv1alpha1.ResourceSharedStateDeactivating,

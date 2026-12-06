@@ -87,7 +87,7 @@ func (a *Attacher) mapImage(ctx context.Context, sp *space, vol *crdv1alpha1.Sha
 		return err
 	}
 
-	err = a.LVM.LVActivate(ctx, sp.vgName, sp.devs, name)
+	err = a.lvm().LVActivate(ctx, sp.vgName, sp.devs, name)
 	if err != nil {
 		return fmt.Errorf("activate %s/%s: %w", sp.vgName, name, err)
 	}
@@ -117,7 +117,7 @@ func (a *Attacher) mapChain(ctx context.Context, sp *space, vol *crdv1alpha1.Sha
 			continue
 		}
 
-		err = a.LVM.LVActivateReadOnly(ctx, sp.vgName, sp.devs, entry.LVName)
+		err = a.lvm().LVActivateReadOnly(ctx, sp.vgName, sp.devs, entry.LVName)
 		if err != nil {
 			return fmt.Errorf("activate the layer %s/%s read-only: %w", sp.vgName, entry.LVName, err)
 		}
@@ -145,7 +145,7 @@ func (a *Attacher) settleKilledLayer(ctx context.Context, sp *space, name string
 		return fmt.Errorf("%w: %s/%s", errLayerKilledOpen, sp.vgName, name)
 	}
 
-	err := a.LVM.LVDeactivate(ctx, sp.vgName, sp.devs, name)
+	err := a.lvm().LVDeactivate(ctx, sp.vgName, sp.devs, name)
 	if err != nil {
 		return fmt.Errorf("deactivate the killed layer %s/%s: %w", sp.vgName, name, err)
 	}
@@ -181,7 +181,7 @@ func (a *Attacher) refreshShort(ctx context.Context, sp *space, frozen *vg.LVInf
 		return nil
 	}
 
-	err = a.LVM.LVRefresh(ctx, sp.vgName, sp.devs, frozen.Name)
+	err = a.lvm().LVRefresh(ctx, sp.vgName, sp.devs, frozen.Name)
 	if err != nil {
 		return fmt.Errorf("refresh %s/%s: %w", sp.vgName, frozen.Name, err)
 	}
@@ -218,7 +218,7 @@ func (a *Attacher) unmapChain(ctx context.Context, sp *space, vol *crdv1alpha1.S
 			continue
 		}
 
-		err = a.LVM.LVDeactivate(ctx, sp.vgName, sp.devs, entry.LVName)
+		err = a.lvm().LVDeactivate(ctx, sp.vgName, sp.devs, entry.LVName)
 		if err != nil {
 			return fmt.Errorf("deactivate the layer %s/%s: %w", sp.vgName, entry.LVName, err)
 		}
@@ -293,7 +293,7 @@ func (a *Attacher) unmapUnheld(ctx context.Context, sp *space, names []string, c
 		case recorded[name] || sp.lvs[name].Open:
 			kept = append(kept, name)
 		default:
-			err := a.LVM.LVDeactivate(ctx, sp.vgName, sp.devs, name)
+			err := a.lvm().LVDeactivate(ctx, sp.vgName, sp.devs, name)
 			if err != nil {
 				return kept, fmt.Errorf("deactivate the dropped layer %s/%s: %w", sp.vgName, name, err)
 			}

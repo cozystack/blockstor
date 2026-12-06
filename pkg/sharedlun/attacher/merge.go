@@ -205,7 +205,7 @@ func (a *Attacher) refreshWritten(ctx context.Context, sp *space, plan *mergePla
 
 		before := layerOf(prev, entry.ID).RefreshedSizeKib
 		if logical.SizeKib > before {
-			err := a.LVM.LVRefresh(ctx, sp.vgName, sp.devs, entry.LVName)
+			err := a.lvm().LVRefresh(ctx, sp.vgName, sp.devs, entry.LVName)
 			if err != nil {
 				return nil, fmt.Errorf("refresh the layer %s/%s: %w", sp.vgName, entry.LVName, err)
 			}

@@ -118,7 +118,11 @@ func (a *Attacher) format(ctx context.Context, res *crdv1alpha1.Resource, sp *sp
 
 		args := append(strings.Fields(props[fsMkfsParamsProp]), device)
 
-		_, err = a.Exec.Run(ctx, "mkfs."+fsType, args...)
+		mkfsCtx, cancel := detached(ctx, formatTimeout)
+		_, err = a.Exec.Run(mkfsCtx, "mkfs."+fsType, args...)
+
+		cancel()
+
 		if err != nil {
 			return fmt.Errorf("mkfs.%s %s: %w", fsType, device, err)
 		}
