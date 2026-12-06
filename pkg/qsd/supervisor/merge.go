@@ -107,6 +107,13 @@ func (m *mergeRun) active() bool {
 // errNoMerge: the merge does not fit the running graph.
 var errNoMerge = errors.New("qsd: the merge does not fit the running graph")
 
+// unaskedMerge: this daemon runs a job the record does not ask for.
+func (v *volume) unaskedMerge() bool {
+	want := v.rec.Spec.Merge
+
+	return v.merge.active() && (want == nil || *want != v.merge.status.MergeSpec)
+}
+
 // mergePending reports whether the merge needs another pass: a job that
 // runs, or one asked for that is not done.
 func (v *volume) mergePending() bool {
@@ -360,12 +367,15 @@ func (v *volume) concludeMerge(ctx context.Context, running *liveGraph, job *qmp
 		return errors.Wrapf(err, "qsd: dismiss the merge of %s", v.rec.Spec.Name)
 	}
 
+	// A job asked to cancel may have completed before the cancel took:
+	// QEMU reports a cancelled job with an error, so a job that
+	// concluded without one changed the graph, whatever was asked.
 	switch {
 	case job.Error != "":
 		run.fail(job.Error)
 
 		return nil
-	case run.cancelling || job.Offset < job.Len:
+	case job.Offset < job.Len:
 		run.fail("cancelled")
 
 		return nil

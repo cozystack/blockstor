@@ -80,6 +80,10 @@ type world struct {
 	quitFail daemon.Kind
 	// refuseJobs makes a block job fail to start.
 	refuseJobs bool
+	// cancel is how a block job takes a cancel: "" concludes it at
+	// once, cancelAborting leaves it aborting until the test concludes
+	// it, cancelTooLate finds it completed and refuses.
+	cancel string
 	// qmpGate holds every query of the write offsets until it closes.
 	qmpGate chan struct{}
 	// qmpGates holds the queries of one volume's daemons, as a frozen

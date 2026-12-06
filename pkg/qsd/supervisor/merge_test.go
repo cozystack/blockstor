@@ -172,12 +172,70 @@ func TestARecordWithoutTheMergeCancelsIt(t *testing.T) {
 	r.put(&spec)
 
 	eventually(t, "the cancel", func() bool { return r.called("block-job-cancel merge") == 1 && q.jobState() == nil })
+	never(t, "a restart after the cancel", func() bool { return len(r.w.attachedKinds()) != 1 })
 
-	if got := q.exportChain(); !slices.Equal(got, []string{nextTop, image, bottomImage}) || len(r.w.attachedKinds()) != 1 {
-		t.Fatalf("export chain = %v, %d daemons", got, len(r.w.attachedKinds()))
+	if got := q.exportChain(); !slices.Equal(got, []string{nextTop, image, bottomImage}) || !r.graph().Live {
+		t.Fatalf("export chain = %v, graph %+v", got, r.graph())
 	}
 
 	eventually(t, "no merge in the status", func() bool { return r.status().Merge == nil })
+}
+
+// S23, review r1 M6: a job asked to cancel still writes until it
+// concludes; until then the daemon does not run the recorded graph and
+// its job list, and its status says so.
+func TestAJobBeingCancelledIsNotTheRecordedGraph(t *testing.T) {
+	for name, next := range map[string]*supervisor.MergeSpec{
+		"no merge":      nil,
+		"another merge": {Kind: supervisor.MergeStream, Layer: frozenID},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t)
+			r.w.cancel = cancelAborting
+			spec := r.serveMerge(&supervisor.MergeSpec{Kind: supervisor.MergeCommit, Layer: bottomID, Into: frozenID})
+			q := r.w.lastHandle().qmp
+
+			eventually(t, "the commit", func() bool { return q.jobState() != nil && r.graph().Live })
+
+			spec.Merge = next
+			r.put(&spec)
+
+			eventually(t, "the cancel", func() bool { return r.called("block-job-cancel merge") == 1 })
+			never(t, "a live graph while the job aborts", func() bool { return r.graph().Live })
+
+			q.concludeCancel()
+			eventually(t, "the live graph once the job concluded", func() bool {
+				return r.graph().Live && r.called("block-job-dismiss merge") == 1
+			})
+		})
+	}
+}
+
+// M8: a commit that completed while its cancel was asked changed the
+// daemon's graph; the daemon is brought back to the record, and is not
+// reported as running it before.
+func TestACommitThatCompletedUnderItsCancelIsNotLive(t *testing.T) {
+	r := newRig(t)
+	r.w.cancel = cancelTooLate
+	spec := r.serveMerge(&supervisor.MergeSpec{Kind: supervisor.MergeCommit, Layer: bottomID, Into: frozenID})
+	q := r.w.lastHandle().qmp
+
+	eventually(t, "the commit", func() bool { return q.jobState() != nil })
+
+	spec.Merge = nil
+	r.put(&spec)
+
+	eventually(t, "the job dismissed", func() bool { return q.jobState() == nil && r.status().Merge == nil })
+
+	if r.graph().Live {
+		t.Fatal("the daemon is reported on the record without the layer the commit dropped")
+	}
+
+	// The satellite's next pass puts the record again.
+	r.put(&spec)
+	eventually(t, "the daemon on the record", func() bool {
+		return r.graph().Live && slices.Equal(r.w.lastHandle().qmp.exportChain(), []string{nextTop, image, bottomImage})
+	})
 }
 
 // 8.2: a job that ends with an error leaves the graph as it was and is

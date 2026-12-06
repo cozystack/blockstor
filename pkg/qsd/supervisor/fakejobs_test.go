@@ -77,8 +77,35 @@ func (q *fakeQMP) BlockJobResume(_ context.Context, id string) error {
 	return q.jobCall("block-job-resume "+id, func(j *fakeJob) { j.paused, j.ioStatus = false, "" })
 }
 
+const (
+	cancelAborting = "aborting"
+	cancelTooLate  = "too late"
+)
+
 func (q *fakeQMP) BlockJobCancel(_ context.Context, id string) error {
+	q.w.mu.Lock()
+	mode := q.w.cancel
+	q.w.mu.Unlock()
+
+	switch mode {
+	case cancelAborting:
+		return q.jobCall("block-job-cancel "+id, func(j *fakeJob) { j.cancelled = true })
+	case cancelTooLate:
+		q.completeJob("")
+
+		return q.jobCall("block-job-cancel "+id, func(*fakeJob) {})
+	}
+
 	return q.jobCall("block-job-cancel "+id, func(j *fakeJob) { j.status, j.cancelled = qmp.JobConcluded, true })
+}
+
+// concludeCancel ends a job that took a cancel, as QEMU does once the
+// job has stopped writing.
+func (q *fakeQMP) concludeCancel() {
+	q.w.mu.Lock()
+	defer q.w.mu.Unlock()
+
+	q.job.status = qmp.JobConcluded
 }
 
 func (q *fakeQMP) BlockJobDismiss(_ context.Context, id string) error {

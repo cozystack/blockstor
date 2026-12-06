@@ -105,14 +105,20 @@ func (v *volume) startedGraph() {
 	}
 }
 
-// liveStatus is the graph as a status shows it.
+// liveStatus is the graph as a status shows it. A daemon that still runs
+// a job the record no longer asks for, one being cancelled among them,
+// does not run the recorded graph and its job list (S23): the job may
+// still write its target.
 func (v *volume) liveStatus() *Graph {
 	running := v.live()
 	if running == nil {
 		return &Graph{}
 	}
 
-	return &Graph{Top: running.spec.Image, Live: running.verified && sameGraph(&running.spec, &v.rec.Spec.Spec)}
+	return &Graph{
+		Top:  running.spec.Image,
+		Live: running.verified && sameGraph(&running.spec, &v.rec.Spec.Spec) && !v.unaskedMerge(),
+	}
 }
 
 // sameGraph reports whether two specs open the same images.
