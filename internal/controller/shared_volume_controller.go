@@ -66,6 +66,8 @@ type SharedVolumeReconciler struct {
 
 	// Now is the clock; nil means time.Now.
 	Now func() time.Time
+
+	abandoned abandonedTops
 }
 
 // ReconcileResource creates or grows the SharedVolumes of the replica's
@@ -268,6 +270,15 @@ func (r *SharedVolumeReconciler) ReconcileSharedVolume(ctx context.Context, req 
 	cutDue, err := r.sweepCut(ctx, &vol)
 	if err != nil {
 		return reconcile.Result{}, err
+	}
+
+	nextDue, err := r.sweepNextTop(ctx, &vol)
+	if err != nil {
+		return reconcile.Result{}, err
+	}
+
+	if nextDue > 0 && (cutDue == 0 || nextDue < cutDue) {
+		cutDue = nextDue
 	}
 
 	err = r.reportDepth(ctx, &vol)
