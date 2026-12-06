@@ -295,24 +295,36 @@ func (a *Attacher) Sweep(ctx context.Context, spaceID string) error {
 
 	sp := space{shared: &shared, vgName: shared.Spec.VGName, devs: devs}
 
+	return a.sweepLVs(ctx, &sp, lvs)
+}
+
+// sweepLVs sweeps the active mappings of lvs. Past the pass's deadline
+// nothing more is decided: the rest waits for the next sweep, and this
+// one does not count as run (review r5 MINOR 2).
+func (a *Attacher) sweepLVs(ctx context.Context, sp *space, lvs []vg.LVInfo) error {
 	// held is read once, at the first frozen layer that needs it.
 	var held map[string]bool
 
 	var errs []error
 
 	for i := range lvs {
+		err := ctx.Err()
+		if err != nil {
+			return errors.Join(append(errs, fmt.Errorf("sweep %s: %w", sp.shared.Name, err))...)
+		}
+
 		if !lvs[i].Active {
 			continue
 		}
 
 		if held == nil && hasTagPrefix(&lvs[i], layer.TagLayerPrefix) {
-			held, err = a.heldLayers(ctx, &sp, "")
+			held, err = a.heldLayers(ctx, sp, "")
 			if err != nil {
 				return err
 			}
 		}
 
-		errs = append(errs, a.sweepLV(ctx, &sp, &lvs[i], held))
+		errs = append(errs, a.sweepLV(ctx, sp, &lvs[i], held))
 	}
 
 	return errors.Join(errs...)

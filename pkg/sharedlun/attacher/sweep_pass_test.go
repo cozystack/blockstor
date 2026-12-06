@@ -238,3 +238,52 @@ func TestASweepReadsWhatIsHeldOnceAPass(t *testing.T) {
 		}
 	}
 }
+
+// slowDeactivate takes delay over each deactivation, as a command run
+// detached from the pass does whatever the pass's deadline.
+type slowDeactivate struct {
+	vg.LVM
+
+	delay time.Duration
+}
+
+func (s *slowDeactivate) LVDeactivate(ctx context.Context, vgName string, devs []string, name string) error {
+	time.Sleep(s.delay)
+
+	return s.LVM.LVDeactivate(ctx, vgName, devs, name) //nolint:wrapcheck // the fake's error
+}
+
+// Review r5 MINOR 2: a sweep decides nothing past its pass's deadline,
+// and a pass cut short is not a sweep that ran.
+func TestASweepStopsAtItsDeadline(t *testing.T) {
+	t.Parallel()
+
+	e, _ := newThinEnv(t, crdv1alpha1.SharedVolumeAttach{Epoch: 3, Nodes: []string{self}, WriterNode: self})
+
+	ids := []string{"00000011", "00000012", "00000013", "00000014"}
+	for _, id := range ids {
+		e.lvm.SetLV(&vg.LVInfo{
+			Name: layer.LVName(id), SizeKib: 4096, Active: true, Killed: true, Tags: layer.FrozenTags("san-a", id, layerA),
+		})
+	}
+
+	e.att.LVM = &slowDeactivate{LVM: e.att.LVM, delay: 100 * time.Millisecond}
+	e.att.Guards = &attacher.Guards{}
+	e.att.SyncTimeout = 50 * time.Millisecond
+
+	if err := e.att.Sweep(t.Context(), "san-a"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("a pass past its deadline answered %v", err)
+	}
+
+	left := 0
+
+	for _, id := range ids {
+		if lv, _ := e.lvm.LV(layer.LVName(id)); lv.Active {
+			left++
+		}
+	}
+
+	if left == 0 {
+		t.Fatal("the pass went on past its deadline")
+	}
+}
