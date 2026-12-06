@@ -580,6 +580,29 @@ type SharedAttachment struct {
 	// Cut is how the cut of the volume's switch ended (S24); nil while
 	// it has not, or the volume has none.
 	Cut *SharedCut
+	// Layers are the writer's reports of the frozen layers a merge
+	// writes (docs/shared-lun-snapshots.md 4.1, 8.2).
+	Layers []SharedLayerReport
+	// Merge is the writer's report of the job of the volume's
+	// spec.merge (8.2); nil without one.
+	Merge *SharedMerge
+}
+
+// SharedLayerReport mirrors the CRD's ResourceSharedLayerStatus.
+type SharedLayerReport struct {
+	ID                       string
+	RequestedPhysicalSizeKib int64
+	AllocatedKib             int64
+	RefreshedSizeKib         int64
+}
+
+// SharedMerge mirrors the CRD's ResourceSharedMerge.
+type SharedMerge struct {
+	Kind    string
+	Layer   string
+	Into    string
+	State   string
+	Message string
 }
 
 // SharedCut is the writer's word on a cut of a group snapshot, mirroring

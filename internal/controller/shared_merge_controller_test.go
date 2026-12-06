@@ -190,6 +190,50 @@ func TestSharedMergeRunsTheFlowOfACommit(t *testing.T) {
 	}
 }
 
+// 8.2 over the controller: the writer's report of the job, read
+// through the store's replicas, carries Done to the flow, which records
+// the result: the volume's chain drops C and spec.merge goes.
+func TestSharedMergeRecordsTheResultOfACommit(t *testing.T) {
+	t.Parallel()
+
+	cli, _ := mergeFixture(t)
+	writerReports(t, cli, 3, takeTop)
+	reconcileMerge(t, cli)
+
+	mergeLayerStatus(t, cli, mergeBase, func(s *blockstoriov1alpha1.SharedLayerStatus) {
+		s.Permission = blockstoriov1alpha1.SharedLayerPermissionReadWrite
+		s.PhysicalSizeKib = 8192
+	})
+	estimateReport(t, cli, 3, 8192)
+	reconcileMerge(t, cli)
+
+	if takeVolume(t, cli).Spec.Merge == nil {
+		t.Fatal("not started")
+	}
+
+	var res blockstoriov1alpha1.Resource
+	if err := cli.Get(t.Context(), client.ObjectKey{Name: "pvc-1.n1"}, &res); err != nil {
+		t.Fatal(err)
+	}
+
+	res.Status.Shared[0].ObservedEpoch = 4
+	res.Status.Shared[0].Merge = &blockstoriov1alpha1.ResourceSharedMerge{
+		Kind: blockstoriov1alpha1.SharedVolumeMergeCommit, Layer: mergeBase, Into: mergeTop,
+		State: blockstoriov1alpha1.ResourceSharedMergeDone,
+	}
+
+	if err := cli.Update(t.Context(), &res); err != nil {
+		t.Fatal(err)
+	}
+
+	reconcileMerge(t, cli)
+
+	vol := takeVolume(t, cli)
+	if vol.Spec.Merge != nil || len(vol.Spec.Chain) != 1 || vol.Spec.Chain[0].ID != mergeBase {
+		t.Fatalf("volume %+v", vol.Spec)
+	}
+}
+
 // S25 over the controller: the records of a volume that is gone are
 // closed without any report.
 func TestSharedMergeClosesTheRecordsOfAGoneVolume(t *testing.T) {
@@ -206,5 +250,23 @@ func TestSharedMergeClosesTheRecordsOfAGoneVolume(t *testing.T) {
 
 	if !mergeLayer(t, cli, mergeBase).Spec.Merge.CloseGrowth {
 		t.Fatal("the growth of a gone volume's base was not asked closed")
+	}
+}
+
+// estimateReport adds the writer's estimate for the merge's base to its
+// report at epoch (8.2, before the job).
+func estimateReport(t *testing.T, cli client.Client, epoch, kib int64) {
+	t.Helper()
+
+	var res blockstoriov1alpha1.Resource
+	if err := cli.Get(t.Context(), client.ObjectKey{Name: "pvc-1.n1"}, &res); err != nil {
+		t.Fatal(err)
+	}
+
+	res.Status.Shared[0].ObservedEpoch = epoch
+	res.Status.Shared[0].Layers = []blockstoriov1alpha1.ResourceSharedLayerStatus{{ID: mergeBase, RequestedPhysicalSizeKib: kib}}
+
+	if err := cli.Update(t.Context(), &res); err != nil {
+		t.Fatal(err)
 	}
 }

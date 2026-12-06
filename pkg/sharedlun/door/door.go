@@ -289,11 +289,40 @@ func SharedStatus(res *apiv1.Resource, vn int32) *crdv1alpha1.ResourceSharedStat
 			RefreshedSizeKib: report.RefreshedSizeKib, RequestedPhysicalSizeKib: report.RequestedPhysicalSizeKib,
 			ForwardEndpoint: report.ForwardEndpoint, Waiting: report.Waiting,
 			Holder: crdv1alpha1.ResourceSharedHolder(report.Holder), TopID: report.TopID,
-			Cut: sharedCut(report.Cut),
+			Cut: sharedCut(report.Cut), Layers: sharedLayers(report.Layers), Merge: sharedMerge(report.Merge),
 		}
 	}
 
 	return nil
+}
+
+// sharedLayers is a report's layers in the CRD's terms.
+func sharedLayers(in []apiv1.SharedLayerReport) []crdv1alpha1.ResourceSharedLayerStatus {
+	if len(in) == 0 {
+		return nil
+	}
+
+	out := make([]crdv1alpha1.ResourceSharedLayerStatus, 0, len(in))
+	for _, l := range in {
+		out = append(out, crdv1alpha1.ResourceSharedLayerStatus{
+			ID: l.ID, RequestedPhysicalSizeKib: l.RequestedPhysicalSizeKib, AllocatedKib: l.AllocatedKib,
+			RefreshedSizeKib: l.RefreshedSizeKib,
+		})
+	}
+
+	return out
+}
+
+// sharedMerge is a report's merge job in the CRD's terms.
+func sharedMerge(in *apiv1.SharedMerge) *crdv1alpha1.ResourceSharedMerge {
+	if in == nil {
+		return nil
+	}
+
+	return &crdv1alpha1.ResourceSharedMerge{
+		Kind: crdv1alpha1.SharedVolumeMergeKind(in.Kind), Layer: in.Layer, Into: in.Into,
+		State: crdv1alpha1.ResourceSharedMergeState(in.State), Message: in.Message,
+	}
 }
 
 // sharedCut is the CRD's form of a report's cut.
