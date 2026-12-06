@@ -303,8 +303,10 @@ func (a *Attacher) syncVolume(ctx context.Context, res *crdv1alpha1.Resource, sp
 		return false, err
 	}
 
+	// A killed LV still held open is mapped here: a replica being
+	// deleted keeps its finalizer until the holder lets go.
 	if stop {
-		return !member, nil
+		return false, nil
 	}
 
 	have = attach.Local{Mapped: logical.Active, Open: logical.Open}
