@@ -34,11 +34,13 @@ func (c *Client) QueryBlockExports(ctx context.Context) ([]BlockExportInfo, erro
 	return out, err
 }
 
-// QueryNamedBlockNodes lists the nodes of the block graph.
+// QueryNamedBlockNodes lists the nodes of the block graph. It asks for
+// the full entries: a flat one reports a backing depth of 0 whatever the
+// node's chain is.
 func (c *Client) QueryNamedBlockNodes(ctx context.Context) ([]BlockNode, error) {
 	var out []BlockNode
 
-	err := c.Execute(ctx, "query-named-block-nodes", map[string]any{"flat": true}, &out)
+	err := c.Execute(ctx, "query-named-block-nodes", nil, &out)
 
 	return out, err
 }
