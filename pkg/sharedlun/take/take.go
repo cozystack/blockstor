@@ -230,6 +230,44 @@ func leftBehind(ctx context.Context, reports ReportsFunc, vol *crdv1alpha1.Share
 	return "", nil
 }
 
+// Settle makes Ready the layer frozen of a take that ended without
+// making it Ready, a take that failed after its switch: the take leaves it
+// Freezing, or unmarked, and nothing else would. holding are the volumes
+// whose chains hold the layer, read from a cache: the layer is under
+// their tops, so only a node still on an older top may write it. It
+// settles once no take of those volumes is in progress and no node
+// reports one of them open on a top other than its current one (5.2,
+// step 5). Settle reports whether it did.
+func Settle(ctx context.Context, shared store.SharedStore, reports ReportsFunc, holding []*crdv1alpha1.SharedVolume,
+	frozen string,
+) (bool, error) {
+	if len(holding) == 0 {
+		return false, nil
+	}
+
+	for _, vol := range holding {
+		if vol.Spec.NextTop != nil || vol.Spec.Cut != nil {
+			return false, nil
+		}
+
+		behind, err := leftBehind(ctx, reports, vol, topID(vol))
+		if err != nil || behind != "" {
+			return false, err
+		}
+	}
+
+	err := shared.SharedLayers().PatchStatus(ctx, frozen, func(status *crdv1alpha1.SharedLayerStatus) {
+		if status.Phase == "" || status.Phase == crdv1alpha1.SharedLayerPhaseFreezing {
+			status.Phase = crdv1alpha1.SharedLayerPhaseReady
+		}
+	})
+	if err != nil {
+		return false, fmt.Errorf("mark layer %s Ready: %w", frozen, err)
+	}
+
+	return true, nil
+}
+
 // named serves a pristine top: the snapshot names the layer under it.
 func named(vol *crdv1alpha1.SharedVolume, plan Plan, frozen string) (Result, error) {
 	n := len(vol.Spec.Chain)

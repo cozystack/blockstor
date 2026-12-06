@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"time"
 
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -33,8 +34,10 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	blockstoriov1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	"github.com/cozystack/blockstor/pkg/sharedlun/attach"
 	"github.com/cozystack/blockstor/pkg/sharedlun/coordinator"
 	"github.com/cozystack/blockstor/pkg/sharedlun/layer"
+	"github.com/cozystack/blockstor/pkg/sharedlun/take"
 	"github.com/cozystack/blockstor/pkg/store"
 )
 
@@ -46,7 +49,16 @@ type SharedLayerReconciler struct {
 	client.Client
 
 	Shared store.SharedStore
+	// Store reads the reports of the volumes' nodes, which say when a
+	// layer a failed take left Freezing can no longer be written; nil
+	// settles no layer.
+	Store store.Store
 }
+
+// sharedLayerSettlePoll is how often a layer a failed take left Freezing
+// is looked at again while a node may still write it: node reports do
+// not enqueue layers.
+const sharedLayerSettlePoll = 10 * time.Second
 
 // Reconcile implements reconcile.Reconciler for SharedLayers.
 func (r *SharedLayerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -76,6 +88,10 @@ func (r *SharedLayerReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return ctrl.Result{}, err
 	}
 
+	if !lost && item.Status.Phase != blockstoriov1alpha1.SharedLayerPhaseReady {
+		return r.settle(ctx, &item)
+	}
+
 	// A pass over the cache only proposes a removal; TryRemove decides on
 	// direct reads. A layer that is not Ready yet belongs to a take in
 	// progress, except in a lost space, where no take completes.
@@ -84,6 +100,43 @@ func (r *SharedLayerReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	}
 
 	return ctrl.Result{}, r.remove(ctx, item.Name)
+}
+
+// settle makes Ready a layer a take that failed after its switch left
+// Freezing or unmarked under the tops of the volumes that hold it. A
+// layer no chain holds belongs to a take still in progress, or to none.
+func (r *SharedLayerReconciler) settle(ctx context.Context, item *blockstoriov1alpha1.SharedLayer) (ctrl.Result, error) {
+	if r.Store == nil {
+		return ctrl.Result{}, nil
+	}
+
+	vols, err := r.Shared.SharedVolumes().List(ctx)
+	if err != nil {
+		return ctrl.Result{}, fmt.Errorf("list shared volumes: %w", err)
+	}
+
+	var holding []*blockstoriov1alpha1.SharedVolume
+
+	for i := range vols {
+		if slices.ContainsFunc(vols[i].Spec.Chain, func(e blockstoriov1alpha1.SharedChainEntry) bool {
+			return e.Layer == item.Name
+		}) {
+			holding = append(holding, &vols[i])
+		}
+	}
+
+	if len(holding) == 0 {
+		return ctrl.Result{}, nil
+	}
+
+	settled, err := take.Settle(ctx, r.Shared, func(ctx context.Context, vol *blockstoriov1alpha1.SharedVolume) (attach.Reports, error) {
+		return volumeReports(ctx, r.Store, vol)
+	}, holding, item.Name)
+	if err != nil || settled {
+		return ctrl.Result{}, err
+	}
+
+	return ctrl.Result{RequeueAfter: sharedLayerSettlePoll}, nil
 }
 
 func (r *SharedLayerReconciler) graph(ctx context.Context) (*layer.Graph, error) {

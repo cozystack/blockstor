@@ -305,12 +305,17 @@ func (r *SharedSnapshotReconciler) reports(ctx context.Context, vol *blockstorio
 		return attach.Reports{}, nil
 	}
 
-	replicas, err := r.Store.Resources().ListByDefinition(ctx, vol.Spec.ResourceDefinition)
+	return volumeReports(ctx, r.Store, vol)
+}
+
+// volumeReports are the reports of the nodes of vol's definition.
+func volumeReports(ctx context.Context, st store.Store, vol *blockstoriov1alpha1.SharedVolume) (attach.Reports, error) {
+	replicas, err := st.Resources().ListByDefinition(ctx, vol.Spec.ResourceDefinition)
 	if err != nil {
 		return nil, fmt.Errorf("list the replicas of %s: %w", vol.Spec.ResourceDefinition, err)
 	}
 
-	return door.Reports(ctx, r.Store, replicas, vol), nil
+	return door.Reports(ctx, st, replicas, vol), nil
 }
 
 func (r *SharedSnapshotReconciler) now() time.Time {

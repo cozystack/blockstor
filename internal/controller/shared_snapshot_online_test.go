@@ -125,3 +125,88 @@ func TestSharedSnapshotOnlineWaitsForTheWritersReport(t *testing.T) {
 		t.Fatalf("the snapshot is not taken after the writer's report: %+v", snap.Status)
 	}
 }
+
+// settleLayer runs the layer reconciler as cmd/controller wires it.
+func settleLayer(t *testing.T, cli client.Client, name string) reconcile.Result {
+	t.Helper()
+
+	r := &controllerpkg.SharedLayerReconciler{Client: cli, Shared: storek8s.New(cli), Store: storek8s.New(cli)}
+
+	res, err := r.Reconcile(t.Context(), reconcile.Request{NamespacedName: client.ObjectKey{Name: name}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return res
+}
+
+// 5.2, step 5: a take that reaches its deadline after the switch, while
+// the writer still reports the old top, fails and leaves the old top's
+// layer not Ready. The layer controller makes it Ready once the writer
+// reports the new top, and not before: until then the writer may still
+// write it.
+func TestSharedLayerAFailedTakeLeftIsSettled(t *testing.T) {
+	t.Parallel()
+
+	cli := takeFixture(t, func(v *blockstoriov1alpha1.SharedVolume) {
+		v.Spec.Attach = blockstoriov1alpha1.SharedVolumeAttach{Epoch: 3, Nodes: []string{"n1"}, WriterNode: "n1"}
+	})
+
+	node := &blockstoriov1alpha1.Node{ObjectMeta: metav1.ObjectMeta{Name: "n1"}}
+	res := &blockstoriov1alpha1.Resource{
+		ObjectMeta: metav1.ObjectMeta{Name: "pvc-1.n1"},
+		Spec:       blockstoriov1alpha1.ResourceSpec{ResourceDefinitionName: "pvc-1", NodeName: "n1", StoragePool: "san"},
+	}
+
+	for _, obj := range []client.Object{node, res} {
+		if err := cli.Create(t.Context(), obj); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writerReports(t, cli, 3, takeTop)
+	onlineTakeReconcile(t, cli, takeStart)
+
+	vol := takeVolume(t, cli)
+	vol.Status.NextTop = &blockstoriov1alpha1.SharedVolumeTopStatus{ID: takeNext, LVUUID: "u", PhysicalSizeKib: 4096}
+
+	if err := cli.Status().Update(t.Context(), &vol); err != nil {
+		t.Fatal(err)
+	}
+
+	onlineTakeReconcile(t, cli, takeStart.Add(time.Second))
+	onlineTakeReconcile(t, cli, takeStart.Add(time.Hour))
+
+	if snap := takeSnapshot(t, cli); !slices.Contains(snap.Status.Flags, blockstoriov1alpha1.SnapshotStatusFlagFailed) {
+		t.Fatalf("the take past its deadline did not fail: %+v", snap.Status)
+	}
+
+	vol = takeVolume(t, cli)
+	if n := len(vol.Spec.Chain); n != 1 || vol.Spec.Top.ID != takeNext || vol.Spec.NextTop != nil {
+		t.Fatalf("the switch did not stay: %+v", vol.Spec)
+	}
+
+	frozen := vol.Spec.Chain[0].Layer
+	phase := func() blockstoriov1alpha1.SharedLayerPhase {
+		var item blockstoriov1alpha1.SharedLayer
+		if err := cli.Get(t.Context(), client.ObjectKey{Name: frozen}, &item); err != nil {
+			t.Fatal(err)
+		}
+
+		return item.Status.Phase
+	}
+
+	if p := phase(); p == blockstoriov1alpha1.SharedLayerPhaseReady {
+		t.Fatal("the failed take made its layer Ready")
+	}
+
+	if res := settleLayer(t, cli, frozen); res.RequeueAfter == 0 || phase() == blockstoriov1alpha1.SharedLayerPhaseReady {
+		t.Fatalf("a layer the writer may still write was settled: %+v, %s", res, phase())
+	}
+
+	writerReports(t, cli, 4, takeNext)
+
+	if res := settleLayer(t, cli, frozen); res.RequeueAfter != 0 || phase() != blockstoriov1alpha1.SharedLayerPhaseReady {
+		t.Fatalf("the layer was not settled after the writer's report: %+v, %s", res, phase())
+	}
+}
