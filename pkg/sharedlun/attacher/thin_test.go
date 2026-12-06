@@ -27,6 +27,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	"github.com/cozystack/blockstor/pkg/naming"
 	"github.com/cozystack/blockstor/pkg/qsd/supervisor"
 	"github.com/cozystack/blockstor/pkg/sharedlun/thin"
 	"github.com/cozystack/blockstor/pkg/sharedlun/vg"
@@ -216,10 +217,12 @@ func (f *fakeThin) Records(context.Context) (thin.Records, error) {
 		by = thin.VDUSEName(rdName, 0)
 	}
 
-	out := thin.Records{Volumes: f.records, Layers: map[string]bool{}, ByVolume: map[string]map[string]bool{by: {}}}
+	own := map[string]bool{}
+	out := thin.Records{Volumes: f.records, Layers: map[string]bool{}, ByVolume: map[string]map[string]bool{naming.Key(by): own}}
+
 	for _, image := range f.recorded {
 		out.Layers[image] = true
-		out.ByVolume[by][image] = true
+		own[image] = true
 	}
 
 	return out, nil

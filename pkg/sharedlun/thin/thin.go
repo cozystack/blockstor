@@ -34,6 +34,7 @@ import (
 	"time"
 
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	"github.com/cozystack/blockstor/pkg/naming"
 	"github.com/cozystack/blockstor/pkg/qsd/client"
 	"github.com/cozystack/blockstor/pkg/qsd/daemon"
 	"github.com/cozystack/blockstor/pkg/qsd/hostdev"
@@ -354,9 +355,15 @@ type Records struct {
 	// open (docs/shared-lun-snapshots.md C4, C5): what a revive opens,
 	// whether a daemon runs or not.
 	Layers map[string]bool
-	// ByVolume is Layers by the volume whose graph records them, by its
-	// name in Volumes.
+	// ByVolume is Layers by the volume whose graph records them, keyed
+	// by naming.Key of its name in Volumes; Of reads it.
 	ByVolume map[string]map[string]bool
+}
+
+// Of is the images of the frozen layers the recorded graph of the
+// volume called name opens.
+func (r Records) Of(name string) map[string]bool {
+	return r.ByVolume[naming.Key(name)]
 }
 
 // Records reads what the pod keeps records of.
@@ -380,7 +387,7 @@ func (e *Exporter) Records(ctx context.Context) (Records, error) {
 			own[image] = true
 		}
 
-		out.ByVolume[list[i].Name] = own
+		out.ByVolume[naming.Key(list[i].Name)] = own
 	}
 
 	return out, nil

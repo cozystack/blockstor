@@ -303,7 +303,7 @@ func (a *Attacher) ownRecorded(ctx context.Context, vgName string, vol *crdv1alp
 
 	prefix := "/dev/" + vgName + "/"
 
-	for image := range records.ByVolume[thin.VDUSEName(vol.Spec.ResourceDefinition, vol.Spec.VolumeNumber)] {
+	for image := range records.Of(thin.VDUSEName(vol.Spec.ResourceDefinition, vol.Spec.VolumeNumber)) {
 		if name, ok := strings.CutPrefix(image, prefix); ok {
 			out[name] = true
 		}

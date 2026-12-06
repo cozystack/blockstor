@@ -405,7 +405,7 @@ func TestRecordsUniteThePodsGraphs(t *testing.T) {
 
 	exp, p := setup(t)
 	p.status[name] = supervisor.Status{Name: name, Recorded: []string{"/dev/san_a/bsl_0000000a", "/dev/san_a/bsl_0000000b"}}
-	p.status["other"] = supervisor.Status{Name: "other", Recorded: []string{"/dev/san_a/bsl_0000000d"}}
+	p.status["Other"] = supervisor.Status{Name: "Other", Recorded: []string{"/dev/san_a/bsl_0000000d"}}
 
 	got, err := exp.Records(t.Context())
 	if err != nil {
@@ -413,7 +413,7 @@ func TestRecordsUniteThePodsGraphs(t *testing.T) {
 	}
 
 	want := map[string]bool{"/dev/san_a/bsl_0000000a": true, "/dev/san_a/bsl_0000000b": true, "/dev/san_a/bsl_0000000d": true}
-	volumes := []string{name, "other"}
+	volumes := []string{name, "Other"}
 	slices.Sort(volumes)
 	slices.Sort(got.Volumes)
 
@@ -421,9 +421,9 @@ func TestRecordsUniteThePodsGraphs(t *testing.T) {
 		t.Fatalf("records %+v", got)
 	}
 
-	// Review r4 MINOR 4: each volume's own.
-	if !maps.Equal(got.ByVolume[name], map[string]bool{"/dev/san_a/bsl_0000000a": true, "/dev/san_a/bsl_0000000b": true}) ||
-		!maps.Equal(got.ByVolume["other"], map[string]bool{"/dev/san_a/bsl_0000000d": true}) {
+	// Review r4 MINOR 4: each volume's own, by the key of its name.
+	if !maps.Equal(got.Of(name), map[string]bool{"/dev/san_a/bsl_0000000a": true, "/dev/san_a/bsl_0000000b": true}) ||
+		!maps.Equal(got.Of("other"), map[string]bool{"/dev/san_a/bsl_0000000d": true}) {
 		t.Fatalf("by volume %+v", got.ByVolume)
 	}
 
