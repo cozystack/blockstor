@@ -66,6 +66,7 @@ type QSD interface {
 	Kill(ctx context.Context, name string) error
 	Refuse(ctx context.Context, name string) error
 	List(ctx context.Context) ([]supervisor.Status, error)
+	Allocation(ctx context.Context, path string) (int64, error)
 }
 
 // Permits are the permit files of the pod's state directory
@@ -172,6 +173,18 @@ func (e *Exporter) Attach(ctx context.Context, vol *Volume) (string, error) {
 	}
 
 	return path, nil
+}
+
+// Allocation is how many bytes of a frozen layer's virtual range the
+// layer allocates, data and zero clusters alike, read by the pod
+// (docs/shared-lun-snapshots.md 8.2, before the job).
+func (e *Exporter) Allocation(ctx context.Context, image string) (int64, error) {
+	n, err := e.QSD.Allocation(ctx, image)
+	if err != nil {
+		return 0, fmt.Errorf("read the allocation of %s: %w", image, err)
+	}
+
+	return n, nil
 }
 
 // Standby gives the node the consumer's device without the image

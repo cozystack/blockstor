@@ -80,6 +80,9 @@ type fakeThin struct {
 	layers []supervisor.LayerGrowth
 	// merge is what the pod says about the daemon's merge job.
 	merge *supervisor.MergeStatus
+	// allocation is what the pod reads of a frozen layer's allocation, by
+	// image; nil fails the read.
+	allocation map[string]int64
 }
 
 func (f *fakeThin) Refuse(context.Context, string, int32) error {
@@ -197,6 +200,18 @@ func (f *fakeThin) Purge(context.Context, string, int32) (bool, error) {
 
 // Records lists the volume names the pod keeps records of.
 func (f *fakeThin) Records(context.Context) ([]string, error) { return f.records, nil }
+
+// Allocation answers the allocation set for the image, and records the
+// read.
+func (f *fakeThin) Allocation(_ context.Context, image string) (int64, error) {
+	f.events = append(f.events, "allocation "+image)
+
+	if f.allocation == nil {
+		return 0, errNoMap
+	}
+
+	return f.allocation[image], nil
+}
 
 // newThinEnv is newEnv with the volume made qcow2 and a thin data path.
 func newThinEnv(t *testing.T, cur crdv1alpha1.SharedVolumeAttach) (*env, *fakeThin) {

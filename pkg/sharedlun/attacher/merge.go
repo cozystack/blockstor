@@ -266,6 +266,77 @@ func layerReports(plan *mergePlan, prev *crdv1alpha1.ResourceSharedStatus, usage
 	return out
 }
 
+// baseEstimate is the writer's report of a commit's base H before the
+// job (8.2, before the job): once H's record names this writer and the
+// volume and the re-check passed, and before the volume's spec.merge is
+// written, the writer asks for H's last allocation plus what the commit
+// adds, C's allocated and zero clusters as the pod reads them, with the
+// metadata of that many clusters by Q3's formula. The coordinator
+// extends H to it, up to the volume's cap, and the controller writes
+// spec.merge only then. C is frozen, so an estimate once reported is
+// kept rather than read again. A read that fails is logged and the
+// report goes without it: the merge waits, the volume does not.
+func (a *Attacher) baseEstimate(ctx context.Context, sp *space, vol *crdv1alpha1.SharedVolume,
+	prev *crdv1alpha1.ResourceSharedStatus,
+) []crdv1alpha1.ResourceSharedLayerStatus {
+	if vol.Spec.Merge != nil {
+		return nil
+	}
+
+	chain := vol.Spec.Chain
+
+	for i := 0; i+1 < len(chain); i++ {
+		var item crdv1alpha1.SharedLayer
+
+		err := a.Client.Get(ctx, client.ObjectKey{Name: chain[i].Layer}, &item)
+		rec := item.Spec.Merge
+
+		if err != nil || rec == nil || rec.Role != crdv1alpha1.SharedLayerMergeRoleBase || rec.CloseGrowth {
+			continue
+		}
+
+		held, ok, err := a.recordAllows(ctx, vol, touched{id: chain[i].ID, role: crdv1alpha1.SharedLayerMergeRoleBase})
+		if err != nil || !ok || !held.Spec.Merge.Rechecked {
+			return nil
+		}
+
+		if last := layerOf(prev, chain[i].ID); last.RequestedPhysicalSizeKib > 0 {
+			return []crdv1alpha1.ResourceSharedLayerStatus{last}
+		}
+
+		return a.estimate(ctx, sp, held, &chain[i], &chain[i+1])
+	}
+
+	return nil
+}
+
+// estimate reads what a commit of into adds to base and reports the
+// size base asks for.
+func (a *Attacher) estimate(ctx context.Context, sp *space, held *crdv1alpha1.SharedLayer,
+	base, into *crdv1alpha1.SharedChainEntry,
+) []crdv1alpha1.ResourceSharedLayerStatus {
+	// The writer mapped the chain before its top in this pass.
+	image := "/dev/" + sp.vgName + "/" + into.LVName
+
+	allocated, err := a.Thin.Allocation(ctx, image)
+	if err != nil {
+		a.Log.Info("cannot estimate a commit; its merge waits", "layer", into.LVName, "error", err.Error())
+
+		return nil
+	}
+
+	baseKib := held.Status.AllocatedKib
+	if baseKib == 0 {
+		baseKib = sp.lvs[base.LVName].SizeKib
+	}
+
+	return []crdv1alpha1.ResourceSharedLayerStatus{{
+		ID:                       base.ID,
+		RequestedPhysicalSizeKib: baseKib + ceilKib(thin.Measure(allocated)),
+		AllocatedKib:             held.Status.AllocatedKib,
+	}}
+}
+
 // maxMergeMessage is the longest message a merge's report carries.
 const maxMergeMessage = 1024
 

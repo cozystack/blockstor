@@ -63,3 +63,43 @@ func TestHostProber(t *testing.T) {
 		t.Fatalf("all present: %+v", got)
 	}
 }
+
+// 8.2, before the job: the allocation of a frozen layer counts the
+// extents the image itself allocates, data and zero alike, and not
+// unallocated ones or a backing file's; a QEMU without "present" counts
+// data extents.
+func TestQemuImgAllocation(t *testing.T) {
+	t.Parallel()
+
+	exec := storage.NewFakeExec()
+	exec.Responses["qemu-img map --output=json -U -f qcow2 /dev/san_a/bsl_0000000b"] = storage.FakeResponse{
+		Stdout: []byte(`[
+{"start": 0, "length": 65536, "depth": 0, "present": true, "zero": false, "data": true, "offset": 327680},
+{"start": 65536, "length": 131072, "depth": 0, "present": true, "zero": true, "data": false},
+{"start": 196608, "length": 262144, "depth": 0, "present": false, "zero": true, "data": false},
+{"start": 458752, "length": 65536, "depth": 1, "present": true, "zero": false, "data": true}
+]`),
+	}
+	exec.Responses["qemu-img map --output=json -U -f qcow2 /dev/san_a/old"] = storage.FakeResponse{
+		Stdout: []byte(`[{"start": 0, "length": 65536, "depth": 0, "zero": false, "data": true},
+{"start": 65536, "length": 65536, "depth": 0, "zero": true, "data": false}]`),
+	}
+
+	img := server.QemuImg{Exec: exec}
+
+	got, err := img.Allocation(t.Context(), "/dev/san_a/bsl_0000000b")
+	if err != nil || got != 65536+131072 {
+		t.Fatalf("allocation %d, %v", got, err)
+	}
+
+	got, err = img.Allocation(t.Context(), "/dev/san_a/old")
+	if err != nil || got != 65536 {
+		t.Fatalf("allocation without present %d, %v", got, err)
+	}
+
+	exec.Responses["qemu-img map --output=json -U -f qcow2 /dev/san_a/bad"] = storage.FakeResponse{Stdout: []byte("not json")}
+
+	if _, err := img.Allocation(t.Context(), "/dev/san_a/bad"); err == nil {
+		t.Fatal("a map that is not JSON was read")
+	}
+}

@@ -54,6 +54,7 @@ var Modules = []string{"vdpa", "vduse", "virtio_vdpa"} //nolint:gochecknoglobals
 // Images formats new qcow2 images.
 type Images interface {
 	Create(ctx context.Context, path string, virtualBytes int64) error
+	Allocation(ctx context.Context, path string) (int64, error)
 }
 
 // QemuImg runs qemu-img.
@@ -73,6 +74,49 @@ func (q QemuImg) Create(ctx context.Context, path string, virtualBytes int64) er
 	}
 
 	return nil
+}
+
+// mapExtent is one extent of qemu-img map's JSON output.
+type mapExtent struct {
+	Length int64 `json:"length"`
+	Depth  int   `json:"depth"`
+	// Present is true for an extent allocated in the image or a backing
+	// file; nil from a QEMU older than 6.2, where Data stands in.
+	Present *bool `json:"present"`
+	Data    bool  `json:"data"`
+}
+
+// Allocation is how many bytes of the image's virtual range the image
+// itself allocates, data and zero clusters alike, as block-status reads
+// it through qemu-img map (docs/shared-lun-snapshots.md 8.2, before the
+// job). The image is read with -U: it is a frozen layer a daemon may
+// have open, and nothing writes it.
+func (q QemuImg) Allocation(ctx context.Context, path string) (int64, error) {
+	out, err := q.Exec.Run(ctx, "qemu-img", "map", "--output=json", "-U", "-f", "qcow2", path)
+	if err != nil {
+		return 0, fmt.Errorf("qemu-img map %s: %w", path, err)
+	}
+
+	var extents []mapExtent
+
+	err = json.Unmarshal(out, &extents)
+	if err != nil {
+		return 0, fmt.Errorf("read the map of %s: %w", path, err)
+	}
+
+	var total int64
+
+	for _, extent := range extents {
+		if extent.Depth != 0 {
+			continue
+		}
+
+		if extent.Present != nil && *extent.Present || extent.Present == nil && extent.Data {
+			total += extent.Length
+		}
+	}
+
+	return total, nil
 }
 
 // Health is the answer of GET /v1/health.
@@ -170,6 +214,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /v1/daemons/{name}", s.remove)
 	mux.HandleFunc("POST /v1/daemons/{name}/refuse", s.refuse)
 	mux.HandleFunc("POST /v1/images", s.format)
+	mux.HandleFunc("POST /v1/images/allocation", s.allocation)
 	mux.HandleFunc("POST /v1/handover/{name}", s.handOver)
 	mux.HandleFunc("GET /v1/ready", s.ready)
 	mux.HandleFunc("GET /v1/live", s.live)
@@ -378,6 +423,34 @@ func (s *Server) format(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// Allocated is the answer of POST /v1/images/allocation.
+type Allocated struct {
+	Path  string `json:"path"`
+	Bytes int64  `json:"bytes"`
+}
+
+// allocation answers how much of an image's virtual range the image
+// itself allocates.
+func (s *Server) allocation(w http.ResponseWriter, r *http.Request) {
+	var img Image
+
+	err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBodySize)).Decode(&img)
+	if err != nil || !filepath.IsAbs(img.Path) {
+		fail(w, http.StatusBadRequest, fmt.Errorf("an absolute path is expected: %w", err))
+
+		return
+	}
+
+	n, err := s.Images.Allocation(r.Context(), img.Path)
+	if err != nil {
+		fail(w, http.StatusInternalServerError, err)
+
+		return
+	}
+
+	answer(w, http.StatusOK, Allocated{Path: img.Path, Bytes: n})
 }
 
 // code maps the supervisor's errors to HTTP: what the caller asked for

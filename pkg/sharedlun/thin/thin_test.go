@@ -88,6 +88,12 @@ func (p *pod) List(context.Context) ([]supervisor.Status, error) {
 	return out, p.fail
 }
 
+func (p *pod) Allocation(_ context.Context, path string) (int64, error) {
+	p.log = append(p.log, "allocation "+path)
+
+	return 3 * gib, p.fail
+}
+
 func (p *pod) held(name string) string {
 	ok, _ := p.perms.Held(name)
 	if ok {
@@ -370,3 +376,23 @@ func TestPurgeReportsTheRecord(t *testing.T) {
 		t.Fatalf("left %v, %v without the record", left, err)
 	}
 }
+
+// 8.2, before the job: the pod reads the allocation of a frozen layer.
+func TestAllocationAsksThePod(t *testing.T) {
+	t.Parallel()
+
+	exp, p := setup(t)
+
+	got, err := exp.Allocation(t.Context(), "/dev/san_a/bsl_0000000b")
+	if err != nil || got != 3*gib || !slices.Equal(p.log, []string{"allocation /dev/san_a/bsl_0000000b"}) {
+		t.Fatalf("allocation %d, %v, log %v", got, err, p.log)
+	}
+
+	p.fail = errPodDown
+
+	if _, err := exp.Allocation(t.Context(), "/dev/san_a/bsl_0000000b"); err == nil {
+		t.Fatal("a failed read was not an error")
+	}
+}
+
+var errPodDown = errors.New("the pod is down")

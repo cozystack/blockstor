@@ -306,6 +306,12 @@ func (i *images) Create(_ context.Context, path string, _ int64) error {
 	return nil
 }
 
+func (i *images) Allocation(_ context.Context, path string) (int64, error) {
+	i.got = append(i.got, path)
+
+	return int64(len(path)) << 20, nil
+}
+
 type prober struct{ health server.Health }
 
 func (p prober) Probe(context.Context) server.Health { return p.health }
@@ -631,6 +637,23 @@ func TestStandby(t *testing.T) {
 	want := []string{"attach image", "dm create", "quit", "attach image"}
 	if got := r.node.seen(); !slices.Equal(got, want) {
 		t.Fatalf("events %v, want %v", got, want)
+	}
+}
+
+// 8.2, before the job: the pod answers how much of a frozen layer's
+// range the layer allocates; a relative path is refused.
+func TestTheAllocationOfAnImage(t *testing.T) {
+	t.Parallel()
+
+	r := serve(t, server.Health{})
+
+	got, err := r.cli.Allocation(t.Context(), "/dev/san_a/bsl_0000000b")
+	if err != nil || got != int64(len("/dev/san_a/bsl_0000000b"))<<20 {
+		t.Fatalf("allocation %d, %v", got, err)
+	}
+
+	if _, err := r.cli.Allocation(t.Context(), "relative"); status(t, err) != http.StatusBadRequest {
+		t.Fatalf("relative path: %v", err)
 	}
 }
 

@@ -113,6 +113,7 @@ type Thin interface {
 	Refuse(ctx context.Context, rdName string, vn int32) error
 	Purge(ctx context.Context, rdName string, vn int32) (bool, error)
 	Records(ctx context.Context) ([]string, error)
+	Allocation(ctx context.Context, image string) (int64, error)
 }
 
 // Result says what the caller does next.
@@ -1019,7 +1020,9 @@ func (a *Attacher) keepThin(ctx context.Context, res *crdv1alpha1.Resource, sp *
 	}
 
 	report := activeReport(&prev, vol, vn, logical.SizeKib, &usage, allocatedKib)
-	report.Layers = layerReports(plan, &prev, &usage, refreshed)
+	// The job's reports, or before the job the base's estimate: one of
+	// them is empty.
+	report.Layers = append(layerReports(plan, &prev, &usage, refreshed), a.baseEstimate(ctx, sp, vol, &prev)...)
 
 	// Reported as a local STORAGE-only volume, as for raw (D38): the
 	// device and the size the consumer sees, no DRBD disk state, and as
