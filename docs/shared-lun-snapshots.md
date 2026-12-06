@@ -77,6 +77,9 @@ Three consequences shape the design. A snapshot routinely outlives its source vo
   - `blockdev-snapshot` refuses an overlay that already has a backing or is in use, moves every parent of the old node, the export included, onto the overlay (`bdrv_append`), and reopens the old node read-only when it commits, ignoring an error of that reopen (`external_snapshot_commit`, `blockdev.c`). It refuses a node that a block job holds (`bdrv_op_is_blocked(..., BLOCK_OP_TYPE_EXTERNAL_SNAPSHOT)`; `block_job_add_bdrv` blocks every operation on the job's nodes, `blockjob.c`).
   - `block-stream` copies into its target and only then changes the target's backing and writes the new backing link into the target's header, `s->backing_file_str` if given, else the base's filename (`stream_prepare`, `block/stream.c`); it puts a copy-on-read filter over the target for its duration.
   - `block-commit` below the top copies the top of the range into the base and then drops the range from the graph; dropping it rewrites the backing link in the header of the layer above the range, which QEMU reopens read-write for that write if it was read-only, and reopens read-only again afterwards (`bdrv_drop_intermediate`, `bdrv_backing_update_filename`, `block.c`).
+- **`qemu-storage-daemon` 9.2.3**, run by the supervisor's tests (`pkg/qsd/qmp`, `pkg/qsd/supervisor`, the tests named `TestQEMU*`):
+  - `query-named-block-nodes` while a concluded `block-stream` job is not dismissed kills the daemon with SIGSEGV, five times out of five; after `block-job-dismiss` it answers. A concluded `block-commit` job and `query-blockstats` do not crash it.
+  - After a stream with a base node the streamed layer's nodes stay in the graph, named; `blockdev-del` of its format node and then its protocol node removes them.
 - **The LVM+qcow2 CSI driver article** that phase 2 cites (https://blog.deckhouse.io/lvm-qcow-csi-driver-shared-san-kubernetes-81455201590e) proposes snapshots as chains; phase 2 attributes nothing more to it, and neither does this document.
 
 ## 3. The model
@@ -404,6 +407,15 @@ As a second line, every layer carries `status.writeGeneration`, which the coordi
 
 **Space before a merge.** A stream needs up to H's allocated size more in the top, a commit up to the estimate above in H, and both give back a whole LV afterwards. The controller starts a merge only when the space's free capacity exceeds that amount plus the growth reserve of phase 2's QN5; otherwise the layer carries `MergeWaiting` with the reason. A stream grows the top through phase 2's round trip (its 7.1 to 7.3): the job's writes pass the write threshold of the top's protocol node like the consumer's. A stream is not held by the suspend of the consumer's device, which sits above the daemon, so the supervisor pauses the volume's jobs (`block-job-pause`) whenever it suspends the device for growth and resumes them with it; a stream also runs with `on-error: stop`. A stream never takes the top past its cap (phase 2, Q3), since a top over its chain never holds more than a fully allocated image.
 
+**What the supervisor does with a job.** The volume's `spec.merge`, passed in the `PUT` of the volume (5.2), starts the job only when the daemon runs the recorded graph and the merge fits it: a stream names the last layer of the chain, a commit names a layer and the one right above it. The supervisor follows the job in its convergence loop, with `query-block-jobs`:
+
+- a concluded job is dismissed first, then read: QEMU 9.2 crashes on a read of the graph while a concluded stream waits (2.3);
+- a job that ended with an error, or that the record no longer asks for and that was cancelled, leaves the graph as it was; a failed merge is started again after ten retry intervals, from the beginning;
+- a completed job's merged layer (H for a stream, C for a commit) is deleted from the daemon's graph with `blockdev-del`, and the live graph is checked against the record less that layer. If the check fails the daemon quits and is revived on the record, which is correct by rule 3;
+- the daemon then runs ahead of the record until the controller drops the layer from the chain; the supervisor neither restarts it nor starts the merge again meanwhile, and reports the merge `done` in its status with the job's progress while it runs;
+- a job QEMU stopped with `on-error: stop` is resumed once the LV it writes grew, never before;
+- the job is paused whenever the consumer's device is suspended for growth, and resumed after the device.
+
 **When a merge does not run.** A merge does not start on a `Freezing` layer, while the volume has two nodes attached (S3, S7), while a snapshot of the volume is pending, while any touched layer carries another merge's record, or while a `mergeHold` on it has not expired. A takeover ends it; a snapshot, a join and a restore that adds a holder cancel it first (S23, S25).
 
 | Option | Why not |
@@ -618,6 +630,8 @@ Stacked on phase 2, numbered as phase 1's stage 6 so that stage numbers mean the
 | 6.5 Migration with a chain | S19 (C12) | the stall of a migration does not grow with the chain | Z7 |
 
 Known gap of stage 6.3, left for later stages: a cut across running volumes written on several nodes answers 501 (S24, section 21). A take that times out after the writer switched no longer leaves its layer `Freezing` for good: the layer controller settles it once the writers report past it (5.2).
+
+Stage 6.4 so far: the supervisor runs, follows, pauses and resumes the job of a volume's `spec.merge` (8.2, what the supervisor does with a job). The records of S25, the re-check, the permissions, `status.writeGeneration`, H's growth under a commit with its `layers[]` report, and the controller's scheduling and result are not written yet.
 
 Until stage 6.4, deleting a snapshot or a volume leaves hidden layers that only go when nothing depends on them; that is safe and costs space, and the stage that makes it cheap follows. After stage 6.4, hidden layers of volumes that are never attached stay until section 21.
 
