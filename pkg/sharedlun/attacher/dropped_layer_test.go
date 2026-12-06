@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	"github.com/cozystack/blockstor/pkg/qsd/supervisor"
@@ -49,32 +50,126 @@ func TestTheWriterUnmapsADroppedLayerBeforeItsReport(t *testing.T) {
 	}
 }
 
-// M1: a dropped layer a daemon still has open stays, and nothing goes
-// while the writer's daemon does not run the recorded graph.
+// M1: a dropped layer a daemon still has open, or a recorded graph
+// opens, stays, and nothing goes while the writer's daemon does not run
+// the recorded graph. Review r2 MINOR 2: the report does not name the
+// epoch, so it does not confirm the drop, while such a layer stays.
 func TestTheWriterKeepsALayerTheGraphMayStillRead(t *testing.T) {
 	t.Parallel()
 
 	for name, tc := range map[string]struct {
-		open  bool
-		graph *supervisor.Graph
+		open     bool
+		recorded bool
+		graph    *supervisor.Graph
 	}{
-		"open":   {open: true},
-		"behind": {graph: &supervisor.Graph{Top: "/dev/vg/old", Live: true}},
+		"open":     {open: true},
+		"recorded": {recorded: true},
+		"behind":   {graph: &supervisor.Graph{Top: "/dev/vg/old", Live: true}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
 			e, fake := newThinEnv(t, crdv1alpha1.SharedVolumeAttach{Epoch: 3, Nodes: []string{self}, WriterNode: self})
 			chained(t, e)
+
+			if got := e.syncThin(t); got.ObservedEpoch != 3 {
+				t.Fatalf("before: %+v", got)
+			}
+
+			// A merge's result drops D under a new epoch.
 			dropped(e, tc.open)
+			nextEpoch(t, e)
 			fake.graph = tc.graph
 
-			e.syncThin(t)
+			if tc.recorded {
+				fake.recorded = []string{"/dev/" + vgName + "/" + layer.LVName(layerD)}
+			}
+
+			if got := e.syncThin(t); got.ObservedEpoch == 4 {
+				t.Fatalf("the report names the epoch: %+v", got)
+			}
 
 			if lv, _ := e.lvm.LV(layer.LVName(layerD)); !lv.Active {
 				t.Fatalf("the layer was unmapped: %v", e.lvm.Commands())
 			}
 		})
+	}
+}
+
+// release moves the volume's attach to epoch 4 with this node
+// releasing, and runs the pass that releases it.
+func release(t *testing.T, e *env) {
+	t.Helper()
+
+	var vol crdv1alpha1.SharedVolume
+
+	if err := e.cli.Get(t.Context(), client.ObjectKey{Name: volKey}, &vol); err != nil {
+		t.Fatal(err)
+	}
+
+	vol.Spec.Attach = crdv1alpha1.SharedVolumeAttach{
+		Epoch: 4, Releasing: []crdv1alpha1.SharedVolumeRelease{{Node: self, SinceEpoch: 4}},
+	}
+
+	if err := e.cli.Update(t.Context(), &vol); err != nil {
+		t.Fatal(err)
+	}
+
+	result, err := e.sync(t)
+	if err != nil || !result.Released {
+		t.Fatalf("release: %+v %v", result, err)
+	}
+}
+
+// C4, C5: a release keeps a layer of the chain that a recorded graph
+// still opens.
+func TestAReleaseKeepsAChainLayerARecordOpens(t *testing.T) {
+	t.Parallel()
+
+	e, fake := newThinEnv(t, crdv1alpha1.SharedVolumeAttach{Epoch: 3, Nodes: []string{self}, WriterNode: self})
+	chained(t, e)
+	e.syncThin(t)
+
+	fake.recorded = []string{"/dev/" + vgName + "/" + layer.LVName(layerB)}
+
+	release(t, e)
+
+	if lv, _ := e.lvm.LV(layer.LVName(layerB)); !lv.Active {
+		t.Fatalf("a layer a record opens was unmapped: %v", e.lvm.Commands())
+	}
+}
+
+// nextEpoch moves the volume's attach to the next epoch, its nodes kept.
+func nextEpoch(t *testing.T, e *env) {
+	t.Helper()
+
+	var vol crdv1alpha1.SharedVolume
+
+	if err := e.cli.Get(t.Context(), client.ObjectKey{Name: volKey}, &vol); err != nil {
+		t.Fatal(err)
+	}
+
+	vol.Spec.Attach.Epoch++
+
+	if err := e.cli.Update(t.Context(), &vol); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Review r2 MINOR 1: a release unmaps a layer a merge's result dropped
+// from the chain before the pass that would have unmapped it: the
+// release confirms the drop as well.
+func TestAReleaseUnmapsALayerTheChainDropped(t *testing.T) {
+	t.Parallel()
+
+	e, _ := newThinEnv(t, crdv1alpha1.SharedVolumeAttach{Epoch: 3, Nodes: []string{self}, WriterNode: self})
+	chained(t, e)
+	e.syncThin(t)
+	dropped(e, false)
+	release(t, e)
+
+	if lv, _ := e.lvm.LV(layer.LVName(layerD)); lv.Active {
+		t.Fatalf("the dropped layer is still mapped: %v", e.lvm.Commands())
 	}
 }
 

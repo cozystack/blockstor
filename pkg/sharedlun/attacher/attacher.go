@@ -876,7 +876,7 @@ func (a *Attacher) standby(ctx context.Context, res *crdv1alpha1.Resource, sp *s
 
 	// The standby's record names the new chain: what it dropped goes
 	// (7.2).
-	err = a.unmapDropped(ctx, sp, vol)
+	_, err = a.unmapDropped(ctx, sp, vol)
 	if err != nil {
 		return err
 	}
@@ -1110,7 +1110,17 @@ func (a *Attacher) runsTheGraph(ctx context.Context, sp *space, vol *crdv1alpha1
 		return false, nil
 	}
 
-	return true, a.unmapDropped(ctx, sp, vol)
+	kept, err := a.unmapDropped(ctx, sp, vol)
+	if err != nil || len(kept) == 0 {
+		return err == nil, err
+	}
+
+	// The report would confirm the drop while the layer stays mapped
+	// (review r2 MINOR 2).
+	a.Log.Info("not reporting the epoch: a layer the chain dropped stays mapped", "resource", rdName,
+		"volume", vn, "epoch", vol.Spec.Attach.Epoch, "layers", kept)
+
+	return false, nil
 }
 
 // graphBehind says why the writer's report must not name the volume's

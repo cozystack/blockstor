@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -189,25 +190,31 @@ func (a *Attacher) refreshShort(ctx context.Context, sp *space, frozen *vg.LVInf
 }
 
 // unmapChain unmaps the layers of the volume's chain that no other
-// volume this node holds lists (S13, C17), on a direct read. Without the
-// volume's object its chain is not known, and every closed layer no held
-// volume lists goes.
+// volume this node holds lists (S13, C17), on a direct read, and the
+// closed frozen layers no held volume lists or recorded graph opens:
+// a merge's result may have dropped one from the chain before the pass
+// that unmaps it, and the release confirms the drop too (review r2
+// MINOR 1). Without the volume's object its chain is not known, and
+// every closed layer no held volume lists goes.
 func (a *Attacher) unmapChain(ctx context.Context, sp *space, vol *crdv1alpha1.SharedVolume) error {
 	if vol == nil {
-		return a.unmapDropped(ctx, sp, nil)
+		_, err := a.unmapDropped(ctx, sp, nil)
+
+		return err
 	}
 
-	if len(vol.Spec.Chain) == 0 {
+	dropped := droppedLayers(sp, vol)
+	if len(vol.Spec.Chain) == 0 && len(dropped) == 0 {
 		return nil
 	}
 
-	needed, err := a.heldLayers(ctx, sp, vol.Name)
+	chains, recorded, err := a.heldSplit(ctx, sp, vol.Name)
 	if err != nil {
 		return err
 	}
 
 	for _, entry := range slices.Backward(vol.Spec.Chain) {
-		if needed[entry.LVName] || !sp.lvs[entry.LVName].Active {
+		if chains[entry.LVName] || recorded[entry.LVName] || !sp.lvs[entry.LVName].Active {
 			continue
 		}
 
@@ -217,22 +224,42 @@ func (a *Attacher) unmapChain(ctx context.Context, sp *space, vol *crdv1alpha1.S
 		}
 	}
 
-	return nil
+	_, err = a.unmapUnheld(ctx, sp, dropped, chains, recorded)
+
+	return err
 }
 
 // unmapDropped unmaps the frozen layers this node maps that no volume it
 // holds lists any more and that nothing has open: the layers a merge's
 // result dropped from vol's chain once its daemon runs the new graph
 // (7.2, C17), before the report that confirms their release. Without
-// vol, as when the volume's object is gone, every such layer goes. A
-// layer a daemon still has open, as another volume's whose graph has not
-// switched yet, stays. The direct read of the held chains is made only
-// when there is a candidate.
-func (a *Attacher) unmapDropped(ctx context.Context, sp *space, vol *crdv1alpha1.SharedVolume) error {
-	var candidates []string
+// vol, as when the volume's object is gone, every such layer goes. It
+// returns the dropped layers that stay mapped although no held volume
+// lists them, because a daemon has one open or a recorded graph opens
+// it: a report must not confirm the drop while one stays (review r2
+// MINOR 2). The direct read of the held chains is made only when there
+// is a candidate.
+func (a *Attacher) unmapDropped(ctx context.Context, sp *space, vol *crdv1alpha1.SharedVolume) ([]string, error) {
+	dropped := droppedLayers(sp, vol)
+	if len(dropped) == 0 {
+		return nil, nil
+	}
+
+	chains, recorded, err := a.heldSplit(ctx, sp, "")
+	if err != nil {
+		return nil, err
+	}
+
+	return a.unmapUnheld(ctx, sp, dropped, chains, recorded)
+}
+
+// droppedLayers are the active frozen layers this node maps that vol's
+// chain does not list, sorted; every active frozen layer without vol.
+func droppedLayers(sp *space, vol *crdv1alpha1.SharedVolume) []string {
+	var out []string
 
 	for name, logical := range sp.lvs {
-		if !logical.Active || logical.Open || !hasTagPrefix(&logical, layer.TagLayerPrefix) {
+		if !logical.Active || !hasTagPrefix(&logical, layer.TagLayerPrefix) {
 			continue
 		}
 
@@ -240,32 +267,36 @@ func (a *Attacher) unmapDropped(ctx context.Context, sp *space, vol *crdv1alpha1
 			continue
 		}
 
-		candidates = append(candidates, name)
+		out = append(out, name)
 	}
 
-	if len(candidates) == 0 {
-		return nil
-	}
+	slices.Sort(out)
 
-	needed, err := a.heldLayers(ctx, sp, "")
-	if err != nil {
-		return err
-	}
+	return out
+}
 
-	slices.Sort(candidates)
+// unmapUnheld unmaps the layers of names that no held volume lists, no
+// recorded graph opens and nothing has open, and returns those that stay
+// for a recorded graph or an open: a layer a held volume lists stays and
+// is not returned.
+func (a *Attacher) unmapUnheld(ctx context.Context, sp *space, names []string, chains, recorded map[string]bool,
+) ([]string, error) {
+	var kept []string
 
-	for _, name := range candidates {
-		if needed[name] {
-			continue
+	for _, name := range names {
+		switch {
+		case chains[name]:
+		case recorded[name] || sp.lvs[name].Open:
+			kept = append(kept, name)
+		default:
+			err := a.LVM.LVDeactivate(ctx, sp.vgName, sp.devs, name)
+			if err != nil {
+				return kept, fmt.Errorf("deactivate the dropped layer %s/%s: %w", sp.vgName, name, err)
+			}
 		}
-
-		err = a.LVM.LVDeactivate(ctx, sp.vgName, sp.devs, name)
-		if err != nil {
-			return fmt.Errorf("deactivate the dropped layer %s/%s: %w", sp.vgName, name, err)
-		}
 	}
 
-	return nil
+	return kept, nil
 }
 
 // heldLayers reads the space's volumes directly and returns the LVs of
@@ -273,17 +304,32 @@ func (a *Attacher) unmapDropped(ctx context.Context, sp *space, vol *crdv1alpha1
 // for the volume called except, and the LVs of the graphs this node's
 // supervisor recorded (C4, C5).
 func (a *Attacher) heldLayers(ctx context.Context, sp *space, except string) (map[string]bool, error) {
+	chains, recorded, err := a.heldSplit(ctx, sp, except)
+	if err != nil {
+		return nil, err
+	}
+
+	maps.Copy(chains, recorded)
+
+	return chains, nil
+}
+
+// heldSplit is heldLayers in two: the LVs the held chains list, and the
+// LVs the recorded graphs open.
+func (a *Attacher) heldSplit(ctx context.Context, sp *space, except string) (map[string]bool, map[string]bool, error) {
 	var list crdv1alpha1.SharedVolumeList
 
 	err := a.Reader.List(ctx, &list)
 	if err != nil {
-		return nil, fmt.Errorf("list shared volumes: %w", err)
+		return nil, nil, fmt.Errorf("list shared volumes: %w", err)
 	}
 
-	out, err := a.recordedLayers(ctx, sp.vgName)
+	recorded, err := a.recordedLayers(ctx, sp.vgName)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
+
+	chains := map[string]bool{}
 
 	for i := range list.Items {
 		held := &list.Items[i]
@@ -293,11 +339,11 @@ func (a *Attacher) heldLayers(ctx context.Context, sp *space, except string) (ma
 		}
 
 		for _, entry := range held.Spec.Chain {
-			out[entry.LVName] = true
+			chains[entry.LVName] = true
 		}
 	}
 
-	return out, nil
+	return chains, recorded, nil
 }
 
 // recordedLayers is the LVs of the VG vgName that a graph this node's
