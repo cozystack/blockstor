@@ -20,7 +20,7 @@ const cutID = "c0ffee00"
 func newCut(node string) *take.Cut {
 	return &take.Cut{
 		ID: cutID, Node: node, Volumes: []string{vname, "pvc-2-00000"},
-		Deadline: time.Date(2026, 12, 5, 12, 2, 0, 0, time.UTC),
+		Deadline: time.Now().Add(take.CutDeadline).UTC().Truncate(time.Second),
 	}
 }
 
@@ -28,7 +28,7 @@ func newCut(node string) *take.Cut {
 func cutStep(t *testing.T, st *store.InMemory, writer *writerReport, plan take.Plan, cut *take.Cut) (take.Result, error) {
 	t.Helper()
 
-	return take.Step(t.Context(), st, writer.reports, vname, plan, cut) //nolint:wrapcheck // the step's own answer
+	return take.Step(t.Context(), st, writer.reports, vname, plan, cut, time.Now()) //nolint:wrapcheck // the step's own answer
 }
 
 const other = "pvc-2-00000"
@@ -204,6 +204,38 @@ func TestATakeInACutOfAnotherNodeFails(t *testing.T) {
 	otherOfTheCut(t, st, true)
 	vol := volume(t, st)
 	cut := newCut("node-b")
+	writer := &writerReport{epoch: 3, top: idA}
+
+	plan, err := take.NewPlan(&vol, ids())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := cutStep(t, st, writer, plan, cut); err != nil {
+		t.Fatal(err)
+	}
+
+	created(t, st, plan.Next)
+
+	if _, err := cutStep(t, st, writer, plan, cut); !errors.Is(err, take.ErrFailed) {
+		t.Fatalf("err = %v", err)
+	}
+
+	if after := volume(t, st); after.Spec.Top.ID != idA || after.Spec.Cut != nil {
+		t.Fatalf("switched: %+v", after.Spec)
+	}
+}
+
+// S24, review r2 MINOR 8: a switch in a cut is not written once too
+// little of the cut is left for its writer to run it in the cut.
+func TestATakeInACutPastItsDeadlineFails(t *testing.T) {
+	t.Parallel()
+
+	st := setup(t, attached)
+	otherOfTheCut(t, st, true)
+	vol := volume(t, st)
+	cut := newCut("node-a")
+	cut.Deadline = time.Now().Add(take.CutSwitchMargin / 2)
 	writer := &writerReport{epoch: 3, top: idA}
 
 	plan, err := take.NewPlan(&vol, ids())

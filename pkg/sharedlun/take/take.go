@@ -159,10 +159,10 @@ type Result struct {
 // with the layer once the volume's record holds it and no node writes
 // the layer any more, not Done while a step waits for the coordinator or
 // for the volume's nodes, and an error wrapping ErrFailed or ErrInUse
-// when the take cannot complete. A volume of cut switches in it (S24);
-// a nil cut has none.
+// when the take cannot complete. A volume of cut switches in it (S24),
+// while enough of the cut is left at now; a nil cut has none.
 func Step(ctx context.Context, shared store.SharedStore, reports ReportsFunc, name string, plan Plan,
-	cut *Cut,
+	cut *Cut, now time.Time,
 ) (Result, error) {
 	vol, err := shared.SharedVolumes().Get(ctx, name)
 	if err != nil {
@@ -198,7 +198,7 @@ func Step(ctx context.Context, shared store.SharedStore, reports ReportsFunc, na
 		return Result{}, err
 	}
 
-	return switchTop(ctx, shared, reports, name, plan, frozen, cut)
+	return switchTop(ctx, shared, reports, name, plan, frozen, cut, now)
 }
 
 // switchable reports whether the switch of plan can be written now: the
@@ -482,7 +482,7 @@ func backing(vol *crdv1alpha1.SharedVolume) string {
 // pristine only when no node is attached (S9), and a volume of the cut
 // carries it (S24); then the check of S22.
 func switchTop(ctx context.Context, shared store.SharedStore, reports ReportsFunc, name string, plan Plan,
-	frozen string, cut *Cut,
+	frozen string, cut *Cut, now time.Time,
 ) (Result, error) {
 	written, err := shared.SharedVolumes().UpdateChain(ctx, name, func(fresh *crdv1alpha1.SharedVolume) (store.ChainWrite, bool, error) {
 		next := store.ChainOf(fresh)
@@ -509,6 +509,11 @@ func switchTop(ctx context.Context, shared store.SharedStore, reports ReportsFun
 		next.Attach.Epoch++
 
 		if cut.has(name) {
+			if !cut.open(now) {
+				return next, false, fmt.Errorf("%w: the cut %s is too close to its deadline to switch %s in it",
+					ErrFailed, cut.ID, name)
+			}
+
 			if !naming.Same(fresh.Spec.Attach.WriterNode, cut.Node) {
 				return next, false, fmt.Errorf("%w: %s is no longer written on %s, the node of its cut", ErrFailed, name, cut.Node)
 			}

@@ -24,6 +24,7 @@ import (
 	"bytes"
 	"context"
 	"testing"
+	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -66,7 +67,7 @@ func TestSharedTakeOfAPhaseTwoVolume(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if res, err := take.Step(ctx, st, noReports, vol.Name, plan, nil); err != nil || res.Done {
+	if res, err := take.Step(ctx, st, noReports, vol.Name, plan, nil, time.Now()); err != nil || res.Done {
 		t.Fatalf("ask: %+v, %v", res, err)
 	}
 
@@ -78,7 +79,7 @@ func TestSharedTakeOfAPhaseTwoVolume(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	res, err := take.Step(ctx, st, noReports, vol.Name, plan, nil)
+	res, err := take.Step(ctx, st, noReports, vol.Name, plan, nil, time.Now())
 	if err != nil || !res.Done {
 		t.Fatalf("switch: %+v, %v", res, err)
 	}

@@ -104,6 +104,11 @@ func (r *SharedSnapshotReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	}
 
 	if !done {
+		err = r.cutFailed(ctx, &snap, cut)
+		if err != nil {
+			return r.fail(ctx, &snap, plans, cut, err)
+		}
+
 		if r.now().After(snap.CreationTimestamp.Add(sharedTakeDeadline)) {
 			return r.fail(ctx, &snap, plans, cut,
 				fmt.Errorf("%w: the take did not complete in %s", take.ErrFailed, sharedTakeDeadline))
@@ -136,6 +141,35 @@ func sharedCut(snap *blockstoriov1alpha1.Snapshot) (*take.Cut, error) {
 	}
 
 	return take.ParseCut(value)
+}
+
+// cutFailed fails a take that waits on a cut another snapshot of which
+// already failed: that snapshot took its next tops back, so the cut
+// would never be ready and the take would wait out its deadline.
+func (r *SharedSnapshotReconciler) cutFailed(ctx context.Context, snap *blockstoriov1alpha1.Snapshot, cut *take.Cut) error {
+	if cut == nil {
+		return nil
+	}
+
+	var list blockstoriov1alpha1.SnapshotList
+
+	err := r.List(ctx, &list)
+	if err != nil {
+		return fmt.Errorf("list the snapshots of the cut %s: %w", cut.ID, err)
+	}
+
+	for i := range list.Items {
+		other := &list.Items[i]
+		if other.Name == snap.Name || !slices.ContainsFunc(other.Status.Flags, isSnapshotFailureFlag) {
+			continue
+		}
+
+		if theirs, err := sharedCut(other); err == nil && theirs != nil && theirs.ID == cut.ID {
+			return fmt.Errorf("%w: the snapshot %s of the cut %s failed", take.ErrFailed, other.Spec.SnapshotName, cut.ID)
+		}
+	}
+
+	return nil
 }
 
 // clearCut takes the cut off the records of the snapshot's volumes.
@@ -228,7 +262,7 @@ func (r *SharedSnapshotReconciler) step(ctx context.Context, snap *blockstoriov1
 	done := true
 
 	for _, vn := range slices.Sorted(maps.Keys(plans)) {
-		res, err := take.Step(ctx, r.Shared, r.reports, store.SharedVolumeName(snap.Spec.ResourceDefinitionName, vn), plans[vn], cut)
+		res, err := take.Step(ctx, r.Shared, r.reports, store.SharedVolumeName(snap.Spec.ResourceDefinitionName, vn), plans[vn], cut, r.now())
 		if err != nil {
 			return nil, false, fmt.Errorf("volume %d: %w", vn, err)
 		}

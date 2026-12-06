@@ -37,6 +37,12 @@ import (
 // the take it belongs to has (the controller's sharedTakeDeadline).
 const CutDeadline = 2 * time.Minute
 
+// CutSwitchMargin is how much of a cut must be left for a switch in it
+// to be written: the writer runs a cut only before its deadline, and a
+// switch it reads later runs alone, so the take would fail after its
+// chain write.
+const CutSwitchMargin = 10 * time.Second
+
 // Cut is the cut of a group snapshot (docs/shared-lun-snapshots.md
 // S24): the running qcow2 volumes of the group, all written on Node,
 // switch to their new tops under one suspend of their devices. It is
@@ -78,6 +84,11 @@ func ParseCut(value string) (*Cut, error) {
 // has none.
 func (c *Cut) has(name string) bool {
 	return c != nil && slices.Contains(c.Volumes, name)
+}
+
+// open reports whether a switch in the cut may still be written at now.
+func (c *Cut) open(now time.Time) bool {
+	return now.Add(CutSwitchMargin).Before(c.Deadline)
 }
 
 // record is the cut as the volume's record carries it.

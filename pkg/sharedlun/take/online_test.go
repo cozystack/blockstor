@@ -5,6 +5,7 @@ package take_test
 import (
 	"context"
 	"testing"
+	"time"
 
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	"github.com/cozystack/blockstor/pkg/sharedlun/attach"
@@ -39,7 +40,7 @@ func attached(v *crdv1alpha1.SharedVolume) {
 func onlineStep(t *testing.T, st *store.InMemory, writer *writerReport, plan take.Plan) take.Result {
 	t.Helper()
 
-	res, err := take.Step(t.Context(), st, writer.reports, vname, plan, nil)
+	res, err := take.Step(t.Context(), st, writer.reports, vname, plan, nil, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
