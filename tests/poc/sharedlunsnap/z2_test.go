@@ -30,13 +30,12 @@ import (
 // the block graph, headers without backing links.
 //
 //   - reads go through the chain: B (bottom), M over B, T (top) over M;
-//   - block-stream of M into T with an explicit backing-file string, and
-//     what it writes into T's header;
-//   - an intermediate block-commit of M into B with an explicit
-//     backing-file string, and what it writes into the header of the
-//     layer above M;
-//   - a layer opened without an explicit backing fails instead of
-//     following its header (S4's blockstor-layer:<id>).
+//   - block-stream of M into T without a backing-file string: QEMU
+//     writes the base's path into T's header (2.3);
+//   - an intermediate block-commit of M into B without a backing-file
+//     string: QEMU writes B's path into the header of the layer above M;
+//   - the backing given in the graph decides what a layer reads, whatever
+//     its header names (S4: the link in a header is never read).
 //
 // Layout: 1 MiB of 0x11 in B at 0, 1 MiB of 0x22 in M at 1 MiB, 1 MiB of
 // 0x33 in T at 2 MiB; 3 MiB to 4 MiB reads zeros.
@@ -48,15 +47,16 @@ func TestZ2ChainInTheGraphOnly(t *testing.T) {
 		d := buildChain(t, dir, img)
 
 		d.must("block-stream", map[string]any{
-			"job-id": "stream", "device": "fmt-t", "base-node": "fmt-b",
-			"backing-file": "blockstor-layer:b", "auto-dismiss": false,
+			"job-id": "stream", "device": "fmt-t", "base-node": "fmt-b", "auto-dismiss": false,
 		})
 
 		if errText := d.waitJob("stream"); errText != "" {
 			t.Fatalf("block-stream failed: %s", errText)
 		}
 
-		t.Logf("after the stream: T's header names %q (want blockstor-layer:b)", headerBacking(t, img("t")))
+		if got := headerBacking(t, img("t")); got != img("b") {
+			t.Errorf("after the stream: T's header names %q, want the base's path %q", got, img("b"))
+		}
 
 		backing := d.nodes()["fmt-t"]["backing_file"]
 		t.Logf("after the stream: fmt-t's backing_file in the graph is %v", backing)
@@ -68,16 +68,16 @@ func TestZ2ChainInTheGraphOnly(t *testing.T) {
 		d := buildChain(t, dir, img)
 
 		d.must("block-commit", map[string]any{
-			"job-id": "commit", "device": "fmt-t", "top-node": "fmt-m", "base-node": "fmt-b",
-			"backing-file": "blockstor-layer:b", "auto-dismiss": false,
+			"job-id": "commit", "device": "fmt-t", "top-node": "fmt-m", "base-node": "fmt-b", "auto-dismiss": false,
 		})
 
 		if errText := d.waitJob("commit"); errText != "" {
 			t.Fatalf("block-commit failed: %s", errText)
 		}
 
-		t.Logf("after the commit: T's header names %q (want blockstor-layer:b)", headerBacking(t, img("t")))
-		t.Logf("after the commit: B's header names %q (want empty)", headerBacking(t, img("b")))
+		if got := headerBacking(t, img("t")); got != img("b") {
+			t.Errorf("after the commit: T's header names %q, want the base's path %q", got, img("b"))
+		}
 
 		if got := headerBacking(t, img("b")); got != "" {
 			t.Errorf("the commit wrote a backing link into the base: %q", got)
@@ -91,35 +91,15 @@ func TestZ2ChainInTheGraphOnly(t *testing.T) {
 		readPattern(t, "driver=qcow2,file.filename="+img("b"), 0x22, mib, mib)
 	})
 
-	t.Run("no-explicit-backing", func(t *testing.T) {
+	t.Run("header-not-read", func(t *testing.T) {
 		buildFiles(t, img)
 
-		// Write the blockstor string into T's header as a stream would.
-		run(t, "qemu-img", "rebase", "-u", "-f", "qcow2", "-F", "qcow2", "-b", "blockstor-layer:m", img("t"))
+		// T's header names a layer that does not exist; the graph gives
+		// its backing explicitly.
+		run(t, "qemu-img", "rebase", "-u", "-f", "qcow2", "-F", "qcow2", "-b", img("gone"), img("t"))
 
-		out, err := try("qemu-io", "-f", "qcow2", "-c", "read 0 4k", img("t"))
-		t.Logf("qemu-io on T without an explicit backing: err=%v\n%s", err, out)
-
-		if err == nil {
-			t.Error("T opened through its header's blockstor-layer: string; S4 wants it to fail")
-		}
-
-		d := startQSD(t, dir)
-		d.must("blockdev-add", map[string]any{"driver": "file", "node-name": "proto-t", "filename": img("t")})
-
-		err = d.exec("blockdev-add", map[string]any{"driver": "qcow2", "node-name": "fmt-t", "file": "proto-t"})
-		t.Logf("blockdev-add of T without backing: %v", err)
-
-		if err == nil {
-			t.Error("blockdev-add of T without backing succeeded; S4 wants it to fail")
-		}
-
-		err = d.exec("blockdev-add", map[string]any{
-			"driver": "qcow2", "node-name": "fmt-t2", "file": "proto-t", "backing": nil,
-		})
-		if err != nil {
-			t.Errorf("blockdev-add of T with backing null: %v", err)
-		}
+		d := openChain(t, dir, img)
+		d.stop()
 	})
 }
 
@@ -151,13 +131,20 @@ func buildFiles(t *testing.T, img func(string) string) {
 	}
 }
 
-// buildChain builds the files and opens them as one graph, the frozen
-// layers read-only with auto-read-only file nodes (what a job reopens),
-// each backing named explicitly, the bottom's null.
+// buildChain builds the files and opens them as one graph.
 func buildChain(t *testing.T, dir string, img func(string) string) *qsd {
 	t.Helper()
 
 	buildFiles(t, img)
+
+	return openChain(t, dir, img)
+}
+
+// openChain opens the files as one graph, the frozen layers read-only
+// with auto-read-only file nodes (what a job reopens), each backing
+// named explicitly, the bottom's null, and checks what the top reads.
+func openChain(t *testing.T, dir string, img func(string) string) *qsd {
+	t.Helper()
 
 	d := startQSD(t, dir)
 
