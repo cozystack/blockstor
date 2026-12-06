@@ -34,7 +34,10 @@ import (
 // syncs running stops new ones of its space and waits, for a bounded
 // time, for the running ones to leave: the syncs of a busy space cannot
 // starve it, and a sync that hangs on its LUN costs that space's other
-// syncs at most the bound. The zero value is ready; nil orders nothing.
+// syncs at most the bound, once: until the syncs a sweep gave up on
+// leave, the next sweeps take the guard only when it is free, without
+// holding new syncs back (review r4 M1). The zero value is ready; nil
+// orders nothing.
 type Guards struct {
 	mu     sync.Mutex
 	spaces map[string]*spaceGuard
@@ -50,6 +53,13 @@ type spaceGuard struct {
 	// wanted: a sweep waits for the readers to leave; new readers wait
 	// behind it.
 	wanted bool
+	// in are the readers in, by the number each came in with; next is
+	// the number of the next.
+	in   map[uint64]struct{}
+	next uint64
+	// gaveUpOn is the number of the newest reader in when a sweep last
+	// gave up: the readers up to it are those it gave up on.
+	gaveUpOn uint64
 	// changed is closed, and replaced, on each change of the above.
 	changed chan struct{}
 }
@@ -60,12 +70,46 @@ func (s *spaceGuard) signal() {
 	s.changed = make(chan struct{})
 }
 
-// giveUp ends a sweep's wait and lets the waiting syncs in.
+// giveUp ends a sweep's wait and lets the waiting syncs in; the readers
+// in are those the sweep gave up on.
 func (s *spaceGuard) giveUp() {
 	s.mu.Lock()
 	s.wanted = false
+	s.gaveUpOn = s.next
 	s.signal()
 	s.mu.Unlock()
+}
+
+// stuck reports whether a reader a sweep gave up on is still in; under
+// mu.
+func (s *spaceGuard) stuck() bool {
+	for n := range s.in {
+		if n <= s.gaveUpOn {
+			return true
+		}
+	}
+
+	return false
+}
+
+// enter lets a reader in and returns its number; under mu.
+func (s *spaceGuard) enter() uint64 {
+	if s.in == nil {
+		s.in = map[uint64]struct{}{}
+	}
+
+	s.next++
+	s.in[s.next] = struct{}{}
+	s.readers++
+
+	return s.next
+}
+
+// leave lets the reader n out; under mu.
+func (s *spaceGuard) leave(n uint64) {
+	delete(s.in, n)
+	s.readers--
+	s.signal()
 }
 
 // of is the guard of the space, nil for nil guards.
@@ -104,13 +148,12 @@ func (g *Guards) share(ctx context.Context, spaceID string) (func(), error) {
 		guard.mu.Lock()
 
 		if !guard.writer && !guard.wanted {
-			guard.readers++
+			n := guard.enter()
 			guard.mu.Unlock()
 
 			return func() {
 				guard.mu.Lock()
-				guard.readers--
-				guard.signal()
+				guard.leave(n)
 				guard.mu.Unlock()
 			}, nil
 		}
@@ -129,7 +172,8 @@ func (g *Guards) share(ctx context.Context, spaceID string) (func(), error) {
 // take holds the space's guard alone for a sweep and returns its
 // release. While syncs of the space run, it stops new ones and waits up
 // to wait for the running ones to leave; false if they did not, if
-// another sweep has the guard, or if ctx ended.
+// another sweep has the guard, or if ctx ended. While a sync an earlier
+// sweep gave up on is still in, it does not wait: false at once.
 func (g *Guards) take(ctx context.Context, spaceID string, wait time.Duration) (func(), bool) {
 	guard := g.of(spaceID)
 	if guard == nil {
@@ -141,7 +185,7 @@ func (g *Guards) take(ctx context.Context, spaceID string, wait time.Duration) (
 
 	guard.mu.Lock()
 
-	if guard.writer || guard.wanted {
+	if guard.writer || guard.wanted || guard.stuck() {
 		guard.mu.Unlock()
 
 		return nil, false

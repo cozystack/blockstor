@@ -160,3 +160,166 @@ func TestASweepGivesUpAfterItsWait(t *testing.T) {
 		t.Fatal("a sync held after the sweep gave up")
 	}
 }
+
+// shortSyncs runs short syncs of the space one after another until stop
+// closes, and returns how long they waited in all once they are done.
+func shortSyncs(g *Guards, spaceID string, stop <-chan struct{}) <-chan time.Duration {
+	total := make(chan time.Duration, 1)
+
+	go func() {
+		var waited time.Duration
+
+		defer func() { total <- waited }()
+
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+
+			start := time.Now()
+
+			release, err := g.share(context.Background(), spaceID)
+			if err != nil {
+				return
+			}
+
+			waited += time.Since(start)
+
+			time.Sleep(time.Millisecond)
+			release()
+		}
+	}()
+
+	return total
+}
+
+// Review r4 M1: a sync a sweep gave up on holds the space's other syncs
+// back for that one wait only. The next sweeps, while it stays in, take
+// the guard only when it is free; once it leaves, a sweep goes before
+// new syncs again.
+func TestASweepDoesNotHoldSyncsBackForASyncItGaveUpOn(t *testing.T) {
+	t.Parallel()
+
+	const wait = 100 * time.Millisecond
+
+	g := &Guards{}
+	stuck := mustShare(t, g, "san-a")
+
+	stop := make(chan struct{})
+	total := shortSyncs(g, "san-a", stop)
+	start := time.Now()
+
+	// Sweep ticks, each given the wait.
+	for range 8 {
+		if _, ok := g.take(t.Context(), "san-a", wait); ok {
+			t.Fatal("a sweep inside a sync")
+		}
+
+		time.Sleep(wait / 2)
+	}
+
+	close(stop)
+
+	waited := <-total
+	t.Logf("the syncs waited %s of %s", waited, time.Since(start))
+
+	// One wait, with room for a slow runner; each sweep that held them
+	// back would add another.
+	if waited > 3*wait {
+		t.Errorf("the syncs waited %s, more than the one wait of %s", waited, wait)
+	}
+
+	later := mustShare(t, g, "san-a")
+
+	stuck()
+
+	taken := make(chan func(), 1)
+
+	go func() {
+		release, ok := g.take(t.Context(), "san-a", time.Minute)
+		if !ok {
+			release = nil
+		}
+
+		taken <- release
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for !waiting(g, "san-a") {
+		if time.Now().After(deadline) {
+			t.Fatal("no sweep goes before new syncs once the sync it gave up on left")
+		}
+
+		time.Sleep(time.Millisecond)
+	}
+
+	later()
+
+	release := <-taken
+	if release == nil {
+		t.Fatal("the sweep gave up on a guard its syncs left")
+	}
+
+	release()
+}
+
+// holdsBack reports whether a sweep of the space, given a minute, waits
+// for its syncs rather than give up at once.
+func holdsBack(t *testing.T, g *Guards, spaceID string) bool {
+	t.Helper()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+
+	release, ok := g.take(ctx, spaceID, time.Minute)
+	if ok {
+		release()
+		t.Fatal("a sweep inside a sync")
+	}
+
+	return time.Since(start) >= 100*time.Millisecond
+}
+
+// Review r4 M1: a sweep gave up on every sync in at the time; the next
+// ones hold new syncs back again only once all of those left.
+func TestASweepWaitsAgainOnceAllItGaveUpOnLeft(t *testing.T) {
+	t.Parallel()
+
+	for name, olderFirst := range map[string]bool{"the older leaves first": true, "the newer leaves first": false} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			g := &Guards{}
+			older, newer := mustShare(t, g, "san-a"), mustShare(t, g, "san-a")
+
+			if _, ok := g.take(t.Context(), "san-a", 10*time.Millisecond); ok {
+				t.Fatal("a sweep inside a sync")
+			}
+
+			after := mustShare(t, g, "san-a")
+
+			defer after()
+
+			first, second := newer, older
+			if olderFirst {
+				first, second = older, newer
+			}
+
+			first()
+
+			if holdsBack(t, g, "san-a") {
+				t.Fatal("a sweep held syncs back for a sync it gave up on")
+			}
+
+			second()
+
+			if !holdsBack(t, g, "san-a") {
+				t.Fatal("a sweep did not hold syncs back once the syncs it gave up on left")
+			}
+		})
+	}
+}
