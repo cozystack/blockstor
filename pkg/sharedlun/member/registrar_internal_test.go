@@ -341,7 +341,12 @@ func TestALostKeyRegistersInTheSamePass(t *testing.T) {
 				w.runner.NextEpochWait = time.Minute
 			}
 
+			// The backoff is held on a clock that stands still, so it
+			// is still pending when the pass registers, however long
+			// the pass took to get there.
 			if tc.failed {
+				now := time.Now()
+				w.runner.now = func() time.Time { return now }
 				w.runner.backoff("san-a", true)
 			}
 
