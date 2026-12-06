@@ -1486,8 +1486,7 @@ func allowed() map[string]string {
 		"pkg/store/shared_layer.go: delete(s.m, name)":          sharedLayerNames,
 		"pkg/store/shared_layer.go: m[name]": "the in-memory store's get of a shared space, volume or layer " +
 			"by its object name, as the Kubernetes store reads it: " + sharedLayerNames + "; " + sharedVolumeNames,
-		"pkg/store/shared.go: s.m[name]":         sharedVolumeNames,
-		"pkg/store/shared.go: delete(s.m, name)": sharedVolumeNames,
+		"pkg/store/shared.go: s.m[name]": sharedVolumeNames,
 		"pkg/sharedlun/vg/fake.go: f.readOnly[name]": "" +
 			"the test fake's LV permissions, keyed by the LV names its callers create",
 		"pkg/sharedlun/vg/fake.go: f.readOnlyMapped[name]": "" +
