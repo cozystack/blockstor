@@ -494,6 +494,17 @@ func TestSyncThinKillsWhenFenced(t *testing.T) {
 		t.Fatal("released while the device is held")
 	}
 
+	// Review r5 MINOR 1: nor on the next pass, which finds the killed
+	// mapping still held.
+	result, err = e.sync(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if result.Released {
+		t.Fatal("released on the next pass while the device is held")
+	}
+
 	// The consumer closed the device and the pod tore the volume down.
 	fake.dev = thin.Device{}
 

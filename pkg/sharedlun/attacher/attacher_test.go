@@ -422,11 +422,18 @@ func TestSyncKillsWhenFenced(t *testing.T) {
 		t.Fatalf("report %+v while the LV is still open", got)
 	}
 
+	// Review r5 MINOR 1: the next pass finds the killed LV still held
+	// and does not release the replica.
+	result, err := e.sync(t)
+	if err != nil || result.Released {
+		t.Fatalf("the next pass with the killed LV held: %+v %v", result, err)
+	}
+
 	e.setLV(func(lv *vg.LVInfo) { lv.Open = false })
 
-	_, err = e.sync(t)
-	if err != nil {
-		t.Fatal(err)
+	result, err = e.sync(t)
+	if err != nil || !result.Released {
+		t.Fatalf("once closed: %+v %v", result, err)
 	}
 
 	if got := sharedOf(e.replica(t, self)); got.State != crdv1alpha1.ResourceSharedStateInactive || got.ReleasedEpoch != 6 {

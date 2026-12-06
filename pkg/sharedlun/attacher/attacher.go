@@ -471,7 +471,8 @@ func (a *Attacher) syncVolume(ctx context.Context, res *crdv1alpha1.Resource, sp
 
 	have, stop, err := a.settleAndRaise(ctx, res, sp, &logical, vn, epoch, isThin, killed, have)
 	if err != nil || stop {
-		return state, err
+		// A killed mapping still held is not released (review r5 MINOR 1).
+		return volumeState{released: false, open: state.open, thinMapped: state.thinMapped}, err
 	}
 
 	state.open = have.Open
