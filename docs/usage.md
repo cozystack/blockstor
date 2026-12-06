@@ -287,6 +287,100 @@ linstor volume list                # the backing volume and its device path
 
 A bound PVC plus an `UpToDate` resource in `linstor resource list` confirms the CSI driver is provisioning against blockstor end to end.
 
+## Shared-LUN pools (shared thick LVM)
+
+A shared-LUN pool is one LVM volume group on a block device that several nodes see at once: a SAN LUN, or a cloud volume attached to several instances. There is one copy of the data, no DRBD, and a volume can be attached on any node of the pool. This is what KubeVirt VM disks on a SAN need: an RWX block volume that live-migrates between nodes. The design, with the reasons behind every rule below, is [`shared-lun.md`](shared-lun.md).
+
+Volumes of a `SHARED_LVM` pool are thick (raw LVs). Thin volumes are qcow2 images in a `SHARED_LVM_QCOW2` pool over the same volume group ([`shared-lun-qcow2.md`](shared-lun-qcow2.md)). Snapshots, clones, LUKS and DRBD on a shared pool are not available.
+
+### Requirements
+
+- Every node of the pool sees the LUN as a local block device, a single path or a multipath map. blockstor finds the device by the PV label and takes the topmost device that carries it, so for a multipathed LUN it uses the multipath map; it does not manage paths.
+- For a multipathed LUN on Talos: the `siderolabs/multipath-tools` system extension, `/etc/multipath.conf` written with an `EtcFileConfig` document (Talos 1.14 and later) with no `reservation_key` and with `find_multipaths no` and a blacklist that admits only the shared LUN's WWID (`find_multipaths strict` builds no map on Talos), and the modules `dm_multipath` and `dm_round_robin` in `machine.kernel.modules`. The satellite reads the host's `/etc` to check that multipathd does not manage reservation keys ([`shared-lun.md`](shared-lun.md) 4.5).
+- blockstor never writes a PV label or a volume group on the LUN: you create the volume group once (step 1). `physical-storage create-device-pool` with a shared space is refused, and a plain one on the LUN is refused once the volume group is there.
+- Every satellite runs a release that serves the `SHARED_LVM` kind: a pool is refused on a node whose satellite does not advertise it.
+- On Talos, or any host that activates LVM volume groups on its own, the host's LVM `global_filter` rejects the LVs of the shared VG, so that a guest's volume group inside a VM disk is not activated on the host.
+
+### 1. Create the volume group, once
+
+Run on one node that sees the LUN, with `lvm2` and access to the device. On Talos the host has no LVM tools; use the blockstor satellite pod on that node, which has them:
+
+```sh
+kubectl -n blockstor-system exec <satellite pod on worker-1> -c satellite -- \
+    pvcreate --metadatasize 64m --pvmetadatacopies 2 /dev/sdc
+kubectl -n blockstor-system exec <satellite pod on worker-1> -c satellite -- \
+    vgcreate --setautoactivation n --physicalextentsize 4m san_a /dev/sdc
+```
+
+`--setautoactivation n` is required: blockstor refuses to adopt a volume group with autoactivation on, since the host would activate every LV of it at boot. The metadata area cannot be grown later; 64 MiB in two copies leaves room for many thousands of volumes. Do not run these commands again on another node: the volume group already exists on the LUN.
+
+### 2. Register every node
+
+```sh
+blockstor storage-pool create shared-lvm worker-1 san san_a --shared-space san-a
+blockstor storage-pool create shared-lvm worker-2 san san_a --shared-space san-a
+blockstor storage-pool create shared-lvm worker-3 san san_a --shared-space san-a
+```
+
+This writes nothing to the LUN. The shared space id (`san-a`) names the LUN: it is a lowercase DNS-1123 name, at most 63 characters. The first call creates a `SharedSpace` object for it, and that node's satellite adopts the volume group it sees under `san_a`, recording its UUID. On every later node the satellite checks that it sees the volume group with that UUID; a node that sees another VG under that name reports the pool `Faulty`.
+
+`shared-lvm-qcow2` in place of `shared-lvm` makes a pool of the qcow2 kind, `SHARED_LVM_QCOW2`, on the same volume group: qcow2 images, which need the blockstor-qsd DaemonSet on every node of the space (docs/shared-lun-qcow2.md). `physical-storage create-device-pool ... --shared-space` is refused with the commands of steps 1 and 2.
+
+Each node with a pool of the space gets the node property `Aux/topology/shared-space.blockstor.org/san-a`; the StorageClass below uses it as the topology key `shared-space.blockstor.org/san-a`. `Aux/topology` is the namespace piraeus-operator starts linstor-csi with; it is set by the flag `--csi-topology-namespace` of the apiserver and the controller (or the variable `BLOCKSTOR_CSI_TOPOLOGY_NAMESPACE`, also read by the native `blockstor` CLI) and must equal linstor-csi's `--property-namespace`. A node registered by an earlier build, or under another namespace, carries the property under another name; blockstor still counts it in the space and moves it under the namespace in use when the apiserver starts. Restart the csi-node pod of such a node afterwards so linstor-csi reports the key.
+
+Create shared pools with `blockstor storage-pool create shared-lvm` only. `linstor storage-pool create lvm <node> <pool> <vg> --shared-space <id>` keeps its LINSTOR meaning, a local `LVM` pool with a free space manager name, and does not create a shared pool.
+
+Check the pools:
+
+```sh
+linstor storage-pool list
+```
+
+Every node shows `san` with driver `LVM`, the same free space manager name `san-a`, and the same capacity: the space is counted once.
+
+### 3. StorageClass
+
+```yaml
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: blockstor-shared
+provisioner: linstor.csi.linbit.com
+parameters:
+  linstor.csi.linbit.com/storagePool: san
+  linstor.csi.linbit.com/layerList: storage
+  linstor.csi.linbit.com/placementCount: "1"
+  linstor.csi.linbit.com/allowRemoteVolumeAccess: |
+    - fromSame:
+      - shared-space.blockstor.org/san-a
+volumeBindingMode: WaitForFirstConsumer
+allowVolumeExpansion: true
+```
+
+`allowRemoteVolumeAccess` is required. Without it linstor-csi pins a volume without DRBD to the node it was created on, and a PV's node affinity cannot be changed later, so the volume could never move. With `fromSame` on the space's key the PV may be scheduled on every node of the space, including nodes that join later, and on no node outside it. The key exists for linstor-csi only under its property namespace: piraeus-operator (and so Cozystack) starts the driver with `--property-namespace=Aux/topology`, which is blockstor's default. A linstor-csi deployed with its own default, `Aux`, needs blockstor started with `--csi-topology-namespace=Aux`; under a mismatch the key reaches the driver as `topology/shared-space.blockstor.org/san-a`, which is not a valid topology key. A csi-node plugin reads its node's keys when it registers, so a node that joins a space while the plugin runs needs its csi-node pod restarted before new PVs can be scheduled there.
+
+For KubeVirt disks request `volumeMode: Block` and `accessModes: [ReadWriteMany]`; linstor-csi accepts RWX block without DRBD only on a shared pool. A filesystem volume is `ReadWriteOnce`; it is formatted with the class's filesystem by the node it is first attached on.
+
+### What you see
+
+```sh
+linstor resource list
+```
+
+A volume has one row per node that has attached it at some point. Rows of nodes that do not have the volume mapped carry `INACTIVE`. The state is `Created`, as for any storage-only resource, and the usage column shows `InUse` while the device is open. `linstor volume list` shows the device path, `/dev/<vg>/<resource>_00000`, on an attached node.
+
+- `linstor resource unmake-available` is accepted while the device is still open on that node; the node unmaps the LV once its consumer has closed it.
+- An attach on another node never takes the volume from the node that has it: the new node is added beside it, and a node lets go only on its own detach (`unmake-available`, `resource deactivate`) or delete. While the old node has the device open, the attach on the new node is refused with `FAIL_IN_USE` unless the request is a second RWX consumer (a live migration). At most two nodes have a volume attached at once.
+- A node that is not `ONLINE` and still has a volume attached blocks every attach of that volume elsewhere until it comes back and lets go, or until there is evidence that it is down. Two statements count as evidence: the `node.kubernetes.io/out-of-service` taint on its Kubernetes Node (set by medik8s Self Node Remediation or Fence Agents Remediation with the `OutOfServiceTaint` strategy, or by hand), and `linstor node lost <node>` or `node delete --force`. Deleting the Kubernetes Node is not evidence. What the evidence does depends on whether the LUN supports SCSI-3 persistent reservations, which blockstor probes when the pool is created and shows in `kubectl get sharedspaces` (columns `RESERVATIONS` and `PERSISTENT`):
+  - **With reservations** (`Enabled`): every node registers its own key on the LUN. On evidence, blockstor preempts every key of that node, and from then on the storage rejects the node's writes, also through a mapping it still has. Only then is the volume attached elsewhere; until then the node's pools show "being fenced". Every completed fence is a Warning Event `NodeFenced` on the SharedSpace (`kubectl get events -n default --field-selector involvedObject.name=<space>`), and the pools of a fenced node show a Warning in `linstor storage-pool list`. When the node comes back without evidence, it wipes what it still maps and registers again under a new key.
+  - **Without reservations** (`Unsupported`, `Enabling`, or `Disabled` by `spec.reservations: Disabled`): the evidence is trusted as given and the volume is released at once; nothing in the storage stops the node. Set the taint, or run `node lost`, only after the node is powered off: a node that is merely cut off keeps writing to the LUN, and two writers corrupt the volume. Doing it while the node may still be alive is at the administrator's risk. The pools of such a space show a Warning saying so.
+- On a space with reservations, a volume is attached only on a node whose key is registered. A node whose path cannot register shows a Warning on its pool with the reason and cannot attach: a target that refuses persistence through power loss (`NoPersistence`), which on the coordinator's node makes the whole space `Unsupported`; or two node names whose keys collide (`KeyCollision`). NVMe namespaces need kernel 6.19 or later for reservations; before that the space is `Unsupported`. NVMe hosts must have distinct Host Identifiers. On a multipathed LUN (dm-multipath) the satellite sends the reservation commands through each path of the map, registers its key on every live path, and adds the key to a path that comes back; a path that is down does not drop the node's registration. multipathd must not manage reservation keys itself: leave `reservation_key` unset and `/etc/multipath/prkeys` empty. Keep `config_dir` and `prkeys_file` at their defaults under `/etc/multipath`. The satellite checks this by reading `multipath.conf`, `multipath/conf.d` and `multipath/prkeys` from the host's `/etc`, which its DaemonSet must mount read-only at `/host/etc` (a `hostPath` of type `Directory`; the whole directory, because a mount of a file the host does not have fails on a read-only `/etc` such as Talos's). Upgrading: the mount is new. `stand/blockstor-satellite-daemonset.yaml` has it; a satellite DaemonSet kept elsewhere needs it added, in particular cozystack's chart (`packages/system/linstor/templates/blockstor-satellite.yaml`), which has to carry it in the release that ships this version: a volume `{name: host-etc, hostPath: {path: /etc, type: Directory}}` and, in the satellite container, a mount `{name: host-etc, mountPath: /host/etc, readOnly: true}`. A satellite deployed without it leaves every multipathed node out of the reservation with the reason "the host's /etc is not mounted", which fails closed but disables the lock for those nodes. The satellite adds its key to a path that came back with a PERSISTENT RESERVE OUT sent through `SG_IO` on the path, which it opens read-only; the kernel lets such a command through only with `CAP_SYS_RAWIO`. The DaemonSet runs the satellite privileged, which has it; a hardened deployment that drops to an explicit list of capabilities must keep `CAP_SYS_RAWIO`, or every path add fails with `EPERM`, the path stays without the key, and a VM gets I/O errors through it. A configuration the host does not have counts as no keys. A node where multipathd manages keys, whose multipath configuration cannot be read or lives outside `/etc/multipath`, whose satellite does not have `/host/etc`, or whose device is another kind of device-mapper device, takes no part in the reservation and says why in the Warning of its pool. When no member can take part, the space is `Unsupported` and works without reservations as described above. A fence of a node on a multipath map moves its volumes only after a wait that lets a path register already on its way land and be preempted again: the node reports how long a command can stay queued on its paths (the iSCSI session's `recovery_tmo`, or the FC or SRP port's `fast_io_fail_tmo` or `dev_loss_tmo`, plus the 5-second timeout of the path register and the time the error handler may wait for the target: on iSCSI the session's `abort_tmo`, `lu_reset_tmo` and `tgt_reset_tmo`, on FC and SRP the device's `eh_timeout`), and the wait is that plus 15 seconds, at least 45 seconds; with iSCSI's default `replacement_timeout` of 120 seconds and the kernel's task management timeouts that is a little over three minutes, so lower `replacement_timeout` on multipathed nodes if fences must complete sooner. A node that reported no bound (a transport other than iSCSI, FC or SRP) or no device is waited for 200 seconds. Every fence also waits at least the target drain, 30 seconds by default: some targets, LIO among them, answer the preempt before they finished the node's writes already in their backstore, and complete those writes afterwards. While a fence waits, the node's entry says `Fenced` with `settling: true`, its reason says until when, and `blockstor_shared_space_node_fence_settling` reads 1. A node on a single path waits for the drain only. On a target whose backstore can hold a write longer than that (a busy array, storage behind a network that can stall), raise the drain for the space with `kubectl patch sharedspace <id> --type merge -p '{"spec":{"targetDrainSeconds":120}}'`; a write the target holds longer than the drain can land after the node's volumes were given to another node. Symbolic links in the multipath configuration are followed as the host follows them; one that leads out of `/etc` leaves the node out. A multipathd that runs in a container with its own configuration is not visible to the satellite: keep `reservation_key` out of it yourself. dm-multipath over NVMe namespaces is not supported and leaves the node out with that reason. NVMe native multipath is not covered. A node checks its registration every 10 seconds, and at once when the kernel logs a reservation conflict. A node that lost its registration, for example after an iSCSI re-login with a new session identifier, stops every volume of the space it has attached and registers again under a new key; a VM paused on the I/O errors has to be restarted.
+- The level a space runs at and the fences blockstor verified are kept in the SharedSpace's spec, so they survive a loss of its status. A space that stays `Enabling` for minutes is worth an alert: `blockstor_shared_space_reservations{state="Enabling"} == 1`.
+- A target that cannot persist reservations through a power loss makes the space `Unsupported`. `persistThroughPowerLoss: false` on an `Enabled` space means the target did not turn persistence on although it was asked to. If a target loses its reservation state anyway (a target bug, a replaced or restored target), blockstor takes the reservation again at once and reports `ReservationLost`, but every node then has to register again, and each first stops every volume of the space it has attached: all attached volumes of the space are interrupted.
+- `spec.reservations: Disabled` on the SharedSpace switches reservations off, for a target whose implementation misbehaves. Fences already recorded stay in force.
+- Resize waits until every node with the volume attached has refreshed its mapping.
+- The LV is removed when the resource definition is deleted, on a truncate (linstor-csi's DeleteVolume), or when the last replica is deleted with `linstor resource delete`. Deleting one of several replicas, `node lost` and eviction never remove it.
+
 ## Cleanup
 
 Deleting the resource-definition removes every replica, frees the DRBD port, and tears down the backing volumes:

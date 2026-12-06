@@ -299,6 +299,8 @@ func (r *ResourceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			builder.WithPredicates(siblingWatchPredicate())).
 		Watches(&blockstoriov1alpha1.ResourceDefinition{},
 			handler.EnqueueRequestsFromMapFunc(r.passes.mapFunc(passDefinition, r.enqueueResourcesForRD))).
+		Watches(&blockstoriov1alpha1.SharedVolume{},
+			handler.EnqueueRequestsFromMapFunc(r.passes.mapFunc(passDefinition, r.enqueueForSharedVolume))).
 		Named("satellite-resource").
 		WithOptions(controller.Options{
 			MaxConcurrentReconciles: r.Config.resourceWorkers(),
@@ -323,15 +325,22 @@ func (r *ResourceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}
 
 	bldr, drift := r.watchDrift(mgr, bldr)
+	bldr, qsd := r.watchQSD(bldr)
 
 	err := bldr.Complete(r.passes.counted(r))
 	if err != nil {
 		return errors.Wrap(err, "register ResourceReconciler")
 	}
 
+	return r.addRunnables(mgr, drift, qsd)
+}
+
+// addRunnables registers what runs beside the reconciler: the pass
+// report, the drift check and the qsd change feed.
+func (r *ResourceReconciler) addRunnables(mgr ctrl.Manager, drift *driftCheck, qsd func(context.Context) error) error {
 	logger := mgr.GetLogger().WithName("satellite-resource")
 
-	err = mgr.Add(manager.RunnableFunc(r.passes.reportEvery(passReportInterval, logger)))
+	err := mgr.Add(manager.RunnableFunc(r.passes.reportEvery(passReportInterval, logger)))
 	if err != nil {
 		return errors.Wrap(err, "register resource pass report")
 	}
@@ -340,6 +349,13 @@ func (r *ResourceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		err = mgr.Add(manager.RunnableFunc(drift.run(logger.WithName("drift-check"))))
 		if err != nil {
 			return errors.Wrap(err, "register drift check")
+		}
+	}
+
+	if qsd != nil {
+		err = mgr.Add(manager.RunnableFunc(qsd))
+		if err != nil {
+			return errors.Wrap(err, "register the qsd change feed")
 		}
 	}
 
@@ -405,7 +421,18 @@ func (r *ResourceReconciler) reconcileResource(ctx context.Context, req ctrl.Req
 		r.bringUp.start(res.Name)
 	}
 
+	// docs/shared-lun.md 6.1: a replica of a shared pool is an
+	// attachment; the attacher alone maps and unmaps it.
+	shared, err := r.sharedPoolOf(ctx, &res)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+
 	if !res.DeletionTimestamp.IsZero() {
+		if shared {
+			return r.deleteShared(ctx, &res)
+		}
+
 		return r.handleDelete(ctx, &res)
 	}
 
@@ -425,6 +452,10 @@ func (r *ResourceReconciler) reconcileResource(ctx context.Context, req ctrl.Req
 	// the normal apply path so a cancel issued mid-conversion
 	// unwinds partial state instead of racing the same apply that
 	// caused the cancel.
+	if shared {
+		return r.reconcileShared(ctx, &res)
+	}
+
 	if res.Spec.ToggleDiskCancel {
 		return r.handleToggleDiskCancel(ctx, &res, logger)
 	}
@@ -559,7 +590,32 @@ func siblingChangeAffectsApply(oldR, newR *blockstoriov1alpha1.Resource) bool {
 		return true
 	}
 
+	if !sameSharedHandover(oldR.Status.Shared, newR.Status.Shared) {
+		return true
+	}
+
 	return !sameVolumeDataState(oldR.Status.Volumes, newR.Status.Volumes)
+}
+
+// sameSharedHandover compares what a node of a shared pool acts on in
+// another node's report (docs/shared-lun-qcow2.md 9.2): its epoch and
+// state, whether it has the image open, and whether requests wait on
+// it. A writer gives the image up on the other's waiting mark, and a
+// new writer takes it on the old one's release, as soon as the report
+// is written rather than on the next poll (9.3).
+func sameSharedHandover(left, right []blockstoriov1alpha1.ResourceSharedStatus) bool {
+	return slices.EqualFunc(left, right, func(a, b blockstoriov1alpha1.ResourceSharedStatus) bool {
+		return a.VolumeNumber == b.VolumeNumber && a.ObservedEpoch == b.ObservedEpoch && a.State == b.State &&
+			a.Waiting == b.Waiting && a.Holder == b.Holder && int64PtrEqual(a.ImageOpenEpoch, b.ImageOpenEpoch)
+	})
+}
+
+func int64PtrEqual(left, right *int64) bool {
+	if left == nil || right == nil {
+		return left == right
+	}
+
+	return *left == *right
 }
 
 // sameVolumeDataState compares the per-volume disk state and current

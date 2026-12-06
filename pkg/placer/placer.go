@@ -269,6 +269,11 @@ func (p *Placer) place(ctx context.Context, rdName string, filter *apiv1.AutoSel
 		}
 	}
 
+	err = plan.state.chooseSpace(want-placed, plan.preferred, plan.lastResort)
+	if err != nil {
+		return Placement{Want: want}, err
+	}
+
 	defer p.holdWitness(ctx, rdName, want-placed)()
 
 	placed, err = p.placeDiskful(ctx, rdName, plan.state, plan.preferred, placed, want)
@@ -398,7 +403,7 @@ func (p *Placer) buildPlan(ctx context.Context, rdName string, filter *apiv1.Aut
 		return nil, err
 	}
 
-	candidates, gates, err := p.candidatePools(ctx, filter, requiredKib)
+	candidates, gates, err := p.candidatePools(ctx, rdName, filter, requiredKib)
 	if err != nil {
 		return nil, err
 	}
@@ -612,8 +617,14 @@ type state struct {
 	sameTuple  map[string]string
 	diffSeen   map[string]struct{}
 	sharedSeen map[string]struct{} // sharedSpaceIDs already used by an existing replica
-	pools      map[string]apiv1.StoragePool
-	filter     *apiv1.AutoSelectFilter
+	// space is the shared space of a definition in a pool of a shared
+	// kind (docs/shared-lun.md 10.2): there the space id is the one copy
+	// of the data that every replica attaches, so the rule inverts and
+	// every replica must land in that one space. Set by the first
+	// replica in a shared pool, existing or placed.
+	space  string
+	pools  map[string]apiv1.StoragePool
+	filter *apiv1.AutoSelectFilter
 	// firstKind is the ProviderKind of the first diskful replica
 	// either already on the RD (seeded from `existing`) or placed
 	// during this Place call. Subsequent diskful candidates are
@@ -720,9 +731,7 @@ func newState(filter *apiv1.AutoSelectFilter, existing []apiv1.Resource, nodes m
 			continue
 		}
 
-		if pool.SharedSpaceID != "" {
-			s.sharedSeen[pool.SharedSpaceID] = struct{}{}
-		}
+		s.recordSpace(&pool)
 
 		// Pre-seed Bug 76 same-kind constraint from the first
 		// diskful replica already on the RD. DISKLESS replicas
@@ -769,14 +778,14 @@ func (s *state) candidateNodeProps(pool *apiv1.StoragePool) (map[string]string, 
 		return nil, false
 	}
 
-	// Shared-LUN anti-affinity: pools sharing a backing LUN identifier
-	// cannot host two replicas of the same RD — at the physical layer
-	// they are the same disk, so a 2-replica placement onto the same
-	// SharedSpaceID would offer zero redundancy.
-	if pool.SharedSpaceID != "" {
-		if _, dup := s.sharedSeen[pool.SharedSpaceID]; dup {
-			return nil, false
-		}
+	if !s.fitsSpace(pool) {
+		return nil, false
+	}
+
+	// A node without the space's node property cannot contribute its
+	// topology key yet: no replica goes there (docs/shared-lun.md D26).
+	if apiv1.IsSharedPoolKind(pool.ProviderKind) && !apiv1.NodeInSharedSpace(nodeProps, pool.SharedSpaceID) {
+		return nil, false
 	}
 
 	// ProviderKind mixing gate (Bug 76): see allowsKindMix doc.
@@ -785,6 +794,47 @@ func (s *state) candidateNodeProps(pool *apiv1.StoragePool) (map[string]string, 
 	}
 
 	return nodeProps, true
+}
+
+// fitsSpace is the shared-space rule for a candidate pool.
+//
+// On the local kinds a sharedSpaceID is an anti-affinity label: pools
+// sharing a backing LUN identifier cannot host two replicas of the same
+// RD — at the physical layer they are the same disk, so a 2-replica
+// placement onto the same SharedSpaceID would offer zero redundancy.
+//
+// On the shared kinds the rule inverts (docs/shared-lun.md 10.2): a
+// replica there attaches the space's single copy, so every replica of
+// the definition must be in the same space.
+func (s *state) fitsSpace(pool *apiv1.StoragePool) bool {
+	if apiv1.IsSharedPoolKind(pool.ProviderKind) {
+		return s.space == "" || s.space == pool.SharedSpaceID
+	}
+
+	if pool.SharedSpaceID == "" {
+		return true
+	}
+
+	_, dup := s.sharedSeen[pool.SharedSpaceID]
+
+	return !dup
+}
+
+// recordSpace notes the space of a pool that holds a replica.
+func (s *state) recordSpace(pool *apiv1.StoragePool) {
+	if pool.SharedSpaceID == "" {
+		return
+	}
+
+	if apiv1.IsSharedPoolKind(pool.ProviderKind) {
+		if s.space == "" {
+			s.space = pool.SharedSpaceID
+		}
+
+		return
+	}
+
+	s.sharedSeen[pool.SharedSpaceID] = struct{}{}
 }
 
 // exceedsXBucket reports whether placing a replica on the candidate
@@ -888,9 +938,7 @@ func (s *state) tryPlace(ctx context.Context, st store.Store, rdName string, poo
 		s.xBuckets[xBucketKey(key, nodeProps)]++
 	}
 
-	if pool.SharedSpaceID != "" {
-		s.sharedSeen[pool.SharedSpaceID] = struct{}{}
-	}
+	s.recordSpace(pool)
 
 	// Lock in the RD's ProviderKind from the first diskful replica
 	// (Bug 76). Subsequent tryPlace calls compare against this
@@ -1172,10 +1220,15 @@ type candidateGates struct {
 //
 // minFreeKib==0 disables both gates (definitions-only or test paths
 // with no VDs).
-func (p *Placer) candidatePools(ctx context.Context, filter *apiv1.AutoSelectFilter, minFreeKib int64) ([]apiv1.StoragePool, candidateGates, error) {
+func (p *Placer) candidatePools(ctx context.Context, rdName string, filter *apiv1.AutoSelectFilter, minFreeKib int64) ([]apiv1.StoragePool, candidateGates, error) {
 	all, err := p.store.StoragePools().List(ctx)
 	if err != nil {
 		return nil, candidateGates{}, errors.Wrap(err, "list storage pools")
+	}
+
+	all, err = SharedSpaceCapacity(ctx, p.store, all, rdName)
+	if err != nil {
+		return nil, candidateGates{}, err
 	}
 
 	disabled, err := p.disabledNodes(ctx)
@@ -1203,7 +1256,12 @@ func (p *Placer) candidatePools(ctx context.Context, filter *apiv1.AutoSelectFil
 		return nil, candidateGates{}, errors.Wrap(err, "get controller props")
 	}
 
-	out, gates := applyCapacityAndOversubGates(all, filter, excludedTargets, ctrlProps, minFreeKib)
+	floors, err := physicalFloors(ctx, p.store, all, minFreeKib)
+	if err != nil {
+		return nil, candidateGates{}, err
+	}
+
+	out, gates := applyCapacityAndOversubGates(all, filter, excludedTargets, ctrlProps, minFreeKib, floors)
 
 	weights, err := p.loadWeights(ctx)
 	if err != nil {
@@ -1225,7 +1283,7 @@ func (p *Placer) candidatePools(ctx context.Context, filter *apiv1.AutoSelectFil
 // the surviving pool slice plus the closest-miss witnesses for the
 // FreeCapacity floor (Bug 35) and the three over-subscription ratio
 // caps (scenarios 7.W09 / 7.W10 / 7.W11).
-func applyCapacityAndOversubGates(all []apiv1.StoragePool, filter *apiv1.AutoSelectFilter, disabled map[string]struct{}, ctrlProps map[string]string, minFreeKib int64) ([]apiv1.StoragePool, candidateGates) {
+func applyCapacityAndOversubGates(all []apiv1.StoragePool, filter *apiv1.AutoSelectFilter, disabled map[string]struct{}, ctrlProps map[string]string, minFreeKib int64, floors map[string]int64) ([]apiv1.StoragePool, candidateGates) {
 	out := make([]apiv1.StoragePool, 0, len(all))
 	gates := candidateGates{}
 
@@ -1241,8 +1299,18 @@ func applyCapacityAndOversubGates(all []apiv1.StoragePool, filter *apiv1.AutoSel
 		// FreeCapacity among rejected pools so the caller can render
 		// the actionable 409 ("required N KiB, max free M KiB").
 		// This is the hard floor that protects against the 0-KiB-free
-		// pool race seen in 7.15 e2e.
-		if minFreeKib > 0 && pool.FreeCapacity < minFreeKib {
+		// pool race seen in 7.15 e2e. A qcow2 pool takes from its
+		// volume group only the volume's initial allocation; its
+		// virtual size is the over-subscription gate's (QN5).
+		floor := minFreeKib
+
+		if pool.ProviderKind == apiv1.StoragePoolKindSharedLVMQcow2 {
+			if initial, ok := floors[pool.SharedSpaceID]; ok {
+				floor = initial
+			}
+		}
+
+		if minFreeKib > 0 && pool.FreeCapacity < floor {
 			if pool.FreeCapacity > gates.maxFreeBelow {
 				gates.maxFreeBelow = pool.FreeCapacity
 			}
@@ -1521,6 +1589,14 @@ func matchesPoolFilter(pool *apiv1.StoragePool, filter *apiv1.AutoSelectFilter, 
 		return false
 	}
 
+	// A pool of a shared kind is picked only when the filter names it:
+	// a replica there is an attachment of one copy, without DRBD, so an
+	// autoplace that did not ask for the space must not land in it
+	// (docs/shared-lun.md 10.2).
+	if apiv1.IsSharedPoolKind(pool.ProviderKind) && !FilterNamesPool(filter, pool) {
+		return false
+	}
+
 	if len(filter.StoragePoolList) > 0 && !slices.ContainsFunc(filter.StoragePoolList, func(n string) bool { return naming.Same(n, pool.StoragePoolName) }) {
 		return false
 	}
@@ -1540,6 +1616,24 @@ func matchesPoolFilter(pool *apiv1.StoragePool, filter *apiv1.AutoSelectFilter, 
 	}
 
 	return true
+}
+
+// FilterNamesPool reports whether filter names pool by its name or its
+// kind. A pool of a shared kind is a candidate only when it is named.
+func FilterNamesPool(filter *apiv1.AutoSelectFilter, pool *apiv1.StoragePool) bool {
+	if filter == nil {
+		return false
+	}
+
+	if filter.StoragePool != "" && naming.Same(pool.StoragePoolName, filter.StoragePool) {
+		return true
+	}
+
+	if slices.ContainsFunc(filter.StoragePoolList, func(n string) bool { return naming.Same(n, pool.StoragePoolName) }) {
+		return true
+	}
+
+	return slices.Contains(filter.ProviderList, pool.ProviderKind)
 }
 
 // requiredKib returns the SizeKib of the largest VolumeDefinition on
@@ -1644,17 +1738,7 @@ func (p *Placer) autoplaceExcludedNodes(ctx context.Context, disabled map[string
 }
 
 func (p *Placer) nodesByName(ctx context.Context) (map[string]map[string]string, error) {
-	list, err := p.store.Nodes().List(ctx)
-	if err != nil {
-		return nil, errors.Wrap(err, "list nodes")
-	}
-
-	out := make(map[string]map[string]string, len(list))
-	for i := range list {
-		out[naming.Key(list[i].Name)] = list[i].Props
-	}
-
-	return out, nil
+	return NodeProps(ctx, p.store)
 }
 
 // --- topology helpers ---------------------------------------------------

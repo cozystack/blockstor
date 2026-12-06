@@ -152,6 +152,9 @@ type diskfulPeer struct {
 	flags    []string
 	deleting bool
 	evicted  bool
+	// pool, when set, is the peer's storage pool; "san" is seeded as a
+	// SHARED_LVM_QCOW2 pool on the peer's node.
+	pool string
 }
 
 // reconcileDisklessAttach seeds an InUse diskless replica on n1 (which
@@ -227,7 +230,17 @@ func reconcileDisklessAttach(
 				ResourceDefinitionName: rdName,
 				NodeName:               p.node,
 				Flags:                  p.flags,
+				StoragePool:            p.pool,
 			},
+		}
+
+		if p.pool == "san" {
+			_ = st.StoragePools().Create(ctx, &apiv1.StoragePool{
+				StoragePoolName: "san",
+				NodeName:        p.node,
+				ProviderKind:    apiv1.StoragePoolKindSharedLVMQcow2,
+				SharedSpaceID:   "san-a",
+			})
 		}
 
 		if p.deleting {

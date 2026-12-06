@@ -42,9 +42,11 @@ import (
 
 	blockstoriov1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	"github.com/cozystack/blockstor/internal/controller"
+	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/apihealth"
 	"github.com/cozystack/blockstor/pkg/passphrase"
 	"github.com/cozystack/blockstor/pkg/rest"
+	"github.com/cozystack/blockstor/pkg/store"
 	storek8s "github.com/cozystack/blockstor/pkg/store/k8s"
 	"github.com/cozystack/blockstor/pkg/version"
 	// +kubebuilder:scaffold:imports
@@ -98,6 +100,13 @@ func main() {
 	flag.StringVar(&metricsCertKey, "metrics-cert-key", "tls.key", "The name of the metrics server key file.")
 	flag.BoolVar(&enableHTTP2, "enable-http2", false,
 		"If set, HTTP/2 will be enabled for the metrics and webhook servers")
+	var topologyNamespace string
+
+	flag.StringVar(&topologyNamespace, "csi-topology-namespace", apiv1.SharedSpaceTopologyNamespaceDefault(),
+		"Node property namespace the shared-space property is written under; must equal linstor-csi's "+
+			"--property-namespace (piraeus-operator runs it with Aux/topology). Default $"+
+			apiv1.SharedSpaceTopologyNamespaceEnv+" then "+apiv1.DefaultSharedSpaceTopologyNamespace+".")
+
 	opts := zap.Options{
 		Development: true,
 	}
@@ -105,6 +114,11 @@ func main() {
 	flag.Parse()
 
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
+
+	if err := apiv1.SetSharedSpaceTopologyNamespace(topologyNamespace); err != nil {
+		setupLog.Error(err, "Invalid --csi-topology-namespace")
+		os.Exit(1)
+	}
 
 	controllerNamespace = resolveControllerNamespace(controllerNamespace)
 
@@ -291,6 +305,7 @@ func main() {
 		setupLog.Error(err, "Failed to register runnable", "runnable", "auto-snapshot")
 		os.Exit(1)
 	}
+	setupSharedVolumes(mgr, st)
 	if err := (&controller.AutoEvictReconciler{
 		Client: mgr.GetClient(),
 	}).RegisterWithManager(mgr); err != nil {
@@ -321,37 +336,7 @@ func main() {
 	}
 
 	if enableRestAPI {
-		exposed, err := checkPlainBindAddress(restAddr)
-		if err != nil {
-			setupLog.Error(err, "Invalid plain-HTTP listener address")
-			os.Exit(1)
-		}
-
-		if exposed {
-			setupLog.Info("WARNING: the plain-HTTP listener serves the whole API without a client "+
-				"certificate and is bound off loopback; any pod that can reach this address can use it",
-				"address", restAddr)
-		}
-
-		ready.ArmREST()
-
-		if err := mgr.Add(&rest.Server{
-			Addr:      restAddr,
-			Store:     st,
-			Client:    mgr.GetClient(),
-			Namespace: controllerNamespace,
-			// As in cmd/apiserver: the passphrase Secret is read past the cache.
-			SecretReader: mgr.GetAPIReader(),
-			// As in cmd/apiserver: a snapshot create answers once its take is over.
-			SnapshotTakeWait:   rest.SnapshotTakeWait,
-			StateReader:        encryptionWatches,
-			OnReady:            ready.MarkBound,
-			ResourceReadyWait:  rest.DefaultResourceReadyWait,
-			ResourceDeployWait: rest.DefaultResourceDeployWait,
-		}); err != nil {
-			setupLog.Error(err, "Failed to register REST API server")
-			os.Exit(1)
-		}
+		addRESTServer(mgr, st, ready, restAddr, controllerNamespace, encryptionWatches)
 	} else {
 		setupLog.Info("REST API mount disabled; run cmd/apiserver as a separate Deployment")
 	}
@@ -387,6 +372,22 @@ func waitForCacheSync(ctx context.Context, mgr manager.Manager, ready *readyStat
 // wins, then $POD_NAMESPACE (the standard downward-API env var),
 // then the kustomize default `blockstor-system`. Centralised so
 // the flag's help text and the runtime default never drift.
+// setupSharedVolumes registers the shared-LUN controllers
+// (docs/shared-lun.md 5.3, 9.2), or exits.
+func setupSharedVolumes(mgr ctrl.Manager, st store.Store) {
+	err := (&controller.SharedVolumeReconciler{Client: mgr.GetClient()}).SetupWithManager(mgr, st)
+	if err != nil {
+		setupLog.Error(err, "Failed to create controller", "controller", "shared-volume")
+		os.Exit(1)
+	}
+
+	err = (&controller.SharedAttachReconciler{Client: mgr.GetClient(), Store: st}).SetupWithManager(mgr)
+	if err != nil {
+		setupLog.Error(err, "Failed to create controller", "controller", "shared-attach")
+		os.Exit(1)
+	}
+}
+
 func resolveControllerNamespace(flagValue string) string {
 	if flagValue != "" {
 		return flagValue
@@ -435,4 +436,48 @@ func mustLoadRESTConfig() *k8srest.Config {
 	}
 
 	return cfg
+}
+
+// addRESTServer mounts the REST API and the shared-space property sync on
+// the manager (the legacy single-binary path); it exits on a failure.
+func addRESTServer(mgr ctrl.Manager, st *storek8s.Store, ready *readyState, restAddr, controllerNamespace string,
+	encryptionWatches *passphrase.WatchedReader,
+) {
+	exposed, err := checkPlainBindAddress(restAddr)
+	if err != nil {
+		setupLog.Error(err, "Invalid plain-HTTP listener address")
+		os.Exit(1)
+	}
+
+	if exposed {
+		setupLog.Info("WARNING: the plain-HTTP listener serves the whole API without a client "+
+			"certificate and is bound off loopback; any pod that can reach this address can use it",
+			"address", restAddr)
+	}
+
+	ready.ArmREST()
+
+	if err := mgr.Add(&rest.Server{
+		Addr:      restAddr,
+		Store:     st,
+		Client:    mgr.GetClient(),
+		Namespace: controllerNamespace,
+		// As in cmd/apiserver: the passphrase Secret is read past the cache.
+		SecretReader: mgr.GetAPIReader(),
+		// As in cmd/apiserver: a snapshot create answers once its take is over.
+		SnapshotTakeWait:   rest.SnapshotTakeWait,
+		StateReader:        encryptionWatches,
+		OnReady:            ready.MarkBound,
+		ResourceReadyWait:  rest.DefaultResourceReadyWait,
+		ResourceDeployWait: rest.DefaultResourceDeployWait,
+		SharedProbeWait:    rest.DefaultSharedProbeWait,
+	}); err != nil {
+		setupLog.Error(err, "Failed to register REST API server")
+		os.Exit(1)
+	}
+
+	if err := mgr.Add(&store.SharedSpaceNodePropSync{Store: st, Log: ctrl.Log.WithName("shared-space")}); err != nil {
+		setupLog.Error(err, "Failed to register the shared-space property sync")
+		os.Exit(1)
+	}
 }

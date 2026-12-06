@@ -800,8 +800,10 @@ spec:
                   (auto-diskful, resize) can't clobber it.
                 type: string
               inUse:
-                description: inUse is whether DRBD reports the resource as primary
-                  anywhere.
+                description: |-
+                  inUse is whether DRBD reports the resource as primary anywhere.
+                  On a pool of a shared kind it is whether the node's device has a
+                  non-zero open count.
                 type: boolean
               mayPromote:
                 description: |-
@@ -850,6 +852,122 @@ spec:
                   the satellite process that wrote the runtime state above. Written
                   by the satellite observer with that state; do not hand-set.
                 type: string
+              shared:
+                description: |-
+                  shared is the node's report about its attachment of each volume in
+                  a pool of a shared kind (SHARED_LVM, SHARED_LVM_QCOW2), one entry per
+                  volume number. Each epoch in an entry names the epoch of that
+                  volume's SharedVolume.spec.attach the report answers; a report for
+                  an older epoch confirms nothing (docs/shared-lun.md, 6.1).
+                items:
+                  description: |-
+                    ResourceSharedStatus is a node's confirmation about its attachment of a
+                    volume in a shared pool. It never shows less than the truth: intent is
+                    written before the act, release after it.
+                  properties:
+                    allocatedKib:
+                      description: |-
+                        allocatedKib is, for the qcow2 writer, how far into the LV its
+                        image has written: the seed of the growth loop of the next attach
+                        and the image's fill. The volume's allocatedKib is the LV's size,
+                        what the pool has given up.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    forwardEndpoint:
+                      description: |-
+                        forwardEndpoint is, for the qcow2 writer, the address a migration
+                        target reads and writes through.
+                      maxLength: 512
+                      type: string
+                    forwardStoppedEpoch:
+                      description: |-
+                        forwardStoppedEpoch is, for a qcow2 second consumer, the epoch at
+                        which its forwarding daemon has exited.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    holder:
+                      description: |-
+                        holder is, for qcow2, what the holders of this node's device hold
+                        on it by QEMU's image locks (docs/shared-lun-qcow2.md 9.2, QN8).
+                        Requests waiting on a node ask for the image only while its holder
+                        has the write lock, unless the writer's holder takes no locks or
+                        nothing holds the writer's device; a writer whose holder dropped
+                        the write lock gives the image up. Empty when the node's qsd pod
+                        does not read the locks.
+                      enum:
+                      - NoHolder
+                      - WriteLocked
+                      - WriteReleased
+                      - Unlocked
+                      - NoLocksSeen
+                      - Unknown
+                      - Pending
+                      type: string
+                    imageOpenEpoch:
+                      description: |-
+                        imageOpenEpoch is, for qcow2, the epoch under which this node's
+                        storage daemon has the image open; absent when it has not.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    observedEpoch:
+                      description: observedEpoch is the attach epoch this report was
+                        made under.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    refreshedSizeKib:
+                      description: refreshedSizeKib is the LV size this node's mapping
+                        reflects.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    releasedEpoch:
+                      description: |-
+                        releasedEpoch is the highest epoch at which this node finished
+                        letting go.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    requestedPhysicalSizeKib:
+                      description: |-
+                        requestedPhysicalSizeKib is, for the qcow2 writer, its growth
+                        request.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    state:
+                      description: state is the attachment state on this node.
+                      enum:
+                      - Inactive
+                      - Activating
+                      - Active
+                      - Deactivating
+                      type: string
+                    volumeNumber:
+                      description: |-
+                        volumeNumber is the volume of the definition the report is about;
+                        each volume is its own SharedVolume and its own LV.
+                      format: int32
+                      minimum: 0
+                      type: integer
+                    waiting:
+                      description: |-
+                        waiting is, for qcow2, true when requests wait on this node's
+                        standby device and ask for the image (docs/shared-lun-qcow2.md
+                        9.2). The controller moves writerNode to a node that reports it
+                        once the writer reports that it gave the image up.
+                      type: boolean
+                  required:
+                  - volumeNumber
+                  type: object
+                maxItems: 128
+                type: array
+                x-kubernetes-list-map-keys:
+                - volumeNumber
+                x-kubernetes-list-type: map
               suspended:
                 description: |-
                   suspended is the kernel-reported reason for I/O suspension on

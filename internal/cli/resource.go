@@ -77,6 +77,13 @@ func resourceToggleDisk(ctx context.Context, run *runContext) error {
 		return err
 	}
 
+	if !run.Flags.Cancel {
+		err = refuseSharedToggleDisk(ctx, run, rdName, node, run.Flags.Values["storage-pool"])
+		if err != nil {
+			return err
+		}
+	}
+
 	switch {
 	case run.Flags.Cancel:
 		return toggleDiskCancel(ctx, run, node, rdName)
@@ -348,6 +355,14 @@ func setInactive(ctx context.Context, run *runContext, inactive bool) error {
 
 	node, rdName, err := resourcePair(run, verb)
 	if err != nil {
+		return err
+	}
+
+	// docs/shared-lun.md 6.1: on a shared pool the flag is derived from
+	// the volume's attach value; activate and deactivate go through the
+	// same gate as make-available and unmake-available.
+	served, err := sharedActivate(ctx, run, rdName, node, inactive)
+	if served || err != nil {
 		return err
 	}
 

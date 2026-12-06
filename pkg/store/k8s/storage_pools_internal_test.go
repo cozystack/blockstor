@@ -240,3 +240,34 @@ func TestWireToCRDStoragePoolProducesCanonicalName(t *testing.T) {
 			crd.Name, crd.Spec.PoolName+"."+crd.Spec.NodeName)
 	}
 }
+
+// docs/shared-lun-qcow2.md 5.3: a qcow2 pool whose QSD condition is not
+// True carries it to the doors, which refuse attaches with it; a True
+// condition, and every other kind, carry nothing.
+func TestCrdToWireStoragePoolCarriesTheQSDFault(t *testing.T) {
+	t.Parallel()
+
+	pool := func(kind string, status metav1.ConditionStatus) *crdv1alpha1.StoragePool {
+		return &crdv1alpha1.StoragePool{
+			ObjectMeta: metav1.ObjectMeta{Name: "thin.n1"},
+			Spec:       crdv1alpha1.StoragePoolSpec{NodeName: "n1", PoolName: "thin", ProviderKind: kind},
+			Status: crdv1alpha1.StoragePoolStatus{Conditions: []metav1.Condition{{
+				Type: crdv1alpha1.StoragePoolConditionQSD, Status: status, Reason: "Unhealthy",
+				Message: "kernel modules not loaded: vduse",
+			}}},
+		}
+	}
+
+	got := crdToWireStoragePool(pool(apiv1.StoragePoolKindSharedLVMQcow2, metav1.ConditionFalse))
+	if got.QSDFault != "Unhealthy: kernel modules not loaded: vduse" {
+		t.Fatalf("QSDFault %q", got.QSDFault)
+	}
+
+	if got := crdToWireStoragePool(pool(apiv1.StoragePoolKindSharedLVMQcow2, metav1.ConditionTrue)); got.QSDFault != "" {
+		t.Fatalf("a serving pod carries %q", got.QSDFault)
+	}
+
+	if got := crdToWireStoragePool(pool(apiv1.StoragePoolKindSharedLVM, metav1.ConditionFalse)); got.QSDFault != "" {
+		t.Fatalf("a raw pool carries %q", got.QSDFault)
+	}
+}

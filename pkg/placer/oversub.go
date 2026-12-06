@@ -150,7 +150,8 @@ func isThinForOversub(kind string) bool {
 	switch kind {
 	case apiv1.StoragePoolKindLVMThin,
 		apiv1.StoragePoolKindZFSThin,
-		apiv1.StoragePoolKindFileThin:
+		apiv1.StoragePoolKindFileThin,
+		apiv1.StoragePoolKindSharedLVMQcow2:
 		return true
 	}
 

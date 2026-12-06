@@ -83,6 +83,12 @@ type Resource struct {
 	// replica with no satellite state (ForgetStaleSatelliteState).
 	KernelSlotDestroyed bool `json:"-"`
 
+	// Shared mirrors the CRD's Status.Shared: the satellite's report
+	// about its attachment of each volume in a pool of a shared kind
+	// (docs/shared-lun.md 6.1). Not on the wire; the attach gate reads
+	// it.
+	Shared []SharedAttachment `json:"-"`
+
 	// Volumes is the per-replica volume slice — sourced from
 	// Resource.Status.Volumes which the satellite observer writes.
 	// Upstream LINSTOR's `Resource` carries volumes inline; the
@@ -231,6 +237,14 @@ type Volume struct {
 	Flags        []string          `json:"flags,omitempty"`
 	UUID         string            `json:"uuid,omitempty"`
 	State        VolumeState       `json:"state,omitzero"`
+
+	// ProviderKind is the provider kind of the volume's storage pool as
+	// LINSTOR clients see it (WireProviderKind): DISKLESS on a diskless
+	// replica, LVM and LVM_THIN for the shared kinds. The store leaves
+	// it empty; the REST views fill it from the pool. linstor-csi reads
+	// it to decide whether a volume of a shared pool may be active on
+	// several nodes at once (SupportsConcurrentActivation).
+	ProviderKind string `json:"provider_kind,omitempty"`
 
 	// LayerDataList is the per-volume layer-stack the Python CLI's
 	// `volume_expects_disk_state` reads to decide whether the State
@@ -543,4 +557,21 @@ func (r *Resource) ConfirmedVolumeDelete(vn int32, deleteID string) bool {
 	}
 
 	return false
+}
+
+// SharedAttachment is one node's report about one volume of a definition
+// in a shared pool, mirroring the CRD's ResourceSharedStatus. Every epoch
+// in it names the SharedVolume attach epoch the report answers.
+type SharedAttachment struct {
+	VolumeNumber             int32
+	ObservedEpoch            int64
+	State                    string
+	ReleasedEpoch            int64
+	ImageOpenEpoch           *int64
+	ForwardStoppedEpoch      int64
+	RefreshedSizeKib         int64
+	RequestedPhysicalSizeKib int64
+	ForwardEndpoint          string
+	Waiting                  bool
+	Holder                   string
 }

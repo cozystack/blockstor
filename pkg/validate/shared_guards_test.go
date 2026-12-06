@@ -1,0 +1,208 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/*
+Copyright 2026 Cozystack contributors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package validate_test
+
+import (
+	"errors"
+	"testing"
+
+	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
+	"github.com/cozystack/blockstor/pkg/validate"
+)
+
+func guardPools() []apiv1.StoragePool {
+	return []apiv1.StoragePool{
+		{NodeName: "n1", StoragePoolName: "san", ProviderKind: apiv1.StoragePoolKindSharedLVM, SharedSpaceID: "san-a"},
+		{NodeName: "n2", StoragePoolName: "san", ProviderKind: apiv1.StoragePoolKindSharedLVM, SharedSpaceID: "san-a"},
+		{NodeName: "n3", StoragePoolName: "san", ProviderKind: apiv1.StoragePoolKindSharedLVM, SharedSpaceID: "san-b"},
+		{NodeName: "n1", StoragePoolName: "san-thin", ProviderKind: apiv1.StoragePoolKindSharedLVMQcow2, SharedSpaceID: "san-a"},
+		{NodeName: "n1", StoragePoolName: "thin", ProviderKind: apiv1.StoragePoolKindLVMThin},
+		{NodeName: "n2", StoragePoolName: "thin", ProviderKind: apiv1.StoragePoolKindLVMThin},
+		{NodeName: "n3", StoragePoolName: "thin", ProviderKind: apiv1.StoragePoolKindLVMThin, SharedSpaceID: "label"},
+		{NodeName: "n1", StoragePoolName: "DfltDisklessStorPool", ProviderKind: apiv1.StoragePoolKindDiskless},
+	}
+}
+
+func replica(node, pool string, flags ...string) apiv1.Resource {
+	return apiv1.Resource{Name: "pvc", NodeName: node, Props: map[string]string{apiv1.KeyStorPoolName: pool}, Flags: flags}
+}
+
+func TestSharedDefinitionGuards(t *testing.T) {
+	t.Parallel()
+
+	pools := guardPools()
+	shared := []apiv1.Resource{replica("n1", "san"), replica("n2", "san")}
+	local := []apiv1.Resource{replica("n1", "thin"), replica("n2", "", apiv1.ResourceFlagDiskless)}
+	sanN2, _ := validate.PoolNamed(pools, "n2", "san")
+	thinN2, _ := validate.PoolNamed(pools, "n2", "thin")
+
+	checks := map[string]struct {
+		err  error
+		want error
+	}{
+		"toggle-disk on a shared definition": {validate.SharedToggleDisk(shared, pools, nil), validate.ErrSharedToggleDisk},
+		"toggle-disk into a shared pool":     {validate.SharedToggleDisk(local, pools, &sanN2), validate.ErrSharedToggleDisk},
+		"toggle-disk between local pools":    {validate.SharedToggleDisk(local, pools, &thinN2), nil},
+		"snapshot of a shared definition":    {validate.SharedSnapshot(shared, pools), validate.ErrSharedSnapshot},
+		"snapshot of a local definition":     {validate.SharedSnapshot(local, pools), nil},
+		"STORAGE only":                       {validate.SharedLayerStack([]string{apiv1.LayerKindStorage}), nil},
+		"DRBD":                               {validate.SharedLayerStack(apiv1.DefaultLayerStack()), validate.ErrSharedLayerStack},
+		"LUKS":                               {validate.SharedLayerStack([]string{apiv1.LayerKindLUKS, apiv1.LayerKindStorage}), validate.ErrSharedLayerStack},
+	}
+
+	for name, check := range checks {
+		if !errors.Is(check.err, check.want) || (check.want == nil && check.err != nil) {
+			t.Errorf("%s: got %v, want %v", name, check.err, check.want)
+		}
+	}
+}
+
+func TestSharedReplicaCreate(t *testing.T) {
+	t.Parallel()
+
+	pools := guardPools()
+	storage := []string{apiv1.LayerKindStorage}
+	pool := func(node, name string) *apiv1.StoragePool {
+		found, ok := validate.PoolNamed(pools, node, name)
+		if !ok {
+			return nil
+		}
+
+		return &found
+	}
+
+	cases := map[string]struct {
+		replica  apiv1.Resource
+		pool     *apiv1.StoragePool
+		stack    []string
+		siblings []apiv1.Resource
+		want     error
+	}{
+		"first replica in a shared pool": {replica("n1", "san"), pool("n1", "san"), storage, nil, nil},
+		"second replica in the same space": {
+			replica("n2", "san"), pool("n2", "san"), storage, []apiv1.Resource{replica("n1", "san")}, nil,
+		},
+		"the replica itself among the siblings": {
+			replica("n1", "san"), pool("n1", "san"), storage, []apiv1.Resource{replica("n1", "thin")}, nil,
+		},
+		"DRBD": {replica("n1", "san"), pool("n1", "san"), apiv1.DefaultLayerStack(), nil, validate.ErrSharedLayerStack},
+		"diskless in a shared pool": {
+			replica("n1", "san", apiv1.ResourceFlagDiskless), pool("n1", "san"), storage, nil, validate.ErrSharedDiskless,
+		},
+		"diskless beside a shared replica": {
+			replica("n3", "", apiv1.ResourceFlagDiskless), nil, storage, []apiv1.Resource{replica("n1", "san")}, validate.ErrSharedDiskless,
+		},
+		"another space": {
+			replica("n3", "san"), pool("n3", "san"), storage, []apiv1.Resource{replica("n1", "san")}, validate.ErrSharedPoolMix,
+		},
+		"another shared kind": {
+			replica("n2", "san"), pool("n2", "san"), storage, []apiv1.Resource{replica("n1", "san-thin")}, validate.ErrSharedPoolMix,
+		},
+		"the qcow2 kind": {
+			replica("n1", "san-thin"), pool("n1", "san-thin"), storage, nil, nil,
+		},
+		"a local sibling": {
+			replica("n2", "san"), pool("n2", "san"), storage, []apiv1.Resource{replica("n1", "thin")}, validate.ErrSharedPoolMix,
+		},
+		"a diskless sibling": {
+			replica("n2", "san"), pool("n2", "san"), storage,
+			[]apiv1.Resource{replica("n1", "", apiv1.ResourceFlagDiskless)},
+			validate.ErrSharedPoolMix,
+		},
+		"local beside a shared replica": {
+			replica("n3", "thin"), pool("n3", "thin"), storage, []apiv1.Resource{replica("n1", "san")}, validate.ErrSharedPoolMix,
+		},
+		"local with DRBD": {
+			replica("n2", "thin"), pool("n2", "thin"), apiv1.DefaultLayerStack(), []apiv1.Resource{replica("n1", "thin")}, nil,
+		},
+		"old kind with a space label": {
+			replica("n3", "thin"), pool("n3", "thin"), apiv1.DefaultLayerStack(), []apiv1.Resource{replica("n1", "thin")}, nil,
+		},
+	}
+
+	for name, tc := range cases {
+		err := validate.SharedReplicaCreate(&tc.replica, tc.pool, tc.stack, tc.siblings, pools)
+		if !errors.Is(err, tc.want) || (tc.want == nil && err != nil) {
+			t.Errorf("%s: got %v, want %v", name, err, tc.want)
+		}
+	}
+}
+
+func TestAutoplaceShared(t *testing.T) {
+	t.Parallel()
+
+	pools := guardPools()
+
+	cases := map[string]struct {
+		filter apiv1.AutoSelectFilter
+		shared bool
+		want   error
+	}{
+		"nothing named":           {apiv1.AutoSelectFilter{}, false, nil},
+		"a local pool":            {apiv1.AutoSelectFilter{StoragePool: "thin"}, false, nil},
+		"a shared pool":           {apiv1.AutoSelectFilter{StoragePool: "san"}, true, nil},
+		"a shared pool in a list": {apiv1.AutoSelectFilter{StoragePoolList: []string{"san"}}, true, nil},
+		"a shared kind":           {apiv1.AutoSelectFilter{ProviderList: []string{apiv1.StoragePoolKindSharedLVM}}, true, nil},
+		"the qcow2 kind": {
+			apiv1.AutoSelectFilter{ProviderList: []string{apiv1.StoragePoolKindSharedLVMQcow2}}, true, nil,
+		},
+		"a local kind": {apiv1.AutoSelectFilter{ProviderList: []string{apiv1.StoragePoolKindLVMThin}}, false, nil},
+		"shared and local pools": {
+			apiv1.AutoSelectFilter{StoragePoolList: []string{"san", "thin"}}, false, validate.ErrSharedPoolMix,
+		},
+		"shared and local kinds": {
+			apiv1.AutoSelectFilter{ProviderList: []string{apiv1.StoragePoolKindSharedLVM, apiv1.StoragePoolKindLVMThin}},
+			false, validate.ErrSharedPoolMix,
+		},
+	}
+
+	for name, tc := range cases {
+		shared, err := validate.AutoplaceShared(&tc.filter, pools)
+		if shared != tc.shared || !errors.Is(err, tc.want) || (tc.want == nil && err != nil) {
+			t.Errorf("%s: got %v %v, want %v %v", name, shared, err, tc.shared, tc.want)
+		}
+	}
+}
+
+func TestSharedNodeInSpace(t *testing.T) {
+	t.Parallel()
+
+	pools := guardPools()
+	san, _ := validate.PoolNamed(pools, "n1", "san")
+	thin, _ := validate.PoolNamed(pools, "n1", "thin")
+	member := map[string]string{apiv1.SharedSpaceNodeProp("san-a"): "true"}
+
+	checks := map[string]struct {
+		err  error
+		want error
+	}{
+		"member of the space":        {validate.SharedNodeInSpace(&san, member), nil},
+		"no property":                {validate.SharedNodeInSpace(&san, nil), validate.ErrSharedNodeNotInSpace},
+		"property of another space":  {validate.SharedNodeInSpace(&san, map[string]string{apiv1.SharedSpaceNodeProp("san-b"): "true"}), validate.ErrSharedNodeNotInSpace},
+		"property not true":          {validate.SharedNodeInSpace(&san, map[string]string{apiv1.SharedSpaceNodeProp("san-a"): "false"}), validate.ErrSharedNodeNotInSpace},
+		"local pool without the key": {validate.SharedNodeInSpace(&thin, nil), nil},
+		"no pool":                    {validate.SharedNodeInSpace(nil, nil), nil},
+	}
+
+	for name, check := range checks {
+		if !errors.Is(check.err, check.want) || (check.want == nil && check.err != nil) {
+			t.Errorf("%s: got %v, want %v", name, check.err, check.want)
+		}
+	}
+}

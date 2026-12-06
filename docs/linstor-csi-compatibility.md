@@ -75,9 +75,27 @@ Truncate deletes every replica of the definition, the diskless ones first, and k
 
 The scheduled rebalance leaves alone a definition with no replica that holds data, and one being deleted, as LINSTOR's BalanceResourcesTask does. Otherwise it would bring back a volume that was deleted while a snapshot kept its definition. An explicit `rg modify` or `rg adjust` still places on every definition that is not being deleted, as LINSTOR's does, so it can bring back such a volume too; linstor-csi sends one whenever a StorageClass's placement differs from its group's, for example two StorageClasses that share a group name with different placement counts.
 
+## Shared storage without DRBD
+
+linstor-csi v1.13 accepts an RWX block volume without DRBD when every pool of the StorageClass is shared storage, which it tells by a free space manager name without `;`. On a pool of the `SHARED_LVM` kind (a shared thick LVM volume group on a LUN, [`shared-lun.md`](shared-lun.md), set up as in [`usage.md`](usage.md#shared-lun-pools-shared-thick-lvm)) blockstor serves the whole flow:
+
+| CSI call | What blockstor does |
+|---|---|
+| CreateVolume | creates the LV on the LUN through the space's coordinator, and one inactive replica; the pool view reports the space once, by its free space manager name |
+| ControllerPublish | `make-available` maps the LV on the node and answers with its device path, `/dev/<vg>/<resource>_00000`; a node of the space without a replica gets one; a node outside the space is refused |
+| ControllerPublish with `auto_manage_dual_primary`, the volume in use elsewhere | a second consumer: both nodes map the LV (live migration). A third node is refused with `FAIL_EXISTS_LIVE_MIGRATE` |
+| ControllerPublish while another node still has the volume open, without the flag | refused with `FAIL_IN_USE`, which the driver retries |
+| ControllerUnpublish | `unmake-available` unmaps the LV; the replica stays, `INACTIVE` |
+| ControllerExpand | the coordinator extends the LV; the call is answered when every node with the volume mapped has refreshed it |
+| DeleteVolume | the LV is removed once no node maps it |
+| CreateSnapshot | refused: the pool reports no snapshot support |
+
+A replica of such a volume looks like any storage-only replica: state `Created`, `InUse` while the device is open, no DRBD disk state. The StorageClass needs `allowRemoteVolumeAccess` with `fromSame` on the node property blockstor sets for the space, or the driver pins the volume to the node it was created on. A node that is offline while it has a volume mapped blocks that volume on every other node until it returns or there is evidence that it is down: the `node.kubernetes.io/out-of-service` taint or `linstor node lost`. On a LUN with persistent reservations blockstor then preempts the node's keys before the volume moves; on a LUN without them the evidence is trusted as given and must follow a power-off (see `docs/usage.md`). The differences from LINSTOR's shared storage pools are rows 113, 122 and 123 of `cli-parity-known-deltas.md`.
+
 ## Not served
 
-- RWX block volumes without DRBD on shared storage (linstor-csi v1.13.0). LINSTOR activates such a resource on both nodes; blockstor has no shared activation. A pool without `shared_space` reads as local to the driver, so it refuses such a volume at CreateVolume with "ReadWriteMany volumes require a DRBD layer or shared storage". A pool registered with `shared_space` reads as shared, as it does on LINSTOR, so CreateVolume succeeds there and every attach then fails with `FAIL_INVLD_LAYER_STACK`; see row 113 of `cli-parity-known-deltas.md`.
+- RWX block volumes without DRBD on a pool that is only labelled with `shared_space` (an `LVM` or `LVM_THIN` pool created with `--shared-space`). The driver reads such a pool as shared, as it does on LINSTOR, so CreateVolume succeeds there, and every attach then fails with `FAIL_INVLD_LAYER_STACK`, since blockstor activates only pools of the `SHARED_LVM` kind on several nodes; see row 113 of `cli-parity-known-deltas.md`. A pool without `shared_space` reads as local and the driver refuses the volume at CreateVolume with "ReadWriteMany volumes require a DRBD layer or shared storage".
+- Thin volumes on shared storage (the `SHARED_LVM_QCOW2` kind) are refused; see row 123.
 - Clone `volume_sizes` (REST 1.29.1), see above.
 - Backups and shipping to remotes.
 

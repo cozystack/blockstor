@@ -6,7 +6,9 @@
 # Privilege footprint mirrors what piraeus-satellite needs:
 #   - hostPID  for /proc namespace access by drbdadm / drbdsetup
 #   - privileged for /dev/drbd* + LV/zvol opens
-#   - hostPath /dev /lib/modules /run/lvm /var/lib/blockstor-satellite
+#   - hostPath /dev /lib/modules /run/lvm /run/blockstor/qsd
+#     /var/lib/blockstor-satellite
+#   - hostPath /etc read-only at /host/etc (multipath configuration)
 #
 # We don't yet replace the piraeus satellite. This DaemonSet runs
 # alongside it (different state dir, different controller endpoint) so
@@ -221,6 +223,10 @@ spec:
             - --stream-tls-cert-file=/etc/blockstor/stream-tls/tls.crt
             - --stream-tls-key-file=/etc/blockstor/stream-tls/tls.key
             - --stream-tls-ca-file=/etc/blockstor/stream-tls/ca.crt
+            # The blockstor-qsd pod of the node (stand/blockstor-qsd-
+            # daemonset.yaml): its socket and the permit files that let
+            # it open a qcow2 image (docs/shared-lun-qcow2.md 5.3).
+            - --qsd-state-dir=/run/blockstor/qsd
           env:
             - name: NODE_NAME
               valueFrom: {fieldRef: {fieldPath: spec.nodeName}}
@@ -314,7 +320,20 @@ spec:
             # which libzfs treats as "partition not present" and aborts.
             # Piraeus's satellite ships this as ro; we do the same.
             - {name: run-udev, mountPath: /run/udev, readOnly: true}
+            # The host's /etc, read-only, for its multipath
+            # configuration only (multipath.conf, multipath/conf.d,
+            # multipath/prkeys): a shared-LUN node whose multipathd
+            # manages reservation keys takes no part in the reservation
+            # (docs/shared-lun.md D52). /etc is mounted rather than those
+            # files because it always exists: a missing bind source is
+            # created by containerd, which fails on a read-only /etc
+            # (Talos) and stops the pod.
+            - {name: host-etc, mountPath: /host/etc, readOnly: true}
             - {name: state, mountPath: /var/lib/blockstor-satellite}
+            # docs/shared-lun.md D30: the coordinator of a shared space
+            # keeps its `vgcfgbackup` copies of the VG metadata here, on
+            # the node, so they survive a satellite restart.
+            - {name: shared-backup, mountPath: /var/lib/blockstor/shared}
             - {name: pool, mountPath: /var/lib/blockstor-pool}
             # Bug 310: host-shared /etc/drbd.d/ inside the container,
             # backed by a hostPath on the node so rendered .res /
@@ -356,6 +375,7 @@ spec:
             # capacity report and unlocks rwx-ganesha.sh.
             - {name: piraeus-pool, mountPath: /var/lib/piraeus/file-thin}
             - {name: stream-tls, mountPath: /etc/blockstor/stream-tls, readOnly: true}
+            - {name: qsd-state, mountPath: /run/blockstor/qsd}
           resources:
             requests: {cpu: 50m, memory: 64Mi}
             limits: {cpu: 500m, memory: 512Mi}
@@ -397,8 +417,11 @@ spec:
         - {name: dev, hostPath: {path: /dev, type: Directory}}
         - {name: modules, hostPath: {path: /lib/modules}}
         - {name: lvm-run, hostPath: {path: /run/lvm, type: DirectoryOrCreate}}
+        - {name: qsd-state, hostPath: {path: /run/blockstor/qsd, type: DirectoryOrCreate}}
         - {name: run-udev, hostPath: {path: /run/udev, type: Directory}}
+        - {name: host-etc, hostPath: {path: /etc, type: Directory}}
         - {name: state, hostPath: {path: /var/lib/blockstor-satellite, type: DirectoryOrCreate}}
+        - {name: shared-backup, hostPath: {path: /var/lib/blockstor/shared, type: DirectoryOrCreate}}
         - {name: pool, hostPath: {path: /var/lib/blockstor-pool, type: DirectoryOrCreate}}
         # Bug 305: shared with piraeus-satellite (LinstorSatellite-
         # Configuration `pool` in stand/install-piraeus.sh). Both

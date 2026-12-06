@@ -1,0 +1,319 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/*
+Copyright 2026 Cozystack contributors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package thin_test
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"slices"
+	"testing"
+	"time"
+
+	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	"github.com/cozystack/blockstor/pkg/qsd/client"
+	"github.com/cozystack/blockstor/pkg/qsd/daemon"
+	"github.com/cozystack/blockstor/pkg/qsd/permit"
+	"github.com/cozystack/blockstor/pkg/qsd/supervisor"
+	"github.com/cozystack/blockstor/pkg/sharedlun/thin"
+)
+
+var errDown = errors.New("the pod is down")
+
+// pod is a fake blockstor-qsd pod that records what it was asked and
+// whether the permit existed at that moment.
+type pod struct {
+	perms  permit.Dir
+	log    []string
+	specs  []supervisor.VolumeSpec
+	status map[string]supervisor.Status
+	fail   error
+}
+
+func (p *pod) Put(_ context.Context, spec *supervisor.VolumeSpec) (string, error) {
+	p.log = append(p.log, "put"+p.held(spec.Name))
+	p.specs = append(p.specs, *spec)
+
+	return spec.DevicePath(), p.fail
+}
+
+func (p *pod) Standby(_ context.Context, spec *supervisor.VolumeSpec) (string, error) {
+	p.log = append(p.log, "standby"+p.held(spec.Name))
+	p.specs = append(p.specs, *spec)
+
+	return spec.DevicePath(), p.fail
+}
+
+func (p *pod) Stop(_ context.Context, name string) error {
+	p.log = append(p.log, "stop"+p.held(name))
+	delete(p.status, name)
+
+	return p.fail
+}
+
+func (p *pod) Kill(_ context.Context, name string) error {
+	p.log = append(p.log, "kill"+p.held(name))
+
+	return p.fail
+}
+
+func (p *pod) Refuse(_ context.Context, name string) error {
+	p.log = append(p.log, "refuse "+name)
+
+	return p.fail
+}
+
+func (p *pod) List(context.Context) ([]supervisor.Status, error) {
+	out := make([]supervisor.Status, 0, len(p.status))
+	for _, st := range p.status {
+		out = append(out, st)
+	}
+
+	return out, p.fail
+}
+
+func (p *pod) held(name string) string {
+	ok, _ := p.perms.Held(name)
+	if ok {
+		return " (permit)"
+	}
+
+	return " (no permit)"
+}
+
+func setup(t *testing.T) (*thin.Exporter, *pod) {
+	t.Helper()
+
+	p := &pod{perms: permit.In(t.TempDir()), status: map[string]supervisor.Status{}}
+
+	return &thin.Exporter{QSD: p, Permits: p.perms}, p
+}
+
+var name = thin.VDUSEName("pvc-1", 0) //nolint:gochecknoglobals // the volume of every test
+
+// 8.2: the permit exists before the pod is asked; the spec carries the
+// device-mapper name, the virtual size, the policy and the allocation.
+func TestAttachGrantsThePermitFirst(t *testing.T) {
+	t.Parallel()
+
+	exp, p := setup(t)
+	pol := supervisor.DefaultPolicy(11*gib, 4*mib)
+
+	path, err := exp.Attach(t.Context(), &thin.Volume{
+		Definition: "pvc-1", Number: 0, Image: "/dev/san_a/pvc-1_00000", VirtualBytes: 10 * gib,
+		Policy: pol, Allocated: 3 * gib,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if path != "/dev/mapper/bs-pvc-1_00000" || !slices.Equal(p.log, []string{"put (permit)"}) {
+		t.Fatalf("path %q, log %v", path, p.log)
+	}
+
+	got := p.specs[0]
+	if got.Name != name || got.DMName != "bs-pvc-1_00000" || got.Size != 10*gib || got.Allocated != 3*gib ||
+		got.Policy != pol || got.Driver != daemon.DriverHostDevice {
+		t.Fatalf("spec %+v", got)
+	}
+}
+
+// 9.2, step 2: the permit is gone before the pod is asked to stand by,
+// and the spec is the image's, so that the pod can give the image up or
+// create the device; the status shows a standby and waiting requests.
+func TestStandbyRevokesFirst(t *testing.T) {
+	t.Parallel()
+
+	exp, p := setup(t)
+
+	if err := p.perms.Grant(name); err != nil {
+		t.Fatal(err)
+	}
+
+	path, err := exp.Standby(t.Context(), &thin.Volume{
+		Definition: "pvc-1", Number: 0, Image: "/dev/san_a/pvc-1_00000", VirtualBytes: 10 * gib,
+		Policy: supervisor.DefaultPolicy(11*gib, 4*mib),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if path != "/dev/mapper/bs-pvc-1_00000" || !slices.Equal(p.log, []string{"standby (no permit)"}) {
+		t.Fatalf("path %q, log %v", path, p.log)
+	}
+
+	if got := p.specs[0]; got.Name != name || got.Image != "/dev/san_a/pvc-1_00000" || got.Size != 10*gib {
+		t.Fatalf("spec %+v", got)
+	}
+
+	p.status[name] = supervisor.Status{Name: name, Kind: supervisor.KindStandby, Waiting: true}
+
+	usage, err := exp.Observe(t.Context(), "pvc-1", 0)
+	if err != nil || !usage.Standby || !usage.Waiting {
+		t.Fatalf("usage %+v %v", usage, err)
+	}
+}
+
+// 8.3, 8.4: the permit is gone before the pod is asked to stop or kill.
+func TestDetachAndKillRevokeFirst(t *testing.T) {
+	t.Parallel()
+
+	exp, p := setup(t)
+
+	if err := p.perms.Grant(name); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := exp.Detach(t.Context(), "pvc-1", 0); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := p.perms.Grant(name); err != nil {
+		t.Fatal(err)
+	}
+
+	p.status[name] = supervisor.Status{Name: name, Kind: supervisor.KindTeardown, OpenCount: 1}
+
+	open, err := exp.Kill(t.Context(), "pvc-1", 0)
+	if err != nil || !open {
+		t.Fatalf("kill: open %v, %v", open, err)
+	}
+
+	if !slices.Equal(p.log, []string{"stop (no permit)", "kill (no permit)"}) {
+		t.Fatalf("log %v", p.log)
+	}
+
+	delete(p.status, name)
+
+	if open, err := exp.Kill(t.Context(), "pvc-1", 0); err != nil || open {
+		t.Fatalf("a closed device: open %v, %v", open, err)
+	}
+}
+
+// A pod that cannot be asked leaves the kill unfinished, and the caller
+// keeps the LV; the permit is gone all the same.
+func TestKillOfAnUnreachablePod(t *testing.T) {
+	t.Parallel()
+
+	exp, p := setup(t)
+	p.fail = errDown
+
+	if err := p.perms.Grant(name); err != nil {
+		t.Fatal(err)
+	}
+
+	if open, err := exp.Kill(t.Context(), "pvc-1", 0); !errors.Is(err, errDown) || !open {
+		t.Fatalf("open %v, %v", open, err)
+	}
+
+	if ok, _ := p.perms.Held(name); ok {
+		t.Fatal("the permit survived a failed kill")
+	}
+}
+
+func TestObserveAndDevice(t *testing.T) {
+	t.Parallel()
+
+	exp, p := setup(t)
+
+	if dev, err := exp.Device(t.Context(), "pvc-1", 0); err != nil || dev.Exists {
+		t.Fatalf("no volume: %+v %v", dev, err)
+	}
+
+	p.status[name] = supervisor.Status{
+		Name: name, DevicePath: "/dev/mapper/bs-pvc-1_00000", OpenCount: 2,
+		LVSize: 4 * gib, Highest: 3 * gib, Requested: 6 * gib,
+	}
+
+	dev, err := exp.Device(t.Context(), "pvc-1", 0)
+	if err != nil || !dev.Exists || !dev.Open {
+		t.Fatalf("device %+v %v", dev, err)
+	}
+
+	// M1 of the holistic review r1: a volume torn down after a kill says so.
+	if dev.Killed {
+		t.Fatal("a served volume reported killed")
+	}
+
+	torn := p.status[name]
+	torn.Kind = supervisor.KindTeardown
+	p.status[name] = torn
+
+	if dev, _ := exp.Device(t.Context(), "pvc-1", 0); !dev.Killed || !dev.Open {
+		t.Fatalf("device %+v, want killed and still open", dev)
+	}
+
+	torn.Kind = supervisor.KindImage
+	p.status[name] = torn
+
+	usage, err := exp.Observe(t.Context(), "pvc-1", 0)
+	if err != nil || usage.Requested != 6*gib || usage.Allocated != 3*gib {
+		t.Fatalf("usage %+v %v", usage, err)
+	}
+
+	// A request the LV already meets is not passed on.
+	st := p.status[name]
+	st.LVSize = 6 * gib
+	p.status[name] = st
+
+	if usage, _ := exp.Observe(t.Context(), "pvc-1", 0); usage.Requested != 0 {
+		t.Fatalf("usage %+v", usage)
+	}
+}
+
+// QN8: the pod's holder state and waiting time reach the satellite, and
+// Refuse goes to the volume's device.
+func TestObserveHolderAndRefuse(t *testing.T) {
+	t.Parallel()
+
+	exp, p := setup(t)
+	since := time.Unix(1700000000, 0)
+	p.status[name] = supervisor.Status{
+		Name: name, Kind: supervisor.KindStandby, Waiting: true, WaitingSince: &since,
+		Holder: supervisor.HolderWriteReleased,
+	}
+
+	usage, err := exp.Observe(t.Context(), "pvc-1", 0)
+	if err != nil || usage.Holder != crdv1alpha1.ResourceSharedHolderWriteReleased || !usage.WaitingSince.Equal(since) {
+		t.Fatalf("usage %+v %v", usage, err)
+	}
+
+	if err := exp.Refuse(t.Context(), "pvc-1", 0); err != nil || p.log[len(p.log)-1] != "refuse "+name {
+		t.Fatalf("refuse: %v %v", err, p.log)
+	}
+}
+
+// m2: the pod's conflict on a refuse is the device kept armed for a
+// write-locked holder, not a failure.
+func TestRefuseKeptArmed(t *testing.T) {
+	t.Parallel()
+
+	exp, p := setup(t)
+	p.fail = &client.Error{Method: "POST", Path: "/v1/daemons/x/refuse", Status: http.StatusConflict, Message: "write lock"}
+
+	if err := exp.Refuse(t.Context(), "pvc-1", 0); !errors.Is(err, thin.ErrNotRefused) {
+		t.Fatalf("conflict: %v", err)
+	}
+
+	p.fail = &client.Error{Method: "POST", Path: "/v1/daemons/x/refuse", Status: http.StatusServiceUnavailable}
+
+	if err := exp.Refuse(t.Context(), "pvc-1", 0); err == nil || errors.Is(err, thin.ErrNotRefused) {
+		t.Fatalf("unavailable: %v", err)
+	}
+}

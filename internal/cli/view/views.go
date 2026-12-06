@@ -56,8 +56,12 @@ func StoragePoolList(pools []apiv1.StoragePool) *metav1.Table {
 		pool := &pools[i]
 
 		state := stateOk
-		if pool.PoolMissing {
+
+		switch {
+		case pool.PoolMissing:
 			state = "Faulty"
+		case hasWarning(pool.Reports):
+			state = stateWarning
 		}
 
 		tbl.Rows = append(tbl.Rows, metav1.TableRow{Cells: []any{
@@ -73,6 +77,19 @@ func StoragePoolList(pools []apiv1.StoragePool) *metav1.Table {
 	}
 
 	return tbl
+}
+
+// hasWarning reports an entry of upstream's MASK_WARN band, as the shared
+// pools' reservation warnings carry (docs/shared-lun.md D48).
+func hasWarning(reports []apiv1.APICallRc) bool {
+	for i := range reports {
+		// MASK_ERROR covers both type bits; the warning band is the top one.
+		if reports[i].RetCode&apiv1.APICallRcMaskError == apiv1.APICallRcMaskWarn {
+			return true
+		}
+	}
+
+	return false
 }
 
 // backingPoolName surfaces the backing device the driver was pointed

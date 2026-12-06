@@ -24,6 +24,7 @@ import (
 
 	"github.com/cockroachdb/errors"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/retry"
@@ -372,7 +373,24 @@ func crdToWireStoragePool(crd *crdv1alpha1.StoragePool) apiv1.StoragePool {
 		State:            state,
 		Reports:          reports,
 		PoolMissing:      crd.Status.PoolMissing,
+		Deleting:         !crd.DeletionTimestamp.IsZero(),
+		QSDFault:         qsdFault(crd),
 	}
+}
+
+// qsdFault is the QSD condition of a qcow2 pool while it is not True,
+// as "<reason>: <message>"; empty otherwise.
+func qsdFault(crd *crdv1alpha1.StoragePool) string {
+	if crd.Spec.ProviderKind != apiv1.StoragePoolKindSharedLVMQcow2 {
+		return ""
+	}
+
+	cond := meta.FindStatusCondition(crd.Status.Conditions, crdv1alpha1.StoragePoolConditionQSD)
+	if cond == nil || cond.Status == metav1.ConditionTrue {
+		return ""
+	}
+
+	return cond.Reason + ": " + cond.Message
 }
 
 // poolMissingReport builds the structured ApiCallRc entry blockstor stamps

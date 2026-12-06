@@ -26,6 +26,7 @@ import (
 	"github.com/cozystack/blockstor/pkg/storage"
 	"github.com/cozystack/blockstor/pkg/storage/file"
 	"github.com/cozystack/blockstor/pkg/storage/lvm"
+	"github.com/cozystack/blockstor/pkg/storage/sharedlvm"
 	"github.com/cozystack/blockstor/pkg/storage/zfs"
 )
 
@@ -40,6 +41,9 @@ const (
 	ProviderKindFile     = "FILE"
 	ProviderKindFileThin = "FILE_THIN"
 	ProviderKindDiskless = "DISKLESS"
+
+	ProviderKindSharedLVM      = "SHARED_LVM"
+	ProviderKindSharedLVMQcow2 = "SHARED_LVM_QCOW2"
 )
 
 // Upstream LINSTOR property keys used to configure each provider
@@ -53,6 +57,18 @@ const (
 	propFileDir      = "StorDriver/FileDir"
 	propStorPoolName = "StorDriver/StorPoolName"
 )
+
+// ServedProviderKinds are the pool kinds NewProviderFromKind serves. The
+// heartbeat reports them on the Node, so a pool of a kind an older
+// satellite does not know is not created on its node (docs/shared-lun.md
+// 11).
+func ServedProviderKinds() []string {
+	return []string{
+		ProviderKindLVM, ProviderKindLVMThin, ProviderKindZFS, ProviderKindZFSThin,
+		ProviderKindFile, ProviderKindFileThin, ProviderKindSharedLVM, ProviderKindSharedLVMQcow2,
+		ProviderKindDiskless,
+	}
+}
 
 // NewProviderFromKind instantiates the matching `storage.Provider`
 // for the upstream-LINSTOR provider kind, reading kind-specific
@@ -79,6 +95,13 @@ func NewProviderFromKind(kind string, props map[string]string, exec storage.Exec
 		return newFile(props, exec, false)
 	case ProviderKindFileThin:
 		return newFile(props, exec, true)
+	case ProviderKindSharedLVM, ProviderKindSharedLVMQcow2:
+		// The shared-LUN kinds never get an LVM provider that can
+		// create or remove an LV: on a shared VG the LV is the only
+		// copy, owned by the space, and the satellite's delete and
+		// diskless-toggle paths call DeleteVolume (docs/shared-lun.md
+		// 10.3, rows 1-2). The shared provider's delete deactivates.
+		return newShared(kind, props)
 	case ProviderKindDiskless:
 		// DISKLESS pools never own local storage — they exist as
 		// allocator targets only. Returning nil tells the caller
@@ -105,6 +128,19 @@ func newLVMThick(props map[string]string, exec storage.Exec) (storage.Provider, 
 	}
 
 	return lvm.NewThick(lvm.ThickConfig{VolumeGroup: vg}, exec), nil
+}
+
+func newShared(kind string, props map[string]string) (storage.Provider, error) {
+	vg := props[propLvmVG]
+	if vg == "" {
+		vg = props[propStorPoolName]
+	}
+
+	if vg == "" {
+		return nil, errors.Errorf("%s provider requires %q or %q in props", kind, propLvmVG, propStorPoolName)
+	}
+
+	return sharedlvm.New(kind, vg), nil
 }
 
 func newLVMThin(props map[string]string, exec storage.Exec) (storage.Provider, error) {

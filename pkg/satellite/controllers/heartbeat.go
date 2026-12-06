@@ -22,6 +22,7 @@ import (
 	"context"
 	"io"
 	"net"
+	"strings"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -38,6 +39,7 @@ import (
 
 	blockstoriov1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	"github.com/cozystack/blockstor/pkg/naming"
+	"github.com/cozystack/blockstor/pkg/satellite"
 )
 
 // HeartbeatPeriod is the cadence at which the satellite stamps
@@ -152,6 +154,14 @@ type HeartbeatRunnable struct {
 	// the controller-package tests can pin the rate-limit behaviour
 	// without needing to assert on log output.
 	missCount int
+
+	// degraded is true while the Node CRD lacks a status field the
+	// heartbeat carries and the stamp goes without it.
+	degraded bool
+
+	// after replaces time.After in tests: the wait before the next
+	// stamp, so a test steps the loop instead of racing a wall clock.
+	after func(time.Duration) <-chan time.Time
 }
 
 // newHeartbeatRunnableFromConfig builds the heartbeat the manager runs, so
@@ -190,16 +200,19 @@ func (h *HeartbeatRunnable) Start(ctx context.Context) error {
 		retry = HeartbeatRetryPeriod
 	}
 
-	timer := time.NewTimer(0)
-	defer timer.Stop()
+	after := h.after
+	if after == nil {
+		after = time.After
+	}
 
 	backoff := retry
+	wait := after(0)
 
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
-		case <-timer.C:
+		case <-wait:
 			next := period
 
 			err := h.stampWithin(ctx, logger)
@@ -226,7 +239,7 @@ func (h *HeartbeatRunnable) Start(ctx context.Context) error {
 				backoff = min(2*backoff, period)
 			}
 
-			timer.Reset(next)
+			wait = after(next)
 		}
 	}
 }
@@ -326,6 +339,7 @@ func (h *HeartbeatRunnable) stamp(ctx context.Context, logger logr.Logger) error
 		Status: blockstoriov1alpha1.NodeStatus{
 			LastHeartbeatTime:    &now,
 			SatelliteIncarnation: h.Incarnation,
+			StorageProviders:     satellite.ServedProviderKinds(),
 			Conditions: []metav1.Condition{
 				{
 					Type:               blockstoriov1alpha1.NodeConditionReady,
@@ -338,10 +352,27 @@ func (h *HeartbeatRunnable) stamp(ctx context.Context, logger logr.Logger) error
 		},
 	}
 
-	err := h.Client.Status().Patch(ctx, apply,
-		client.Apply, //nolint:staticcheck // SA1019: applyconfiguration-gen output not yet available for our CRDs
-		client.FieldOwner(HeartbeatFieldOwner),
-		client.ForceOwnership)
+	err := h.apply(ctx, apply)
+	if err != nil && notInSchema(err) && len(apply.Status.StorageProviders) > 0 {
+		// A satellite rolled out before its Node CRD, or a CRD reverted
+		// by an older chart, has no storageProviders. The heartbeat is
+		// what keeps the node ONLINE; the field only lets the shared
+		// pool kinds be created on it. Stamp without it: the node
+		// stays ONLINE and serves nothing beyond what the CRD records.
+		if !h.degraded {
+			logger.Info("the Node CRD does not declare status.storageProviders; heartbeat sent without it until the CRD is upgraded",
+				"node", h.NodeName, "error", err.Error())
+		}
+
+		h.degraded = true
+		apply.Status.StorageProviders = nil
+		err = h.apply(ctx, apply)
+	} else if err == nil && h.degraded {
+		logger.Info("the Node CRD declares status.storageProviders again; full heartbeat resumed", "node", h.NodeName)
+
+		h.degraded = false
+	}
+
 	if err != nil {
 		if apierrors.IsNotFound(err) {
 			h.logNodeMissing(logger)
@@ -367,6 +398,21 @@ func (h *HeartbeatRunnable) stamp(ctx context.Context, logger logr.Logger) error
 	}
 
 	return nil
+}
+
+// apply server-side-applies the heartbeat's status.
+func (h *HeartbeatRunnable) apply(ctx context.Context, node *blockstoriov1alpha1.Node) error {
+	return h.Client.Status().Patch(ctx, node, //nolint:wrapcheck // stamp wraps it
+		client.Apply, //nolint:staticcheck // SA1019: applyconfiguration-gen output not yet available for our CRDs
+		client.FieldOwner(HeartbeatFieldOwner),
+		client.ForceOwnership)
+}
+
+// notInSchema reports whether an apply was refused for a field the CRD's
+// schema does not declare, the API server's answer to a field newer
+// than the installed CRD.
+func notInSchema(err error) bool {
+	return strings.Contains(err.Error(), "field not declared in schema")
 }
 
 // logNodeMissing emits the actionable "Node CRD missing" error
