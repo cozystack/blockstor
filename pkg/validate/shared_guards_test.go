@@ -20,7 +20,10 @@ package validate_test
 
 import (
 	"errors"
+	"strings"
 	"testing"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
@@ -68,12 +71,27 @@ func TestAutoplaceIntoVolumes(t *testing.T) {
 		"qcow2 into the raw pool":   {byName("san"), vol("san-a", qcow2), validate.ErrSharedPoolMix},
 		"into a local pool":         {byName("thin"), vol("san-a", raw), validate.ErrSharedPoolMix},
 		"into what the filter lets": {&apiv1.AutoSelectFilter{}, vol("san-a", raw), validate.ErrSharedPoolMix},
+		"past a deleted one":        {byName("san"), deleting(vol("san-c", raw)), validate.ErrSharedPoolMix},
+		"into a deleted one":        {byName("san"), deleting(vol("san-a", raw)), nil},
 	} {
 		err := validate.AutoplaceIntoVolumes(tc.filter, pools, tc.vols)
 		if !errors.Is(err, tc.want) || (tc.want == nil && err != nil) {
 			t.Errorf("%s: got %v, want %v", name, err, tc.want)
 		}
+
+		if deleted := err != nil && strings.Contains(err.Error(), "being deleted"); deleted != (name == "past a deleted one") {
+			t.Errorf("%s: %v", name, err)
+		}
 	}
+}
+
+// deleting marks the volumes deleted (review r3 MINOR 6).
+func deleting(vols []crdv1alpha1.SharedVolume) []crdv1alpha1.SharedVolume {
+	for i := range vols {
+		vols[i].DeletionTimestamp = &metav1.Time{}
+	}
+
+	return vols
 }
 
 func replica(node, pool string, flags ...string) apiv1.Resource {
@@ -274,11 +292,17 @@ func TestSharedVolumesInPool(t *testing.T) {
 		"raw in a qcow2 pool":    {validate.SharedVolumesInPool(&sanThin, vol("san-a", raw)), validate.ErrSharedPoolMix},
 		"a local pool":           {validate.SharedVolumesInPool(&thin, vol("san-a", raw)), validate.ErrSharedPoolMix},
 		"no pool, with a volume": {validate.SharedVolumesInPool(nil, vol("san-a", raw)), validate.ErrSharedPoolMix},
+		"a deleted one":          {validate.SharedVolumesInPool(&sanB, deleting(vol("san-a", raw))), validate.ErrSharedPoolMix},
+		"in a deleted one":       {validate.SharedVolumesInPool(&san, deleting(vol("san-a", raw))), nil},
 	}
 
 	for name, check := range checks {
 		if !errors.Is(check.err, check.want) || (check.want == nil && check.err != nil) {
 			t.Errorf("%s: got %v, want %v", name, check.err, check.want)
 		}
+	}
+
+	if err := checks["a deleted one"].err; err == nil || !strings.Contains(err.Error(), "being deleted") {
+		t.Errorf("a deleted volume is not named so: %v", err)
 	}
 }

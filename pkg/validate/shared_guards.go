@@ -259,11 +259,13 @@ func SharedVolumesInPool(pool *apiv1.StoragePool, vols []crdv1alpha1.SharedVolum
 		vol := &vols[i]
 
 		switch {
+		case volumeInPool(vol, pool):
+		case vol.DeletionTimestamp != nil:
+			return deletingVolume(vol)
 		case pool == nil:
 			return fmt.Errorf("%w: shared volume %s is in shared space %s, the new replica names no pool",
 				ErrSharedPoolMix, vol.Name, vol.Spec.SharedSpaceID)
-		case vol.Spec.SharedSpaceID != pool.SharedSpaceID ||
-			(vol.Spec.Format == crdv1alpha1.SharedVolumeFormatQcow2) != (pool.ProviderKind == apiv1.StoragePoolKindSharedLVMQcow2):
+		default:
 			return fmt.Errorf("%w: shared volume %s is %s in %q, the new replica %s in %q", ErrSharedPoolMix,
 				vol.Name, vol.Spec.Format, vol.Spec.SharedSpaceID, pool.ProviderKind, pool.SharedSpaceID)
 		}
@@ -313,9 +315,30 @@ func AutoplaceIntoVolumes(filter *apiv1.AutoSelectFilter, pools []apiv1.StorageP
 		}
 	}
 
+	for i := range vols {
+		if vols[i].DeletionTimestamp != nil {
+			return deletingVolume(&vols[i])
+		}
+	}
+
 	return fmt.Errorf("%w: shared volume %s is %s in shared space %q; the autoplace reaches pools %v of none of them",
 		ErrSharedPoolMix, vols[0].Name, vols[0].Spec.Format, vols[0].Spec.SharedSpaceID,
 		poolNames(append(shared, local...)))
+}
+
+// volumeInPool reports whether pool is of vol's space and format.
+func volumeInPool(vol *crdv1alpha1.SharedVolume, pool *apiv1.StoragePool) bool {
+	return pool != nil && vol.Spec.SharedSpaceID == pool.SharedSpaceID &&
+		(vol.Spec.Format == crdv1alpha1.SharedVolumeFormatQcow2) == (pool.ProviderKind == apiv1.StoragePoolKindSharedLVMQcow2)
+}
+
+// deletingVolume refuses a replica outside the space or format of a
+// shared volume of its definition that is being deleted: the volume
+// holds the definition there until its LV is removed (review r3
+// MINOR 6).
+func deletingVolume(vol *crdv1alpha1.SharedVolume) error {
+	return fmt.Errorf("%w: shared volume %s is being deleted from shared space %q; retry once it is gone",
+		ErrSharedPoolMix, vol.Name, vol.Spec.SharedSpaceID)
 }
 
 // autoplacePools splits the pools an autoplace with filter reaches into
