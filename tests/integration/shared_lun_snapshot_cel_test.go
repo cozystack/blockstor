@@ -405,6 +405,42 @@ func TestSharedLayerCEL(t *testing.T) {
 		t.Fatalf("a record after the clear: %v", err)
 	}
 
+	// S25: rechecked and closeGrowth are set once on the record and
+	// cleared only with it.
+	other.Spec.Merge.Rechecked = true
+	if err := env.Client.Update(ctx, other); err != nil {
+		t.Fatalf("rechecked: %v", err)
+	}
+
+	other.Spec.Merge.CloseGrowth = true
+	if err := env.Client.Update(ctx, other); err != nil {
+		t.Fatalf("closeGrowth: %v", err)
+	}
+
+	other.Spec.Merge.Rechecked = false
+	expectRefusal(t, env.Client.Update(ctx, other), "rechecked cannot be cleared")
+
+	if err := env.Client.Get(ctx, client.ObjectKey{Name: other.Name}, other); err != nil {
+		t.Fatal(err)
+	}
+
+	other.Spec.Merge.CloseGrowth = false
+	expectRefusal(t, env.Client.Update(ctx, other), "closeGrowth cannot be cleared")
+
+	if err := env.Client.Get(ctx, client.ObjectKey{Name: other.Name}, other); err != nil {
+		t.Fatal(err)
+	}
+
+	other.Spec.Merge = nil
+	if err := env.Client.Update(ctx, other); err != nil {
+		t.Fatalf("clear a closed record: %v", err)
+	}
+
+	other.Spec.Merge = record("vm-b-00000")
+	if err := env.Client.Update(ctx, other); err != nil {
+		t.Fatalf("a fresh record: %v", err)
+	}
+
 	// Status: the generation never goes back, the LV's identity is set
 	// once.
 	other.Status.WriteGeneration, other.Status.LVUUID = 2, "uuid-1"

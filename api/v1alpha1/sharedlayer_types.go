@@ -74,7 +74,11 @@ const (
 )
 
 // SharedLayerMerge is the record of the merge that holds a layer, taken
-// by compare-and-swap (S25).
+// by compare-and-swap (S25). rechecked and closeGrowth are set once each,
+// never cleared but with the whole record.
+//
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.rechecked) || !oldSelf.rechecked || (has(self.rechecked) && self.rechecked)",message="rechecked cannot be cleared"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.closeGrowth) || !oldSelf.closeGrowth || (has(self.closeGrowth) && self.closeGrowth)",message="closeGrowth cannot be cleared"
 type SharedLayerMerge struct {
 	// volume is the SharedVolume whose writer runs the merge.
 	// +kubebuilder:validation:MinLength=1
@@ -96,6 +100,19 @@ type SharedLayerMerge struct {
 	// role is what the merge does to this layer.
 	// +required
 	Role SharedLayerMergeRole `json:"role"`
+
+	// rechecked is set by the controller once every record of the merge
+	// was taken and the direct re-check of S25 passed: only then does the
+	// coordinator raise the permissions the merge needs (S5).
+	// +optional
+	Rechecked bool `json:"rechecked,omitempty"`
+
+	// closeGrowth asks the coordinator to close the growth of a commit's
+	// base under this record: it extends it no more, records its final
+	// size, raises writeGeneration and then writes growthClosedEpoch.
+	// The controller clears the records only after that (S25).
+	// +optional
+	CloseGrowth bool `json:"closeGrowth,omitempty"`
 }
 
 // SharedLayerMergeHold keeps merges off a layer until a deadline (S25).
@@ -117,7 +134,7 @@ type SharedLayerMergeHold struct {
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.removeConfirmed) || !oldSelf.removeConfirmed || (has(self.removeConfirmed) && self.removeConfirmed)",message="removeConfirmed cannot be cleared"
 // +kubebuilder:validation:XValidation:rule="!has(self.removeConfirmed) || !self.removeConfirmed || (has(self.removing) && self.removing)",message="removeConfirmed needs removing"
 // +kubebuilder:validation:XValidation:rule="!has(self.removeConfirmed) || !self.removeConfirmed || (has(oldSelf.removeConfirmed) && oldSelf.removeConfirmed) || (has(oldSelf.removing) && oldSelf.removing)",message="removeConfirmed is set only in a write after the one that set removing"
-// +kubebuilder:validation:XValidation:rule="!has(self.merge) || !has(oldSelf.merge) || self.merge == oldSelf.merge",message="a merge record is replaced only after it was cleared"
+// +kubebuilder:validation:XValidation:rule="!has(self.merge) || !has(oldSelf.merge) || (self.merge.volume == oldSelf.merge.volume && self.merge.node == oldSelf.merge.node && self.merge.epoch == oldSelf.merge.epoch && self.merge.role == oldSelf.merge.role)",message="a merge record is replaced only after it was cleared"
 type SharedLayerSpec struct {
 	// sharedSpaceID names the SharedSpace the LV lives in.
 	// +kubebuilder:validation:MinLength=1

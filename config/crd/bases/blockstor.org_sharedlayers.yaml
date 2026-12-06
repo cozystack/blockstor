@@ -89,6 +89,13 @@ spec:
               merge:
                 description: merge is the record of the merge that holds this layer.
                 properties:
+                  closeGrowth:
+                    description: |-
+                      closeGrowth asks the coordinator to close the growth of a commit's
+                      base under this record: it extends it no more, records its final
+                      size, raises writeGeneration and then writes growthClosedEpoch.
+                      The controller clears the records only after that (S25).
+                    type: boolean
                   epoch:
                     description: epoch is the volume's attach epoch at which the record
                       was taken.
@@ -100,6 +107,12 @@ spec:
                     maxLength: 253
                     minLength: 1
                     type: string
+                  rechecked:
+                    description: |-
+                      rechecked is set by the controller once every record of the merge
+                      was taken and the direct re-check of S25 passed: only then does the
+                      coordinator raise the permissions the merge needs (S5).
+                    type: boolean
                   role:
                     description: role is what the merge does to this layer.
                     enum:
@@ -120,6 +133,13 @@ spec:
                 - role
                 - volume
                 type: object
+                x-kubernetes-validations:
+                - message: rechecked cannot be cleared
+                  rule: '!has(oldSelf.rechecked) || !oldSelf.rechecked || (has(self.rechecked)
+                    && self.rechecked)'
+                - message: closeGrowth cannot be cleared
+                  rule: '!has(oldSelf.closeGrowth) || !oldSelf.closeGrowth || (has(self.closeGrowth)
+                    && self.closeGrowth)'
               mergeHold:
                 description: mergeHold keeps merges off this layer until its deadline.
                 properties:
@@ -229,7 +249,9 @@ spec:
               rule: '!has(self.removeConfirmed) || !self.removeConfirmed || (has(oldSelf.removeConfirmed)
                 && oldSelf.removeConfirmed) || (has(oldSelf.removing) && oldSelf.removing)'
             - message: a merge record is replaced only after it was cleared
-              rule: '!has(self.merge) || !has(oldSelf.merge) || self.merge == oldSelf.merge'
+              rule: '!has(self.merge) || !has(oldSelf.merge) || (self.merge.volume
+                == oldSelf.merge.volume && self.merge.node == oldSelf.merge.node &&
+                self.merge.epoch == oldSelf.merge.epoch && self.merge.role == oldSelf.merge.role)'
           status:
             description: status defines the observed state of SharedLayer
             properties:
