@@ -28,15 +28,46 @@ import (
 // ErrSharedLayer is wrapped by every refusal of a SharedLayer spec change.
 var ErrSharedLayer = errors.New("invalid shared layer")
 
+// SharedLayerNew is the in-process copy of the CEL rules on a new
+// SharedLayer: its name is <sharedSpaceID>.<id>, and a merge record it
+// carries comes without rechecked and closeGrowth (S25).
+func SharedLayerNew(layer *v1alpha1.SharedLayer) error {
+	if layer.Name != layer.Spec.SharedSpaceID+"."+layer.Spec.ID {
+		return fmt.Errorf("%w: the name is <sharedSpaceID>.<id>", ErrSharedLayer)
+	}
+
+	return mergeRecordChange(nil, layer.Spec.Merge)
+}
+
+// SharedLayerStatusChange is the in-process copy of the CEL rules on a
+// write of SharedLayer.status: lvUUID is kept once set, and
+// writeGeneration never decreases (S25).
+func SharedLayerStatusChange(old, next *v1alpha1.SharedLayerStatus) error {
+	if old.LVUUID != "" && next.LVUUID != old.LVUUID {
+		return fmt.Errorf("%w: status.lvUUID is immutable once set", ErrSharedLayer)
+	}
+
+	if next.WriteGeneration < old.WriteGeneration {
+		return fmt.Errorf("%w: writeGeneration never decreases", ErrSharedLayer)
+	}
+
+	return nil
+}
+
 // SharedLayerChange is the in-process copy of the CEL rules on a change of
 // SharedLayer.spec (docs/shared-lun-snapshots.md 4.1, S22, S25): the
-// identity is immutable, removeConfirmed is set only after removing was,
-// is never cleared and keeps removing set, and a merge record is replaced
+// identity and the origin are immutable, removeConfirmed is set only
+// after removing was, is never cleared and keeps removing set, and a
+// merge record is taken without rechecked and closeGrowth and replaced
 // only after it was cleared, its rechecked and closeGrowth set once.
 func SharedLayerChange(old, next *v1alpha1.SharedLayerSpec) error {
 	if old.SharedSpaceID != next.SharedSpaceID || old.ID != next.ID || old.LVName != next.LVName ||
 		old.VirtualSizeKib != next.VirtualSizeKib {
 		return fmt.Errorf("%w: sharedSpaceID, id, lvName and virtualSizeKib are immutable", ErrSharedLayer)
+	}
+
+	if (old.Origin == nil) != (next.Origin == nil) || (old.Origin != nil && *old.Origin != *next.Origin) {
+		return fmt.Errorf("%w: origin is immutable", ErrSharedLayer)
 	}
 
 	if old.RemoveConfirmed && !next.RemoveConfirmed {
@@ -54,10 +85,19 @@ func SharedLayerChange(old, next *v1alpha1.SharedLayerSpec) error {
 	return mergeRecordChange(old.Merge, next.Merge)
 }
 
-// mergeRecordChange: a record keeps its identity while it exists, and
-// rechecked and closeGrowth, once set, go only with the whole record.
+// mergeRecordChange: a record is taken without rechecked and
+// closeGrowth, keeps its identity while it exists, and rechecked and
+// closeGrowth, once set, go only with the whole record.
 func mergeRecordChange(old, next *v1alpha1.SharedLayerMerge) error {
-	if old == nil || next == nil {
+	if next == nil {
+		return nil
+	}
+
+	if old == nil {
+		if next.Rechecked || next.CloseGrowth {
+			return fmt.Errorf("%w: a merge record is taken without rechecked and closeGrowth", ErrSharedLayer)
+		}
+
 		return nil
 	}
 

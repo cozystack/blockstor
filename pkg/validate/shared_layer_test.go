@@ -47,6 +47,12 @@ func flagged(rechecked, closeGrowth bool) *v1alpha1.SharedLayerSpec {
 	})
 }
 
+func withOrigin(rd string, vn int32) *v1alpha1.SharedLayerSpec {
+	return layerSpec(func(s *v1alpha1.SharedLayerSpec) {
+		s.Origin = &v1alpha1.SharedLayerOrigin{ResourceDefinition: rd, VolumeNumber: vn}
+	})
+}
+
 // The in-process copy of the SharedLayer spec rules refuses what the CRD
 // refuses (tests/integration, TestSharedLayerCEL).
 func TestSharedLayerChange(t *testing.T) {
@@ -85,6 +91,12 @@ func TestSharedLayerChange(t *testing.T) {
 			next: layerSpec(func(s *v1alpha1.SharedLayerSpec) { s.Merge = mergeRecord("vm-b") }), msg: "replaced only after",
 		},
 		{name: "recheck", old: merged, next: flagged(true, false)},
+		{name: "record-taken-rechecked", old: base, next: flagged(true, false), msg: "taken without rechecked"},
+		{name: "record-taken-closing", old: base, next: flagged(false, true), msg: "taken without rechecked"},
+		{name: "origin-set", old: base, next: withOrigin("vm-a", 0), msg: "origin is immutable"},
+		{name: "origin-dropped", old: withOrigin("vm-a", 0), next: base, msg: "origin is immutable"},
+		{name: "origin-changed", old: withOrigin("vm-a", 0), next: withOrigin("vm-a", 1), msg: "origin is immutable"},
+		{name: "origin-kept", old: withOrigin("vm-a", 0), next: withOrigin("vm-a", 0)},
 		{name: "close-growth", old: flagged(true, false), next: flagged(true, true)},
 		{name: "keep-a-closed-record", old: flagged(true, true), next: flagged(true, true)},
 		{name: "clear-a-closed-record", old: flagged(true, true), next: base},
@@ -125,5 +137,72 @@ func TestSharedLayerChange(t *testing.T) {
 				t.Fatalf("err = %v; want a refusal naming %q", err, tc.msg)
 			}
 		})
+	}
+}
+
+// Review r1 MINOR 11: the in-process copy of the rules on a new layer and
+// on its status refuses what the CRD refuses.
+func TestSharedLayerNewAndStatus(t *testing.T) {
+	t.Parallel()
+
+	named := func(name string, spec *v1alpha1.SharedLayerSpec) *v1alpha1.SharedLayer {
+		out := &v1alpha1.SharedLayer{Spec: *spec}
+		out.Name = name
+
+		return out
+	}
+
+	for name, tc := range map[string]struct {
+		layer *v1alpha1.SharedLayer
+		msg   string
+	}{
+		"plain":            {layer: named("san-a.0000000a", layerSpec(nil))},
+		"with a record":    {layer: named("san-a.0000000a", flagged(false, false))},
+		"another name":     {layer: named("san-b.0000000a", layerSpec(nil)), msg: "the name is"},
+		"rechecked record": {layer: named("san-a.0000000a", flagged(true, false)), msg: "taken without rechecked"},
+		"closing record":   {layer: named("san-a.0000000a", flagged(false, true)), msg: "taken without rechecked"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			expect(t, validate.SharedLayerNew(tc.layer), tc.msg)
+		})
+	}
+
+	status := func(uuid string, generation int64) *v1alpha1.SharedLayerStatus {
+		return &v1alpha1.SharedLayerStatus{LVUUID: uuid, WriteGeneration: generation}
+	}
+
+	for name, tc := range map[string]struct {
+		old, next *v1alpha1.SharedLayerStatus
+		msg       string
+	}{
+		"uuid set":         {old: status("", 0), next: status("u1", 1)},
+		"generation kept":  {old: status("u1", 2), next: status("u1", 2)},
+		"uuid changed":     {old: status("u1", 2), next: status("u2", 2), msg: "lvUUID is immutable"},
+		"uuid dropped":     {old: status("u1", 2), next: status("", 2), msg: "lvUUID is immutable"},
+		"generation lower": {old: status("u1", 2), next: status("u1", 1), msg: "never decreases"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			expect(t, validate.SharedLayerStatusChange(tc.old, tc.next), tc.msg)
+		})
+	}
+}
+
+func expect(t *testing.T, err error, msg string) {
+	t.Helper()
+
+	if msg == "" {
+		if err != nil {
+			t.Fatalf("legal write refused: %v", err)
+		}
+
+		return
+	}
+
+	if !errors.Is(err, validate.ErrSharedLayer) || !strings.Contains(err.Error(), msg) {
+		t.Fatalf("err = %v; want a refusal naming %q", err, msg)
 	}
 }

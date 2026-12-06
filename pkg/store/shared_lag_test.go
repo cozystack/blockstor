@@ -153,3 +153,45 @@ func TestSharedVolumeCreateChecksTheChain(t *testing.T) {
 		t.Fatalf("a raw volume with a top: %v", err)
 	}
 }
+
+// Review r1 MINOR 11: the in-memory store refuses a layer the CRD
+// refuses, and a status write that lowers writeGeneration.
+func TestSharedLayerWritesAreChecked(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	mem := store.NewInMemory()
+
+	layer := func(name string) *crdv1alpha1.SharedLayer {
+		return &crdv1alpha1.SharedLayer{
+			ObjectMeta: metav1.ObjectMeta{Name: name},
+			Spec:       crdv1alpha1.SharedLayerSpec{SharedSpaceID: "san-a", ID: "0000000a", LVName: "bsl_0000000a"},
+		}
+	}
+
+	if err := mem.SharedLayers().Create(ctx, layer("san-b.0000000a")); !errors.Is(err, validate.ErrSharedLayer) {
+		t.Fatalf("another name: %v", err)
+	}
+
+	if err := mem.SharedLayers().Create(ctx, layer("san-a.0000000a")); err != nil {
+		t.Fatal(err)
+	}
+
+	err := mem.SharedLayers().PatchStatus(ctx, "san-a.0000000a", func(s *crdv1alpha1.SharedLayerStatus) {
+		s.LVUUID, s.WriteGeneration = "u1", 2
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = mem.SharedLayers().PatchStatus(ctx, "san-a.0000000a", func(s *crdv1alpha1.SharedLayerStatus) {
+		s.WriteGeneration = 1
+	})
+	if !errors.Is(err, validate.ErrSharedLayer) {
+		t.Fatalf("a lower generation: %v", err)
+	}
+
+	if got, _ := mem.SharedLayers().GetDirect(ctx, "san-a.0000000a"); got.Status.WriteGeneration != 2 {
+		t.Fatalf("a refused write was kept: %+v", got.Status)
+	}
+}

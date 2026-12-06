@@ -135,6 +135,8 @@ type SharedLayerMergeHold struct {
 // +kubebuilder:validation:XValidation:rule="!has(self.removeConfirmed) || !self.removeConfirmed || (has(self.removing) && self.removing)",message="removeConfirmed needs removing"
 // +kubebuilder:validation:XValidation:rule="!has(self.removeConfirmed) || !self.removeConfirmed || (has(oldSelf.removeConfirmed) && oldSelf.removeConfirmed) || (has(oldSelf.removing) && oldSelf.removing)",message="removeConfirmed is set only in a write after the one that set removing"
 // +kubebuilder:validation:XValidation:rule="!has(self.merge) || !has(oldSelf.merge) || (self.merge.volume == oldSelf.merge.volume && self.merge.node == oldSelf.merge.node && self.merge.epoch == oldSelf.merge.epoch && self.merge.role == oldSelf.merge.role)",message="a merge record is replaced only after it was cleared"
+// +kubebuilder:validation:XValidation:rule="(oldSelf.hasValue() && has(oldSelf.value().merge)) || !has(self.merge) || ((!has(self.merge.rechecked) || !self.merge.rechecked) && (!has(self.merge.closeGrowth) || !self.merge.closeGrowth))",message="a merge record is taken without rechecked and closeGrowth",optionalOldSelf=true
+// +kubebuilder:validation:XValidation:rule="has(self.origin) == has(oldSelf.origin) && (!has(self.origin) || self.origin == oldSelf.origin)",message="origin is immutable"
 type SharedLayerSpec struct {
 	// sharedSpaceID names the SharedSpace the LV lives in.
 	// +kubebuilder:validation:MinLength=1

@@ -144,6 +144,11 @@ func (s *inMemorySharedLayers) Create(_ context.Context, layer *crdv1alpha1.Shar
 		return fmt.Errorf("shared layer %q: %w", layer.Name, ErrAlreadyExists)
 	}
 
+	err := validate.SharedLayerNew(layer)
+	if err != nil {
+		return fmt.Errorf("%w: shared layer %s: %w", ErrSharedLayerRefused, layer.Name, err)
+	}
+
 	s.m[layer.Name] = *layer.DeepCopy()
 
 	return nil
@@ -185,7 +190,15 @@ func (s *inMemorySharedLayers) PatchStatus(_ context.Context, name string, mutat
 		return fmt.Errorf("shared layer %q: %w", name, ErrNotFound)
 	}
 
-	mutate(&layer.Status)
+	next := *layer.Status.DeepCopy()
+	mutate(&next)
+
+	err := validate.SharedLayerStatusChange(&layer.Status, &next)
+	if err != nil {
+		return fmt.Errorf("%w: shared layer %s: %w", ErrSharedLayerRefused, name, err)
+	}
+
+	layer.Status = next
 	s.m[name] = layer
 
 	return nil

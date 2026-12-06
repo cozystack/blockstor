@@ -252,6 +252,14 @@ spec:
               rule: '!has(self.merge) || !has(oldSelf.merge) || (self.merge.volume
                 == oldSelf.merge.volume && self.merge.node == oldSelf.merge.node &&
                 self.merge.epoch == oldSelf.merge.epoch && self.merge.role == oldSelf.merge.role)'
+            - message: a merge record is taken without rechecked and closeGrowth
+              optionalOldSelf: true
+              rule: (oldSelf.hasValue() && has(oldSelf.value().merge)) || !has(self.merge)
+                || ((!has(self.merge.rechecked) || !self.merge.rechecked) && (!has(self.merge.closeGrowth)
+                || !self.merge.closeGrowth))
+            - message: origin is immutable
+              rule: has(self.origin) == has(oldSelf.origin) && (!has(self.origin)
+                || self.origin == oldSelf.origin)
           status:
             description: status defines the observed state of SharedLayer
             properties:

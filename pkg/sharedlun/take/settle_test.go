@@ -49,7 +49,9 @@ func TestSettle(t *testing.T) {
 				}
 			})
 
-			err := st.SharedLayers().Create(t.Context(), &crdv1alpha1.SharedLayer{ObjectMeta: metav1.ObjectMeta{Name: frozen}})
+			err := st.SharedLayers().Create(t.Context(), &crdv1alpha1.SharedLayer{
+				ObjectMeta: metav1.ObjectMeta{Name: frozen}, Spec: crdv1alpha1.SharedLayerSpec{SharedSpaceID: space, ID: idA},
+			})
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -376,6 +376,27 @@ func TestSharedLayerCEL(t *testing.T) {
 	layer.Spec.Removing, layer.Spec.RemoveConfirmed = false, false
 	expectRefusal(t, env.Client.Update(ctx, layer), "removeConfirmed cannot be cleared")
 
+	// Review r1 MINOR 11: the origin is fixed at the freeze.
+	reload()
+	layer.Spec.Origin = &blockstoriov1alpha1.SharedLayerOrigin{ResourceDefinition: "vm-a", VolumeNumber: 0}
+	expectRefusal(t, env.Client.Update(ctx, layer), "origin is immutable")
+
+	frozenFrom := newSharedLayer(lZ)
+	frozenFrom.Spec.Origin = &blockstoriov1alpha1.SharedLayerOrigin{ResourceDefinition: "vm-a", VolumeNumber: 0}
+	if err := env.Client.Create(ctx, frozenFrom); err != nil {
+		t.Fatal(err)
+	}
+
+	frozenFrom.Spec.Origin.VolumeNumber = 1
+	expectRefusal(t, env.Client.Update(ctx, frozenFrom), "origin is immutable")
+
+	if err := env.Client.Get(ctx, client.ObjectKey{Name: frozenFrom.Name}, frozenFrom); err != nil {
+		t.Fatal(err)
+	}
+
+	frozenFrom.Spec.Origin = nil
+	expectRefusal(t, env.Client.Update(ctx, frozenFrom), "origin is immutable")
+
 	// S25: a merge record is taken only when the field is empty.
 	other := newSharedLayer(lB)
 	if err := env.Client.Create(ctx, other); err != nil {
@@ -386,6 +407,26 @@ func TestSharedLayerCEL(t *testing.T) {
 		return &blockstoriov1alpha1.SharedLayerMerge{
 			Volume: volume, Node: "n1", Epoch: 4, Role: blockstoriov1alpha1.SharedLayerMergeRoleBase,
 		}
+	}
+
+	// Review r1 MINOR 11: a record is taken without rechecked and
+	// closeGrowth, by an update or with the layer.
+	for _, flag := range []func(*blockstoriov1alpha1.SharedLayerMerge){
+		func(m *blockstoriov1alpha1.SharedLayerMerge) { m.Rechecked = true },
+		func(m *blockstoriov1alpha1.SharedLayerMerge) { m.CloseGrowth = true },
+	} {
+		other.Spec.Merge = record("vm-a-00000")
+		flag(other.Spec.Merge)
+		expectRefusal(t, env.Client.Update(ctx, other), "taken without rechecked")
+
+		if err := env.Client.Get(ctx, client.ObjectKey{Name: other.Name}, other); err != nil {
+			t.Fatal(err)
+		}
+
+		born := newSharedLayer(lC)
+		born.Spec.Merge = record("vm-a-00000")
+		flag(born.Spec.Merge)
+		expectRefusal(t, env.Client.Create(ctx, born), "taken without rechecked")
 	}
 
 	other.Spec.Merge = record("vm-a-00000")
