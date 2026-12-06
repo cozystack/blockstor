@@ -128,8 +128,8 @@ func TestSnapshotCreateMultiFansOut(t *testing.T) {
 
 // TestSnapshotCreateMultiPartialFailure pins the best-effort semantic:
 // an invalid entry returns an error rc in its slot but doesn't abort
-// the valid sibling. Matches upstream's per-action ApiCallRc
-// accumulation.
+// the valid sibling, where LINSTOR rolls the whole batch back (known
+// delta 139); the status is LINSTOR's for the error rc.
 func TestSnapshotCreateMultiPartialFailure(t *testing.T) {
 	st := store.NewInMemory()
 	ctx := context.Background()
@@ -156,6 +156,12 @@ func TestSnapshotCreateMultiPartialFailure(t *testing.T) {
 	resp := httpPost(t, base+"/v1/actions/snapshot/multi", body)
 	defer func() { _ = resp.Body.Close() }()
 
+	// LINSTOR answers a batch with an error entry by the status of that
+	// error, not 201: golinstor reads only the status.
+	if resp.StatusCode != http.StatusInternalServerError {
+		t.Errorf("status %d, want 500", resp.StatusCode)
+	}
+
 	var rcs []apiv1.APICallRc
 
 	err = json.NewDecoder(resp.Body).Decode(&rcs)
@@ -173,5 +179,35 @@ func TestSnapshotCreateMultiPartialFailure(t *testing.T) {
 
 	if rcs[1].RetCode&maskInfo == 0 {
 		t.Errorf("rc[1] should be info-marked; got %#v", rcs[1])
+	}
+}
+
+// rcErrorStatus maps the first error rc as LINSTOR's
+// ApiCallRcRestUtils.toResponse does.
+func TestRcErrorStatusFollowsLinstor(t *testing.T) {
+	t.Parallel()
+
+	info := apiv1.APICallRc{RetCode: maskInfo}
+
+	for name, tc := range map[string]struct {
+		rcs  []apiv1.APICallRc
+		want int
+	}{
+		"no error":  {rcs: []apiv1.APICallRc{info}, want: http.StatusCreated},
+		"not found": {rcs: []apiv1.APICallRc{info, {RetCode: apiCallRcError | 301}}, want: http.StatusNotFound},
+		"denied":    {rcs: []apiv1.APICallRc{{RetCode: apiCallRcError | 414}}, want: http.StatusForbidden},
+		"in use":    {rcs: []apiv1.APICallRc{{RetCode: apiCallRcError | apiCallRcFailInUse}}, want: http.StatusInternalServerError},
+		"first error wins": {
+			rcs:  []apiv1.APICallRc{{RetCode: apiCallRcError | 218}, {RetCode: apiCallRcError | 301}},
+			want: http.StatusInternalServerError,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			if got := rcErrorStatus(tc.rcs, http.StatusCreated); got != tc.want {
+				t.Fatalf("status %d, want %d", got, tc.want)
+			}
+		})
 	}
 }
