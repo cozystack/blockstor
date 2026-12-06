@@ -78,6 +78,8 @@ type fakeThin struct {
 	// layers is what the pod says about the growth of the layers the
 	// daemon writes.
 	layers []supervisor.LayerGrowth
+	// merge is what the pod says about the daemon's merge job.
+	merge *supervisor.MergeStatus
 }
 
 func (f *fakeThin) Refuse(context.Context, string, int32) error {
@@ -137,7 +139,7 @@ func (f *fakeThin) Observe(context.Context, string, int32) (thin.Usage, error) {
 
 	usage := thin.Usage{
 		Requested: f.want, Allocated: f.allocated, Standby: f.standby, Waiting: f.waiting, Holder: f.holder,
-		Graph: f.graph, Cut: f.cut, Layers: f.layers,
+		Graph: f.graph, Cut: f.cut, Layers: f.layers, Merge: f.merge,
 	}
 
 	if usage.Graph == nil && !f.oldPod && f.got != nil {

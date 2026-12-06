@@ -5,6 +5,7 @@ package attacher_test
 import (
 	"context"
 	"maps"
+	"strings"
 	"testing"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -256,4 +257,65 @@ func count(calls []string, call string) int {
 	}
 
 	return n
+}
+
+// 8.2: the writer reports the job of the volume's spec.merge, by its
+// layer ids; a job of another merge, or one in a state the writer does
+// not know, is not reported.
+func TestTheWriterReportsTheJobOfTheVolumesMerge(t *testing.T) {
+	t.Parallel()
+
+	spec := supervisor.MergeSpec{Kind: supervisor.MergeCommit, Layer: layerA, Into: layerB}
+	done := crdv1alpha1.ResourceSharedMerge{
+		Kind: crdv1alpha1.SharedVolumeMergeCommit, Layer: layerA, Into: layerB, State: crdv1alpha1.ResourceSharedMergeDone,
+	}
+
+	for _, tc := range []struct {
+		name   string
+		status *supervisor.MergeStatus
+		want   *crdv1alpha1.ResourceSharedMerge
+	}{
+		{name: "none"},
+		{name: "done", status: &supervisor.MergeStatus{MergeSpec: spec, State: supervisor.MergeDone}, want: &done},
+		{
+			name: "failed", status: &supervisor.MergeStatus{MergeSpec: spec, State: supervisor.MergeFailed, Error: "boom"},
+			want: &crdv1alpha1.ResourceSharedMerge{
+				Kind: done.Kind, Layer: layerA, Into: layerB, State: crdv1alpha1.ResourceSharedMergeFailed, Message: "boom",
+			},
+		},
+		{name: "a long message", status: &supervisor.MergeStatus{
+			MergeSpec: spec, State: supervisor.MergeFailed, Error: strings.Repeat("x", 2000),
+		}, want: &crdv1alpha1.ResourceSharedMerge{
+			Kind: done.Kind, Layer: layerA, Into: layerB, State: crdv1alpha1.ResourceSharedMergeFailed,
+			Message: strings.Repeat("x", 1024),
+		}},
+		{name: "another layer", status: &supervisor.MergeStatus{
+			MergeSpec: supervisor.MergeSpec{Kind: supervisor.MergeCommit, Layer: layerB, Into: layerB}, State: supervisor.MergeDone,
+		}},
+		{name: "another into", status: &supervisor.MergeStatus{
+			MergeSpec: supervisor.MergeSpec{Kind: supervisor.MergeCommit, Layer: layerA, Into: layerA}, State: supervisor.MergeDone,
+		}},
+		{name: "another kind", status: &supervisor.MergeStatus{
+			MergeSpec: supervisor.MergeSpec{Kind: supervisor.MergeStream, Layer: layerA, Into: layerB}, State: supervisor.MergeDone,
+		}},
+		{name: "an unknown state", status: &supervisor.MergeStatus{MergeSpec: spec, State: "odd"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			e, fake := newThinEnv(t, crdv1alpha1.SharedVolumeAttach{Epoch: 3, Nodes: []string{self}, WriterNode: self})
+			chained(t, e)
+			commitAIntoB(t, e, map[string]*crdv1alpha1.SharedLayerMerge{
+				layerA: record(self, 3, crdv1alpha1.SharedLayerMergeRoleBase),
+				layerB: record(self, 3, crdv1alpha1.SharedLayerMergeRoleTop),
+			})
+
+			fake.merge = tc.status
+
+			got := e.syncThin(t).Merge
+			if (got == nil) != (tc.want == nil) || (got != nil && *got != *tc.want) {
+				t.Fatalf("report %+v, want %+v", got, tc.want)
+			}
+		})
+	}
 }

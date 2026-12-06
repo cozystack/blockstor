@@ -950,6 +950,7 @@ func activeReport(prev *crdv1alpha1.ResourceSharedStatus, vol *crdv1alpha1.Share
 		Holder:                   usage.Holder,
 		TopID:                    topID(vol),
 		Cut:                      cutReport(vol, usage.Cut),
+		Merge:                    mergeReport(vol, usage.Merge),
 	}
 }
 

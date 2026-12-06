@@ -265,3 +265,39 @@ func layerReports(plan *mergePlan, prev *crdv1alpha1.ResourceSharedStatus, usage
 
 	return out
 }
+
+// maxMergeMessage is the longest message a merge's report carries.
+const maxMergeMessage = 1024
+
+// mergeStates are the job's states as the writer reports them.
+var mergeStates = map[string]crdv1alpha1.ResourceSharedMergeState{ //nolint:gochecknoglobals // a fixed table
+	supervisor.MergeRunning: crdv1alpha1.ResourceSharedMergeRunning,
+	supervisor.MergePaused:  crdv1alpha1.ResourceSharedMergePaused,
+	supervisor.MergeDone:    crdv1alpha1.ResourceSharedMergeDone,
+	supervisor.MergeFailed:  crdv1alpha1.ResourceSharedMergeFailed,
+}
+
+// mergeReport is the writer's report of the job of the volume's
+// spec.merge (8.2); nil when the volume has no merge or the daemon runs
+// another one.
+func mergeReport(vol *crdv1alpha1.SharedVolume, status *supervisor.MergeStatus) *crdv1alpha1.ResourceSharedMerge {
+	want := vol.Spec.Merge
+	if want == nil || status == nil || string(want.Kind) != status.Kind || want.Layer != status.Layer ||
+		want.Into != status.Into {
+		return nil
+	}
+
+	state, ok := mergeStates[status.State]
+	if !ok {
+		return nil
+	}
+
+	message := status.Error
+	if len(message) > maxMergeMessage {
+		message = message[:maxMergeMessage]
+	}
+
+	return &crdv1alpha1.ResourceSharedMerge{
+		Kind: want.Kind, Layer: want.Layer, Into: want.Into, State: state, Message: message,
+	}
+}
