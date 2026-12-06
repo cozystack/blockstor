@@ -353,6 +353,35 @@ func HoldMerge(ctx context.Context, shared store.SharedStore, m *Merge, until ti
 	return errors.Join(errs...)
 }
 
+// LiftHold removes the layer's merge hold once its deadline passed, or
+// once the write of the restore it waited for stands: the layer has
+// another holder beside the merge's volume, so its segment is shared and
+// its merge waits anyway (S25).
+func LiftHold(ctx context.Context, shared store.SharedStore, item *crdv1alpha1.SharedLayer, graph *Graph,
+	now time.Time,
+) error {
+	hold := item.Spec.MergeHold
+	if hold == nil || now.Before(hold.Until.Time) && len(graph.Holders(item.Name)) < 2 {
+		return nil
+	}
+
+	_, err := shared.SharedLayers().Update(ctx, item.Name, func(fresh *crdv1alpha1.SharedLayer) (bool, error) {
+		// A hold set again since keeps its own deadline.
+		if fresh.Spec.MergeHold == nil || !fresh.Spec.MergeHold.Until.Equal(&hold.Until) {
+			return false, nil
+		}
+
+		fresh.Spec.MergeHold = nil
+
+		return true, nil
+	})
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return fmt.Errorf("lift the merge hold of %s: %w", item.Name, err)
+	}
+
+	return nil
+}
+
 // held is the hold that keeps merges off one of the layers at now, as
 // ErrMergeWaits; nil when none does.
 func held(layers map[string]*crdv1alpha1.SharedLayer, now time.Time) error {

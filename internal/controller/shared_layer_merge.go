@@ -51,6 +51,11 @@ const (
 func (r *SharedLayerReconciler) scheduleMerge(ctx context.Context, item *blockstoriov1alpha1.SharedLayer,
 	world *layer.World,
 ) (ctrl.Result, error) {
+	err := layer.LiftHold(ctx, r.Shared, item, world.Graph(), r.now())
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+
 	if item.Spec.Merge != nil {
 		return ctrl.Result{}, r.mergeWaiting(ctx, item, metav1.ConditionFalse, mergeReasonMerging,
 			"the merge of "+item.Spec.Merge.Volume+" holds the layer")

@@ -4,6 +4,7 @@ package controller_test
 
 import (
 	"testing"
+	"time"
 
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -109,5 +110,33 @@ func TestTheLayerControllerSaysWhyAMergeWaits(t *testing.T) {
 
 	if cond = mergeWaitingOf(t, cli, mergeBase); cond != nil {
 		t.Fatalf("condition %+v", cond)
+	}
+}
+
+// S25: the layer controller lifts a hold past its deadline.
+func TestTheLayerControllerLiftsAnExpiredHold(t *testing.T) {
+	t.Parallel()
+
+	cli, _ := mergeWorld(t)
+
+	base, _ := getLayer(t, cli, mergeBase)
+	until := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+	base.Spec.MergeHold = &blockstoriov1alpha1.SharedLayerMergeHold{Reason: layer.MergeHoldHolderPending, Until: metav1.NewTime(until)}
+
+	if err := cli.Update(t.Context(), &base); err != nil {
+		t.Fatal(err)
+	}
+
+	r := &controllerpkg.SharedLayerReconciler{
+		Client: cli, Shared: storek8s.New(cli), Store: storek8s.New(cli), Now: func() time.Time { return until },
+	}
+
+	_, err := r.Reconcile(t.Context(), reconcile.Request{NamespacedName: client.ObjectKey{Name: base.Name}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if base, _ = getLayer(t, cli, mergeBase); base.Spec.MergeHold != nil {
+		t.Fatalf("hold %+v", base.Spec.MergeHold)
 	}
 }
