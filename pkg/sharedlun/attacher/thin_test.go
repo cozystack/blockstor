@@ -472,7 +472,7 @@ func TestSyncThinKillsWhenFenced(t *testing.T) {
 	e.setLV(func(lv *vg.LVInfo) { lv.Active, lv.Open = true, true })
 	fake.dev = thin.Device{Exists: true, Open: true}
 
-	_, err := e.sync(t)
+	result, err := e.sync(t)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -485,12 +485,22 @@ func TestSyncThinKillsWhenFenced(t *testing.T) {
 		t.Fatalf("report %+v while the device is held", got)
 	}
 
+	// Review r4 MINOR 9: a replica whose killed LV is still held is not
+	// released, so its deletion waits.
+	if result.Released {
+		t.Fatal("released while the device is held")
+	}
+
 	// The consumer closed the device and the pod tore the volume down.
 	fake.dev = thin.Device{}
 
-	_, err = e.sync(t)
+	result, err = e.sync(t)
 	if err != nil {
 		t.Fatal(err)
+	}
+
+	if !result.Released {
+		t.Fatal("not released once the device closed")
 	}
 
 	if got := sharedOf(e.replica(t, self)); got.State != crdv1alpha1.ResourceSharedStateInactive || got.ReleasedEpoch != 6 {

@@ -1393,7 +1393,9 @@ func (a *Attacher) release(ctx context.Context, res *crdv1alpha1.Resource, sp *s
 // kill takes the mapping away from a node that was overruled (D23). An
 // open device keeps the LV active with the error target until its holder
 // closes it; the node reports Deactivating meanwhile. vol, nil when the
-// object is gone, names the chain unmapped with the top (C4, C17).
+// object is gone, names the chain unmapped with the top (C4, C17). The
+// bool says whether the release is confirmed: never while the LV is
+// still held or the kill failed (review r4 MINOR 9).
 func (a *Attacher) kill(ctx context.Context, res *crdv1alpha1.Resource, sp *space, vol *crdv1alpha1.SharedVolume,
 	lvName string, vn int32, epoch int64, isThin bool,
 ) (bool, error) {
@@ -1419,7 +1421,7 @@ func (a *Attacher) kill(ctx context.Context, res *crdv1alpha1.Resource, sp *spac
 
 			reportErr := a.report(ctx, res, vn, &report, nil)
 
-			return true, errors.Join(fmt.Errorf("kill the export of %s/%s: %w", sp.vgName, lvName, err), reportErr)
+			return false, errors.Join(fmt.Errorf("kill the export of %s/%s: %w", sp.vgName, lvName, err), reportErr)
 		}
 	}
 
@@ -1430,7 +1432,7 @@ func (a *Attacher) kill(ctx context.Context, res *crdv1alpha1.Resource, sp *spac
 			ReleasedEpoch: prev.ReleasedEpoch,
 		}
 
-		return true, a.report(ctx, res, vn, &report, nil)
+		return false, a.report(ctx, res, vn, &report, nil)
 	}
 
 	if err != nil {
@@ -1441,7 +1443,7 @@ func (a *Attacher) kill(ctx context.Context, res *crdv1alpha1.Resource, sp *spac
 
 		reportErr := a.report(ctx, res, vn, &report, nil)
 
-		return true, errors.Join(fmt.Errorf("kill %s/%s: %w", sp.vgName, lvName, err), reportErr)
+		return false, errors.Join(fmt.Errorf("kill %s/%s: %w", sp.vgName, lvName, err), reportErr)
 	}
 
 	return a.letGo(ctx, res, sp, vol, vn, epoch)
