@@ -227,6 +227,24 @@ func DeleteSharedVolumes(ctx context.Context, st Store, definition string, volum
 	return nil
 }
 
+// DefinitionSharedVolumes returns the shared volumes of definition; a
+// store without shared objects has none.
+func DefinitionSharedVolumes(ctx context.Context, st Store, definition string) ([]crdv1alpha1.SharedVolume, error) {
+	shared, ok := st.(SharedStore)
+	if !ok {
+		return nil, nil
+	}
+
+	vols, err := shared.SharedVolumes().List(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list shared volumes: %w", err)
+	}
+
+	return slices.DeleteFunc(vols, func(vol crdv1alpha1.SharedVolume) bool {
+		return !naming.Same(vol.Spec.ResourceDefinition, definition)
+	}), nil
+}
+
 // DeleteSharedVolumesWithLastReplica is the explicit delete of a replica
 // (D12): once no replica of the definition is left that is not being
 // deleted, the definition's volumes go too, as `resource delete` of the

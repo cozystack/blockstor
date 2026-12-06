@@ -25,6 +25,9 @@ import (
 	"strings"
 	"testing"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/store"
 )
@@ -312,6 +315,65 @@ func TestSharedReplicaCreateRefusals(t *testing.T) {
 
 			if after := replicaState(t, st, tc.rd); !mapsEqualFlags(after, before) {
 				t.Fatalf("replicas changed: %v -> %v", before, after)
+			}
+		})
+	}
+}
+
+// S10, review r1 M11: a replica of a restored definition, whose shared
+// volume exists before any replica, is refused in a pool of another
+// space or format, or in a local pool, and accepted in its own.
+func TestSharedReplicaOfARestoredDefinition(t *testing.T) {
+	for name, tc := range map[string]struct {
+		space  string
+		format crdv1alpha1.SharedVolumeFormat
+		body   string
+		want   int
+	}{
+		"its pool":       {"san-a", crdv1alpha1.SharedVolumeFormatRaw, `{"resource":{"node_name":"n1","props":{"StorPoolName":"san"}}}`, http.StatusCreated},
+		"another space":  {"san-b", crdv1alpha1.SharedVolumeFormatRaw, `{"resource":{"node_name":"n1","props":{"StorPoolName":"san"}}}`, http.StatusBadRequest},
+		"another format": {"san-a", crdv1alpha1.SharedVolumeFormatQcow2, `{"resource":{"node_name":"n1","props":{"StorPoolName":"san"}}}`, http.StatusBadRequest},
+		"a local pool":   {"san-a", crdv1alpha1.SharedVolumeFormatRaw, `{"resource":{"node_name":"n1","props":{"StorPoolName":"thin"}}}`, http.StatusBadRequest},
+	} {
+		t.Run(name, func(t *testing.T) {
+			st := seedSharedDefinition(t)
+			ctx := t.Context()
+
+			err := st.ResourceDefinitions().Create(ctx, &apiv1.ResourceDefinition{Name: "pvc-r", LayerStack: []string{apiv1.LayerKindStorage}})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			shared, _ := st.(store.SharedStore)
+
+			err = shared.SharedVolumes().Create(ctx, &crdv1alpha1.SharedVolume{
+				ObjectMeta: metav1.ObjectMeta{Name: store.SharedVolumeName("pvc-r", 0)},
+				Spec: crdv1alpha1.SharedVolumeSpec{
+					SharedSpaceID: tc.space, ResourceDefinition: "pvc-r", Format: tc.format, VirtualSizeKib: 1 << 20,
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			base, stop := startServerWithStore(t, st)
+			defer stop()
+
+			code, body := sharedCall(t, http.MethodPost, base+"/v1/resource-definitions/pvc-r/resources", tc.body)
+			if code != tc.want || (tc.want != http.StatusCreated && !strings.Contains(body, "one shared space and kind")) {
+				t.Fatalf("got %d %s; want %d", code, body, tc.want)
+			}
+
+			// Another definition does not answer for pvc-r's volume.
+			err = st.ResourceDefinitions().Create(ctx, &apiv1.ResourceDefinition{Name: "pvc-o", LayerStack: []string{apiv1.LayerKindStorage}})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			code, body = sharedCall(t, http.MethodPost, base+"/v1/resource-definitions/pvc-o/resources",
+				`{"resource":{"node_name":"n1","props":{"StorPoolName":"san"}}}`)
+			if code != http.StatusCreated {
+				t.Fatalf("another definition: %d %s", code, body)
 			}
 		})
 	}

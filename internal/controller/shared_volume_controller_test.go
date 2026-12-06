@@ -182,6 +182,31 @@ func TestSharedVolumeGrowsWithTheDefinition(t *testing.T) {
 	}
 }
 
+// S10, review r1 M11: a shared volume of another space or format, left by
+// a restore, is not grown from a replica in this pool.
+func TestSharedVolumeOfAnotherPoolIsNotGrown(t *testing.T) {
+	t.Parallel()
+
+	for name, spec := range map[string]blockstoriov1alpha1.SharedVolumeSpec{
+		"another space":  {SharedSpaceID: "san-b", Format: blockstoriov1alpha1.SharedVolumeFormatQcow2},
+		"another format": {SharedSpaceID: "san-a", Format: blockstoriov1alpha1.SharedVolumeFormatRaw},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			spec.ResourceDefinition, spec.VirtualSizeKib = "pvc-1", 512
+			cli := sharedFixture(t, sharedReplica("pvc-1.n1", "san", false),
+				&blockstoriov1alpha1.SharedVolume{ObjectMeta: metav1.ObjectMeta{Name: "pvc-1-00000"}, Spec: spec})
+			reconcileReplica(t, cli, "pvc-1.n1")
+
+			var vol blockstoriov1alpha1.SharedVolume
+			if err := cli.Get(t.Context(), client.ObjectKey{Name: "pvc-1-00000"}, &vol); err != nil || vol.Spec.VirtualSizeKib != 512 {
+				t.Fatalf("%+v, %v", vol.Spec, err)
+			}
+		})
+	}
+}
+
 // 5.3: the finalizer stays until the coordinator reports the LV removed.
 func TestSharedVolumeFinalizerWaitsForTheCoordinator(t *testing.T) {
 	t.Parallel()

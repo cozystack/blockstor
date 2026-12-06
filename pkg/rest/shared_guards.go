@@ -128,6 +128,15 @@ func (s *Server) refuseSharedReplicaCreate(w http.ResponseWriter, r *http.Reques
 	}
 
 	err = validate.SharedReplicaCreate(res, pool, stack, replicas, pools)
+	if err == nil {
+		vols, volErr := store.DefinitionSharedVolumes(r.Context(), s.Store, rdName)
+		if volErr != nil {
+			return writeSharedRefusal(w, nil, volErr)
+		}
+
+		err = validate.SharedVolumesInPool(pool, vols)
+	}
+
 	if err == nil && shared {
 		node, nodeErr := s.Store.Nodes().Get(r.Context(), res.NodeName)
 		if nodeErr != nil {

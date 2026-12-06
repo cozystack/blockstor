@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"slices"
 
+	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/naming"
 )
@@ -243,6 +244,28 @@ func SharedReplicaCreate(replica *apiv1.Resource, pool *apiv1.StoragePool, stack
 		if other.ProviderKind != pool.ProviderKind || other.SharedSpaceID != pool.SharedSpaceID {
 			return fmt.Errorf("%w: %s is %s in %q, the new replica %s in %q", ErrSharedPoolMix,
 				others[i].NodeName, other.ProviderKind, other.SharedSpaceID, pool.ProviderKind, pool.SharedSpaceID)
+		}
+	}
+
+	return nil
+}
+
+// SharedVolumesInPool refuses a replica in pool, nil when it names none,
+// of a definition whose shared volumes already exist in another space or
+// format: a restore creates them before any replica (S10), so there is
+// no sibling to compare with. A definition without shared volumes passes.
+func SharedVolumesInPool(pool *apiv1.StoragePool, vols []crdv1alpha1.SharedVolume) error {
+	for i := range vols {
+		vol := &vols[i]
+
+		switch {
+		case pool == nil:
+			return fmt.Errorf("%w: shared volume %s is in shared space %s, the new replica names no pool",
+				ErrSharedPoolMix, vol.Name, vol.Spec.SharedSpaceID)
+		case vol.Spec.SharedSpaceID != pool.SharedSpaceID ||
+			(vol.Spec.Format == crdv1alpha1.SharedVolumeFormatQcow2) != (pool.ProviderKind == apiv1.StoragePoolKindSharedLVMQcow2):
+			return fmt.Errorf("%w: shared volume %s is %s in %q, the new replica %s in %q", ErrSharedPoolMix,
+				vol.Name, vol.Spec.Format, vol.Spec.SharedSpaceID, pool.ProviderKind, pool.SharedSpaceID)
 		}
 	}
 

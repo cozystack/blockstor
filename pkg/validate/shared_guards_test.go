@@ -22,6 +22,7 @@ import (
 	"errors"
 	"testing"
 
+	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/validate"
 )
@@ -198,6 +199,45 @@ func TestSharedNodeInSpace(t *testing.T) {
 		"property not true":          {validate.SharedNodeInSpace(&san, map[string]string{apiv1.SharedSpaceNodeProp("san-a"): "false"}), validate.ErrSharedNodeNotInSpace},
 		"local pool without the key": {validate.SharedNodeInSpace(&thin, nil), nil},
 		"no pool":                    {validate.SharedNodeInSpace(nil, nil), nil},
+	}
+
+	for name, check := range checks {
+		if !errors.Is(check.err, check.want) || (check.want == nil && check.err != nil) {
+			t.Errorf("%s: got %v, want %v", name, check.err, check.want)
+		}
+	}
+}
+
+// S10, review r1 M11: a replica of a definition whose shared volumes
+// exist, made by a restore before any replica, goes only into a pool of
+// their space and format.
+func TestSharedVolumesInPool(t *testing.T) {
+	t.Parallel()
+
+	pools := guardPools()
+	san, _ := validate.PoolNamed(pools, "n1", "san")
+	sanThin, _ := validate.PoolNamed(pools, "n1", "san-thin")
+	sanB, _ := validate.PoolNamed(pools, "n3", "san")
+	thin, _ := validate.PoolNamed(pools, "n1", "thin")
+
+	vol := func(space string, format crdv1alpha1.SharedVolumeFormat) []crdv1alpha1.SharedVolume {
+		return []crdv1alpha1.SharedVolume{{Spec: crdv1alpha1.SharedVolumeSpec{SharedSpaceID: space, Format: format}}}
+	}
+
+	raw, qcow2 := crdv1alpha1.SharedVolumeFormatRaw, crdv1alpha1.SharedVolumeFormatQcow2
+
+	checks := map[string]struct {
+		err  error
+		want error
+	}{
+		"no volumes":             {validate.SharedVolumesInPool(&thin, nil), nil},
+		"raw in its pool":        {validate.SharedVolumesInPool(&san, vol("san-a", raw)), nil},
+		"qcow2 in its pool":      {validate.SharedVolumesInPool(&sanThin, vol("san-a", qcow2)), nil},
+		"another space":          {validate.SharedVolumesInPool(&sanB, vol("san-a", raw)), validate.ErrSharedPoolMix},
+		"qcow2 in a raw pool":    {validate.SharedVolumesInPool(&san, vol("san-a", qcow2)), validate.ErrSharedPoolMix},
+		"raw in a qcow2 pool":    {validate.SharedVolumesInPool(&sanThin, vol("san-a", raw)), validate.ErrSharedPoolMix},
+		"a local pool":           {validate.SharedVolumesInPool(&thin, vol("san-a", raw)), validate.ErrSharedPoolMix},
+		"no pool, with a volume": {validate.SharedVolumesInPool(nil, vol("san-a", raw)), validate.ErrSharedPoolMix},
 	}
 
 	for name, check := range checks {

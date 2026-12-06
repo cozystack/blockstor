@@ -27,6 +27,7 @@ import (
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/sharedlun/attach"
 	"github.com/cozystack/blockstor/pkg/sharedlun/door"
+	"github.com/cozystack/blockstor/pkg/store"
 	"github.com/cozystack/blockstor/pkg/validate"
 )
 
@@ -163,6 +164,15 @@ func refuseSharedReplicaCreate(ctx context.Context, run *runContext, res *apiv1.
 	}
 
 	err = validate.SharedReplicaCreate(res, pool, stack, replicas, pools)
+	if err == nil {
+		vols, volErr := store.DefinitionSharedVolumes(ctx, run.Store, res.Name)
+		if volErr != nil {
+			return fmt.Errorf("read the shared volumes of %s: %w", res.Name, volErr)
+		}
+
+		err = validate.SharedVolumesInPool(pool, vols)
+	}
+
 	if err == nil && shared {
 		node, nodeErr := run.Store.Nodes().Get(ctx, res.NodeName)
 		if nodeErr != nil {

@@ -131,6 +131,15 @@ func (r *SharedVolumeReconciler) poolOf(ctx context.Context, res *blockstoriov1a
 	return nil, nil //nolint:nilnil // the pool is gone
 }
 
+// poolFormat is the format of a shared volume in pool.
+func poolFormat(pool *blockstoriov1alpha1.StoragePool) blockstoriov1alpha1.SharedVolumeFormat {
+	if pool.Spec.ProviderKind == apiv1.StoragePoolKindSharedLVMQcow2 {
+		return blockstoriov1alpha1.SharedVolumeFormatQcow2
+	}
+
+	return blockstoriov1alpha1.SharedVolumeFormatRaw
+}
+
 // ensureVolume creates the volume's SharedVolume, or raises its size.
 func (r *SharedVolumeReconciler) ensureVolume(
 	ctx context.Context, rd *blockstoriov1alpha1.ResourceDefinition, rdName string,
@@ -150,6 +159,12 @@ func (r *SharedVolumeReconciler) ensureVolume(
 	}
 
 	if !vol.DeletionTimestamp.IsZero() || vol.Spec.VirtualSizeKib >= vd.SizeKib {
+		return nil
+	}
+
+	// A volume of another space or format is not this replica's: the
+	// replica guards refuse it (S10), and its sizes are not this pool's.
+	if vol.Spec.SharedSpaceID != pool.Spec.SharedSpaceID || vol.Spec.Format != poolFormat(pool) {
 		return nil
 	}
 
