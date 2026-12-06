@@ -61,6 +61,16 @@ func frozenLayer(t *testing.T, st *store.InMemory, id, backing string, mutate fu
 func restore(t *testing.T, st *store.InMemory, id string) error {
 	t.Helper()
 
+	_, err := restoreChain(t, st, id)
+
+	return err
+}
+
+// restoreChain restores pvc-2 from the layer id and returns the chain it
+// wrote.
+func restoreChain(t *testing.T, st *store.InMemory, id string) ([]crdv1alpha1.SharedChainEntry, error) {
+	t.Helper()
+
 	return take.Restore(t.Context(), st, layer.ObjectName(space, id), //nolint:wrapcheck // the restore's own answer
 		&take.Target{
 			Definition: "pvc-2", VolumeNumber: 0, VirtualSizeKib: 2 << 20,
@@ -296,7 +306,8 @@ func TestUnrestoreTakesBackOnlyItsOwnUngrantedVolume(t *testing.T) {
 			frozenLayer(t, st, idA, "", nil)
 			frozenLayer(t, st, idB, "", nil)
 
-			if err := restore(t, st, idA); err != nil {
+			chain, err := restoreChain(t, st, idA)
+			if err != nil {
 				t.Fatal(err)
 			}
 
@@ -317,16 +328,16 @@ func TestUnrestoreTakesBackOnlyItsOwnUngrantedVolume(t *testing.T) {
 				}
 			}
 
-			if err := take.Unrestore(t.Context(), st, tc.from, target); err != nil {
+			if err := take.Unrestore(t.Context(), st, tc.from, chain, target); err != nil {
 				t.Fatal(err)
 			}
 
-			_, err := st.SharedVolumes().GetDirect(t.Context(), restored)
+			_, err = st.SharedVolumes().GetDirect(t.Context(), restored)
 			if gone := errors.Is(err, store.ErrNotFound); gone != tc.gone {
 				t.Fatalf("gone %v: %v", gone, err)
 			}
 
-			if err := take.Unrestore(t.Context(), st, tc.from, target); err != nil {
+			if err := take.Unrestore(t.Context(), st, tc.from, chain, target); err != nil {
 				t.Fatalf("again: %v", err)
 			}
 		})
@@ -384,6 +395,34 @@ func (v grantingVolumes) GetDirect(ctx context.Context, name string) (crdv1alpha
 	return found, err //nolint:wrapcheck // the store's own answer
 }
 
+// Review r5 MINOR 8: the undo takes back by the chain the restore wrote,
+// not one read again from the layer, which may be gone since.
+func TestUnrestoreTakesBackAfterItsLayerIsGone(t *testing.T) {
+	t.Parallel()
+
+	st := setup(t, nil)
+	frozenLayer(t, st, idA, "", nil)
+
+	chain, err := restoreChain(t, st, idA)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := st.SharedLayers().Delete(t.Context(), layer.ObjectName(space, idA)); err != nil {
+		t.Fatal(err)
+	}
+
+	target := &take.Target{Definition: "pvc-2", VolumeNumber: 0}
+
+	if err := take.Unrestore(t.Context(), st, layer.ObjectName(space, idA), chain, target); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := st.SharedVolumes().GetDirect(t.Context(), restored); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("the restored volume was kept: %v", err)
+	}
+}
+
 // Review r2 MINOR 11: a grant written between the read that finds the
 // volume never granted and its delete keeps the volume.
 func TestUnrestoreKeepsAVolumeGrantedSinceItsRead(t *testing.T) {
@@ -392,13 +431,14 @@ func TestUnrestoreKeepsAVolumeGrantedSinceItsRead(t *testing.T) {
 	st := setup(t, nil)
 	frozenLayer(t, st, idA, "", nil)
 
-	if err := restore(t, st, idA); err != nil {
+	chain, err := restoreChain(t, st, idA)
+	if err != nil {
 		t.Fatal(err)
 	}
 
 	target := &take.Target{Definition: "pvc-2", VolumeNumber: 0}
 
-	err := take.Unrestore(t.Context(), grantedAfterRead{InMemory: st}, layer.ObjectName(space, idA), target)
+	err = take.Unrestore(t.Context(), grantedAfterRead{InMemory: st}, layer.ObjectName(space, idA), chain, target)
 	if err != nil {
 		t.Fatal(err)
 	}

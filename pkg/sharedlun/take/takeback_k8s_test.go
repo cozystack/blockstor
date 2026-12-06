@@ -135,7 +135,9 @@ func TestUnrestoreOverKubernetes(t *testing.T) {
 				}
 			})
 
-			err := take.Unrestore(t.Context(), st, takenFrom, target)
+			chain := []crdv1alpha1.SharedChainEntry{{Layer: takenFrom, ID: "0000000a", LVName: "bsl_0000000a"}}
+
+			err := take.Unrestore(t.Context(), st, takenFrom, chain, target)
 			if (err != nil) != tc.fails || (err != nil && !errors.Is(err, store.ErrChanged)) {
 				t.Fatalf("unrestore: %v", err)
 			}

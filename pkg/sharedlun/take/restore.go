@@ -60,28 +60,30 @@ type Target struct {
 // written first and checked after (S22); a refused check deletes the
 // restore's own volume, made by this call or by an earlier try of the
 // same restore that died before its undo, while its top was never
-// granted a writer and its chain is the one the restore wrote. A retry of the same restore finds the volume it created and checks
-// it again.
-func Restore(ctx context.Context, shared store.SharedStore, from string, target *Target, random io.Reader) error {
+// granted a writer and its chain is the one the restore wrote. A retry
+// of the same restore finds the volume it created and checks it again.
+// The chain returned is the one the restore wrote, for Unrestore.
+func Restore(ctx context.Context, shared store.SharedStore, from string, target *Target, random io.Reader,
+) ([]crdv1alpha1.SharedChainEntry, error) {
 	src, err := shared.SharedLayers().GetDirect(ctx, from)
 	if errors.Is(err, store.ErrNotFound) {
-		return fmt.Errorf("%w: layer %s is gone", ErrRestoreRefused, from)
+		return nil, fmt.Errorf("%w: layer %s is gone", ErrRestoreRefused, from)
 	}
 
 	if err != nil {
-		return fmt.Errorf("read layer %s: %w", from, err)
+		return nil, fmt.Errorf("read layer %s: %w", from, err)
 	}
 
 	chain, err := chainOf(ctx, shared, &src)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	name := store.SharedVolumeName(target.Definition, target.VolumeNumber)
 
 	vol, err := newVolume(ctx, shared, &src, chain, target, random)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	err = shared.SharedVolumes().Create(ctx, vol)
@@ -90,12 +92,12 @@ func Restore(ctx context.Context, shared store.SharedStore, from string, target 
 	}
 
 	if err != nil {
-		return fmt.Errorf("create shared volume %s: %w", name, err)
+		return nil, fmt.Errorf("create shared volume %s: %w", name, err)
 	}
 
 	err = layer.CheckReferences(ctx, shared, &layer.Check{Chain: chain, Volume: name})
 	if err == nil {
-		return nil
+		return chain, nil
 	}
 
 	refused := fmt.Errorf("%w: %w", ErrRestoreRefused, err)
@@ -109,7 +111,7 @@ func Restore(ctx context.Context, shared store.SharedStore, from string, target 
 	// kept off it until the retry (S25, HolderPending).
 	cancelErr := layer.CancelForHolder(ctx, shared, chain, name, time.Now().Add(layer.MergeHoldFor))
 
-	return errors.Join(refused, undoErr, cancelErr)
+	return nil, errors.Join(refused, undoErr, cancelErr)
 }
 
 // chainOf is the chain of a volume restored from src: the layers below
@@ -185,20 +187,14 @@ func newVolume(ctx context.Context, shared store.SharedStore, src *crdv1alpha1.S
 
 // Unrestore takes back the volume a restore from the layer named made
 // for target, while its top was never granted a writer and its chain is
-// still the one the restore wrote: the undo of a restore of several
-// volumes when a later one is refused (S10, S22). A volume that is not
-// that restore's, or is gone, is left as it is.
-func Unrestore(ctx context.Context, shared store.SharedStore, from string, target *Target) error {
-	src, err := shared.SharedLayers().GetDirect(ctx, from)
-	if err != nil {
-		return fmt.Errorf("read layer %s: %w", from, err)
-	}
-
-	chain, err := chainOf(ctx, shared, &src)
-	if err != nil {
-		return err
-	}
-
+// still chain, the one Restore returned: the undo of a restore of
+// several volumes when a later one is refused (S10, S22). The chain is
+// not read again, so what became of the layer since does not change the
+// undo (review r5 MINOR 8). A volume that is not that restore's, or is
+// gone, is left as it is.
+func Unrestore(ctx context.Context, shared store.SharedStore, from string, chain []crdv1alpha1.SharedChainEntry,
+	target *Target,
+) error {
 	return takeBack(ctx, shared, store.SharedVolumeName(target.Definition, target.VolumeNumber), from, chain)
 }
 

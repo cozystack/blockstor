@@ -99,7 +99,7 @@ func TestSharedTakeOfAPhaseTwoVolume(t *testing.T) {
 		t.Fatalf("layer: %+v, %v", frozen, err)
 	}
 
-	err = take.Restore(ctx, st, frozen.Name, &take.Target{Definition: "pvc-take-restored", VirtualSizeKib: 1 << 20}, nil)
+	_, err = take.Restore(ctx, st, frozen.Name, &take.Target{Definition: "pvc-take-restored", VirtualSizeKib: 1 << 20}, nil)
 	if err != nil {
 		t.Fatalf("restore: %v", err)
 	}

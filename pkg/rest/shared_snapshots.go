@@ -461,6 +461,7 @@ func (s *Server) restoreSharedVolumes(ctx context.Context, rd string, snap *apiv
 	type restored struct {
 		from   string
 		target *take.Target
+		chain  []crdv1alpha1.SharedChainEntry
 	}
 
 	var done []restored
@@ -479,7 +480,7 @@ func (s *Server) restoreSharedVolumes(ctx context.Context, rd string, snap *apiv
 			Definition: rd, VolumeNumber: vd.VolumeNumber, VirtualSizeKib: vd.SizeKib, Owner: owner,
 		}}
 
-		err = take.Restore(ctx, shared, next.from, next.target, rand.Reader)
+		next.chain, err = take.Restore(ctx, shared, next.from, next.target, rand.Reader)
 		if err != nil {
 			err = fmt.Errorf("restore volume %d of %s: %w", vd.VolumeNumber, rd, err)
 
@@ -495,7 +496,7 @@ func (s *Server) restoreSharedVolumes(ctx context.Context, rd string, snap *apiv
 
 	errs := []error{err}
 	for _, back := range done {
-		errs = append(errs, take.Unrestore(ctx, shared, back.from, back.target))
+		errs = append(errs, take.Unrestore(ctx, shared, back.from, back.chain, back.target))
 	}
 
 	return errors.Join(errs...)
