@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	"github.com/cozystack/blockstor/pkg/sharedlun/layer"
@@ -167,5 +168,54 @@ func TestTheWaitForAnExtensionIsBounded(t *testing.T) {
 
 	if waits.Expired(&other, layer.MergeWaitingForExtension, now.Add(2*layer.ExtensionWait)) {
 		t.Fatal("another merge took the start of the first")
+	}
+}
+
+// Review r3 MINOR 2: a commit whose base keeps missing its extension is
+// held off longer after each timeout in a row, up to a cap; one that
+// got past the wait starts again from the shortest hold, and another
+// layer's count is its own.
+func TestTheHoldAfterAnExtensionTimeoutGrows(t *testing.T) {
+	t.Parallel()
+
+	var waits layer.ExtensionWaits
+
+	m := commitAB()
+	now := mergeNow()
+
+	for i, want := range []time.Duration{
+		layer.ExtensionHoldFor, 2 * layer.ExtensionHoldFor, 4 * layer.ExtensionHoldFor,
+	} {
+		if got, count := waits.HoldFor(m, now); got != want || count != i+1 {
+			t.Fatalf("timeout %d: held for %s (count %d), want %s", i+1, got, count, want)
+		}
+	}
+
+	other := *m
+	other.Layer = layer.ObjectName(space, "0000000c")
+
+	if got, _ := waits.HoldFor(&other, now); got != layer.ExtensionHoldFor {
+		t.Fatalf("another layer took the count: %s", got)
+	}
+
+	for range 10 {
+		waits.HoldFor(m, now)
+	}
+
+	if got, _ := waits.HoldFor(m, now); got != layer.ExtensionHoldMax {
+		t.Fatalf("past the cap: %s", got)
+	}
+
+	waits.Expired(m, layer.MergeStarted, now)
+
+	if got, count := waits.HoldFor(m, now); got != layer.ExtensionHoldFor || count != 1 {
+		t.Fatalf("after a start: %s (count %d)", got, count)
+	}
+
+	later := now.Add(2*(layer.ExtensionWait+layer.ExtensionHoldMax) + time.Second)
+	waits.Expired(m, layer.MergeWaitingForExtension, later)
+
+	if got, count := waits.HoldFor(m, later); got != layer.ExtensionHoldFor || count != 1 {
+		t.Fatalf("after a long quiet: %s (count %d)", got, count)
 	}
 }
