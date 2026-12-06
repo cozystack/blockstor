@@ -170,3 +170,36 @@ func TestAHeldEpochStillCarriesTheGrowth(t *testing.T) {
 		t.Fatalf("the growth was held with the epoch: %+v", got)
 	}
 }
+
+// Review r4 MINOR 3: a node that does not hold the volume, its last
+// release confirmed, confirms each new epoch without reading the chain;
+// a node with no report yet reads it once.
+func TestANodeThatHoldsNothingConfirmsWithoutTheChain(t *testing.T) {
+	t.Parallel()
+
+	e, _ := newThinEnv(t, crdv1alpha1.SharedVolumeAttach{Epoch: 3})
+	chained(t, e)
+	dropped(e, false)
+	droppedBy(t, e, volKey)
+
+	if got := e.syncThin(t); got.ReleasedEpoch != 3 {
+		t.Fatalf("the first pass: %+v", got)
+	}
+
+	if lv, _ := e.lvm.LV(layer.LVName(layerD)); lv.Active {
+		t.Fatalf("a node with no report yet did not let go: %v", e.lvm.Commands())
+	}
+
+	// The layer mapped again shows whether the next pass reads the
+	// chain: one that did would unmap it.
+	dropped(e, false)
+	nextEpoch(t, e)
+
+	if got := e.syncThin(t); got.ObservedEpoch != 4 || got.ReleasedEpoch != 4 {
+		t.Fatalf("the next epoch: %+v", got)
+	}
+
+	if lv, _ := e.lvm.LV(layer.LVName(layerD)); !lv.Active {
+		t.Fatalf("a node that holds nothing read the chain: %v", e.lvm.Commands())
+	}
+}
