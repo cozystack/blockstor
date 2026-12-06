@@ -161,6 +161,8 @@ func TestSharedLayerNewAndStatus(t *testing.T) {
 		"another name":     {layer: named("san-b.0000000a", layerSpec(nil)), msg: "the name is"},
 		"rechecked record": {layer: named("san-a.0000000a", flagged(true, false)), msg: "taken without rechecked"},
 		"closing record":   {layer: named("san-a.0000000a", flagged(false, true)), msg: "taken without rechecked"},
+		"confirmed alone":  {layer: named("san-a.0000000a", &v1alpha1.SharedLayerSpec{SharedSpaceID: "san-a", ID: "0000000a", RemoveConfirmed: true}), msg: "removeConfirmed needs removing"},
+		"confirmed":        {layer: named("san-a.0000000a", &v1alpha1.SharedLayerSpec{SharedSpaceID: "san-a", ID: "0000000a", Removing: true, RemoveConfirmed: true})},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

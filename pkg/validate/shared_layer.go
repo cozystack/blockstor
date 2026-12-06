@@ -29,11 +29,16 @@ import (
 var ErrSharedLayer = errors.New("invalid shared layer")
 
 // SharedLayerNew is the in-process copy of the CEL rules on a new
-// SharedLayer: its name is <sharedSpaceID>.<id>, and a merge record it
-// carries comes without rechecked and closeGrowth (S25).
+// SharedLayer: its name is <sharedSpaceID>.<id>, removeConfirmed comes
+// only with removing (S22), and a merge record it carries comes without
+// rechecked and closeGrowth (S25).
 func SharedLayerNew(layer *v1alpha1.SharedLayer) error {
 	if layer.Name != layer.Spec.SharedSpaceID+"."+layer.Spec.ID {
 		return fmt.Errorf("%w: the name is <sharedSpaceID>.<id>", ErrSharedLayer)
+	}
+
+	if layer.Spec.RemoveConfirmed && !layer.Spec.Removing {
+		return fmt.Errorf("%w: removeConfirmed needs removing", ErrSharedLayer)
 	}
 
 	return mergeRecordChange(nil, layer.Spec.Merge)
