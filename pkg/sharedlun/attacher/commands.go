@@ -89,10 +89,3 @@ func (d detachedLVM) LVKill(ctx context.Context, vgName string, devs []string, n
 
 	return d.LVM.LVKill(ctx, vgName, devs, name) //nolint:wrapcheck // a pass-through
 }
-
-func (d detachedLVM) Wipe(ctx context.Context, device string) error {
-	ctx, cancel := detached(ctx, commandTimeout)
-	defer cancel()
-
-	return d.LVM.Wipe(ctx, device) //nolint:wrapcheck // a pass-through
-}

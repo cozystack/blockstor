@@ -10,6 +10,7 @@ import (
 	"time"
 
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	"github.com/cozystack/blockstor/pkg/sharedlun/layer"
 	"github.com/cozystack/blockstor/pkg/sharedlun/vg"
 )
 
@@ -111,4 +112,95 @@ func TestAPassDeadlineDoesNotKillAnActivation(t *testing.T) {
 	_, _ = e.att.Sync(t.Context(), e.replica(t, self))
 
 	seen.check(t, "the activation")
+}
+
+// deadlines records, for each command that changes a mapping, how long
+// its context had left.
+type deadlines struct {
+	vg.LVM
+
+	mu   sync.Mutex
+	left map[string]time.Duration
+}
+
+func (d *deadlines) LVActivate(ctx context.Context, vgName string, devs []string, name string) error {
+	d.seen(ctx, "activate", name)
+
+	return d.LVM.LVActivate(ctx, vgName, devs, name) //nolint:wrapcheck // the fake's error
+}
+
+func (d *deadlines) LVActivateReadOnly(ctx context.Context, vgName string, devs []string, name string) error {
+	d.seen(ctx, "activate read-only", name)
+
+	return d.LVM.LVActivateReadOnly(ctx, vgName, devs, name) //nolint:wrapcheck // the fake's error
+}
+
+func (d *deadlines) LVDeactivate(ctx context.Context, vgName string, devs []string, name string) error {
+	d.seen(ctx, "deactivate", name)
+
+	return d.LVM.LVDeactivate(ctx, vgName, devs, name) //nolint:wrapcheck // the fake's error
+}
+
+func (d *deadlines) LVKill(ctx context.Context, vgName string, devs []string, name string) error {
+	d.seen(ctx, "kill", name)
+
+	return d.LVM.LVKill(ctx, vgName, devs, name) //nolint:wrapcheck // the fake's error
+}
+
+func (d *deadlines) seen(ctx context.Context, cmd, name string) {
+	left := time.Duration(-1)
+	if deadline, ok := ctx.Deadline(); ok {
+		left = time.Until(deadline)
+	}
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	d.left[cmd+" "+name] = left
+}
+
+// Review r4 MINOR 2: the activation of a chain, its release and a
+// sweep's kill run every command that changes a mapping detached from
+// the pass, by the bound of a command, not of the pass.
+func TestTheChainsCommandsRunDetached(t *testing.T) {
+	t.Parallel()
+
+	e, _ := newThinEnv(t, crdv1alpha1.SharedVolumeAttach{Epoch: 3, Nodes: []string{self}, WriterNode: self})
+	chained(t, e)
+
+	rec := &deadlines{LVM: e.att.LVM, left: map[string]time.Duration{}}
+	e.att.LVM = rec
+	e.att.SyncTimeout = time.Minute
+
+	e.syncThin(t)
+	releasing(t, e)
+
+	if _, err := e.sync(t); err != nil {
+		t.Fatal(err)
+	}
+
+	// An orphan layer the sweep kills.
+	dropped(e, false)
+
+	if err := e.att.Sweep(t.Context(), "san-a"); err != nil {
+		t.Fatal(err)
+	}
+
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+
+	for _, cmd := range []string{
+		"activate " + layer.LVName(topC), "activate read-only " + layer.LVName(layerB),
+		"deactivate " + layer.LVName(topC), "deactivate " + layer.LVName(layerB),
+		"kill " + layer.LVName(layerD),
+	} {
+		left, ran := rec.left[cmd]
+		if !ran {
+			t.Fatalf("no %s: %v", cmd, rec.left)
+		}
+
+		if left <= 2*time.Minute {
+			t.Errorf("%s ran on the pass's deadline: %s left", cmd, left)
+		}
+	}
 }
