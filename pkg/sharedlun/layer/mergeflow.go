@@ -206,7 +206,7 @@ func startMerge(ctx context.Context, shared store.SharedStore, vol *crdv1alpha1.
 	}
 
 	if !rechecked(layers, m) {
-		waits := Recheck(ctx, shared, m)
+		waits := Recheck(ctx, shared, m, now)
 		if errors.Is(waits, ErrMergeWaits) {
 			state, err := closeRecords(ctx, shared, m, layers)
 			state.Waits = waits

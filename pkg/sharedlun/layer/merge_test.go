@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -101,7 +102,7 @@ func TestTakeRecheckAndReleaseACommit(t *testing.T) {
 		t.Fatalf("records %+v %+v", recordOf(t, mem, "0000000a"), recordOf(t, mem, "0000000b"))
 	}
 
-	err := layer.Recheck(ctx, mem, merge)
+	err := layer.Recheck(ctx, mem, merge, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -244,6 +245,22 @@ func TestTheRecheckRefusesABrokenSegment(t *testing.T) {
 				t.Fatal(err)
 			}
 		}},
+		// Review r1 MINOR 5: a hold a restore placed after the plan.
+		{name: "a merge hold", before: func(t *testing.T, mem *store.InMemory) {
+			t.Helper()
+
+			_, err := mem.SharedLayers().Update(context.Background(), layer.ObjectName(space, "0000000a"),
+				func(l *crdv1alpha1.SharedLayer) (bool, error) {
+					l.Spec.MergeHold = &crdv1alpha1.SharedLayerMergeHold{
+						Reason: layer.MergeHoldHolderPending, Until: metav1.NewTime(time.Now().Add(time.Hour)),
+					}
+
+					return true, nil
+				})
+			if err != nil {
+				t.Fatal(err)
+			}
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -269,7 +286,7 @@ func TestTheRecheckRefusesABrokenSegment(t *testing.T) {
 				tc.before(t, mem)
 			}
 
-			err = layer.Recheck(context.Background(), mem, merge)
+			err = layer.Recheck(context.Background(), mem, merge, time.Now())
 			if !errors.Is(err, layer.ErrMergeWaits) {
 				t.Fatalf("recheck: %v", err)
 			}
@@ -303,7 +320,7 @@ func TestTheRecheckOfAStream(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		if err = layer.Recheck(ctx, mem, merge); (err == nil) != tc.ok {
+		if err = layer.Recheck(ctx, mem, merge, time.Now()); (err == nil) != tc.ok {
 			t.Fatalf("%s: %v", tc.name, err)
 		}
 	}
@@ -351,7 +368,7 @@ func TestTheRecheckOfACommitUnderAFrozenLayer(t *testing.T) {
 			t.Fatalf("%s: no record on O", tc.name)
 		}
 
-		if err = layer.Recheck(ctx, mem, merge); (err == nil) != tc.ok {
+		if err = layer.Recheck(ctx, mem, merge, time.Now()); (err == nil) != tc.ok {
 			t.Fatalf("%s: %v", tc.name, err)
 		}
 	}
@@ -502,7 +519,7 @@ func TestTheRecheckRefusesAWrongPlan(t *testing.T) {
 			t.Fatalf("%s: take: %v", tc.name, err)
 		}
 
-		err = layer.Recheck(context.Background(), mem, &merge)
+		err = layer.Recheck(context.Background(), mem, &merge, time.Now())
 		if !errors.Is(err, layer.ErrMergeWaits) {
 			t.Fatalf("%s: %v", tc.name, err)
 		}

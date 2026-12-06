@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"time"
 
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	"github.com/cozystack/blockstor/pkg/naming"
@@ -156,7 +157,7 @@ func release(ctx context.Context, shared store.SharedStore, m *Merge, records []
 // from the API server, after the records were taken, and checks every
 // precondition of 8.2 again (S25); a failed one is ErrMergeWaits with
 // the reason. The plan came from the cache: only this read decides.
-func Recheck(ctx context.Context, shared store.SharedStore, m *Merge) error {
+func Recheck(ctx context.Context, shared store.SharedStore, m *Merge, now time.Time) error {
 	vols, layers, snaps, err := readDirect(ctx, shared)
 	if err != nil {
 		return err
@@ -184,7 +185,7 @@ func Recheck(ctx context.Context, shared store.SharedStore, m *Merge) error {
 		read[layers[i].Name] = &layers[i]
 	}
 
-	err = recordsStand(read, m)
+	err = recordsStand(read, m, now)
 	if err != nil {
 		return err
 	}
@@ -215,18 +216,22 @@ func Recheck(ctx context.Context, shared store.SharedStore, m *Merge) error {
 	return nil
 }
 
-// recordsStand: every layer m holds is there, Ready, not being removed and
-// held by m's record.
-func recordsStand(read map[string]*crdv1alpha1.SharedLayer, m *Merge) error {
+// recordsStand: every layer m holds is there, Ready, not being removed,
+// held by m's record and kept off merges by no hold at now (S25).
+func recordsStand(read map[string]*crdv1alpha1.SharedLayer, m *Merge, now time.Time) error {
+	touched := map[string]*crdv1alpha1.SharedLayer{}
+
 	for _, rec := range m.Records() {
 		item, ok := read[rec.Layer]
 		if !ok || item.Spec.Removing || !m.Holds(item.Spec.Merge, rec.Role) ||
 			item.Status.Phase != crdv1alpha1.SharedLayerPhaseReady {
 			return fmt.Errorf("%w: layer %s is gone, removing, not Ready or not held by the merge", ErrMergeWaits, rec.Layer)
 		}
+
+		touched[naming.Key(rec.Layer)] = item
 	}
 
-	return nil
+	return held(touched, now)
 }
 
 func readDirect(ctx context.Context, shared store.SharedStore,
