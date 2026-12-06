@@ -87,6 +87,34 @@ func TestSharedClone(t *testing.T) {
 	}
 }
 
+// S22, review r1 minor 9: a clone whose reference to the layer does not
+// stand, the layer being removed, is rolled back and answered
+// FAIL_IN_USE, as the restore door answers it, not 500.
+func TestASharedCloneOfALayerBeingRemovedIsInUse(t *testing.T) {
+	st := seedQcow2Definition(t, nil)
+	layerName := seedTakenSnapshot(t, st, true)
+
+	base, stop := startServerCustom(t, &Server{
+		Addr: pickFreeAddr(t), Store: st, Client: newFakeRESTClient(t), Namespace: testRESTNamespace,
+		SnapshotTakeWait: 5 * time.Second,
+	})
+	defer stop()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	go takeCloneSnapshot(ctx, st, "pvc-c", layerName)
+
+	code, body := sharedCall(t, http.MethodPost, base+"/v1/resource-definitions/pvc-q/clone", `{"name":"pvc-c"}`)
+	if code != http.StatusConflict || !hasInUse(body) {
+		t.Fatalf("clone: %d %s", code, body)
+	}
+
+	if _, err := st.SharedVolumes().Get(t.Context(), store.SharedVolumeName("pvc-c", 0)); err == nil {
+		t.Fatal("the refused clone kept its volume")
+	}
+}
+
 // S11, S7: a clone of a shared volume attached on two nodes is refused
 // FAIL_IN_USE and takes no snapshot; one whose take does not end in time
 // is refused FAIL_IN_USE and keeps the snapshot for the retry.

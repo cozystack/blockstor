@@ -36,6 +36,7 @@ import (
 	"github.com/cozystack/blockstor/pkg/drbd"
 	"github.com/cozystack/blockstor/pkg/naming"
 	"github.com/cozystack/blockstor/pkg/propwhitelist"
+	"github.com/cozystack/blockstor/pkg/sharedlun/take"
 	"github.com/cozystack/blockstor/pkg/store"
 	"github.com/cozystack/blockstor/pkg/validate"
 )
@@ -944,9 +945,20 @@ func (s *Server) materializeClone(
 			return false
 		}
 
-		writeCloneRefused(w, http.StatusInternalServerError, src.Name, req.Name,
-			s.failedMaterialiseRefusal(ctx, "clone of resource definition '"+src.Name+"' failed: "+err.Error(),
-				"clone", req.Name, made.Placed, rollbackUnlessPlaced, nil, err))
+		answer := s.failedMaterialiseRefusal(ctx, "clone of resource definition '"+src.Name+"' failed: "+err.Error(),
+			"clone", req.Name, made.Placed, rollbackUnlessPlaced, nil, err)
+
+		// A shared clone whose reference did not stand (S22) is rolled
+		// back like any partial work, and answered FAIL_IN_USE for the
+		// caller to retry, as the restore door answers it.
+		status := http.StatusInternalServerError
+
+		if errors.Is(err, take.ErrRestoreRefused) {
+			answer.RetCode |= apiCallRcFailInUse
+			status = http.StatusConflict
+		}
+
+		writeCloneRefused(w, status, src.Name, req.Name, answer)
 
 		return false
 	}
