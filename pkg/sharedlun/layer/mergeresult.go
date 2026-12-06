@@ -54,20 +54,20 @@ func (m *Merge) dropped() string {
 }
 
 // recordResult moves the record once the job completed (8.2, after the
-// job), in this order: every snapshot that named C names H; when O is
-// frozen, O's backing becomes H; the dropped layer gets the volume in
-// its releasing at the next epoch (7.2); the volume's chain drops it and
-// its spec.merge goes, under that epoch. The flow then clears the
-// records once the writer reported the new epoch. Each write is one a
-// pass can repeat: a pass stopped between two goes on with the next.
+// job), in this order: every snapshot that named C names H; the dropped
+// layer gets the volume in its releasing at the next epoch (7.2); the
+// volume's chain drops it and its spec.merge goes, under that epoch;
+// then, when O is frozen, O's backing becomes H. The flow then clears
+// the records once the writer reported the new epoch. Each write is one
+// a pass can repeat. The chain's write decides: a cancel before it
+// leaves a chain that still holds C under an O backed by C, which the
+// records match, and the writes before it are harmless (a snapshot of C
+// reads the same from H, a stale releasing drains); once it is written,
+// the flow finishes O's backing whatever moved the epoch since
+// (finishResult).
 func recordResult(ctx context.Context, shared store.SharedStore, vol *crdv1alpha1.SharedVolume, m *Merge) error {
 	if m.Kind == crdv1alpha1.SharedVolumeMergeCommit {
 		err := repointSnapshots(ctx, shared, m.Into, m.Layer)
-		if err != nil {
-			return err
-		}
-
-		err = rebackAbove(ctx, shared, m)
 		if err != nil {
 			return err
 		}
@@ -99,7 +99,18 @@ func recordResult(ctx context.Context, shared store.SharedStore, vol *crdv1alpha
 		return fmt.Errorf("record the result of the merge of %s: %w", m.Volume, err)
 	}
 
-	return nil
+	return rebackAbove(ctx, shared, m)
+}
+
+// finishResult completes the result of a commit whose chain write went
+// through, before the records go: O's backing becomes H. A chain that no
+// longer lists C was written by the result alone; a stream has no O.
+func finishResult(ctx context.Context, shared store.SharedStore, vol *crdv1alpha1.SharedVolume, m *Merge) error {
+	if slices.ContainsFunc(vol.Spec.Chain, func(e crdv1alpha1.SharedChainEntry) bool { return e.Layer == m.Into }) {
+		return nil
+	}
+
+	return rebackAbove(ctx, shared, m)
 }
 
 // repointSnapshots makes every snapshot that names dropped name kept instead,

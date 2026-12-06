@@ -174,7 +174,14 @@ func StepMerge(ctx context.Context, shared store.SharedStore, reports attach.Rep
 		}
 
 		return MergeState{Step: MergeRunning}, nil
-	case !writerDone(&vol, reports, m):
+	}
+
+	err = finishResult(ctx, shared, &vol, m)
+	if err != nil {
+		return MergeState{}, err
+	}
+
+	if !writerDone(&vol, reports, m) {
 		return MergeState{Step: MergeWaitingForWriter}, nil
 	}
 
