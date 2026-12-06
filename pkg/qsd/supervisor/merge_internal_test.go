@@ -6,6 +6,8 @@ import (
 	"context"
 	"slices"
 	"testing"
+
+	"github.com/cockroachdb/errors"
 )
 
 // jobQMP records the job calls of a daemon in the device's call log.
@@ -56,5 +58,44 @@ func TestAGrowthHoldPausesTheMerge(t *testing.T) {
 	want := []string{"pause merge", "suspend", "resume", "resume merge"}
 	if !slices.Equal(d.calls, want) {
 		t.Fatalf("calls = %v, want %v", d.calls, want)
+	}
+}
+
+// 8.2: the job has one pause in QEMU; held for the device and for the
+// base, it is paused once and resumed only when both reasons are gone.
+func TestAJobHeldForTwoReasonsResumesWhenBothGo(t *testing.T) {
+	d := &tableDM{}
+	v := consumerVolume(d, nil)
+	handle := jobHandle{daemonHandle: daemonHandle{exited: make(chan struct{})}, q: jobQMP{d: d}}
+	ctx := context.Background()
+
+	v.holdJob(ctx, handle, jobHoldDevice, true)
+	v.holdJob(ctx, handle, jobHoldBase, true)
+	v.holdJob(ctx, handle, jobHoldDevice, false)
+
+	if !slices.Equal(d.calls, []string{"pause merge"}) {
+		t.Fatalf("calls = %v", d.calls)
+	}
+
+	v.holdJob(ctx, handle, jobHoldBase, false)
+
+	if !slices.Equal(d.calls, []string{"pause merge", "resume merge"}) {
+		t.Fatalf("calls = %v", d.calls)
+	}
+}
+
+// A growth hold of the device that failed does not hold the job: the
+// watcher tries again, and the job follows the device, not the attempt.
+func TestAFailedGrowthHoldDoesNotHoldTheMerge(t *testing.T) {
+	d := &tableDM{suspendErr: errors.New("suspend failed")}
+	v := consumerVolume(d, nil)
+	handle := jobHandle{daemonHandle: daemonHandle{exited: make(chan struct{})}, q: jobQMP{d: d}}
+
+	if err := v.suspendFunc("bs-v_00000", handle)(context.Background(), true); err == nil {
+		t.Fatal("the hold did not fail")
+	}
+
+	if v.jobs.held() || d.calls[len(d.calls)-1] != "resume merge" {
+		t.Fatalf("held %v, calls %v", v.jobs.held(), d.calls)
 	}
 }

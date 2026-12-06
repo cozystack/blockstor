@@ -796,6 +796,9 @@ type Status struct {
 	Cut *CutStatus `json:"cut,omitempty"`
 	// Merge is the merge job of the running image daemon (8.2).
 	Merge *MergeStatus `json:"merge,omitempty"`
+	// Layers is the growth of the frozen layers the daemon writes: the
+	// base of a commit (8.2).
+	Layers []LayerGrowth `json:"layers,omitempty"`
 }
 
 type op int
@@ -857,6 +860,10 @@ type volume struct {
 	graph liveGraph
 	// merge is the merge job of the running image daemon.
 	merge *mergeRun
+	// jobs are the reasons the merge job is paused for, set by the
+	// watchers; base is the growth loop of a commit's base.
+	jobs jobHolds
+	base *baseWatch
 
 	// mu guards what the status reads from other goroutines: the
 	// snapshot the actor publishes after every step, and the note.
@@ -879,6 +886,7 @@ type snapshot struct {
 	watcher  *Watcher
 	graph    *Graph
 	merge    *MergeStatus
+	base     *baseWatch
 }
 
 // publish makes the actor's state visible to status.
@@ -890,7 +898,7 @@ func (v *volume) publish() {
 	v.snap = snapshot{
 		known: v.known, owned: v.owner != nil || v.sup.Owners == nil,
 		rec: v.rec, handle: v.handle, disk: v.disk, restarts: v.restarts, watcher: v.watcher,
-		graph: v.liveStatus(), merge: v.mergeStatus(),
+		graph: v.liveStatus(), merge: v.mergeStatus(), base: v.base,
 	}
 
 	if prev.known != v.snap.known || prev.rec.Standby != v.snap.rec.Standby || prev.rec.kind() != v.snap.rec.kind() ||
@@ -936,6 +944,7 @@ func (v *volume) call(ctx context.Context, req request) result {
 func (v *volume) run(ctx context.Context) func() {
 	defer v.disown()
 	defer v.stopWatcher()
+	defer v.stopBaseGrowth(context.WithoutCancel(ctx))
 	defer v.stopArming()
 
 	v.adopt()
@@ -1116,12 +1125,13 @@ func (v *volume) refusePut(spec *VolumeSpec) error {
 // satellite sends a new one with nearly every request: a loop that runs
 // keeps its own state, and restarting it for that would only lose the
 // observation under way.
-func sameServe(a, b *VolumeSpec) bool {
-	left, right := *a, *b
+func sameServe(one, other *VolumeSpec) bool {
+	left, right := *one, *other
 	left.Allocated, right.Allocated = 0, 0
+	left.MergeAllocated, right.MergeAllocated = 0, 0
 	left.Cut, right.Cut = nil, nil
 	left.Merge, right.Merge = nil, nil
-	same := a.Same(&b.Spec)
+	same := one.Same(&other.Spec)
 	left.Spec, right.Spec = daemon.Spec{}, daemon.Spec{}
 
 	return same && reflect.DeepEqual(left, right)
@@ -1584,6 +1594,9 @@ func (v *volume) startWatcher(ctx context.Context) {
 	}
 	w.Seed(&st, spec.Allocated)
 
+	// A device a former supervisor held for growth holds the job too.
+	v.jobs.set(jobHoldDevice, st.Suspended && (st.Image == "" || st.Image == spec.Image))
+
 	wctx, cancel := context.WithCancel(ctx)
 	events, unsubscribe := v.handle.Subscribe()
 
@@ -1619,13 +1632,15 @@ func (v *volume) suspendFunc(dmName string, handle Handle) func(context.Context,
 		// daemon: it is paused while the device is held for growth and
 		// resumed with it (docs/shared-lun-snapshots.md 8.2).
 		if hold {
-			pauseMerge(ctx, handle, true)
+			v.holdJob(ctx, handle, jobHoldDevice, true)
 		}
 
 		err := v.sup.holds.set(ctx, v.sup.servedBy(handle), dmName, holdGrowth, hold)
 
-		if !hold && err == nil {
-			pauseMerge(ctx, handle, false)
+		// The watcher retries a hold that failed; the job follows the
+		// device's state, not the attempt.
+		if hold != (err == nil) {
+			v.holdJob(ctx, handle, jobHoldDevice, false)
 		}
 
 		return err
@@ -2091,6 +2106,7 @@ func (v *volume) status(ctx context.Context) Status {
 	v.mu.Unlock()
 
 	st.Kind, st.Graph, st.Cut, st.Merge = rec.kind(), orNoGraph(snap.graph), v.sup.cutOfRecord(&rec), snap.merge
+	st.Layers = snap.base.growth()
 
 	if handle != nil {
 		select {

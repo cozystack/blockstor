@@ -20,6 +20,8 @@ type tableDM struct {
 
 	table string
 	calls []string
+	// suspendErr fails the suspends.
+	suspendErr error
 }
 
 func (*tableDM) DeviceNumber(string) (string, error) { return "252:0", nil }
@@ -37,7 +39,7 @@ func (d *tableDM) Reload(_ context.Context, _, table string) error {
 func (d *tableDM) Suspend(context.Context, string) error {
 	d.calls = append(d.calls, "suspend")
 
-	return nil
+	return d.suspendErr
 }
 
 func (d *tableDM) Resume(context.Context, string) error {

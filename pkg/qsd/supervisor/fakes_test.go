@@ -139,20 +139,64 @@ type fakeHandle struct {
 	kind   daemon.Kind
 	exited chan struct{}
 	once   sync.Once
-	events chan qmp.Event
-	qmp    *fakeQMP
+	// subs are the event subscriptions, under w.mu.
+	subs []chan qmp.Event
+	qmp  *fakeQMP
 }
 
 func (h *fakeHandle) Exited() <-chan struct{} { return h.exited }
 
 func (h *fakeHandle) QMP() supervisor.QMP { return h.qmp }
 
-func (h *fakeHandle) Subscribe() (<-chan qmp.Event, func()) { return h.events, func() {} }
+func (h *fakeHandle) Subscribe() (<-chan qmp.Event, func()) {
+	h.w.mu.Lock()
+	defer h.w.mu.Unlock()
+
+	events := make(chan qmp.Event, 16)
+
+	select {
+	case <-h.exited:
+		close(events)
+
+		return events, func() {}
+	default:
+	}
+
+	h.subs = append(h.subs, events)
+
+	return events, func() {
+		h.w.mu.Lock()
+		defer h.w.mu.Unlock()
+
+		if i := slices.Index(h.subs, events); i >= 0 {
+			h.subs = slices.Delete(h.subs, i, i+1)
+			close(events)
+		}
+	}
+}
+
+// emit sends an event to every subscription.
+func (h *fakeHandle) emit(ev qmp.Event) {
+	h.w.mu.Lock()
+	defer h.w.mu.Unlock()
+
+	for _, sub := range h.subs {
+		sub <- ev
+	}
+}
 
 func (h *fakeHandle) die() {
 	h.once.Do(func() {
 		close(h.exited)
-		close(h.events)
+
+		h.w.mu.Lock()
+		defer h.w.mu.Unlock()
+
+		for _, sub := range h.subs {
+			close(sub)
+		}
+
+		h.subs = nil
 	})
 }
 
@@ -181,7 +225,7 @@ func (w *world) Attach(_ context.Context, spec *daemon.Spec) (supervisor.Handle,
 	}
 
 	h := &fakeHandle{
-		w: w, name: spec.Name, kind: full.Kind, exited: make(chan struct{}), events: make(chan qmp.Event),
+		w: w, name: spec.Name, kind: full.Kind, exited: make(chan struct{}),
 		qmp: &fakeQMP{w: w, name: spec.Name, disk: w.disks[spec.Name]},
 	}
 	h.qmp.startGraph(&full)
@@ -285,6 +329,9 @@ type fakeQMP struct {
 	export string
 	// job is the daemon's block job, nil without one.
 	job *fakeJob
+	// layerHighest is the highest written offset of protocol nodes
+	// other than the top's.
+	layerHighest map[string]int64
 }
 
 func (q *fakeQMP) QueryNodeStats(ctx context.Context) ([]qmp.BlockStats, error) {
@@ -320,7 +367,16 @@ func (q *fakeQMP) QueryNodeStats(ctx context.Context) ([]qmp.BlockStats, error) 
 
 	st.Stats.WrHighestOffset = q.highest
 
-	return []qmp.BlockStats{st}, nil
+	stats := []qmp.BlockStats{st}
+
+	for node, highest := range q.layerHighest {
+		var layer qmp.BlockStats
+
+		layer.NodeName, layer.Stats.WrHighestOffset = node, highest
+		stats = append(stats, layer)
+	}
+
+	return stats, nil
 }
 
 func (q *fakeQMP) SetWriteThreshold(_ context.Context, node string, threshold int64) error {

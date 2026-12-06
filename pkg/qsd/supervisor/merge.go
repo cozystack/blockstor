@@ -131,6 +131,8 @@ func (v *volume) serveMerge(ctx context.Context) {
 	if err != nil {
 		v.sup.logf("drive the merge", "volume", v.rec.Spec.Name, "err", err)
 	}
+
+	v.syncBaseGrowth(ctx)
 }
 
 // driveMerge takes the volume's merge one step (8.2): it follows the
@@ -269,6 +271,11 @@ func (v *volume) followMerge(ctx context.Context, running *liveGraph, want *Merg
 		run.status.State = MergePaused
 	}
 
+	// A job started, or resumed, while a reason holds it is paused.
+	if run.status.State == MergeRunning && v.jobs.held() {
+		return errors.Wrapf(monitor.BlockJobPause(ctx, mergeJob), "qsd: pause the merge of %s", v.rec.Spec.Name)
+	}
+
 	return v.resumeMerge(ctx, monitor, &job)
 }
 
@@ -277,7 +284,7 @@ func (v *volume) followMerge(ctx context.Context, running *liveGraph, want *Merg
 // once the LV it writes grew (8.2).
 func (v *volume) resumeMerge(ctx context.Context, monitor QMP, job *qmp.BlockJobInfo) error {
 	run := v.merge
-	if run.status.State != MergePaused || v.watcher == nil || v.watcher.State().Suspended {
+	if run.status.State != MergePaused || v.jobs.held() {
 		return nil
 	}
 

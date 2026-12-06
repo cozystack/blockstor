@@ -75,6 +75,9 @@ type VolumeSpec struct {
 	// Merge is the merge the writer runs (docs/shared-lun-snapshots.md
 	// 8.2); nil runs none, and cancels one that runs.
 	Merge *MergeSpec `json:"merge,omitempty"`
+	// MergeAllocated is the allocation of a commit's base last reported,
+	// in bytes: the seed of the base's growth loop (8.2).
+	MergeAllocated int64 `json:"mergeAllocated,omitempty"`
 }
 
 // DevicePath is the consumer's device.
