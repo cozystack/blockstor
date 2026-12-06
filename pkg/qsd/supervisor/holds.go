@@ -44,10 +44,12 @@ type deviceHolds struct {
 }
 
 // deviceHold is the reason set of one device and the lock of its
-// changes: a change and its device-mapper call are one step.
+// changes: a change and its device-mapper call are one step. cut is the
+// cut whose snapshot hold it is: only that cut's end releases it.
 type deviceHold struct {
 	mu               sync.Mutex
 	growth, snapshot bool
+	cut              string
 }
 
 func (h *deviceHolds) get(dmName string) *deviceHold {
@@ -80,10 +82,52 @@ func (h *deviceHolds) set(ctx context.Context, mapper boundedDM, dmName string, 
 	growth, snapshot := dev.growth, dev.snapshot
 	if reason == holdSnapshot {
 		snapshot = hold
+		dev.cut = ""
 	} else {
 		growth = hold
 	}
 
+	return dev.apply(ctx, mapper, dmName, growth, snapshot, hold)
+}
+
+// setCut holds dmName for the snapshot of the cut cutID, or releases the
+// hold of that cut; the release of a hold another cut took since leaves
+// it.
+func (h *deviceHolds) setCut(ctx context.Context, mapper boundedDM, dmName, cutID string, hold bool) error {
+	dev := h.get(dmName)
+
+	dev.mu.Lock()
+	defer dev.mu.Unlock()
+
+	if !hold && dev.cut != cutID {
+		return nil
+	}
+
+	err := dev.apply(ctx, mapper, dmName, dev.growth, hold, hold)
+	if err != nil {
+		return err
+	}
+
+	dev.cut = ""
+	if hold {
+		dev.cut = cutID
+	}
+
+	return nil
+}
+
+// cutHolds reports whether the cut cutID holds dmName.
+func (h *deviceHolds) cutHolds(dmName, cutID string) bool {
+	dev := h.get(dmName)
+
+	dev.mu.Lock()
+	defer dev.mu.Unlock()
+
+	return dev.snapshot && dev.cut == cutID
+}
+
+// apply makes growth and snapshot the device's reasons, under dev.mu.
+func (dev *deviceHold) apply(ctx context.Context, mapper boundedDM, dmName string, growth, snapshot, hold bool) error {
 	before, after := dev.growth || dev.snapshot, growth || snapshot
 
 	var err error
@@ -141,5 +185,5 @@ func (h *deviceHolds) forget(dmName string) {
 	dev.mu.Lock()
 	defer dev.mu.Unlock()
 
-	dev.growth, dev.snapshot = false, false
+	dev.growth, dev.snapshot, dev.cut = false, false, ""
 }

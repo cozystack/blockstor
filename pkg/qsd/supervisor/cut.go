@@ -564,7 +564,7 @@ func (s *Supervisor) holdForCut(ctx context.Context, vol *volume, cutID string) 
 	ctx, cancel := context.WithTimeout(ctx, s.cutHold())
 	defer cancel()
 
-	err := s.holds.set(ctx, s.servedBy(handle), rec.Spec.DMName, holdSnapshot, true)
+	err := s.holds.setCut(ctx, s.servedBy(handle), rec.Spec.DMName, cutID, true)
 	if err != nil {
 		return errors.Wrapf(err, "suspend %s for the cut", name)
 	}
@@ -639,33 +639,68 @@ func (s *Supervisor) endCut(ctx context.Context, cutID, result, message string) 
 			continue
 		}
 
-		s.releaseForCut(ctx, vol)
+		s.releaseForCut(ctx, vol, cutID)
 		vol.post(request{op: opCutEnded, cut: cutID})
 	}
 
 	s.changed()
 }
 
-// releaseForCut drops the snapshot hold of vol's device, resuming it
-// unless the watcher holds it for growth. It runs apart from the
-// volume's actor, which may be inside a switch that does not return.
-func (s *Supervisor) releaseForCut(ctx context.Context, vol *volume) {
+// releaseForCut drops the cut's snapshot hold of vol's device, resuming
+// it unless the watcher holds it for growth. It runs apart from the
+// volume's actor, which may be inside a switch that does not return. A
+// resume that fails is tried again until it takes, or until the hold is
+// no longer this cut's (S24: the device is resumed on every exit path).
+func (s *Supervisor) releaseForCut(ctx context.Context, vol *volume, cutID string) {
 	vol.mu.Lock()
 	dmName, handle := vol.snap.rec.Spec.DMName, vol.snap.handle
 	vol.mu.Unlock()
 
-	if !s.holds.snapshotHeld(dmName) {
+	// The run's context ends with the cut; the resume does not.
+	ctx = context.WithoutCancel(ctx)
+
+	if s.resumeAfterCut(ctx, handle, dmName, cutID) {
 		return
 	}
 
-	// The run's context ends with the cut; the resume does not.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.dmTimeout())
+	go func() {
+		ticker := s.clock().NewTicker(s.retry())
+		defer ticker.Stop()
+
+		for {
+			select {
+			case <-s.ctx.Done():
+				return
+			case <-ticker.C():
+			}
+
+			if s.resumeAfterCut(ctx, handle, dmName, cutID) {
+				s.changed()
+
+				return
+			}
+		}
+	}()
+}
+
+// resumeAfterCut releases the cut's hold of dmName, true once it holds
+// it no more.
+func (s *Supervisor) resumeAfterCut(ctx context.Context, handle Handle, dmName, cutID string) bool {
+	if !s.holds.cutHolds(dmName, cutID) {
+		return true
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, s.dmTimeout())
 	defer cancel()
 
-	err := s.holds.set(ctx, s.servedBy(handle), dmName, holdSnapshot, false)
+	err := s.holds.setCut(ctx, s.servedBy(handle), dmName, cutID, false)
 	if err != nil {
-		s.logf("resume a device after a cut", "device", dmName, "err", err)
+		s.logf("resume a device after a cut", "device", dmName, "cut", cutID, "err", err)
+
+		return false
 	}
+
+	return true
 }
 
 // watchCut fails the cut id when its volumes are not all staged by its

@@ -60,8 +60,11 @@ type world struct {
 	servedBy map[string]string
 	// onResume runs when a resume starts.
 	onResume func()
-	loops    map[string]int // device path -> loop devices on it
-	loopsErr error
+	// resumeFails is how many resumes of a device fail, as one that
+	// does not return within the timeout.
+	resumeFails map[string]int
+	loops       map[string]int // device path -> loop devices on it
+	loopsErr    error
 
 	// daemons
 	attached []daemon.Spec
@@ -587,6 +590,13 @@ func (w *world) Resume(_ context.Context, name string) error {
 	w.awaitDaemon(name)
 	w.mu.Lock()
 	defer w.mu.Unlock()
+
+	if w.resumeFails[name] > 0 {
+		w.resumeFails[name]--
+		w.log("dm resume failed")
+
+		return errFake
+	}
 
 	w.log("dm resume")
 	w.dms[name].suspended = false

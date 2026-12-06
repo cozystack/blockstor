@@ -73,3 +73,33 @@ func TestASnapshotHoldOutlivesTheGrowthSync(t *testing.T) {
 		t.Fatal("the hold outlived forget")
 	}
 }
+
+// M3: a cut's snapshot hold is released only by that cut, so a retried
+// resume of an ended cut never drops the hold of a cut that took the
+// device since.
+func TestACutReleasesOnlyItsOwnHold(t *testing.T) {
+	d := &tableDM{}
+	v := consumerVolume(d, nil)
+	mapper := v.sup.dm()
+	holds := &v.sup.holds
+	ctx := context.Background()
+
+	for i, step := range []struct {
+		cut   string
+		hold  bool
+		calls []string
+	}{
+		{"cut-2", true, []string{"suspend"}},
+		{"cut-1", false, []string{"suspend"}},
+		{"cut-2", false, []string{"suspend", "resume"}},
+		{"cut-2", false, []string{"suspend", "resume"}},
+	} {
+		if err := holds.setCut(ctx, mapper, "bs-v_00000", step.cut, step.hold); err != nil {
+			t.Fatalf("step %d: %v", i, err)
+		}
+
+		if !slices.Equal(d.calls, step.calls) {
+			t.Fatalf("step %d: calls = %v", i, d.calls)
+		}
+	}
+}

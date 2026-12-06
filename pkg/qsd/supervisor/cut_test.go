@@ -232,6 +232,33 @@ func TestACutPastItsDeadlineResumesTheDevices(t *testing.T) {
 	}
 }
 
+// S24, review r1 M3: a resume at the end of a cut that fails is tried
+// again until the device runs; the guest does not wait for a restart.
+func TestAFailedResumeAfterACutIsTriedAgain(t *testing.T) {
+	r := newRig(t)
+	first, second := r.cutPair()
+
+	r.w.mu.Lock()
+	r.w.resumeFails = map[string]int{dmName: 2}
+	r.w.mu.Unlock()
+
+	r.put(&first)
+	r.put(&second)
+
+	eventually(t, "the cut taken", func() bool { return r.cutOf(name).Result == supervisor.CutTaken })
+	eventually(t, "the other device resumed", func() bool { return !r.w.dm(dmName2).suspended })
+
+	if !r.w.dm(dmName).suspended {
+		t.Fatal("the failing device was resumed")
+	}
+
+	eventually(t, "the device resumed on a retry", func() bool {
+		r.advance(5 * time.Millisecond)
+
+		return !r.w.dm(dmName).suspended
+	})
+}
+
 // S24: a supervisor that restarts under a cut's suspend ends the cut
 // from its record and never switches a volume of it as part of it
 // again: taken when every volume switched, failed otherwise; the devices
