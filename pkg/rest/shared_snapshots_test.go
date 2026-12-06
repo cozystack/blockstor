@@ -275,6 +275,57 @@ func TestASharedMultiSnapshotThatCannotReadItsVolumesFails(t *testing.T) {
 	}
 }
 
+// failingReplicasStore fails the listing of the replicas of one
+// definition.
+type failingReplicasStore struct {
+	*store.InMemory
+
+	rd string
+}
+
+type failingReplicas struct {
+	store.ResourceStore
+
+	rd string
+}
+
+func (f failingReplicas) ListByDefinition(ctx context.Context, rd string) ([]apiv1.Resource, error) {
+	if rd == f.rd {
+		return nil, errListFailed
+	}
+
+	return f.ResourceStore.ListByDefinition(ctx, rd) //nolint:wrapcheck // the store's own answer
+}
+
+func (f failingReplicasStore) Resources() store.ResourceStore {
+	return failingReplicas{ResourceStore: f.InMemory.Resources(), rd: f.rd}
+}
+
+// Review r2 MINOR 10: an entry whose pool cannot be read answers the
+// batch with the read's error; it is not taken for an entry outside a
+// shared pool beside another entry's running shared volume, which the
+// batch would refuse as mixed.
+func TestASharedMultiSnapshotWithAnEntryThatCannotBeReadFails(t *testing.T) {
+	st := seedQcow2Definition(t, func(v *crdv1alpha1.SharedVolume) bool {
+		v.Spec.Attach = crdv1alpha1.SharedVolumeAttach{Epoch: 1, Nodes: []string{"n1"}, WriterNode: "n1"}
+
+		return true
+	})
+
+	base, stop := startServerWithStore(t, failingReplicasStore{InMemory: st, rd: "pvc-x"})
+	defer stop()
+
+	code, body := sharedCall(t, http.MethodPost, base+"/v1/actions/snapshot/multi",
+		`{"snapshots":[{"resource_name":"pvc-q","name":"m1"},{"resource_name":"pvc-x","name":"m1"}]}`)
+	if code < http.StatusInternalServerError || code == http.StatusNotImplemented {
+		t.Fatalf("%d %s", code, body)
+	}
+
+	if _, err := st.Snapshots().Get(t.Context(), "pvc-q", "m1"); err == nil {
+		t.Fatal("a snapshot was written")
+	}
+}
+
 // S24, 13.1: a multi-snapshot of a definition in a shared qcow2 pool is
 // a shared snapshot taken outside the suspend group, with its node list
 // ignored; an attached volume refuses its entry FAIL_IN_USE and writes
