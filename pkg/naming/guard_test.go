@@ -1474,6 +1474,7 @@ func allowed() map[string]string {
 		"pkg/sharedlun/layer/graph.go: g.holders[name]": sharedLayerNames,
 		"pkg/sharedlun/layer/graph.go: g.live[name]":    sharedLayerNames,
 		"pkg/sharedlun/layer/removal.go: read[name]":    sharedLayerNames,
+		"pkg/sharedlun/layer/merge.go: read[rec.Layer]": sharedLayerNames,
 		"pkg/sharedlun/take/take.go: Name: frozen":      sharedLayerNames,
 		"pkg/store/shared_layer.go: s.m[name]":          sharedLayerNames,
 		"pkg/store/shared_layer.go: delete(s.m, name)":  sharedLayerNames,
