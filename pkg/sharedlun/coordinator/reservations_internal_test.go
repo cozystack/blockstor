@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1638,6 +1639,11 @@ func TestAFencedCoordinatorKeepsCoordinatorNode(t *testing.T) {
 // M1 of review r4: a live coordinator whose own key is lost on an
 // enforced space ends its term after StepDownAfter, clears
 // coordinator.node and says so to the elector; a registered one stays.
+// The term runs on a clock that moves only as the term reads it, so a
+// pass slowed by the scheduler is still one pass. It is ended after
+// termCommands commands sent through its device: the lost term must have
+// stepped down before, StepDownAfter of its clock after it found itself
+// unfit, and the registered one must not have.
 func TestAnUnregisteredCoordinatorStepsDown(t *testing.T) {
 	t.Parallel()
 
@@ -1646,7 +1652,35 @@ func TestAnUnregisteredCoordinatorStepsDown(t *testing.T) {
 			t.Parallel()
 
 			w := enabled(t)
-			w.coord.cfg.Timings.StepDownAfter, w.coord.cfg.Timings.Resync = 100*time.Millisecond, 20*time.Millisecond
+			w.coord.cfg.Timings.StepDownAfter, w.coord.cfg.Timings.Resync = 100*time.Millisecond, time.Millisecond
+
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+
+			var mu sync.Mutex
+
+			start := time.Now()
+			now := start
+			w.coord.now = func() time.Time {
+				mu.Lock()
+				defer mu.Unlock()
+
+				now = now.Add(10 * time.Millisecond)
+
+				return now
+			}
+
+			const termCommands = 200
+
+			sent := w.target.Sent(self + " ")
+
+			go func() {
+				for ctx.Err() == nil && w.target.Sent(self+" ") < sent+termCommands {
+					time.Sleep(time.Millisecond)
+				}
+
+				cancel()
+			}()
 
 			if lost {
 				w.setObserved(t, crdv1alpha1.SharedSpaceNodeReservation{
@@ -1655,13 +1689,21 @@ func TestAnUnregisteredCoordinatorStepsDown(t *testing.T) {
 				})
 			}
 
-			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-			defer cancel()
-
 			w.coord.Lead(ctx)
 
-			if w.coord.SteppedDown() != lost || (ctx.Err() == nil) != lost {
-				t.Fatalf("stepped down %v (term ended early %v), want %v", w.coord.SteppedDown(), ctx.Err() == nil, lost)
+			ended := ctx.Err() == nil
+			cancel()
+
+			if w.coord.SteppedDown() != lost || ended != lost {
+				t.Fatalf("stepped down %v (term ended early %v), want %v", w.coord.SteppedDown(), ended, lost)
+			}
+
+			mu.Lock()
+			elapsed := now.Sub(start)
+			mu.Unlock()
+
+			if lost && elapsed < w.coord.cfg.Timings.StepDownAfter {
+				t.Fatalf("stepped down after %v of the term's clock, before StepDownAfter", elapsed)
 			}
 
 			if got := getSpace(t, w.cli).Status.Coordinator.Node; got != "" {
