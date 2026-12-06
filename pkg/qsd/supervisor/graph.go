@@ -50,6 +50,10 @@ type Graph struct {
 	// started from the record runs it by construction; one switched to
 	// it was read back (S23).
 	Live bool `json:"live"`
+	// Start is the image a daemon is started on while none runs: the
+	// record's top, which a switch staged for a cut has not moved yet
+	// (S24). Empty while a daemon runs, and for a standby or a teardown.
+	Start string `json:"start,omitempty"`
 }
 
 // liveGraph is the graph the running image daemon serves: the spec it
@@ -112,7 +116,7 @@ func (v *volume) startedGraph() {
 func (v *volume) liveStatus() *Graph {
 	running := v.live()
 	if running == nil {
-		return &Graph{}
+		return &Graph{Start: v.rec.start()}
 	}
 
 	return &Graph{

@@ -164,3 +164,31 @@ func TestStampWatch(t *testing.T) {
 		t.Fatalf("the new top's state: %+v", st)
 	}
 }
+
+// S24, review r1 MINOR 14: while no daemon runs, the status names the
+// top a revive starts on: the recorded one, not a switch staged for a
+// cut; a standby and a teardown start none.
+func TestTheStatusNamesTheTopARevivesStartsOn(t *testing.T) {
+	t.Parallel()
+
+	staged := VolumeSpec{Spec: daemon.Spec{Name: vname, Image: topN, Backing: []daemon.Layer{{ID: idT, Image: topT}}}}
+
+	for name, tc := range map[string]struct {
+		rec  Record
+		want string
+	}{
+		"staged":   {rec: Record{Spec: VolumeSpec{Spec: daemon.Spec{Name: vname, Image: topT}}, Staged: &staged}, want: topT},
+		"switched": {rec: Record{Spec: staged}, want: topN},
+		"standby":  {rec: Record{Spec: staged, Standby: StandbyArmed}},
+		"teardown": {rec: Record{Spec: staged, Teardown: true}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			vol := &volume{known: true, rec: tc.rec}
+			if g := vol.liveStatus(); g.Top != "" || g.Live || g.Start != tc.want {
+				t.Fatalf("graph = %+v", g)
+			}
+		})
+	}
+}

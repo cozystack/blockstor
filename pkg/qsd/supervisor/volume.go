@@ -199,6 +199,16 @@ func (r *Record) recorded() []string {
 	return out
 }
 
+// start is the image a revive starts the daemon on: the recorded top,
+// not a staged one; none for a standby or a teardown.
+func (r *Record) start() string {
+	if r.Teardown || r.Standby != "" {
+		return ""
+	}
+
+	return r.Spec.Image
+}
+
 // kind is the volume's kind as the status shows it.
 func (r *Record) kind() string {
 	switch {

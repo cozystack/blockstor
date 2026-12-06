@@ -90,6 +90,68 @@ func TestWriterReportsTheSnapshotEpochOnceSwitched(t *testing.T) {
 	}
 }
 
+// S24, review r1 MINOR 14: while no daemon runs, the writer reports the
+// epoch only when the pod would start one on the recorded top, not on
+// the old top a staged switch left in its record.
+func TestNoDaemonOnAStagedTopHoldsTheSnapshotEpoch(t *testing.T) {
+	t.Parallel()
+
+	e, fake := newThinEnv(t, crdv1alpha1.SharedVolumeAttach{Epoch: 3, Nodes: []string{self}, WriterNode: self})
+	oldTop, newTop := "/dev/"+vgName+"/"+lvName, "/dev/"+vgName+"/"+layer.LVName(topC)
+	fake.graph = &supervisor.Graph{Top: oldTop, Live: true}
+
+	sync := func() crdv1alpha1.ResourceSharedStatus {
+		t.Helper()
+
+		_, err := e.sync(t)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return sharedOf(e.replica(t, self))
+	}
+
+	if got := sync(); got.ObservedEpoch != 3 {
+		t.Fatalf("before: %+v", got)
+	}
+
+	snapshotOnline(t, e)
+
+	fake.graph = &supervisor.Graph{Start: oldTop}
+
+	if got := sync(); got.ObservedEpoch != 3 {
+		t.Fatalf("reported while a revive starts on the old top: %+v", got)
+	}
+
+	fake.graph = &supervisor.Graph{Start: newTop}
+
+	if got := sync(); got.ObservedEpoch != 4 || got.TopID != topC {
+		t.Fatalf("held while a revive starts on the recorded top: %+v", got)
+	}
+}
+
+// A pod with no record of the volume starts the daemon from the
+// recorded graph it is asked for: its report is the intent's.
+func TestNoDaemonAndNoRecordReportsTheSnapshotEpoch(t *testing.T) {
+	t.Parallel()
+
+	e, fake := newThinEnv(t, crdv1alpha1.SharedVolumeAttach{Epoch: 3, Nodes: []string{self}, WriterNode: self})
+	snapshotOnline(t, e)
+
+	fake.graph = &supervisor.Graph{}
+
+	for range 2 {
+		_, err := e.sync(t)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if got := sharedOf(e.replica(t, self)); got.ObservedEpoch != 4 || got.TopID != topC {
+		t.Fatalf("held: %+v", got)
+	}
+}
+
 // A pod that does not say what runs is not believed once the top
 // changed under a daemon with the image open; while the top is the one
 // it was started on, it is.

@@ -1085,7 +1085,9 @@ func (a *Attacher) runsTheGraph(ctx context.Context, sp *space, vol *crdv1alpha1
 // epoch yet, empty when it may: a report says what runs (S23), so it
 // waits while the daemon writes another top than the recorded image, or
 // runs the recorded one unconfirmed. A daemon that does not run is
-// started from the record, and the report is the intent's. A pod that
+// started from the record, and the report is the intent's, unless the
+// pod's record starts it on another top: a switch staged for a cut that
+// a restart interrupted (S24). A pod that
 // does not say what runs is believed only while the top its last Active
 // report served is still the recorded one: an activation's report left
 // no daemon on another top.
@@ -1100,6 +1102,8 @@ func graphBehind(usage *thin.Usage, prev *crdv1alpha1.ResourceSharedStatus, imag
 	}
 
 	switch {
+	case graph.Top == "" && graph.Start != "" && graph.Start != image:
+		return "no daemon runs, and one would start on " + graph.Start + ", not " + image
 	case graph.Top == "":
 		return ""
 	case graph.Top != image:
