@@ -189,31 +189,43 @@ func Unrestore(ctx context.Context, shared store.SharedStore, from string, targe
 	return takeBack(ctx, shared, store.SharedVolumeName(target.Definition, target.VolumeNumber), from)
 }
 
+// takeBackTries bounds the reads of a take-back that keeps losing its
+// delete to writes that leave the volume never granted: a status write,
+// as the coordinator's, changes the resourceVersion the delete holds to.
+const takeBackTries = 5
+
 // takeBack deletes the volume name a restore from the layer named from
-// made, while no node was ever granted it, on a direct read; the delete
-// holds only while the volume is still the one read, so a grant written
-// in between keeps it (review r2 MINOR 11). A volume that is not that
-// restore's, granted, or gone, is left as it is.
+// made, while no writer was ever granted it, on a direct read; the
+// delete holds only while the volume is still the one read, so a grant
+// written in between keeps it (review r2 MINOR 11). A delete that lost
+// to another write reads the volume again (review r3 MINOR 7). A volume
+// that is not that restore's, granted, or gone, is left as it is.
 func takeBack(ctx context.Context, shared store.SharedStore, name, from string) error {
-	found, err := shared.SharedVolumes().GetDirect(ctx, name)
-	if errors.Is(err, store.ErrNotFound) {
-		return nil
+	for range takeBackTries {
+		found, err := shared.SharedVolumes().GetDirect(ctx, name)
+		if errors.Is(err, store.ErrNotFound) {
+			return nil
+		}
+
+		if err != nil {
+			return fmt.Errorf("read shared volume %s: %w", name, err)
+		}
+
+		if found.Labels[LabelRestoredFrom] != from || !attach.Unwritten(&found) {
+			return nil
+		}
+
+		err = shared.SharedVolumes().DeleteUnchanged(ctx, &found)
+		if err == nil || errors.Is(err, store.ErrNotFound) {
+			return nil
+		}
+
+		if !errors.Is(err, store.ErrChanged) {
+			return fmt.Errorf("take back shared volume %s: %w", name, err)
+		}
 	}
 
-	if err != nil {
-		return fmt.Errorf("read shared volume %s: %w", name, err)
-	}
-
-	if found.Labels[LabelRestoredFrom] != from || !attach.Unwritten(&found) {
-		return nil
-	}
-
-	err = shared.SharedVolumes().DeleteUnchanged(ctx, &found)
-	if err != nil && !errors.Is(err, store.ErrNotFound) && !errors.Is(err, store.ErrChanged) {
-		return fmt.Errorf("take back shared volume %s: %w", name, err)
-	}
-
-	return nil
+	return fmt.Errorf("take back shared volume %s: %w %d times", name, store.ErrChanged, takeBackTries)
 }
 
 // ours accepts a volume of that name only when an earlier try of this
