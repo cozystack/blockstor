@@ -75,6 +75,10 @@ func newHooked(t *testing.T) *hookedStore {
 		}
 	}
 
+	// The cache stays at the two layers: every decision below is on
+	// direct reads (S22).
+	mem.LagSharedReads()
+
 	return &hookedStore{InMemory: mem, vols: &hookedVolumes{SharedVolumeStore: mem.SharedVolumes()}}
 }
 
@@ -99,7 +103,7 @@ func restore(ctx context.Context, st store.SharedStore) error {
 func spec(t *testing.T, st store.SharedStore, id string) crdv1alpha1.SharedLayerSpec {
 	t.Helper()
 
-	l, err := st.SharedLayers().Get(context.Background(), layer.ObjectName(space, id))
+	l, err := st.SharedLayers().GetDirect(context.Background(), layer.ObjectName(space, id))
 	if err != nil {
 		t.Fatal(err)
 	}

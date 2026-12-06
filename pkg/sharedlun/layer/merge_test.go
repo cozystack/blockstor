@@ -238,6 +238,10 @@ func TestTheRecheckRefusesABrokenSegment(t *testing.T) {
 				t.Fatal(err)
 			}
 
+			// The cache does not see the change: the re-check reads
+			// directly (S25).
+			mem.LagSharedReads()
+
 			if tc.before != nil {
 				tc.before(t, mem)
 			}

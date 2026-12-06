@@ -402,30 +402,30 @@ func fenceAttachment(ctx context.Context, vols SharedVolumeStore, vol *crdv1alph
 type inMemorySharedSpaces struct {
 	mu sync.Mutex
 	m  map[string]crdv1alpha1.SharedSpace
+	// lag is what Get and List answer while the reads lag (LagSharedReads).
+	lag map[string]crdv1alpha1.SharedSpace
 }
 
 func (s *inMemorySharedSpaces) Get(_ context.Context, spaceID string) (crdv1alpha1.SharedSpace, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	space, ok := s.m[spaceID]
-	if !ok {
-		return crdv1alpha1.SharedSpace{}, fmt.Errorf("shared space %q: %w", spaceID, ErrNotFound)
-	}
-
-	return *space.DeepCopy(), nil
+	return getCopy(cached(s.m, s.lag), spaceID, "shared space", (*crdv1alpha1.SharedSpace).DeepCopy)
 }
 
-// GetDirect implements SharedSpaceStore; the in-memory store has no cache.
-func (s *inMemorySharedSpaces) GetDirect(ctx context.Context, spaceID string) (crdv1alpha1.SharedSpace, error) {
-	return s.Get(ctx, spaceID)
+// GetDirect implements SharedSpaceStore: it reads the live object.
+func (s *inMemorySharedSpaces) GetDirect(_ context.Context, spaceID string) (crdv1alpha1.SharedSpace, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return getCopy(s.m, spaceID, "shared space", (*crdv1alpha1.SharedSpace).DeepCopy)
 }
 
 func (s *inMemorySharedSpaces) List(context.Context) ([]crdv1alpha1.SharedSpace, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	return sortedCopies(s.m, (*crdv1alpha1.SharedSpace).DeepCopy), nil
+	return sortedCopies(cached(s.m, s.lag), (*crdv1alpha1.SharedSpace).DeepCopy), nil
 }
 
 func (s *inMemorySharedSpaces) Create(_ context.Context, space *crdv1alpha1.SharedSpace) error {
@@ -476,25 +476,22 @@ func (s *inMemorySharedSpaces) PatchStatus(_ context.Context, spaceID string, mu
 type inMemorySharedVolumes struct {
 	mu sync.Mutex
 	m  map[string]crdv1alpha1.SharedVolume
+	// lag is what Get and List answer while the reads lag (LagSharedReads).
+	lag map[string]crdv1alpha1.SharedVolume
 }
 
 func (s *inMemorySharedVolumes) Get(_ context.Context, name string) (crdv1alpha1.SharedVolume, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	vol, ok := s.m[name]
-	if !ok {
-		return crdv1alpha1.SharedVolume{}, fmt.Errorf("shared volume %q: %w", name, ErrNotFound)
-	}
-
-	return *vol.DeepCopy(), nil
+	return getCopy(cached(s.m, s.lag), name, "shared volume", (*crdv1alpha1.SharedVolume).DeepCopy)
 }
 
 func (s *inMemorySharedVolumes) List(context.Context) ([]crdv1alpha1.SharedVolume, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	return sortedCopies(s.m, (*crdv1alpha1.SharedVolume).DeepCopy), nil
+	return sortedCopies(cached(s.m, s.lag), (*crdv1alpha1.SharedVolume).DeepCopy), nil
 }
 
 func (s *inMemorySharedVolumes) Create(_ context.Context, vol *crdv1alpha1.SharedVolume) error {
@@ -566,16 +563,20 @@ func (s *inMemorySharedVolumes) UpdateAttach(_ context.Context, name string, dec
 	})
 }
 
-// ListDirect implements SharedVolumeStore; the in-memory store has no
-// cache.
-func (s *inMemorySharedVolumes) ListDirect(ctx context.Context) ([]crdv1alpha1.SharedVolume, error) {
-	return s.List(ctx)
+// ListDirect implements SharedVolumeStore: it lists the live objects.
+func (s *inMemorySharedVolumes) ListDirect(context.Context) ([]crdv1alpha1.SharedVolume, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return sortedCopies(s.m, (*crdv1alpha1.SharedVolume).DeepCopy), nil
 }
 
-// GetDirect implements SharedVolumeStore; the in-memory store has no
-// cache.
-func (s *inMemorySharedVolumes) GetDirect(ctx context.Context, name string) (crdv1alpha1.SharedVolume, error) {
-	return s.Get(ctx, name)
+// GetDirect implements SharedVolumeStore: it reads the live object.
+func (s *inMemorySharedVolumes) GetDirect(_ context.Context, name string) (crdv1alpha1.SharedVolume, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return getCopy(s.m, name, "shared volume", (*crdv1alpha1.SharedVolume).DeepCopy)
 }
 
 func (s *inMemorySharedVolumes) UpdateChain(_ context.Context, name string, decide ChainDecision) (crdv1alpha1.SharedVolume, error) {

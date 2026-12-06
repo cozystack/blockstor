@@ -45,6 +45,9 @@ type inMemorySnapshots struct {
 	// names (SharedLayerStore.SetSnapshotLayers); they go with the
 	// snapshot, as they are part of the Snapshot object in the k8s store.
 	sharedLayers map[snapKey][]SnapshotLayerRef
+	// lagSharedLayers is what SnapshotLayers().List answers while the
+	// reads lag (LagSharedReads).
+	lagSharedLayers map[snapKey][]SnapshotLayerRef
 }
 
 func (s *inMemorySnapshots) List(_ context.Context) ([]apiv1.Snapshot, error) {

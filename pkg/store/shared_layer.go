@@ -22,6 +22,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -97,6 +98,8 @@ func CheckLayerWrite(old, next *crdv1alpha1.SharedLayer) error {
 type inMemorySharedLayers struct {
 	mu sync.Mutex
 	m  map[string]crdv1alpha1.SharedLayer
+	// lag is what Get and List answer while the reads lag (LagSharedReads).
+	lag map[string]crdv1alpha1.SharedLayer
 }
 
 // inMemorySnapshotLayers keeps the refs in the snapshot store, so they go
@@ -107,30 +110,30 @@ func (s *inMemorySharedLayers) Get(_ context.Context, name string) (crdv1alpha1.
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	layer, ok := s.m[name]
-	if !ok {
-		return crdv1alpha1.SharedLayer{}, fmt.Errorf("shared layer %q: %w", name, ErrNotFound)
-	}
-
-	return *layer.DeepCopy(), nil
+	return getCopy(cached(s.m, s.lag), name, "shared layer", (*crdv1alpha1.SharedLayer).DeepCopy)
 }
 
-// GetDirect implements SharedLayerStore; the in-memory store has no cache.
-func (s *inMemorySharedLayers) GetDirect(ctx context.Context, name string) (crdv1alpha1.SharedLayer, error) {
-	return s.Get(ctx, name)
+// GetDirect implements SharedLayerStore: it reads the live object.
+func (s *inMemorySharedLayers) GetDirect(_ context.Context, name string) (crdv1alpha1.SharedLayer, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return getCopy(s.m, name, "shared layer", (*crdv1alpha1.SharedLayer).DeepCopy)
 }
 
 func (s *inMemorySharedLayers) List(context.Context) ([]crdv1alpha1.SharedLayer, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	return sortedCopies(s.m, (*crdv1alpha1.SharedLayer).DeepCopy), nil
+	return sortedCopies(cached(s.m, s.lag), (*crdv1alpha1.SharedLayer).DeepCopy), nil
 }
 
-// ListDirect implements SharedLayerStore; the in-memory store has no
-// cache.
-func (s *inMemorySharedLayers) ListDirect(ctx context.Context) ([]crdv1alpha1.SharedLayer, error) {
-	return s.List(ctx)
+// ListDirect implements SharedLayerStore: it lists the live objects.
+func (s *inMemorySharedLayers) ListDirect(context.Context) ([]crdv1alpha1.SharedLayer, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return sortedCopies(s.m, (*crdv1alpha1.SharedLayer).DeepCopy), nil
 }
 
 func (s *inMemorySharedLayers) Create(_ context.Context, layer *crdv1alpha1.SharedLayer) error {
@@ -207,23 +210,30 @@ func (s *inMemorySnapshotLayers) List(context.Context) ([]SnapshotLayerRef, erro
 	s.snaps.mu.RLock()
 	defer s.snaps.mu.RUnlock()
 
+	return sortedRefs(cached(s.snaps.sharedLayers, s.snaps.lagSharedLayers)), nil
+}
+
+// ListDirect implements SnapshotLayerStore: it lists the live refs.
+func (s *inMemorySnapshotLayers) ListDirect(context.Context) ([]SnapshotLayerRef, error) {
+	s.snaps.mu.RLock()
+	defer s.snaps.mu.RUnlock()
+
+	return sortedRefs(s.snaps.sharedLayers), nil
+}
+
+// sortedRefs flattens refs in a stable order.
+func sortedRefs(refs map[snapKey][]SnapshotLayerRef) []SnapshotLayerRef {
 	var out []SnapshotLayerRef
 
-	for _, refs := range s.snaps.sharedLayers {
-		out = append(out, refs...)
+	for _, each := range refs {
+		out = append(out, each...)
 	}
 
 	slices.SortFunc(out, func(a, b SnapshotLayerRef) int {
 		return strings.Compare(a.Definition+"/"+a.Snapshot+"/"+a.Layer, b.Definition+"/"+b.Snapshot+"/"+b.Layer)
 	})
 
-	return out, nil
-}
-
-// ListDirect implements SnapshotLayerStore; the in-memory store has no
-// cache.
-func (s *inMemorySnapshotLayers) ListDirect(ctx context.Context) ([]SnapshotLayerRef, error) {
-	return s.List(ctx)
+	return out
 }
 
 func (s *inMemorySnapshotLayers) Set(
@@ -251,6 +261,84 @@ func (s *inMemorySnapshotLayers) Set(
 
 // SharedLayers implements SharedStore.
 func (s *InMemory) SharedLayers() SharedLayerStore { return s.sharedLayers }
+
+// LagSharedReads makes Get and List of the shared spaces, volumes, layers
+// and snapshot layers answer from a copy taken now, as an informer that
+// lags does, until CatchUpSharedReads; the direct reads and every write
+// see the live objects. A test of a decision S22 or S25 makes on direct
+// reads tells them from the cached ones with it.
+func (s *InMemory) LagSharedReads() {
+	lock := []sync.Locker{&s.sharedSpaces.mu, &s.sharedVolumes.mu, &s.sharedLayers.mu, &s.snapshots.mu}
+	for _, mu := range lock {
+		mu.Lock()
+	}
+
+	defer func() {
+		for _, mu := range lock {
+			mu.Unlock()
+		}
+	}()
+
+	s.sharedSpaces.lag = copyMap(s.sharedSpaces.m, (*crdv1alpha1.SharedSpace).DeepCopy)
+	s.sharedVolumes.lag = copyMap(s.sharedVolumes.m, (*crdv1alpha1.SharedVolume).DeepCopy)
+	s.sharedLayers.lag = copyMap(s.sharedLayers.m, (*crdv1alpha1.SharedLayer).DeepCopy)
+	s.snapshots.lagSharedLayers = maps.Clone(s.snapshots.sharedLayers)
+
+	for key, refs := range s.snapshots.lagSharedLayers {
+		s.snapshots.lagSharedLayers[key] = slices.Clone(refs)
+	}
+}
+
+// CatchUpSharedReads ends LagSharedReads: the cached reads see the live
+// objects again.
+func (s *InMemory) CatchUpSharedReads() {
+	s.sharedSpaces.mu.Lock()
+	s.sharedSpaces.lag = nil
+	s.sharedSpaces.mu.Unlock()
+
+	s.sharedVolumes.mu.Lock()
+	s.sharedVolumes.lag = nil
+	s.sharedVolumes.mu.Unlock()
+
+	s.sharedLayers.mu.Lock()
+	s.sharedLayers.lag = nil
+	s.sharedLayers.mu.Unlock()
+
+	s.snapshots.mu.Lock()
+	s.snapshots.lagSharedLayers = nil
+	s.snapshots.mu.Unlock()
+}
+
+// cached is lag while the reads lag, live otherwise.
+func cached[K comparable, V any](live, lag map[K]V) map[K]V {
+	if lag != nil {
+		return lag
+	}
+
+	return live
+}
+
+// copyMap is a deep copy of m.
+func copyMap[V any](m map[string]V, deepCopy func(*V) *V) map[string]V {
+	out := make(map[string]V, len(m))
+	for key, value := range m {
+		out[key] = *deepCopy(&value)
+	}
+
+	return out
+}
+
+// getCopy is a deep copy of m[name], or ErrNotFound naming kind.
+func getCopy[V any](m map[string]V, name, kind string, deepCopy func(*V) *V) (V, error) {
+	value, ok := m[name]
+	if !ok {
+		var zero V
+
+		return zero, fmt.Errorf("%s %q: %w", kind, name, ErrNotFound)
+	}
+
+	return *deepCopy(&value), nil
+}
 
 // SnapshotLayers implements SharedStore.
 func (s *InMemory) SnapshotLayers() SnapshotLayerStore {
