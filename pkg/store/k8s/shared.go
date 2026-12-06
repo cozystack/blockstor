@@ -129,7 +129,7 @@ func (s *sharedSpaces) PatchStatus(ctx context.Context, spaceID string, mutate f
 type sharedVolumes struct {
 	c ctrlclient.Client
 	// apiReader is the manager's direct reader, when the store has one;
-	// only ListDirect uses it.
+	// only ListDirect and GetDirect use it.
 	apiReader ctrlclient.Reader
 }
 
@@ -143,6 +143,18 @@ func (s *sharedVolumes) ListDirect(ctx context.Context) ([]crdv1alpha1.SharedVol
 	}
 
 	return list.Items, nil
+}
+
+// GetDirect implements store.SharedVolumeStore.
+func (s *sharedVolumes) GetDirect(ctx context.Context, name string) (crdv1alpha1.SharedVolume, error) {
+	var vol crdv1alpha1.SharedVolume
+
+	err := direct(s.c, s.apiReader).Get(ctx, ctrlclient.ObjectKey{Name: name}, &vol)
+	if err != nil {
+		return vol, sharedErr(err, "shared volume", name)
+	}
+
+	return vol, nil
 }
 
 // UpdateChain implements store.SharedVolumeStore.

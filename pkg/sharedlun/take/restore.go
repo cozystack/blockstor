@@ -206,12 +206,14 @@ func ours(ctx context.Context, shared store.SharedStore, name, from string, chai
 // retry finds it after a call that died before its undo. One granted
 // since is in use, and stays.
 func neverGranted(ctx context.Context, shared store.SharedStore, name string) (bool, error) {
-	vols, err := shared.SharedVolumes().ListDirect(ctx)
+	vol, err := shared.SharedVolumes().GetDirect(ctx, name)
+	if errors.Is(err, store.ErrNotFound) {
+		return false, nil
+	}
+
 	if err != nil {
 		return false, fmt.Errorf("read shared volume %s: %w", name, err)
 	}
 
-	i := slices.IndexFunc(vols, func(v crdv1alpha1.SharedVolume) bool { return v.Name == name })
-
-	return i >= 0 && vols[i].Spec.Attach.Epoch == 0, nil
+	return vol.Spec.Attach.Epoch == 0, nil
 }

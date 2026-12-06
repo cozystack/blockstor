@@ -171,7 +171,9 @@ func (r *SharedSnapshotReconciler) plan(ctx context.Context, snap *blockstoriov1
 			continue
 		}
 
-		vol, err := r.Shared.SharedVolumes().Get(ctx, store.SharedVolumeName(snap.Spec.ResourceDefinitionName, vd.VolumeNumber))
+		// A direct read (S9): a pristine top a lagging cache still shows
+		// would name the layer under a top already written to.
+		vol, err := r.Shared.SharedVolumes().GetDirect(ctx, store.SharedVolumeName(snap.Spec.ResourceDefinitionName, vd.VolumeNumber))
 		if err != nil {
 			return plans, false, fmt.Errorf("%w: volume %d: %w", take.ErrFailed, vd.VolumeNumber, err)
 		}

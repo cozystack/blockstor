@@ -81,6 +81,8 @@ type SharedVolumeStore interface {
 	// ListDirect lists the volumes from the API server, past any cache:
 	// for the reads of docs/shared-lun-snapshots.md S22.
 	ListDirect(ctx context.Context) ([]crdv1alpha1.SharedVolume, error)
+	// GetDirect reads the volume from the API server, past any cache.
+	GetDirect(ctx context.Context, name string) (crdv1alpha1.SharedVolume, error)
 	// UpdateChain writes the top, chain, merge and attach values decide
 	// returns for a fresh copy of the volume, as UpdateAttach does, checked
 	// against the rules of S3 and of 6.1 the CRD enforces in CEL.
@@ -550,6 +552,12 @@ func (s *inMemorySharedVolumes) UpdateAttach(_ context.Context, name string, dec
 // cache.
 func (s *inMemorySharedVolumes) ListDirect(ctx context.Context) ([]crdv1alpha1.SharedVolume, error) {
 	return s.List(ctx)
+}
+
+// GetDirect implements SharedVolumeStore; the in-memory store has no
+// cache.
+func (s *inMemorySharedVolumes) GetDirect(ctx context.Context, name string) (crdv1alpha1.SharedVolume, error) {
+	return s.Get(ctx, name)
 }
 
 func (s *inMemorySharedVolumes) UpdateChain(_ context.Context, name string, decide ChainDecision) (crdv1alpha1.SharedVolume, error) {
