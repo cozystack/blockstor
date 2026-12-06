@@ -32,7 +32,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"sync"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -92,10 +91,12 @@ type Attacher struct {
 	// without asking for the image (attach.DrainsWait); DefaultDrainAfter
 	// when zero.
 	DrainAfter time.Duration
-	// Guard orders the orphan sweep against this node's syncs: a sync
-	// holds it shared, a sweep alone, so no grant a sync maps falls
-	// between the sweep's read and its kill (D23). nil orders nothing.
-	Guard *sync.RWMutex
+	// Guards order the orphan sweep of a space against this node's
+	// syncs of that space (D23); nil orders nothing.
+	Guards *Guards
+	// SyncTimeout bounds a sync's pass, and so how long it holds its
+	// space's guard; DefaultSyncTimeout when zero.
+	SyncTimeout time.Duration
 	// Now is the clock; time.Now when nil.
 	Now func() time.Time
 	// Log is the logger.
@@ -107,6 +108,10 @@ type Attacher struct {
 // 180 s worker timeout, well above a switchover (docs/shared-lun-qcow2.md
 // 9.2).
 const DefaultDrainAfter = 30 * time.Second
+
+// DefaultSyncTimeout bounds a sync's pass: past it, the commands and
+// calls of the pass are cancelled, and the next pass starts again.
+const DefaultSyncTimeout = 2 * time.Minute
 
 // Thin is the writer node's data path of a thin volume (pkg/sharedlun/thin).
 type Thin interface {
@@ -147,15 +152,20 @@ type space struct {
 // Sync brings this node's mappings of res's volumes in line with the
 // attach values, and reports.
 func (a *Attacher) Sync(ctx context.Context, res *crdv1alpha1.Resource) (Result, error) {
-	if a.Guard != nil {
-		a.Guard.RLock()
-		defer a.Guard.RUnlock()
-	}
-
 	sp, err := a.spaceOf(ctx, res)
 	if err != nil {
 		return Result{}, err
 	}
+
+	defer a.Guards.share(sp.shared.Name)()
+
+	timeout := a.SyncTimeout
+	if timeout <= 0 {
+		timeout = DefaultSyncTimeout
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 
 	lvs, err := a.LVM.LVs(ctx, sp.vgName, sp.devs)
 	if err != nil {
@@ -220,13 +230,18 @@ type volumeState struct {
 // permits and no Resource of this node accounts for (D23): left by a
 // node whose Resource was deleted while it was away, or by a crash
 // between a map and its report. It must run only after the informers
-// synced; every decision rests on a direct read, and no sync runs
-// between a decision and its kill.
+// synced; every decision rests on a direct read, made once a pass, and
+// no sync of the space runs between it and the kills. A pass that finds
+// a sync of the space running is skipped: the next one sweeps.
 func (a *Attacher) Sweep(ctx context.Context, spaceID string) error {
-	if a.Guard != nil {
-		a.Guard.Lock()
-		defer a.Guard.Unlock()
+	release, ok := a.Guards.try(spaceID)
+	if !ok {
+		a.Log.V(1).Info("a sync of the space runs; the sweep waits for its next pass", "space", spaceID)
+
+		return nil
 	}
+
+	defer release()
 
 	var shared crdv1alpha1.SharedSpace
 
@@ -251,12 +266,26 @@ func (a *Attacher) Sweep(ctx context.Context, spaceID string) error {
 		return fmt.Errorf("list the LVs of %s: %w", shared.Spec.VGName, err)
 	}
 
+	sp := space{shared: &shared, vgName: shared.Spec.VGName, devs: devs}
+
+	// held is read once, at the first frozen layer that needs it.
+	var held map[string]bool
+
 	var errs []error
 
 	for i := range lvs {
-		if lvs[i].Active {
-			errs = append(errs, a.sweepLV(ctx, shared.Spec.VGName, devs, &lvs[i]))
+		if !lvs[i].Active {
+			continue
 		}
+
+		if held == nil && hasTagPrefix(&lvs[i], layer.TagLayerPrefix) {
+			held, err = a.heldLayers(ctx, &sp, "")
+			if err != nil {
+				return err
+			}
+		}
+
+		errs = append(errs, a.sweepLV(ctx, &sp, &lvs[i], held))
 	}
 
 	return errors.Join(errs...)
@@ -265,7 +294,9 @@ func (a *Attacher) Sweep(ctx context.Context, spaceID string) error {
 // sweepLV kills one active mapping that nothing permits, and unmaps a
 // killed frozen layer that nothing holds open, whoever lists it: the
 // chain maps it again read-only (D23).
-func (a *Attacher) sweepLV(ctx context.Context, vgName string, devs []string, logical *vg.LVInfo) error {
+func (a *Attacher) sweepLV(ctx context.Context, sp *space, logical *vg.LVInfo, held map[string]bool) error {
+	vgName, devs := sp.vgName, sp.devs
+
 	if logical.Killed && !logical.Open && hasTagPrefix(logical, layer.TagLayerPrefix) {
 		err := a.LVM.LVDeactivate(ctx, vgName, devs, logical.Name)
 		if err != nil {
@@ -275,7 +306,7 @@ func (a *Attacher) sweepLV(ctx context.Context, vgName string, devs []string, lo
 		return nil
 	}
 
-	kill, err := a.orphan(ctx, vgName, logical)
+	kill, err := a.orphan(ctx, logical, held)
 	if err != nil || !kill {
 		return err
 	}
@@ -298,11 +329,12 @@ func (a *Attacher) sweepLV(ctx context.Context, vgName string, devs []string, lo
 }
 
 // orphan reports whether an active LV is mapped here without permission
-// and without a Resource of this node to account for it.
-func (a *Attacher) orphan(ctx context.Context, vgName string, logical *vg.LVInfo) (bool, error) {
-	kill, frozen, err := a.frozenOrphan(ctx, vgName, logical)
-	if frozen || err != nil {
-		return kill, err
+// and without a Resource of this node to account for it. A frozen layer
+// is one when held, the layers of the chains this node holds and of the
+// graphs its supervisor recorded, lacks it (C4).
+func (a *Attacher) orphan(ctx context.Context, logical *vg.LVInfo, held map[string]bool) (bool, error) {
+	if hasTagPrefix(logical, layer.TagLayerPrefix) {
+		return !held[logical.Name], nil
 	}
 
 	rdName, vn, ok := logical.Owner()
@@ -312,7 +344,7 @@ func (a *Attacher) orphan(ctx context.Context, vgName string, logical *vg.LVInfo
 
 	var res crdv1alpha1.Resource
 
-	err = a.Reader.Get(ctx, client.ObjectKey{Name: naming.Key(rdName + "." + a.Node)}, &res)
+	err := a.Reader.Get(ctx, client.ObjectKey{Name: naming.Key(rdName + "." + a.Node)}, &res)
 	if err == nil {
 		return false, nil // Sync handles it.
 	}

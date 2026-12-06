@@ -9,6 +9,7 @@ import (
 	"time"
 
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	"github.com/cozystack/blockstor/pkg/sharedlun/attacher"
 	"github.com/cozystack/blockstor/pkg/sharedlun/vg"
 )
 
@@ -73,7 +74,7 @@ func TestNoSyncRunsInsideASweep(t *testing.T) {
 
 	gate := &killGate{LVM: e.att.LVM, killing: make(chan struct{}), release: make(chan struct{})}
 	e.att.LVM = gate
-	e.att.Guard = &sync.RWMutex{}
+	e.att.Guards = &attacher.Guards{}
 	res := e.replica(t, self)
 
 	swept := make(chan error, 1)

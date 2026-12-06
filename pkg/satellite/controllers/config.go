@@ -20,7 +20,6 @@ package controllers
 
 import (
 	"context"
-	"sync"
 	"time"
 
 	"k8s.io/client-go/tools/events"
@@ -31,6 +30,7 @@ import (
 	"github.com/cozystack/blockstor/pkg/qsd/supervisor"
 	"github.com/cozystack/blockstor/pkg/satellite"
 	"github.com/cozystack/blockstor/pkg/satellite/stream"
+	"github.com/cozystack/blockstor/pkg/sharedlun/attacher"
 	"github.com/cozystack/blockstor/pkg/sharedlun/member"
 	"github.com/cozystack/blockstor/pkg/sharedlun/vg"
 	"github.com/cozystack/blockstor/pkg/storage"
@@ -171,10 +171,10 @@ type Config struct {
 	// wires vg.SysfsDevices over Exec.
 	SharedDevices member.Devices
 
-	// SharedGuard orders the shared orphan sweep against the syncs of
-	// the shared replicas (attacher.Attacher.Guard). NewManager makes
-	// one; nil orders nothing.
-	SharedGuard *sync.RWMutex
+	// SharedGuards order the shared orphan sweep of a space against the
+	// syncs of that space's replicas (attacher.Attacher.Guards).
+	// NewManager makes them; nil orders nothing.
+	SharedGuards *attacher.Guards
 
 	// ProbeHost lists what a probe of a pool's backing reads of the host
 	// (docs/storage-pool-lost.md 4.4); nil means dmsetup, losetup and

@@ -326,41 +326,6 @@ func (a *Attacher) recordedLayers(ctx context.Context, vgName string) (map[strin
 	return out, nil
 }
 
-// frozenOrphan reports whether a mapped frozen layer is mapped here with
-// no volume this node holds listing it and no graph its supervisor
-// recorded opening it (C4). ok is false for an LV that is not a frozen
-// layer.
-func (a *Attacher) frozenOrphan(ctx context.Context, vgName string, logical *vg.LVInfo) (bool, bool, error) {
-	if !hasTagPrefix(logical, layer.TagLayerPrefix) {
-		return false, false, nil
-	}
-
-	var list crdv1alpha1.SharedVolumeList
-
-	err := a.Reader.List(ctx, &list)
-	if err != nil {
-		return false, true, fmt.Errorf("list shared volumes: %w", err)
-	}
-
-	for i := range list.Items {
-		v := &list.Items[i]
-		if !attach.InNodes(&v.Spec.Attach, a.Node) && !attach.Releasing(&v.Spec.Attach, a.Node) {
-			continue
-		}
-
-		if slices.ContainsFunc(v.Spec.Chain, func(e crdv1alpha1.SharedChainEntry) bool { return e.LVName == logical.Name }) {
-			return false, true, nil
-		}
-	}
-
-	recorded, err := a.recordedLayers(ctx, vgName)
-	if err != nil {
-		return false, true, err
-	}
-
-	return !recorded[logical.Name], true, nil
-}
-
 func hasTagPrefix(lv *vg.LVInfo, prefix string) bool {
 	return slices.ContainsFunc(lv.Tags, func(t string) bool { return strings.HasPrefix(t, prefix) })
 }

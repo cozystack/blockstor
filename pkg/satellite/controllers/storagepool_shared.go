@@ -20,7 +20,6 @@ package controllers
 
 import (
 	"context"
-	"sync"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -33,6 +32,7 @@ import (
 
 	blockstoriov1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
+	"github.com/cozystack/blockstor/pkg/sharedlun/attacher"
 	"github.com/cozystack/blockstor/pkg/sharedlun/coordinator"
 	"github.com/cozystack/blockstor/pkg/sharedlun/member"
 	"github.com/cozystack/blockstor/pkg/sharedlun/reservation"
@@ -53,8 +53,8 @@ func wireSharedDefaults(cfg *Config) {
 		cfg.SharedLVM = &vg.Commands{Exec: cfg.Exec}
 	}
 
-	if cfg.SharedGuard == nil {
-		cfg.SharedGuard = &sync.RWMutex{}
+	if cfg.SharedGuards == nil {
+		cfg.SharedGuards = &attacher.Guards{}
 	}
 
 	if cfg.SharedDevices == nil {

@@ -77,6 +77,8 @@ type fakeThin struct {
 	recorded []string
 	// records are the names Records answers.
 	records []string
+	// recordsRead counts the Records calls.
+	recordsRead int
 	// layers is what the pod says about the growth of the layers the
 	// daemon writes.
 	layers []supervisor.LayerGrowth
@@ -203,6 +205,8 @@ func (f *fakeThin) Purge(context.Context, string, int32) (bool, error) {
 // Records lists the volume names the pod keeps records of and the
 // images of the graphs it recorded.
 func (f *fakeThin) Records(context.Context) (thin.Records, error) {
+	f.recordsRead++
+
 	out := thin.Records{Volumes: f.records, Layers: map[string]bool{}}
 	for _, image := range f.recorded {
 		out.Layers[image] = true

@@ -226,7 +226,7 @@ func TestTheSweepAndTheSyncsShareTheGuard(t *testing.T) {
 	copied := *cfg
 
 	sweeper, syncer := sharedAttacher(nil, cfg), sharedAttacher(nil, &copied)
-	if sweeper.Guard == nil || sweeper.Guard != syncer.Guard {
-		t.Fatalf("guards %p and %p", sweeper.Guard, syncer.Guard)
+	if sweeper.Guards == nil || sweeper.Guards != syncer.Guards {
+		t.Fatalf("guards %p and %p", sweeper.Guards, syncer.Guards)
 	}
 }
