@@ -181,8 +181,9 @@ type SharedVolumeMerge struct {
 	// +required
 	Layer string `json:"layer"`
 
-	// into is the id of the layer the merge writes: the top for a
-	// stream, the base for a commit.
+	// into is the id of the layer whose content survives the merge: the
+	// top for a stream, the frozen layer above the merged one (whose
+	// clusters the commit copies down) for a commit.
 	// +kubebuilder:validation:Pattern=`^[0-9a-f]{8}$`
 	// +kubebuilder:validation:MaxLength=8
 	// +required
