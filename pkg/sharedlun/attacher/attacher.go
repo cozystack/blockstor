@@ -363,6 +363,10 @@ func (a *Attacher) syncVolume(ctx context.Context, res *crdv1alpha1.Resource, sp
 
 	have, stop, err := a.settleAndRaise(ctx, res, sp, &logical, vn, epoch, isThin, killed, have)
 	if err != nil || stop {
+		// A killed LV still held open is mapped here: a replica being
+		// deleted keeps its finalizer until the holder lets go.
+		state.released = false
+
 		return state, err
 	}
 
