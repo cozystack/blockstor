@@ -217,6 +217,7 @@ func TestSharedSnapshotCreateRefusals(t *testing.T) {
 // accepted; the take cancels the merge.
 func TestASharedSnapshotOfAMergingVolumeIsAccepted(t *testing.T) {
 	st := seedQcow2Definition(t, func(v *crdv1alpha1.SharedVolume) bool {
+		v.Spec.Top = &crdv1alpha1.SharedVolumeTop{ID: "0000000c", LVName: layer.LVName("0000000c")}
 		v.Spec.Merge = &crdv1alpha1.SharedVolumeMerge{
 			Kind: crdv1alpha1.SharedVolumeMergeCommit, Layer: layer.ObjectName("san-a", "0000000a"),
 			Into: layer.ObjectName("san-a", "0000000b"),

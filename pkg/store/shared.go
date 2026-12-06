@@ -502,6 +502,12 @@ func (s *inMemorySharedVolumes) Create(_ context.Context, vol *crdv1alpha1.Share
 		return fmt.Errorf("shared volume %q: %w", vol.Name, ErrAlreadyExists)
 	}
 
+	// The rules the CRD's CEL holds on a create (S3).
+	err := validate.SharedVolumeChain(&vol.Spec)
+	if err != nil {
+		return fmt.Errorf("shared volume %q: %w", vol.Name, err)
+	}
+
 	s.m[vol.Name] = *vol.DeepCopy()
 
 	return nil

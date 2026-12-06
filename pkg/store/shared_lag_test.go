@@ -20,6 +20,7 @@ package store_test
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -27,6 +28,7 @@ import (
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/store"
+	"github.com/cozystack/blockstor/pkg/validate"
 )
 
 // While the reads lag, Get and List of the shared objects answer as they
@@ -131,4 +133,23 @@ func TestLaggingSharedReads(t *testing.T) {
 
 	mem.CatchUpSharedReads()
 	check(false, true)
+}
+
+// Review r1 minor 12: the in-memory store refuses on create the chain the
+// CRD refuses, as it does on a change.
+func TestSharedVolumeCreateChecksTheChain(t *testing.T) {
+	t.Parallel()
+
+	mem := store.NewInMemory()
+
+	err := mem.SharedVolumes().Create(context.Background(), &crdv1alpha1.SharedVolume{
+		ObjectMeta: metav1.ObjectMeta{Name: "vm-a-00000"},
+		Spec: crdv1alpha1.SharedVolumeSpec{
+			SharedSpaceID: "san-a", ResourceDefinition: "vm-a", Format: crdv1alpha1.SharedVolumeFormatRaw,
+			Top: &crdv1alpha1.SharedVolumeTop{ID: "0000000a", LVName: "bsl_0000000a"},
+		},
+	})
+	if !errors.Is(err, validate.ErrSharedChain) {
+		t.Fatalf("a raw volume with a top: %v", err)
+	}
 }

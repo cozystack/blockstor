@@ -32,7 +32,7 @@ func TestSettle(t *testing.T) {
 			v.Spec.NextTop = &crdv1alpha1.SharedVolumeTop{ID: "0c0c0c0c", LVName: layer.LVName("0c0c0c0c")}
 		}, writerReport{epoch: 4, top: idB}, false},
 		{"a cut in progress", func(v *crdv1alpha1.SharedVolume) {
-			v.Spec.Cut = &crdv1alpha1.SharedVolumeCut{}
+			v.Spec.Cut = &crdv1alpha1.SharedVolumeCut{ID: "c0ffee00", Node: "node-a", Volumes: []string{vname, "pvc-2-00000"}}
 		}, writerReport{epoch: 4, top: idB}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
