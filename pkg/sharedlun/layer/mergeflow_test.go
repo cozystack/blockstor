@@ -658,3 +658,23 @@ func TestCancelForHolderSparesTheHoldersOwnMerge(t *testing.T) {
 		t.Fatalf("records left: %v, %v", held, err)
 	}
 }
+
+// S25, review r1 minor 6: records a lagging cache does not show yet still
+// stand; the cancel answers on a direct read.
+func TestCancelForSeesRecordsTheCacheMisses(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	mem := mergeStore(t)
+	mem.LagSharedReads()
+
+	err := layer.TakeRecords(ctx, mem, commitAB())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	held, err := layer.CancelFor(ctx, mem, "vm-a-0001")
+	if err != nil || !held {
+		t.Fatalf("records the cache misses: %v, %v", held, err)
+	}
+}

@@ -332,9 +332,11 @@ func CancelFor(ctx context.Context, shared store.SharedStore, volume string) (bo
 		return false, err
 	}
 
-	layers, err := shared.SharedLayers().List(ctx)
+	// A record a cache has not seen yet still stands: only a direct
+	// read says they are gone (S25).
+	layers, err := shared.SharedLayers().ListDirect(ctx)
 	if err != nil {
-		return false, fmt.Errorf("list shared layers: %w", err)
+		return false, fmt.Errorf("read the shared layers: %w", err)
 	}
 
 	_, held := HeldMerge(volume, layers)
