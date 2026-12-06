@@ -196,6 +196,33 @@ What follows from it:
 | a thin pool per volume | faster, but snapshots and clones stay on the writer's node; snapshots written by the writer, not the coordinator; `thin_check` on takeover after a crash; three LVs per volume in the shared VG |
 | a zpool per volume | slowest writes, five times the CPU, ARC pressure, 150 ms write tails; an export and import on every move; per-pool kernel threads on every node |
 
+**Local storage (no shared LUN).** Whether blockstor should also offer qcow2 under DRBD on local disks, in place of a ZVOL or a thin LV under DRBD, is left open by the owner. What was measured: one node, an NVMe through a file on xfs behind a loop device, DRBD with one replica and no network, one run per point.
+
+Against a ZVOL under DRBD, qcow2 under DRBD measured:
+
+| | qcow2 + DRBD | ZVOL + DRBD |
+|---|---|---|
+| write, 4K QD128 | 77K IOPS | 50K IOPS |
+| write, 4K 4×128 | 111K IOPS | 41K IOPS |
+| write, QD1 with fsync | 3.4K IOPS | 2.4K IOPS |
+| CPU per write | 41 µs | 228 µs |
+| write p99 at QD128, on a ramdisk | 3.7 ms | 148 ms |
+| read, QD1 | 5.2K IOPS | 9.5K IOPS |
+| read, 4×128 | 149K IOPS | 320K IOPS, served from the ARC |
+| after a snapshot, QD1 with fsync | 1.3K IOPS | 2.6K IOPS |
+| after a snapshot, the first 15 s at 4×128 | 23K IOPS | 40K IOPS |
+| after the copy phase, from second 30 | 109K IOPS | 37K IOPS |
+
+Against a thin LV under DRBD there is no clean win: the thin LV is faster at QD1 with fsync and at QD1 reads, qcow2 at parallel writes and after a snapshot. What closes the question is a run on two nodes with DRBD over the network, on a bare NVMe, with volumes larger than the ARC.
+
+Where qcow2 sits against DRBD matters apart from speed. The owner's arguments for writing the image into the DRBD device, rather than putting DRBD on top of the VDUSE device:
+
+- Live migration: every layer sits on a DRBD device, which any node can open, a diskless one too, so the target node opens the same chain the same way it does on a shared LUN.
+- Chains across backends: one chain can reference layers on different storage backends, for example a golden base on the shared LUN and a writable top on local disks under DRBD.
+- With DRBD on top of VDUSE the image is visible only on its own node, so neither of the two works.
+
+On the ramdisk the two placements measured within ±15% of each other, with no consistent winner. These are arguments for the placement, not a decision: whether local qcow2 is built stays open.
+
 ## 3. The model
 
 ![qcow2 volume on a shared volume group: data path on the writer, a second consumer, the coordinator](img/shared-lun-qcow2.png)
@@ -849,6 +876,7 @@ The stall is at most T, once, on the target, right after the switchover, or at t
 ### 9.5 What remains at risk
 
 - **Two consumers that both do I/O stall each other.** Each change of hands costs both sides T. It is correct and unusable. Two nodes on a qcow2 volume are for a live migration; a workload that needs two nodes on a block device at once belongs on the raw pool. A volume whose image changes hands four times or more within a minute carries the condition `Contended` (reason `ImageMoves`), set by the controller that moves the writer and cleared once the moves fall out of the minute; `blockstor_shared_volume_image_moves_total{volume}` counts the moves. The count lives in the controller's memory, so a restart of the controller clears the condition until the image moves again, and a volume that was never contended carries no condition.
+- **A stray consumer on the writer's node is not refused by blockstor.** A second pod that opens a qcow2 ReadWriteMany block volume on a node that is not the writer's gets a refusing standby: every read and write fails at once and the node never asks for the image (stand: 236 of 236 reads and 237 of 237 writes failed, the VM undisturbed, `qemu-img check` clean, no stray bytes on disk). On the writer's node a second pod opens the same consumer device the image daemon already serves: it reads the guest's live data, and its writes land in the guest disk as guest data. The image's metadata stays consistent (`qemu-img check` clean), its content changes, and blockstor sees nothing (stand: 235 of 235 reads and writes succeeded). There the only guard is the CSI driver's refusal of a second pod on a ReadWriteMany block volume of a qcow2 pool, which the blockstor build of linstor-csi has (branch `feat/rwx-shared-thin-migration-only`, commit `a1e8577`, a draft not yet merged; on the stand it refused the second pod 5 times of 5) and upstream linstor-csi does not (QN7); this is the same as with any ReadWriteMany block device. Until that change is merged, a deployment on upstream linstor-csi has no guard on the writer's node.
 
 - **The arming rule is a rule about time**, because no event exists for when the target's QEMU has finished opening (9.2). Under QN8 it only decides whether the device queues; an early arming no longer costs a takeover, since a request on a device without the write lock asks for nothing. Arming after the switchover still pauses the VM, and the fallback has no such case.
 - **The lock decision trusts QEMU's locks.** A consumer that is not QEMU and takes OFD locks on byte 101 would be taken for a writer; a QEMU that keeps the write lock while it migrates out would never give the image up early, and the takeover would run after the switchover as before. Both are outside what X9 saw.
@@ -868,12 +896,12 @@ The stall is at most T, once, on the target, right after the switchover, or at t
 | `ControllerPublishVolume`, `pkg/driver/driver.go:856-865` | for a ReadWriteMany block volume whose stack is not one of those, that is with DRBD, it checks that every pod using the claim belongs to one KubeVirt VM (`pkg/utils/rwx_validation.go`: the label `vm.kubevirt.io/name`, or the owner of a hotplug-disk pod) and refuses the attach otherwise: "RWX block volumes with allow-two-primaries are only supported for KubeVirt live migration". `--disable-rwx-block-validation` turns the check off. A volume on shared storage without DRBD is not checked: "coordinating concurrent access is left to the users" (`cmd/linstor-csi/linstor-csi.go:64`) |
 | `Attach`, `pkg/client/linstor.go:1031-1035` | calls `make-available` with `auto_manage_dual_primary` for a ReadWriteMany block volume; LINSTOR keeps two primaries, or the activation on both nodes on shared storage, only while a live migration needs them |
 
-So for DRBD the contract is "ReadWriteMany block is for a live migration of one VM", and linstor-csi enforces it; for raw volumes on shared storage it is "both nodes write, the users coordinate". A qcow2 volume has the stack `[STORAGE]` on a shared pool, so linstor-csi treats it like a raw one and does not check who attaches it; what it gets is the DRBD contract: one node at a time does I/O and the other waits (9.1), which serves a live migration and nothing else. Two pods of different workloads that attach one qcow2 volume on two nodes do not corrupt it, they stall each other and the volume shows `Contended`. The difference is recorded as a known delta (`docs/cli-parity-known-deltas.md`, row 125). Workloads that need two writers belong on the raw pool.
+So for DRBD the contract is "ReadWriteMany block is for a live migration of one VM", and linstor-csi enforces it; for raw volumes on shared storage it is "both nodes write, the users coordinate". A qcow2 volume has the stack `[STORAGE]` on a shared pool, so linstor-csi treats it like a raw one and does not check who attaches it; what it gets is the DRBD contract: one node at a time does I/O and the other waits (9.1), which serves a live migration and nothing else. Two pods of different workloads that attach one qcow2 volume on two nodes do not corrupt it, they stall each other and the volume shows `Contended`; two pods on the writer's node share its consumer device unnoticed (9.5). The blockstor build of linstor-csi applies the check to qcow2 pools too (branch `feat/rwx-shared-thin-migration-only`, commit `a1e8577`, a draft not yet merged): it refuses a second pod that is not a KubeVirt migration target, and on the stand it refused the second pod 5 times of 5. Until that change is merged, a deployment on upstream linstor-csi has no guard on the writer's node. The difference is recorded as a known delta (`docs/cli-parity-known-deltas.md`, row 125). Workloads that need two writers belong on the raw pool.
 
 | Alternative | Why not |
 |---|---|
 | Refuse a second node unless it is a migration | blockstor does not see pods and cannot tell a migration from a second workload; linstor-csi can, and checks it for DRBD only |
-| Ask linstor-csi to check qcow2 volumes as it checks DRBD | the right place for the check; a follow-up change to linstor-csi, not a dependency of this phase |
+| Ask linstor-csi to check qcow2 volumes as it checks DRBD | taken: the right place for the check, implemented in the blockstor build of linstor-csi (`a1e8577`, a draft not yet merged) |
 
 ### 9.6 Alternatives considered
 
@@ -1005,7 +1033,7 @@ Section 6.2. Decided on X11's numbers. The user-space round trip that vhost-vdpa
 
 ### 13.4 Others
 
-- linstor-csi checks KubeVirt VM ownership of a ReadWriteMany block volume only for DRBD stacks (QN7). A follow-up change to linstor-csi that applies the check to qcow2 pools, for example by pool kind, would refuse a second workload on a qcow2 volume at publish instead of letting it stall.
+- Upstream linstor-csi checks KubeVirt VM ownership of a ReadWriteMany block volume only for DRBD stacks (QN7). The change that applies the check to qcow2 pools is in the blockstor build of linstor-csi (branch `feat/rwx-shared-thin-migration-only`, commit `a1e8577`), a draft not yet merged; it refuses a second workload on a qcow2 volume at publish. Until it is merged, a deployment on upstream linstor-csi has no guard on the writer's node (9.5).
 
 | Follow-up | Note |
 |---|---|
@@ -1170,6 +1198,8 @@ Phase 1's deployment (`docs/shared-lun.md`, 11.1) comes first: its CRDs, its sat
 | readiness `qsd --probe=ready`, liveness `qsd --probe=live` | the new pod is ready only once it serves every recorded volume (5.6); a hung supervisor is restarted (QN6) | a rollout deletes the old pod before the new one serves; a hung supervisor stays hung |
 
 The pod takes `--state-dir=/run/blockstor/qsd`, and `--arm-at-start` only as the fallback of 9.2.
+
+**The CSI driver.** The blockstor build of linstor-csi (branch `feat/rwx-shared-thin-migration-only`, commit `a1e8577` or later; a draft not yet merged) is required for the refusal of a second pod on a ReadWriteMany block volume of a qcow2 pool; upstream linstor-csi does not refuse it, and on the writer's node nothing else does (9.5).
 
 **The satellite.** The same hostPath `/run/blockstor/qsd` mounted at the same path, and the flag `--qsd-state-dir=/run/blockstor/qsd`. Without the flag the satellite still reports the kind `SHARED_LVM_QCOW2`, so `sp create` of such a pool succeeds on the node, but the pool is `Faulty` (condition `QSD`, reason `NoQSD`) and nothing of a qcow2 volume is served there: a coordinator on the node leaves new qcow2 volumes `Creating` with `Created=False, reason NotServed`, and the node maps no qcow2 volume.
 
