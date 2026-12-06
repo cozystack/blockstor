@@ -485,7 +485,7 @@ func cancelForJoin(ctx context.Context, vols store.SharedStore, vol *crdv1alpha1
 	}
 
 	for {
-		merging, err := layer.CancelFor(ctx, vols, vol.Name)
+		merging, err := layer.CancelFor(ctx, vols, vol.Name, layer.MergeHoldJoinPending, time.Now())
 		if err != nil {
 			return fmt.Errorf("shared volume %s: cancel its merge for the join of %s: %w", vol.Name, node, err)
 		}

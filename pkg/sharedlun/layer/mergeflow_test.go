@@ -479,12 +479,12 @@ func TestAHoldIsNeverShortened(t *testing.T) {
 	mem := mergeStore(t)
 	now := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
 
-	err := layer.HoldMerge(ctx, mem, commitAB(), now.Add(layer.MergeHoldFor))
+	err := layer.HoldMerge(ctx, mem, commitAB(), layer.MergeHoldHolderPending, now.Add(layer.MergeHoldFor))
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	err = layer.HoldMerge(ctx, mem, commitAB(), now)
+	err = layer.HoldMerge(ctx, mem, commitAB(), layer.MergeHoldHolderPending, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -611,7 +611,7 @@ func TestAHoldClosesRecordsThatHaveNotStarted(t *testing.T) {
 			mem := mergeStore(t)
 			merge := takeCommit(t, mem)
 
-			err := layer.HoldMerge(context.Background(), mem, merge, tc.until)
+			err := layer.HoldMerge(context.Background(), mem, merge, layer.MergeHoldHolderPending, tc.until)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -658,7 +658,7 @@ func TestCancelForHolderSparesTheHoldersOwnMerge(t *testing.T) {
 		t.Fatal("another volume's restore did not cancel the merge")
 	}
 
-	held, err := layer.CancelFor(ctx, mem, "vm-a-0001")
+	held, err := layer.CancelFor(ctx, mem, "vm-a-0001", layer.MergeHoldTakePending, mergeNow())
 	if err != nil || !held {
 		t.Fatalf("records left: %v, %v", held, err)
 	}
@@ -678,7 +678,7 @@ func TestCancelForSeesRecordsTheCacheMisses(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	held, err := layer.CancelFor(ctx, mem, "vm-a-0001")
+	held, err := layer.CancelFor(ctx, mem, "vm-a-0001", layer.MergeHoldTakePending, mergeNow())
 	if err != nil || !held {
 		t.Fatalf("records the cache misses: %v, %v", held, err)
 	}

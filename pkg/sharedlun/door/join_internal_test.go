@@ -93,6 +93,13 @@ func TestAJoinCancelsTheMergeFirst(t *testing.T) {
 		t.Fatalf("the merge was not cancelled: %+v", got.Spec)
 	}
 
+	// Review r2 N2: the records of a merge not started yet go by the
+	// hold, rather than wait for a start.
+	item, err := st.SharedLayers().Get(t.Context(), "san-a.0000000b")
+	if hold := item.Spec.MergeHold; err != nil || hold == nil || hold.Reason != "JoinPending" || !hold.Until.After(time.Now()) {
+		t.Fatalf("no hold on the merge's layer: %+v, %v", item.Spec.MergeHold, err)
+	}
+
 	st = joinStore(t, false)
 	vol = joinVolume(t, st)
 

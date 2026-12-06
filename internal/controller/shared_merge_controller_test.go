@@ -4,6 +4,7 @@ package controller_test
 
 import (
 	"testing"
+	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -264,6 +265,58 @@ func TestSharedMergeClosesTheRecordsOfAGoneVolume(t *testing.T) {
 
 	if !mergeLayer(t, cli, mergeBase).Spec.Merge.CloseGrowth {
 		t.Fatal("the growth of a gone volume's base was not asked closed")
+	}
+}
+
+// Review r2 N2, 8.2 over the controller: a commit whose base is not
+// extended within the bound is held off, and its records go, so a
+// snapshot or a join of the volume does not wait on it.
+func TestSharedMergeBoundsTheWaitForAnExtension(t *testing.T) {
+	t.Parallel()
+
+	cli, _ := mergeFixture(t)
+	writerReports(t, cli, 3, takeTop)
+
+	now := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+	r := &controllerpkg.SharedMergeReconciler{
+		Client: cli, Shared: storek8s.New(cli), Store: storek8s.New(cli), Now: func() time.Time { return now },
+	}
+	req := reconcile.Request{NamespacedName: client.ObjectKey{Name: store.SharedVolumeName("pvc-1", 0)}}
+
+	reconcileWith := func() {
+		t.Helper()
+
+		if _, err := r.Reconcile(t.Context(), req); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	reconcileWith()
+	mergeLayerStatus(t, cli, mergeBase, func(s *blockstoriov1alpha1.SharedLayerStatus) {
+		s.Permission = blockstoriov1alpha1.SharedLayerPermissionReadWrite
+	})
+
+	reconcileWith()
+
+	now = now.Add(layer.ExtensionWait - time.Second)
+	reconcileWith()
+
+	if hold := mergeLayer(t, cli, mergeBase).Spec.MergeHold; hold != nil {
+		t.Fatalf("held before the bound: %+v", hold)
+	}
+
+	now = now.Add(time.Second)
+	reconcileWith()
+
+	hold := mergeLayer(t, cli, mergeBase).Spec.MergeHold
+	if hold == nil || hold.Reason != layer.MergeHoldExtensionTimedOut {
+		t.Fatalf("hold %+v", hold)
+	}
+
+	reconcileWith()
+
+	if !mergeLayer(t, cli, mergeBase).Spec.Merge.CloseGrowth || takeVolume(t, cli).Spec.Merge != nil {
+		t.Fatal("the held commit's records were not closed")
 	}
 }
 

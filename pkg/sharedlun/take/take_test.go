@@ -23,6 +23,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -213,8 +214,10 @@ func TestTakeOfAVolumeWithoutATop(t *testing.T) {
 	}
 }
 
-// S25: a take of a volume with a merge cancels the merge (epoch +1) and
-// asks for nothing while the merge's records stand.
+// S25, review r2 N3: a take of a volume with a merge asks for the next
+// top first, so the planner yields, then cancels the merge (epoch +1)
+// and holds merges off its layers; the switch waits while the merge's
+// records stand.
 func TestATakeCancelsAMergeFirst(t *testing.T) {
 	t.Parallel()
 
@@ -249,8 +252,14 @@ func TestATakeCancelsAMergeFirst(t *testing.T) {
 		}
 	}
 
-	if vol = volume(t, st); vol.Spec.Merge != nil || vol.Spec.NextTop != nil || vol.Spec.Attach.Epoch != epoch+1 {
+	if vol = volume(t, st); vol.Spec.Merge != nil || vol.Spec.NextTop == nil || vol.Spec.Attach.Epoch != epoch+1 {
 		t.Fatalf("volume %+v", vol.Spec)
+	}
+
+	held, err := st.SharedLayers().Get(t.Context(), layer.ObjectName(space, idB))
+	if err != nil || held.Spec.MergeHold == nil || held.Spec.MergeHold.Reason != layer.MergeHoldTakePending ||
+		!held.Spec.MergeHold.Until.After(time.Now()) {
+		t.Fatalf("no hold on the merge's layer: %+v, %v", held.Spec.MergeHold, err)
 	}
 
 	_, err = st.SharedLayers().Update(t.Context(), layer.ObjectName(space, idB), func(l *crdv1alpha1.SharedLayer) (bool, error) {
@@ -263,7 +272,7 @@ func TestATakeCancelsAMergeFirst(t *testing.T) {
 	}
 
 	_, err = step(t, st, plan)
-	if err != nil || volume(t, st).Spec.NextTop == nil {
+	if err != nil || volume(t, st).Spec.NextTop == nil || volume(t, st).Spec.NextTop.ID != plan.Next {
 		t.Fatalf("the take did not go on once the records went: %v, %+v", err, volume(t, st).Spec)
 	}
 }

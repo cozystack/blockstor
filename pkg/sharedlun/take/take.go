@@ -31,6 +31,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"time"
 
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -201,9 +202,11 @@ func Step(ctx context.Context, shared store.SharedStore, reports ReportsFunc, na
 }
 
 // switchable reports whether the switch of plan can be written now: the
-// volume's merge is cancelled and its records are gone (S25), the
-// coordinator created the next top, and every node runs the current
-// epoch.
+// coordinator created the next top, the volume's merge is cancelled and
+// its records are gone (S25), and every node runs the current epoch.
+// The next top is asked for before the cancel: the planner and the
+// re-check yield to it, so a merge whose records the cancel cleared is
+// not taken again under the take (S23, 8.2).
 func switchable(ctx context.Context, shared store.SharedStore, reports ReportsFunc, vol *crdv1alpha1.SharedVolume,
 	plan Plan,
 ) (bool, error) {
@@ -212,20 +215,20 @@ func switchable(ctx context.Context, shared store.SharedStore, reports ReportsFu
 		return false, err
 	}
 
-	merging, err := layer.CancelFor(ctx, shared, vol.Name)
+	ready, err := nextTopReady(ctx, shared, vol, plan)
+	if err != nil {
+		return false, err
+	}
+
+	merging, err := layer.CancelFor(ctx, shared, vol.Name, layer.MergeHoldTakePending, time.Now())
 	if err != nil {
 		return false, fmt.Errorf("cancel the merge of %s for the take: %w", vol.Name, err)
 	}
 
 	// A spec.merge is written only under records, and CancelFor cleared
 	// it.
-	if merging {
+	if merging || !ready {
 		return false, nil
-	}
-
-	ready, err := nextTopReady(ctx, shared, vol, plan)
-	if err != nil || !ready {
-		return false, err
 	}
 
 	return Settled(ctx, reports, vol)
@@ -372,7 +375,9 @@ func askNextTop(ctx context.Context, shared store.SharedStore, vol *crdv1alpha1.
 			return next, false, nil
 		}
 
-		err := Takeable(fresh)
+		// A merge is no refusal here: the switch checks Takeable, and the
+		// next top makes the planner and the re-check yield (S23, 8.2).
+		err := Shaped(fresh)
 		if err != nil {
 			return next, false, err
 		}

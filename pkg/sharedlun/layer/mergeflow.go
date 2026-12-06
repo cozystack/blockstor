@@ -40,6 +40,28 @@ const MergeHoldHolderPending = "HolderPending"
 // external-provisioner's longest retry interval (S25).
 const MergeHoldFor = 10 * time.Minute
 
+// The reasons of the holds a cancel for a snapshot or a join sets, and
+// of the one a commit that waited too long for its base's extension
+// gets (S25).
+const (
+	MergeHoldTakePending       = "TakePending"
+	MergeHoldJoinPending       = "JoinPending"
+	MergeHoldExtensionTimedOut = "ExtensionTimedOut"
+)
+
+// CancelHoldFor is how long the hold of a cancel for a snapshot or a
+// join lasts: longer than a take waits for its switch and a join for
+// the cancel. The take's nextTop keeps merges off the volume after it.
+const CancelHoldFor = 3 * time.Minute
+
+// ExtensionWait bounds how long a commit waits for its base's extension
+// before its start: past it, the merge is held off for ExtensionHoldFor
+// and its records go; the planner takes it again once the hold ends.
+const (
+	ExtensionWait    = 10 * time.Minute
+	ExtensionHoldFor = 5 * time.Minute
+)
+
 // MergeStep is where one step of a merge's flow left it (S25).
 type MergeStep string
 
@@ -327,8 +349,12 @@ func CancelMerge(ctx context.Context, shared store.SharedStore, volume string) e
 
 // CancelFor cancels the merge of the volume for a snapshot or a join
 // (S25) and reports whether any of its records still stand: what was
-// asked is written only once they are gone.
-func CancelFor(ctx context.Context, shared store.SharedStore, volume string) (bool, error) {
+// asked is written only once they are gone. The merge's layers are held
+// off merges for CancelHoldFor from now, with the reason given: a merge
+// not started yet has its records closed by the hold rather than wait
+// on, and the planner does not take the merge again before what was
+// asked is written. A hold still in force on every layer is kept.
+func CancelFor(ctx context.Context, shared store.SharedStore, volume, reason string, now time.Time) (bool, error) {
 	err := CancelMerge(ctx, shared, volume)
 	if err != nil {
 		return false, err
@@ -341,9 +367,32 @@ func CancelFor(ctx context.Context, shared store.SharedStore, volume string) (bo
 		return false, fmt.Errorf("read the shared layers: %w", err)
 	}
 
-	_, held := HeldMerge(volume, layers)
+	m, held := HeldMerge(volume, layers)
+	if held && !heldOff(layers, m, now) {
+		err = HoldMerge(ctx, shared, m, reason, now.Add(CancelHoldFor))
+		if err != nil {
+			return true, err
+		}
+	}
 
 	return held, nil
+}
+
+// heldOff: a hold in force at now keeps merges off every layer m
+// touches.
+func heldOff(layers []crdv1alpha1.SharedLayer, m *Merge, now time.Time) bool {
+	for _, rec := range m.Records() {
+		i := slices.IndexFunc(layers, func(l crdv1alpha1.SharedLayer) bool { return naming.Same(l.Name, rec.Layer) })
+		if i < 0 {
+			continue
+		}
+
+		if hold := layers[i].Spec.MergeHold; hold == nil || !now.Before(hold.Until.Time) {
+			return false
+		}
+	}
+
+	return true
 }
 
 // CancelForHolder cancels every merge that holds a layer of chain for
@@ -373,7 +422,7 @@ func CancelForHolder(ctx context.Context, shared store.SharedStore, chain []crdv
 		}
 
 		if m, ok := HeldMerge(rec.Volume, layers); ok {
-			errs = append(errs, HoldMerge(ctx, shared, m, until))
+			errs = append(errs, HoldMerge(ctx, shared, m, MergeHoldHolderPending, until))
 		}
 
 		errs = append(errs, CancelMerge(ctx, shared, rec.Volume))
@@ -383,8 +432,8 @@ func CancelForHolder(ctx context.Context, shared store.SharedStore, chain []crdv
 }
 
 // HoldMerge keeps merges off every layer m touches until until, with the
-// reason HolderPending: a cancel for a restore or a clone (S25).
-func HoldMerge(ctx context.Context, shared store.SharedStore, m *Merge, until time.Time) error {
+// reason given (S25). A hold that lasts longer already is kept.
+func HoldMerge(ctx context.Context, shared store.SharedStore, m *Merge, reason string, until time.Time) error {
 	var errs []error
 
 	for _, rec := range m.Records() {
@@ -393,7 +442,7 @@ func HoldMerge(ctx context.Context, shared store.SharedStore, m *Merge, until ti
 				return false, nil
 			}
 
-			item.Spec.MergeHold = &crdv1alpha1.SharedLayerMergeHold{Reason: MergeHoldHolderPending, Until: metav1.NewTime(until)}
+			item.Spec.MergeHold = &crdv1alpha1.SharedLayerMergeHold{Reason: reason, Until: metav1.NewTime(until)}
 
 			return true, nil
 		})

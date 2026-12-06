@@ -48,6 +48,9 @@ type SharedMergeReconciler struct {
 	Store store.Store
 	// Now is the clock the holds are compared with; nil means time.Now.
 	Now func() time.Time
+
+	// extension bounds a commit's wait for its base's extension (8.2).
+	extension layer.ExtensionWaits
 }
 
 // sharedMergePoll is how often a volume with merge records is looked at
@@ -76,9 +79,25 @@ func (r *SharedMergeReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return ctrl.Result{}, err
 	}
 
-	state, err := layer.StepMerge(ctx, r.Shared, reports, merge, r.now())
+	now := r.now()
+
+	state, err := layer.StepMerge(ctx, r.Shared, reports, merge, now)
 	if err != nil {
 		return ctrl.Result{}, err
+	}
+
+	// A commit whose base is not extended in time is held off, and the
+	// next step clears its records: a snapshot or a join does not wait
+	// on it (review r2 N2).
+	if r.extension.Expired(merge, state.Step, now) {
+		logf.FromContext(ctx).Info("the base of the merge was not extended in time", "volume", req.Name, "layer", merge.Layer)
+
+		err = layer.HoldMerge(ctx, r.Shared, merge, layer.MergeHoldExtensionTimedOut, now.Add(layer.ExtensionHoldFor))
+		if err != nil {
+			return ctrl.Result{}, fmt.Errorf("hold the merge of %s off: %w", req.Name, err)
+		}
+
+		return ctrl.Result{RequeueAfter: sharedMergeNext}, nil
 	}
 
 	if state.Waits != nil {
