@@ -559,6 +559,62 @@ type ResourceSharedStatus struct {
 	// spec.cut (docs/shared-lun-snapshots.md S24, S44).
 	// +optional
 	Cut *ResourceSharedCut `json:"cut,omitempty"`
+
+	// merge is, for the qcow2 writer, how the job of the volume's
+	// spec.merge stands in its daemon (docs/shared-lun-snapshots.md
+	// 8.2). The controller changes the chains only on a report of Done
+	// for the volume's spec.merge at its current epoch.
+	// +optional
+	Merge *ResourceSharedMerge `json:"merge,omitempty"`
+}
+
+// ResourceSharedMergeState is how a merge job stands in the writer's
+// daemon.
+// +kubebuilder:validation:Enum=Running;Paused;Done;Failed
+type ResourceSharedMergeState string
+
+const (
+	// ResourceSharedMergeRunning: the job runs.
+	ResourceSharedMergeRunning ResourceSharedMergeState = "Running"
+	// ResourceSharedMergePaused: the job is paused, while the consumer's
+	// device is held for growth or until the LV it writes grew.
+	ResourceSharedMergePaused ResourceSharedMergeState = "Paused"
+	// ResourceSharedMergeDone: the job completed and the daemon's graph
+	// lacks the merged layer; the record still has it until the
+	// controller writes the result.
+	ResourceSharedMergeDone ResourceSharedMergeState = "Done"
+	// ResourceSharedMergeFailed: the job ended with an error; it is
+	// started again later, from the beginning.
+	ResourceSharedMergeFailed ResourceSharedMergeState = "Failed"
+)
+
+// ResourceSharedMerge is the writer's report of a merge job, by layer
+// ids as the volume's spec.merge names it.
+type ResourceSharedMerge struct {
+	// kind is the merge's kind.
+	// +required
+	Kind SharedVolumeMergeKind `json:"kind"`
+
+	// layer is the id of the layer merged away.
+	// +kubebuilder:validation:Pattern=`^[0-9a-f]{8}$`
+	// +kubebuilder:validation:MaxLength=8
+	// +required
+	Layer string `json:"layer"`
+
+	// into is the id of the layer whose content survives the merge.
+	// +kubebuilder:validation:Pattern=`^[0-9a-f]{8}$`
+	// +kubebuilder:validation:MaxLength=8
+	// +required
+	Into string `json:"into"`
+
+	// state is how the job stands.
+	// +required
+	State ResourceSharedMergeState `json:"state"`
+
+	// message says why a job failed.
+	// +kubebuilder:validation:MaxLength=1024
+	// +optional
+	Message string `json:"message,omitempty"`
 }
 
 // ResourceSharedCutResult is how a cut of a group snapshot ended.
