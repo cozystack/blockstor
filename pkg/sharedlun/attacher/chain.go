@@ -197,7 +197,10 @@ func (a *Attacher) refreshShort(ctx context.Context, sp *space, frozen *vg.LVInf
 // MINOR 1). Without the volume's object its chain is not known, and
 // every closed layer no held volume lists goes. It returns the layers
 // vol dropped that stay mapped (ownDrops): a release must not confirm
-// while one stays (review r3 M2, MINOR 1).
+// while one stays (review r3 M2, MINOR 1). Its unmap has the window of
+// unmapDropped's: another volume granted a layer meanwhile may find it
+// active just before this unmap deactivates it, and maps it again on
+// its next pass, its daemon not yet open on it.
 func (a *Attacher) unmapChain(ctx context.Context, sp *space, vol *crdv1alpha1.SharedVolume) ([]string, error) {
 	if vol == nil {
 		return a.unmapDropped(ctx, sp, nil)

@@ -58,8 +58,10 @@ type Target struct {
 // (docs/shared-lun-snapshots.md S10): its chain is the layer's chain
 // followed by the layer, its top a new pristine top. The reference is
 // written first and checked after (S22); a refused check deletes the
-// volume only when this call created it. A retry of the same restore
-// finds the volume it created and checks it again.
+// restore's own volume, made by this call or by an earlier try of the
+// same restore that died before its undo, while no writer was granted
+// it. A retry of the same restore finds the volume it created and checks
+// it again.
 func Restore(ctx context.Context, shared store.SharedStore, from string, target *Target, random io.Reader) error {
 	src, err := shared.SharedLayers().GetDirect(ctx, from)
 	if errors.Is(err, store.ErrNotFound) {
