@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
@@ -94,10 +95,18 @@ func (a *Attacher) mapImage(ctx context.Context, sp *space, vol *crdv1alpha1.Sha
 
 // mapChain maps every layer of the volume's chain that this node does not
 // map yet, read-only whatever the LV's permission (S5, C5). It runs after
-// the direct read that let this node map the volume, before the top.
+// the direct read that let this node map the volume, before the top. A
+// layer it maps already is refreshed when its mapping is shorter than the
+// LV in the metadata (S25, growth before the release): a commit's base
+// that grew after this node mapped it would read EIO past the mapping.
 func (a *Attacher) mapChain(ctx context.Context, sp *space, vol *crdv1alpha1.SharedVolume) error {
 	for _, entry := range vol.Spec.Chain {
-		if sp.lvs[entry.LVName].Active {
+		if lv := sp.lvs[entry.LVName]; lv.Active {
+			err := a.refreshShort(ctx, sp, &lv)
+			if err != nil {
+				return err
+			}
+
 			continue
 		}
 
@@ -105,6 +114,39 @@ func (a *Attacher) mapChain(ctx context.Context, sp *space, vol *crdv1alpha1.Sha
 		if err != nil {
 			return fmt.Errorf("activate the layer %s/%s read-only: %w", sp.vgName, entry.LVName, err)
 		}
+	}
+
+	return nil
+}
+
+// refreshShort refreshes this node's mapping of a frozen LV whose mapping
+// is shorter than the LV. Only a read-only LV: one with permission rw is
+// a merge's, whose writer refreshes it (8.2), and a refresh here would
+// map it read-write. A killed mapping is never refreshed (6.1).
+func (a *Attacher) refreshShort(ctx context.Context, sp *space, frozen *vg.LVInfo) error {
+	if a.Exec == nil || !frozen.ReadOnly || frozen.Killed {
+		return nil
+	}
+
+	path := "/dev/" + sp.vgName + "/" + frozen.Name
+
+	out, err := a.Exec.Run(ctx, "blockdev", "--getsize64", path)
+	if err != nil {
+		return fmt.Errorf("read the size of the mapping of %s: %w", path, err)
+	}
+
+	mapped, err := strconv.ParseInt(strings.TrimSpace(string(out)), 10, 64)
+	if err != nil {
+		return fmt.Errorf("read the size of the mapping of %s: %w", path, err)
+	}
+
+	if mapped >= frozen.SizeKib*kib {
+		return nil
+	}
+
+	err = a.LVM.LVRefresh(ctx, sp.vgName, sp.devs, frozen.Name)
+	if err != nil {
+		return fmt.Errorf("refresh %s/%s: %w", sp.vgName, frozen.Name, err)
 	}
 
 	return nil
