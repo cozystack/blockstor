@@ -354,6 +354,9 @@ type Records struct {
 	// open (docs/shared-lun-snapshots.md C4, C5): what a revive opens,
 	// whether a daemon runs or not.
 	Layers map[string]bool
+	// ByVolume is Layers by the volume whose graph records them, by its
+	// name in Volumes.
+	ByVolume map[string]map[string]bool
 }
 
 // Records reads what the pod keeps records of.
@@ -363,14 +366,21 @@ func (e *Exporter) Records(ctx context.Context) (Records, error) {
 		return Records{}, fmt.Errorf("list the volumes of the qsd pod: %w", err)
 	}
 
-	out := Records{Volumes: make([]string, 0, len(list)), Layers: map[string]bool{}}
+	out := Records{
+		Volumes: make([]string, 0, len(list)), Layers: map[string]bool{},
+		ByVolume: make(map[string]map[string]bool, len(list)),
+	}
 
 	for i := range list {
 		out.Volumes = append(out.Volumes, list[i].Name)
+		own := make(map[string]bool, len(list[i].Recorded))
 
 		for _, image := range list[i].Recorded {
 			out.Layers[image] = true
+			own[image] = true
 		}
+
+		out.ByVolume[list[i].Name] = own
 	}
 
 	return out, nil

@@ -73,8 +73,12 @@ type fakeThin struct {
 	cut *supervisor.CutStatus
 	// recordPasses is how many Purge calls still find the record.
 	recordPasses int
-	// recorded are the images of the graphs Records answers.
+	// recorded are the images of the graphs Records answers, all of
+	// them this volume's unless recordedBy names another.
 	recorded []string
+	// recordedBy is the volume, by its VDUSE name, whose graph records
+	// recorded; empty: the thin env's volume.
+	recordedBy string
 	// records are the names Records answers.
 	records []string
 	// recordsRead counts the Records calls.
@@ -207,9 +211,15 @@ func (f *fakeThin) Purge(context.Context, string, int32) (bool, error) {
 func (f *fakeThin) Records(context.Context) (thin.Records, error) {
 	f.recordsRead++
 
-	out := thin.Records{Volumes: f.records, Layers: map[string]bool{}}
+	by := f.recordedBy
+	if by == "" {
+		by = thin.VDUSEName(rdName, 0)
+	}
+
+	out := thin.Records{Volumes: f.records, Layers: map[string]bool{}, ByVolume: map[string]map[string]bool{by: {}}}
 	for _, image := range f.recorded {
 		out.Layers[image] = true
+		out.ByVolume[by][image] = true
 	}
 
 	return out, nil

@@ -421,6 +421,12 @@ func TestRecordsUniteThePodsGraphs(t *testing.T) {
 		t.Fatalf("records %+v", got)
 	}
 
+	// Review r4 MINOR 4: each volume's own.
+	if !maps.Equal(got.ByVolume[name], map[string]bool{"/dev/san_a/bsl_0000000a": true, "/dev/san_a/bsl_0000000b": true}) ||
+		!maps.Equal(got.ByVolume["other"], map[string]bool{"/dev/san_a/bsl_0000000d": true}) {
+		t.Fatalf("by volume %+v", got.ByVolume)
+	}
+
 	p.fail = errDown
 
 	if _, err := exp.Records(t.Context()); !errors.Is(err, errDown) {

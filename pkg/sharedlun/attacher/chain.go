@@ -29,6 +29,7 @@ import (
 	"github.com/cozystack/blockstor/pkg/qsd/daemon"
 	"github.com/cozystack/blockstor/pkg/sharedlun/attach"
 	"github.com/cozystack/blockstor/pkg/sharedlun/layer"
+	"github.com/cozystack/blockstor/pkg/sharedlun/thin"
 	"github.com/cozystack/blockstor/pkg/sharedlun/vg"
 )
 
@@ -237,12 +238,14 @@ func (a *Attacher) unmapChain(ctx context.Context, sp *space, vol *crdv1alpha1.S
 	return a.ownDrops(ctx, sp, vol, kept)
 }
 
-// ownDrops is the layers of kept that vol itself dropped from its chain:
-// those whose SharedLayer lists vol in releasing, on a direct read. Only
-// these hold vol's confirmation back; a layer another volume dropped,
-// open by that volume's daemon or opened by its recorded graph, is that
-// volume's to confirm (review r3 M3). Without vol every layer of kept
-// counts.
+// ownDrops is the layers of kept that vol itself dropped from its chain
+// and that may still be vol's: those whose SharedLayer lists vol in
+// releasing, on a direct read, and that are open, by a daemon this node
+// cannot name, or that vol's own recorded graph opens. Only these hold
+// vol's confirmation back; a layer another volume dropped, or one vol
+// dropped that only another volume's recorded graph opens, is that
+// volume's to confirm (review r3 M3, r4 MINOR 4). Without vol every
+// layer of kept counts.
 func (a *Attacher) ownDrops(ctx context.Context, sp *space, vol *crdv1alpha1.SharedVolume, kept []string,
 ) ([]string, error) {
 	if vol == nil || len(kept) == 0 {
@@ -256,20 +259,55 @@ func (a *Attacher) ownDrops(ctx context.Context, sp *space, vol *crdv1alpha1.Sha
 		return nil, fmt.Errorf("list shared layers: %w", err)
 	}
 
+	var own map[string]bool
+
 	var out []string
 
 	for i := range list.Items {
 		spec := &list.Items[i].Spec
-		if spec.SharedSpaceID != sp.shared.Name || !slices.Contains(kept, spec.LVName) {
+		if spec.SharedSpaceID != sp.shared.Name || !slices.Contains(kept, spec.LVName) ||
+			!slices.ContainsFunc(spec.Releasing, func(r crdv1alpha1.SharedLayerRelease) bool { return r.Volume == vol.Name }) {
 			continue
 		}
 
-		if slices.ContainsFunc(spec.Releasing, func(r crdv1alpha1.SharedLayerRelease) bool { return r.Volume == vol.Name }) {
+		if !sp.lvs[spec.LVName].Open && own == nil {
+			own, err = a.ownRecorded(ctx, sp.vgName, vol)
+			if err != nil {
+				return nil, err
+			}
+		}
+
+		if sp.lvs[spec.LVName].Open || own[spec.LVName] {
 			out = append(out, spec.LVName)
 		}
 	}
 
 	slices.Sort(out)
+
+	return out, nil
+}
+
+// ownRecorded is the LVs of the VG vgName that vol's own recorded graph
+// opens.
+func (a *Attacher) ownRecorded(ctx context.Context, vgName string, vol *crdv1alpha1.SharedVolume) (map[string]bool, error) {
+	out := map[string]bool{}
+
+	if a.Thin == nil {
+		return out, nil
+	}
+
+	records, err := a.Thin.Records(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list the layers the qsd pod recorded: %w", err)
+	}
+
+	prefix := "/dev/" + vgName + "/"
+
+	for image := range records.ByVolume[thin.VDUSEName(vol.Spec.ResourceDefinition, vol.Spec.VolumeNumber)] {
+		if name, ok := strings.CutPrefix(image, prefix); ok {
+			out[name] = true
+		}
+	}
 
 	return out, nil
 }

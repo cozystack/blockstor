@@ -11,6 +11,7 @@ import (
 
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	"github.com/cozystack/blockstor/pkg/sharedlun/layer"
+	"github.com/cozystack/blockstor/pkg/sharedlun/thin"
 	"github.com/cozystack/blockstor/pkg/sharedlun/vg"
 )
 
@@ -144,6 +145,43 @@ func TestALayerAnotherVolumeDroppedHoldsNoEpoch(t *testing.T) {
 
 	if got := e.syncThin(t); got.ObservedEpoch != 4 {
 		t.Fatalf("another volume's layer held the epoch: %+v", got)
+	}
+}
+
+// Review r4 MINOR 4: a layer two volumes dropped, which only one's
+// recorded graph still opens, holds the epoch of that one alone; one
+// open by a daemon the node cannot name holds both.
+func TestALayerTwoVolumesDroppedHoldsOnlyItsRecorder(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		open       bool
+		recordedBy string
+		held       bool
+	}{
+		"recorded by the other": {recordedBy: thin.VDUSEName("pvc-3", 0)},
+		"recorded by its own":   {held: true},
+		"open":                  {open: true, recordedBy: thin.VDUSEName("pvc-3", 0), held: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			e, fake := newThinEnv(t, crdv1alpha1.SharedVolumeAttach{Epoch: 3, Nodes: []string{self}, WriterNode: self})
+			chained(t, e)
+			e.syncThin(t)
+			dropped(e, tc.open)
+			droppedBy(t, e, volKey, "pvc-3-00000")
+			nextEpoch(t, e)
+
+			if !tc.open {
+				fake.recorded = []string{"/dev/" + vgName + "/" + layer.LVName(layerD)}
+				fake.recordedBy = tc.recordedBy
+			}
+
+			if got := e.syncThin(t); (got.ObservedEpoch == 3) != tc.held {
+				t.Fatalf("held %v, want %v: %+v", got.ObservedEpoch == 3, tc.held, got)
+			}
+		})
 	}
 }
 
