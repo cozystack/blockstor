@@ -198,6 +198,9 @@ func TestSPLostRefusesALocalPool(t *testing.T) {
 		"unknown": {true, func(apiv1.StoragePool) *apiv1.PoolProbe {
 			return &apiv1.PoolProbe{Unknown: "vgs did not return"}
 		}, "vgs did not return"},
+		"a read hangs": {true, func(apiv1.StoragePool) *apiv1.PoolProbe {
+			return &apiv1.PoolProbe{Unknown: crdv1alpha1.ProbeHangs + "the probe has not returned within 25s"}
+		}, "a read of the storage hangs on n1/lvm"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -398,6 +401,13 @@ func TestSPLostRefusesASharedPool(t *testing.T) {
 
 			return &apiv1.PoolProbe{}
 		}, want: "node n3 could not tell"},
+		"a member's label read hangs": {answer: func(pool apiv1.StoragePool) *apiv1.PoolProbe {
+			if pool.NodeName == "n3" {
+				return &apiv1.PoolProbe{Unknown: crdv1alpha1.ProbeHangs + "the PV label read of [/dev/sdb] did not return"}
+			}
+
+			return &apiv1.PoolProbe{}
+		}, want: "a read of the LUN of shared space san-a hangs on node n3"},
 		"a member does not answer": {answer: func(pool apiv1.StoragePool) *apiv1.PoolProbe {
 			if pool.NodeName == "n2" {
 				return nil
@@ -502,6 +512,48 @@ func TestSPLostMarksASharedSpaceAndAllItsPools(t *testing.T) {
 	code, rcs = f.call(t, http.MethodDelete, "n2", "san")
 	if code != http.StatusOK || !strings.Contains(rcs[0].Message, "lost already") {
 		t.Fatalf("second answer %d %+v", code, rcs)
+	}
+}
+
+// Scenario S2 on the stand: `sp lost` called seconds into a LUN that
+// hangs. One satellite answers that the label read hangs, another is
+// still waiting on the same LUN when the call's wait runs out. The
+// refusal says that a read of the storage hangs and what to wait for,
+// and still names the pools that did not answer; it does not send the
+// operator to look for satellites that do not run.
+func TestSPLostSaysTheStorageHangsWhenAnswersAreLate(t *testing.T) {
+	t.Parallel()
+
+	f := sharedLostFixture(t, func(pool apiv1.StoragePool) *apiv1.PoolProbe {
+		switch pool.NodeName {
+		case "n1":
+			return &apiv1.PoolProbe{Unknown: crdv1alpha1.ProbeHangs + "the PV label read of [/dev/sdg] did not return"}
+		case "n2":
+			return nil
+		default:
+			return &apiv1.PoolProbe{}
+		}
+	}, "")
+
+	code, rcs := f.call(t, http.MethodDelete, "n1", "san")
+	if code != http.StatusConflict || len(rcs) == 0 {
+		t.Fatalf("answer %d %+v", code, rcs)
+	}
+
+	rc := rcs[0]
+	for what, want := range map[string]string{
+		"message":    "a read of the storage hangs on n1/san",
+		"late pools": "no probe answer within 300ms from n2/san",
+		"cause":      "the PV label read of [/dev/sdg] did not return",
+		"correction": "wait until the kernel fails the I/O to the device",
+	} {
+		if text := rc.Message + " | " + rc.Cause + " | " + rc.Correc; !strings.Contains(text, want) {
+			t.Errorf("the %s: %q does not say %q", what, text, want)
+		}
+	}
+
+	if strings.Contains(rc.Correc, "satellites") || strings.Contains(rc.Cause, crdv1alpha1.ProbeHangs) {
+		t.Errorf("the refusal points elsewhere: %+v", rc)
 	}
 }
 

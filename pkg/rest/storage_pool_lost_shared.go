@@ -251,6 +251,8 @@ func memberMapping(spaceID string, pool *apiv1.StoragePool, volumes []crdv1alpha
 func refuseShared(space *crdv1alpha1.SharedSpace, reports []probeReport) *lostRefusal {
 	for _, report := range reports {
 		switch {
+		case hangs(report.probe):
+			return hangRefusal("node "+report.node, "the LUN of shared space "+space.Name, report.probe)
 		case report.probe.Unknown != "":
 			return &lostRefusal{
 				message:    "node " + report.node + " could not tell whether it sees the volume group of shared space " + space.Name,

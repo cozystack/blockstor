@@ -183,6 +183,8 @@ func refuseLocal(report probeReport) *lostRefusal {
 	probe := report.probe
 
 	switch {
+	case hangs(probe):
+		return hangRefusal(report.node+"/"+report.pool, "the storage", probe)
 	case probe.Unknown != "":
 		return &lostRefusal{
 			message:    "the probe of " + report.node + "/" + report.pool + " could not tell whether the storage is there",
@@ -204,6 +206,30 @@ func refuseLocal(report probeReport) *lostRefusal {
 	}
 
 	return nil
+}
+
+// hangs tells whether a probe could not tell because a read of the
+// storage did not return.
+func hangs(probe *apiv1.PoolProbe) bool {
+	return strings.HasPrefix(probe.Unknown, crdv1alpha1.ProbeHangs)
+}
+
+// hangCorrection is what the operator does about storage whose reads
+// hang: such a LUN has neither answered nor failed, and a LUN that is
+// only slow, or whose path comes back, is not lost.
+const hangCorrection = "wait until the kernel fails the I/O to the device: its reads end with an error once the transport " +
+	"gives up (the SCSI device goes transport-offline or offline after iSCSI replacement_timeout or FC dev_loss_tmo; " +
+	"a multipath map fails once no_path_retry runs out), then call again; storage that answers again instead is not lost"
+
+// hangRefusal refuses the call on a probe answer whose read of the
+// storage hangs: on names where (a node, or a node's pool), read
+// names what was read.
+func hangRefusal(on, read string, probe *apiv1.PoolProbe) *lostRefusal {
+	return &lostRefusal{
+		message:    "a read of " + read + " hangs on " + on + "; storage that is gone cannot be told from storage that has not answered yet",
+		cause:      strings.TrimPrefix(probe.Unknown, crdv1alpha1.ProbeHangs),
+		correction: hangCorrection,
+	}
 }
 
 // dmActivePrefix starts a probe's entry for a device-mapper device of the
@@ -275,17 +301,37 @@ func (s *Server) probe(ctx context.Context, pools []apiv1.StoragePool) ([]probeR
 		}
 
 		if time.Now().After(deadline) || ctx.Err() != nil {
-			return nil, &lostRefusal{
-				message:    "no probe answer within " + wait.String() + " from " + strings.Join(pending, ", "),
-				cause:      "the call decides only on reports taken after it arrived",
-				correction: "check that the satellites of the named pools run, and call again",
-			}
+			return nil, noAnswer(wait, pending, reports)
 		}
 
 		select {
 		case <-ctx.Done():
 		case <-time.After(lostProbePoll):
 		}
+	}
+}
+
+// noAnswer refuses a call whose probes did not all answer in time. An
+// answer that did arrive and says a read of the storage hangs tells why
+// the others are late: their satellites wait on the same LUN. The
+// refusal then says so, rather than send the operator to look for
+// satellites that do not run.
+func noAnswer(wait time.Duration, pending []string, reports []probeReport) *lostRefusal {
+	late := "no probe answer within " + wait.String() + " from " + strings.Join(pending, ", ")
+
+	for _, report := range reports {
+		if report.probe != nil && hangs(report.probe) {
+			refusal := hangRefusal(report.node+"/"+report.pool, "the storage", report.probe)
+			refusal.message += "; " + late
+
+			return refusal
+		}
+	}
+
+	return &lostRefusal{
+		message:    late,
+		cause:      "the call decides only on reports taken after it arrived",
+		correction: "check that the satellites of the named pools run, and call again",
 	}
 }
 
