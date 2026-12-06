@@ -68,6 +68,8 @@ func TestOnlyZeroIsGood(t *testing.T) {
 		{0, syscall.ENOTTY, ErrTransient}, // dm without a usable table
 		{0, syscall.EAGAIN, ErrTransient}, // dm suspended
 		{0, syscall.EIO, ErrTransient},
+		{0, syscall.ENXIO, ErrTransient},  // sd device transport-offline (stand S2)
+		{0, syscall.ENODEV, ErrTransient}, // sd device set offline
 		{0, syscall.EINVAL, ErrRefused},
 		{0, syscall.EOPNOTSUPP, ErrNotSupported},
 		{0, syscall.EPERM, syscall.EPERM},
@@ -79,6 +81,61 @@ func TestOnlyZeroIsGood(t *testing.T) {
 
 		if (tc.want == nil) != (got == nil) || (tc.want != nil && !errors.Is(got, tc.want)) {
 			t.Errorf("result(0x%x, %v) = %v, want %v", tc.status, tc.errno, got, tc.want)
+		}
+	}
+}
+
+// Stand S2: a LU outage answers SG_IO with a host status of the path or
+// the transport (DID_TRANSPORT_DISRUPTED while the iSCSI session
+// recovers), and the open or the ioctl with ENXIO once the device went
+// transport-offline. Each is transient, as EIO is, so the probe of a
+// space is retried and never turns it Unsupported; a host status that
+// is not about the path, or a driver status without a SCSI status, is
+// still a failure.
+func TestAnOutageOfTheLUIsTransient(t *testing.T) {
+	t.Parallel()
+
+	const (
+		good = iota
+		transient
+		failure
+	)
+
+	for _, tc := range []struct {
+		host, driver uint16
+		status       byte
+		want         int
+	}{
+		{0, 0, 0, good},
+		{0, 0x08, 0x02, good},   // DRIVER_SENSE with CHECK CONDITION: the SCSI status speaks
+		{0x0e, 0, 0, transient}, // DID_TRANSPORT_DISRUPTED
+		{0x0f, 0, 0, transient}, // DID_TRANSPORT_FAILFAST
+		{0x01, 0, 0, transient}, // DID_NO_CONNECT
+		{0x02, 0, 0, transient}, // DID_BUS_BUSY
+		{0x03, 0, 0, transient}, // DID_TIME_OUT
+		{0x05, 0, 0, transient}, // DID_ABORT
+		{0x08, 0, 0, transient}, // DID_RESET
+		{0x0b, 0, 0, transient}, // DID_SOFT_ERROR
+		{0x0c, 0, 0, transient}, // DID_IMM_RETRY
+		{0x0d, 0, 0, transient}, // DID_REQUEUE
+		{0x14, 0, 0, transient}, // DID_TRANSPORT_MARGINAL
+		{0x04, 0, 0, failure},   // DID_BAD_TARGET
+		{0x07, 0, 0, failure},   // DID_ERROR
+		{0, 0x06, 0, failure},   // a driver status alone
+	} {
+		err := hostResult(tc.host, tc.driver, tc.status)
+
+		got := good
+
+		switch {
+		case errors.Is(err, ErrTransient):
+			got = transient
+		case err != nil:
+			got = failure
+		}
+
+		if got != tc.want {
+			t.Errorf("hostResult(0x%x, 0x%x, 0x%x) = %v, want class %d", tc.host, tc.driver, tc.status, err, tc.want)
 		}
 	}
 }
