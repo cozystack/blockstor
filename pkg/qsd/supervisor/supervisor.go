@@ -794,6 +794,8 @@ type Status struct {
 	// Cut is the cut of the volume's switch, staged or recorded
 	// (docs/shared-lun-snapshots.md S24); nil when it has none.
 	Cut *CutStatus `json:"cut,omitempty"`
+	// Merge is the merge job of the running image daemon (8.2).
+	Merge *MergeStatus `json:"merge,omitempty"`
 }
 
 type op int
@@ -853,6 +855,8 @@ type volume struct {
 	exitedUnserved, drainedOnExit bool
 	// graph is the graph of the running image daemon (live).
 	graph liveGraph
+	// merge is the merge job of the running image daemon.
+	merge *mergeRun
 
 	// mu guards what the status reads from other goroutines: the
 	// snapshot the actor publishes after every step, and the note.
@@ -874,6 +878,7 @@ type snapshot struct {
 	restarts int
 	watcher  *Watcher
 	graph    *Graph
+	merge    *MergeStatus
 }
 
 // publish makes the actor's state visible to status.
@@ -885,7 +890,7 @@ func (v *volume) publish() {
 	v.snap = snapshot{
 		known: v.known, owned: v.owner != nil || v.sup.Owners == nil,
 		rec: v.rec, handle: v.handle, disk: v.disk, restarts: v.restarts, watcher: v.watcher,
-		graph: v.liveStatus(),
+		graph: v.liveStatus(), merge: v.mergeStatus(),
 	}
 
 	if prev.known != v.snap.known || prev.rec.Standby != v.snap.rec.Standby || prev.rec.kind() != v.snap.rec.kind() ||
@@ -1022,7 +1027,7 @@ func (v *volume) wantsRetry() bool {
 		return !v.ready
 	}
 
-	return v.rec.Teardown || v.handle == nil || !v.ready
+	return v.rec.Teardown || v.handle == nil || !v.ready || v.mergePending()
 }
 
 // put records the spec and brings the volume up, or resizes it.
@@ -1115,6 +1120,7 @@ func sameServe(a, b *VolumeSpec) bool {
 	left, right := *a, *b
 	left.Allocated, right.Allocated = 0, 0
 	left.Cut, right.Cut = nil, nil
+	left.Merge, right.Merge = nil, nil
 	same := a.Same(&b.Spec)
 	left.Spec, right.Spec = daemon.Spec{}, daemon.Spec{}
 
@@ -1180,6 +1186,8 @@ func (v *volume) converge(ctx context.Context) error {
 		v.ready = true
 		v.startWatcher(ctx)
 	}
+
+	v.serveMerge(ctx)
 
 	return v.note(nil)
 }
@@ -1607,7 +1615,20 @@ func (v *volume) suspendFunc(dmName string, handle Handle) func(context.Context,
 			return errors.Wrapf(ErrUnserved, "%s: no hold", dmName)
 		}
 
-		return v.sup.holds.set(ctx, v.sup.servedBy(handle), dmName, holdGrowth, hold)
+		// A merge job is not held by the device, which sits above the
+		// daemon: it is paused while the device is held for growth and
+		// resumed with it (docs/shared-lun-snapshots.md 8.2).
+		if hold {
+			pauseMerge(ctx, handle, true)
+		}
+
+		err := v.sup.holds.set(ctx, v.sup.servedBy(handle), dmName, holdGrowth, hold)
+
+		if !hold && err == nil {
+			pauseMerge(ctx, handle, false)
+		}
+
+		return err
 	}
 }
 
@@ -2069,7 +2090,7 @@ func (v *volume) status(ctx context.Context) Status {
 	}
 	v.mu.Unlock()
 
-	st.Kind, st.Graph, st.Cut = rec.kind(), orNoGraph(snap.graph), v.sup.cutOfRecord(&rec)
+	st.Kind, st.Graph, st.Cut, st.Merge = rec.kind(), orNoGraph(snap.graph), v.sup.cutOfRecord(&rec), snap.merge
 
 	if handle != nil {
 		select {

@@ -78,6 +78,8 @@ type world struct {
 	// quitFail makes a quit of daemons of this kind fail, as one that
 	// does not stop within the timeout.
 	quitFail daemon.Kind
+	// refuseJobs makes a block job fail to start.
+	refuseJobs bool
 	// qmpGate holds every query of the write offsets until it closes.
 	qmpGate chan struct{}
 	// qmpGates holds the queries of one volume's daemons, as a frozen
@@ -281,6 +283,8 @@ type fakeQMP struct {
 	// nodes and export are the daemon's block graph.
 	nodes  map[string]*fakeNode
 	export string
+	// job is the daemon's block job, nil without one.
+	job *fakeJob
 }
 
 func (q *fakeQMP) QueryNodeStats(ctx context.Context) ([]qmp.BlockStats, error) {

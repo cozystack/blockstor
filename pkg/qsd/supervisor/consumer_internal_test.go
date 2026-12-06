@@ -55,6 +55,9 @@ type daemonHandle struct {
 
 func (h daemonHandle) Exited() <-chan struct{} { return h.exited }
 
+// QMP is no monitor: the volume runs no merge job.
+func (daemonHandle) QMP() QMP { return nil }
+
 func exitedHandle() daemonHandle {
 	h := daemonHandle{exited: make(chan struct{})}
 	close(h.exited)

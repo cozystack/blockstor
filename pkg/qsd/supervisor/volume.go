@@ -72,6 +72,9 @@ type VolumeSpec struct {
 	// Cut puts the switch to this spec's top into a cut of a group
 	// snapshot (docs/shared-lun-snapshots.md S24); nil switches alone.
 	Cut *CutSpec `json:"cut,omitempty"`
+	// Merge is the merge the writer runs (docs/shared-lun-snapshots.md
+	// 8.2); nil runs none, and cancels one that runs.
+	Merge *MergeSpec `json:"merge,omitempty"`
 }
 
 // DevicePath is the consumer's device.

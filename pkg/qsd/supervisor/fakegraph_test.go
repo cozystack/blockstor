@@ -146,6 +146,12 @@ func (q *fakeQMP) QueryNamedBlockNodes(context.Context) ([]qmp.BlockNode, error)
 		return nil, errFake
 	}
 
+	// qemu-storage-daemon 9.2 crashes here while a concluded stream job
+	// waits for its dismissal.
+	if q.job != nil && q.job.kind == "stream" && q.job.status == qmp.JobConcluded {
+		return nil, fmt.Errorf("the daemon crashed: %w", errFake)
+	}
+
 	names := make([]string, 0, len(q.nodes))
 	for n := range q.nodes {
 		names = append(names, n)

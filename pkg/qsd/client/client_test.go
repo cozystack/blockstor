@@ -101,6 +101,22 @@ func (*monitor) QueryBlockExports(context.Context) ([]qmp.BlockExportInfo, error
 
 func (*monitor) QueryNamedBlockNodes(context.Context) ([]qmp.BlockNode, error) { return nil, nil }
 
+func (*monitor) BlockdevDel(context.Context, string) error { return nil }
+
+func (*monitor) BlockStream(context.Context, *qmp.StreamJob) error { return nil }
+
+func (*monitor) BlockCommit(context.Context, *qmp.CommitJob) error { return nil }
+
+func (*monitor) QueryBlockJobs(context.Context) ([]qmp.BlockJobInfo, error) { return nil, nil }
+
+func (*monitor) BlockJobPause(context.Context, string) error { return nil }
+
+func (*monitor) BlockJobResume(context.Context, string) error { return nil }
+
+func (*monitor) BlockJobCancel(context.Context, string) error { return nil }
+
+func (*monitor) BlockJobDismiss(context.Context, string) error { return nil }
+
 func (m *monitor) BlockResize(_ context.Context, _ string, size int64) error {
 	m.n.mu.Lock()
 	defer m.n.mu.Unlock()

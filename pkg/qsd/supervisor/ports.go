@@ -36,12 +36,26 @@ import (
 // ErrForeignHandle is returned for a handle another Daemons made.
 var ErrForeignHandle = errors.New("qsd: handle is not a daemon")
 
+// Jobs are the block-job commands of a daemon's monitor that run a
+// merge (docs/shared-lun-snapshots.md 8.2).
+type Jobs interface {
+	BlockStream(ctx context.Context, job *qmp.StreamJob) error
+	BlockCommit(ctx context.Context, job *qmp.CommitJob) error
+	QueryBlockJobs(ctx context.Context) ([]qmp.BlockJobInfo, error)
+	BlockJobPause(ctx context.Context, id string) error
+	BlockJobResume(ctx context.Context, id string) error
+	BlockJobCancel(ctx context.Context, id string) error
+	BlockJobDismiss(ctx context.Context, id string) error
+}
+
 // QMP is the part of a daemon's monitor the supervisor uses.
 type QMP interface {
 	Monitor
+	Jobs
 	BlockResize(ctx context.Context, node string, size int64) error
 	BlockdevAdd(ctx context.Context, opts any) error
 	BlockdevSnapshot(ctx context.Context, node, overlay string) error
+	BlockdevDel(ctx context.Context, node string) error
 	QueryBlockExports(ctx context.Context) ([]qmp.BlockExportInfo, error)
 	QueryNamedBlockNodes(ctx context.Context) ([]qmp.BlockNode, error)
 }

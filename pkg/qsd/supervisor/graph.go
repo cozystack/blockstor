@@ -138,7 +138,7 @@ func forwardStep(running, next *daemon.Spec) bool {
 // starts one on the record, which reads the same by rule 3.
 func (v *volume) followRecord(ctx context.Context) {
 	running := v.live()
-	if running == nil || sameGraph(&running.spec, &v.rec.Spec.Spec) {
+	if running == nil || sameGraph(&running.spec, &v.rec.Spec.Spec) || v.mergedAhead(running) {
 		return
 	}
 
