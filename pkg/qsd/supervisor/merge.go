@@ -171,7 +171,28 @@ func (v *volume) driveMerge(ctx context.Context) error {
 		return nil
 	}
 
+	if v.staleBase(running, want) {
+		// A cancelled commit wrote H too: a daemon that opened H before
+		// its generation was raised may hold H's metadata as that
+		// commit left it, so it is revived on the record first (S25).
+		v.sup.logInfo("the base was opened at an older generation; restarting the daemon on the record",
+			"volume", v.rec.Spec.Name, "base", want.Layer)
+		v.stopWatcher()
+
+		if v.quitOrKill(ctx) {
+			v.exitedUnserved = true
+		}
+
+		return nil
+	}
+
 	return v.startMerge(ctx, running, want)
+}
+
+// staleBase reports whether want is a commit into a base the running
+// daemon opened at another generation than the record names.
+func (v *volume) staleBase(running *liveGraph, want *MergeSpec) bool {
+	return want.Kind == MergeCommit && running.opened[want.Layer] != v.rec.Spec.Generations[want.Layer]
 }
 
 // mayStartMerge reports whether the merge want may start on the running

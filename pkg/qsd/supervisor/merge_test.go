@@ -350,3 +350,55 @@ func TestAMergeStartedUnderAGrowthHoldIsPaused(t *testing.T) {
 	eventually(t, "the job paused", func() bool { return r.mergeState() == supervisor.MergePaused })
 	never(t, "a resume while the device is held", func() bool { return r.called("block-job-resume merge") > 0 })
 }
+
+func (w *world) handleCount() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	return len(w.handles)
+}
+
+// S25: a commit runs into a base only in a daemon that opened the base
+// at the generation the record names; a daemon that opened it before a
+// raise is revived on the record first. A stream writes no frozen layer
+// and needs no revive.
+func TestACommitIntoABaseOfAnOlderGenerationRevivesTheDaemon(t *testing.T) {
+	commit := &supervisor.MergeSpec{Kind: supervisor.MergeCommit, Layer: bottomID, Into: frozenID}
+	stream := &supervisor.MergeSpec{Kind: supervisor.MergeStream, Layer: frozenID}
+
+	for _, merge := range []*supervisor.MergeSpec{commit, stream} {
+		r := newRig(t)
+		r.grant()
+		r.w.lvBytes[nextTop] = 4 * gib
+
+		spec := r.chained()
+		spec.Generations = map[string]int64{bottomID: 1, frozenID: 1}
+		r.put(&spec)
+
+		started := r.w.handleCount()
+
+		spec.Merge = merge
+		spec.Generations = map[string]int64{bottomID: 2, frozenID: 2}
+		r.put(&spec)
+
+		if merge == stream {
+			eventually(t, "the stream", func() bool { return r.called("block-stream fmt base=fmt-"+bottomID) == 1 })
+
+			if n := r.w.handleCount(); n != started {
+				t.Fatalf("a stream revived the daemon: %d handles, %d before", n, started)
+			}
+
+			continue
+		}
+
+		eventually(t, "the commit in a revived daemon", func() bool {
+			return r.called("block-commit fmt top=fmt-"+frozenID+" base=fmt-"+bottomID) == 1
+		})
+
+		if n := r.w.handleCount(); n != started+1 {
+			t.Fatalf("%d handles, %d before", n, started)
+		}
+
+		never(t, "a second revive", func() bool { return r.w.handleCount() != started+1 })
+	}
+}

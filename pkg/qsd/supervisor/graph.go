@@ -20,6 +20,7 @@ package supervisor
 
 import (
 	"context"
+	"maps"
 	"slices"
 	"strconv"
 
@@ -71,6 +72,10 @@ type liveGraph struct {
 	switches int
 	// verified: the graph is the spec.
 	verified bool
+	// opened are the generations of the layers the daemon was started
+	// over, as the record named them then (S25); a layer a switch froze
+	// was a top, which no commit wrote.
+	opened map[string]int64
 }
 
 // nodePair is the protocol and the qcow2 node of one image.
@@ -96,7 +101,7 @@ func (v *volume) startedGraph() {
 
 	v.graph = liveGraph{
 		handle: v.handle, spec: v.rec.Spec.Spec, protocol: daemon.NodeProtocol, format: daemon.NodeFormat,
-		layers: layers, verified: true,
+		layers: layers, verified: true, opened: maps.Clone(v.rec.Spec.Generations),
 	}
 }
 

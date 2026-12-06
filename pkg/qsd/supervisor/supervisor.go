@@ -1129,6 +1129,7 @@ func sameServe(one, other *VolumeSpec) bool {
 	left, right := *one, *other
 	left.Allocated, right.Allocated = 0, 0
 	left.MergeAllocated, right.MergeAllocated = 0, 0
+	left.Generations, right.Generations = nil, nil
 	left.Cut, right.Cut = nil, nil
 	left.Merge, right.Merge = nil, nil
 	same := one.Same(&other.Spec)

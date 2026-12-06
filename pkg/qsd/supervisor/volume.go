@@ -78,6 +78,11 @@ type VolumeSpec struct {
 	// MergeAllocated is the allocation of a commit's base last reported,
 	// in bytes: the seed of the base's growth loop (8.2).
 	MergeAllocated int64 `json:"mergeAllocated,omitempty"`
+	// Generations are the writeGeneration of the chain's frozen layers,
+	// by layer id, as the satellite read them (S25): a daemon runs a
+	// commit into a base only when it opened the base at the generation
+	// the record names.
+	Generations map[string]int64 `json:"generations,omitempty"`
 }
 
 // DevicePath is the consumer's device.
