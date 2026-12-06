@@ -1499,8 +1499,6 @@ func allowed() map[string]string {
 			"attach.Reports keep the node as spelled; they are read only through Reports.Lookup, which uses naming.Same",
 		"pkg/sharedlun/coordinator/reservations.go: Name: node": "" +
 			"the Kubernetes Node of the satellite, whose name is its own key; the blockstor Node is read under naming.Key",
-		"pkg/sharedlun/thin/thin.go: st.Name == name": "" +
-			"two VDUSE names, both made by VDUSEName from the same LV name",
 		"pkg/sharedlun/vg/fake.go: f.lvs[name]": "" +
 			"the test fake's LVs, keyed by the LV names its callers create",
 		"pkg/sharedlun/vg/fake.go: f.Fail[name]": "" +
