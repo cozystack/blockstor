@@ -215,6 +215,14 @@ Against a ZVOL under DRBD, qcow2 under DRBD measured:
 
 Against a thin LV under DRBD there is no clean win: the thin LV is faster at QD1 with fsync and at QD1 reads, qcow2 at parallel writes and after a snapshot. What closes the question is a run on two nodes with DRBD over the network, on a bare NVMe, with volumes larger than the ARC.
 
+Where qcow2 sits against DRBD matters apart from speed. The owner's arguments for writing the image into the DRBD device, rather than putting DRBD on top of the VDUSE device:
+
+- Live migration: every layer sits on a DRBD device, which any node can open, a diskless one too, so the target node opens the same chain the same way it does on a shared LUN.
+- Chains across backends: one chain can reference layers on different storage backends, for example a golden base on the shared LUN and a writable top on local disks under DRBD.
+- With DRBD on top of VDUSE the image is visible only on its own node, so neither of the two works.
+
+On the ramdisk the two placements measured within ±15% of each other, with no consistent winner. These are arguments for the placement, not a decision: whether local qcow2 is built stays open.
+
 ## 3. The model
 
 ![qcow2 volume on a shared volume group: data path on the writer, a second consumer, the coordinator](img/shared-lun-qcow2.png)
