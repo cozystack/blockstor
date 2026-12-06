@@ -104,6 +104,13 @@ func (r *SharedLayerReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return r.settle(ctx, &item)
 	}
 
+	// A removal a pass left half done is finished on direct reads
+	// whatever the cache says: kept if referenced, which clears the mark
+	// that refuses every new reference, or confirmed and deleted (S22).
+	if item.Spec.Removing {
+		return ctrl.Result{}, r.remove(ctx, item.Name)
+	}
+
 	if !lost && graph.Referenced(item.Name) {
 		return r.scheduleMerge(ctx, &item, world)
 	}

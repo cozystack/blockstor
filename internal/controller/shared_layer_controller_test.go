@@ -168,6 +168,42 @@ func TestSharedLayerReferencedStays(t *testing.T) {
 	}
 }
 
+// S22, review r1 M9: a layer left marked removing by a pass that stopped
+// before its direct read is kept, its mark cleared, once a chain
+// references it again; with no reference the removal goes on.
+func TestSharedLayerStuckRemovingIsSettled(t *testing.T) {
+	t.Parallel()
+
+	vol := &blockstoriov1alpha1.SharedVolume{
+		ObjectMeta: metav1.ObjectMeta{Name: "pvc-1-00000"},
+		Spec: blockstoriov1alpha1.SharedVolumeSpec{
+			SharedSpaceID: "san-a", ResourceDefinition: "pvc-1", Format: blockstoriov1alpha1.SharedVolumeFormatQcow2,
+			Top:   &blockstoriov1alpha1.SharedVolumeTop{ID: "0000000c", LVName: layer.LVName("0000000c"), PhysicalSizeKib: 4096},
+			Chain: []blockstoriov1alpha1.SharedChainEntry{{Layer: layer.ObjectName("san-a", "0000000a"), ID: "0000000a", LVName: layer.LVName("0000000a")}},
+		},
+	}
+
+	referenced := readyLayer("0000000a", blockstoriov1alpha1.SharedLayerPhaseReady)
+	referenced.Spec.Removing = true
+
+	unreferenced := readyLayer("0000000b", blockstoriov1alpha1.SharedLayerPhaseReady)
+	unreferenced.Spec.Removing = true
+
+	cli := layerClient(t, vol, referenced, unreferenced, readyLayer("0000000c", blockstoriov1alpha1.SharedLayerPhaseReady))
+
+	reconcileLayer(t, cli, "0000000a")
+
+	if item, ok := getLayer(t, cli, "0000000a"); !ok || item.Spec.Removing || !item.DeletionTimestamp.IsZero() {
+		t.Fatalf("a referenced layer: %+v", item)
+	}
+
+	reconcileLayer(t, cli, "0000000b")
+
+	if item, ok := getLayer(t, cli, "0000000b"); !ok || !item.Spec.RemoveConfirmed || item.DeletionTimestamp.IsZero() {
+		t.Fatalf("an unreferenced layer: %+v", item)
+	}
+}
+
 // 7.2: the controller drains a layer's releasing once the volume
 // confirmed the drop, and keeps the layer until then; a volume that is
 // gone confirms it.
