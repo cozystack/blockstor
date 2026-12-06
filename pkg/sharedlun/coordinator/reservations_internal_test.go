@@ -1888,7 +1888,10 @@ func TestTheNextCoordinatorFencesThePreviousOne(t *testing.T) {
 
 // M1 of review r4: a term that steps down ends the election run, the
 // Lease is released after coordinator.node was cleared, and the node
-// holds off before it stands again.
+// holds off before it stands again. The Lease keeps the default timings:
+// with short ones a renewal the scheduler delays loses the Lease, and the
+// term ends without the step-down this test is about. The run has no
+// timer of its own: it ends with the step-down or the test's timeout.
 func TestASteppedDownTermReleasesTheLease(t *testing.T) {
 	t.Parallel()
 
@@ -1898,20 +1901,14 @@ func TestASteppedDownTermReleasesTheLease(t *testing.T) {
 	})
 
 	cfg := w.coord.cfg
-	cfg.Timings = Timings{
-		LeaseDuration: time.Second, RenewDeadline: 800 * time.Millisecond, RetryPeriod: 100 * time.Millisecond,
-		HolderDeadline: 800 * time.Millisecond, CommandTimeout: 100 * time.Millisecond, Resync: 20 * time.Millisecond,
-		StepDownAfter: 100 * time.Millisecond,
-	}
+	cfg.Timings = DefaultTimings()
+	cfg.Timings.StepDownAfter, cfg.Timings.Resync = 100*time.Millisecond, 20*time.Millisecond
 	leases := kubefake.NewClientset().CoordinationV1()
 	e := &Elector{Config: cfg, Namespace: "ns", Leases: leases}
 
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-
-	err := e.runOnce(ctx)
-	if err != nil || ctx.Err() != nil {
-		t.Fatalf("the run must end with the term: %v %v", err, ctx.Err())
+	err := e.runOnce(t.Context())
+	if err != nil || t.Context().Err() != nil {
+		t.Fatalf("the run must end with the term: %v %v", err, t.Context().Err())
 	}
 
 	lease, err := leases.Leases("ns").Get(t.Context(), LeaseName(spaceID), metav1.GetOptions{})
