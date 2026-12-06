@@ -66,7 +66,7 @@ func (c *Coordinator) reconcileLayers(ctx context.Context, space *crdv1alpha1.Sh
 		}
 
 		if item.DeletionTimestamp.IsZero() {
-			err = c.freezeLayer(ctx, space, devs, item, lvs)
+			err = errors.Join(c.extendBase(ctx, space, devs, item, lvs), c.freezeLayer(ctx, space, devs, item, lvs))
 		} else {
 			err = c.removeLayer(ctx, space, devs, item, lvs)
 		}
