@@ -346,20 +346,34 @@ func (e *Exporter) Purge(ctx context.Context, rdName string, vn int32) (bool, er
 	return found, nil
 }
 
-// Records names the volumes the pod has records of: their daemons and
-// VDUSE devices.
-func (e *Exporter) Records(ctx context.Context) ([]string, error) {
+// Records is what the pod keeps records of.
+type Records struct {
+	// Volumes names the volumes: their daemons and VDUSE devices.
+	Volumes []string
+	// Layers is the images of the frozen layers the recorded graphs
+	// open (docs/shared-lun-snapshots.md C4, C5): what a revive opens,
+	// whether a daemon runs or not.
+	Layers map[string]bool
+}
+
+// Records reads what the pod keeps records of.
+func (e *Exporter) Records(ctx context.Context) (Records, error) {
 	list, err := e.QSD.List(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("list the volumes of the qsd pod: %w", err)
+		return Records{}, fmt.Errorf("list the volumes of the qsd pod: %w", err)
 	}
 
-	names := make([]string, 0, len(list))
+	out := Records{Volumes: make([]string, 0, len(list)), Layers: map[string]bool{}}
+
 	for i := range list {
-		names = append(names, list[i].Name)
+		out.Volumes = append(out.Volumes, list[i].Name)
+
+		for _, image := range list[i].Recorded {
+			out.Layers[image] = true
+		}
 	}
 
-	return names, nil
+	return out, nil
 }
 
 func (e *Exporter) status(ctx context.Context, rdName string, vn int32) (supervisor.Status, bool, error) {

@@ -73,6 +73,8 @@ type fakeThin struct {
 	cut *supervisor.CutStatus
 	// recordPasses is how many Purge calls still find the record.
 	recordPasses int
+	// recorded are the images of the graphs Records answers.
+	recorded []string
 	// records are the names Records answers.
 	records []string
 	// layers is what the pod says about the growth of the layers the
@@ -198,8 +200,16 @@ func (f *fakeThin) Purge(context.Context, string, int32) (bool, error) {
 	return false, nil
 }
 
-// Records lists the volume names the pod keeps records of.
-func (f *fakeThin) Records(context.Context) ([]string, error) { return f.records, nil }
+// Records lists the volume names the pod keeps records of and the
+// images of the graphs it recorded.
+func (f *fakeThin) Records(context.Context) (thin.Records, error) {
+	out := thin.Records{Volumes: f.records, Layers: map[string]bool{}}
+	for _, image := range f.recorded {
+		out.Layers[image] = true
+	}
+
+	return out, nil
+}
 
 // Allocation answers the allocation set for the image, and records the
 // read.

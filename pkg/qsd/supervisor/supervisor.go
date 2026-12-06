@@ -791,6 +791,11 @@ type Status struct {
 	// status of this version carries it (docs/shared-lun-snapshots.md
 	// S23).
 	Graph *Graph `json:"graph,omitempty"`
+	// Recorded is the images of the frozen layers of the recorded
+	// graph, bottom to top: what a revive opens, so the node keeps them
+	// mapped (docs/shared-lun-snapshots.md C4, C5). Empty for a standby
+	// or a teardown, which no revive brings back on the image.
+	Recorded []string `json:"recorded,omitempty"`
 	// Cut is the cut of the volume's switch, staged or recorded
 	// (docs/shared-lun-snapshots.md S24); nil when it has none.
 	Cut *CutStatus `json:"cut,omitempty"`
@@ -2107,7 +2112,7 @@ func (v *volume) status(ctx context.Context) Status {
 	v.mu.Unlock()
 
 	st.Kind, st.Graph, st.Cut, st.Merge = rec.kind(), orNoGraph(snap.graph), v.sup.cutOfRecord(&rec), snap.merge
-	st.Layers = snap.base.growth()
+	st.Layers, st.Recorded = snap.base.growth(), rec.recorded()
 
 	if handle != nil {
 		select {

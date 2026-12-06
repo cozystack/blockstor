@@ -184,6 +184,21 @@ type Record struct {
 	Staged *VolumeSpec `json:"staged,omitempty"`
 }
 
+// recorded is the images of the layers a revive opens under the image:
+// none for a standby or a teardown.
+func (r *Record) recorded() []string {
+	if r.Teardown || r.Standby != "" {
+		return nil
+	}
+
+	out := make([]string, 0, len(r.Spec.Backing))
+	for _, frozen := range r.Spec.Backing {
+		out = append(out, frozen.Image)
+	}
+
+	return out
+}
+
 // kind is the volume's kind as the status shows it.
 func (r *Record) kind() string {
 	switch {

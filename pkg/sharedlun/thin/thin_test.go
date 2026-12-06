@@ -21,6 +21,7 @@ package thin_test
 import (
 	"context"
 	"errors"
+	"maps"
 	"net/http"
 	"slices"
 	"testing"
@@ -396,3 +397,33 @@ func TestAllocationAsksThePod(t *testing.T) {
 }
 
 var errPodDown = errors.New("the pod is down")
+
+// C4, C5: the records name every volume and unite the layers of every
+// graph the pod recorded; the pod's failure is an error.
+func TestRecordsUniteThePodsGraphs(t *testing.T) {
+	t.Parallel()
+
+	exp, p := setup(t)
+	p.status[name] = supervisor.Status{Name: name, Recorded: []string{"/dev/san_a/bsl_0000000a", "/dev/san_a/bsl_0000000b"}}
+	p.status["other"] = supervisor.Status{Name: "other", Recorded: []string{"/dev/san_a/bsl_0000000d"}}
+
+	got, err := exp.Records(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	want := map[string]bool{"/dev/san_a/bsl_0000000a": true, "/dev/san_a/bsl_0000000b": true, "/dev/san_a/bsl_0000000d": true}
+	volumes := []string{name, "other"}
+	slices.Sort(volumes)
+	slices.Sort(got.Volumes)
+
+	if !maps.Equal(got.Layers, want) || !slices.Equal(got.Volumes, volumes) {
+		t.Fatalf("records %+v", got)
+	}
+
+	p.fail = errDown
+
+	if _, err := exp.Records(t.Context()); !errors.Is(err, errDown) {
+		t.Fatalf("err %v", err)
+	}
+}

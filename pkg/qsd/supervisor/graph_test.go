@@ -141,6 +141,45 @@ func TestReviveOpensTheRecordedChain(t *testing.T) {
 	}
 }
 
+// C4, C5: the status names the layers of the recorded graph, which a
+// revive opens, after a restart too; a teardown names none.
+func TestTheStatusNamesTheRecordedLayers(t *testing.T) {
+	r := newRig(t)
+	r.serveThenSnapshot()
+
+	if got := r.status().Recorded; !slices.Equal(got, []string{image}) {
+		t.Fatalf("recorded = %v", got)
+	}
+
+	r.reboot()
+
+	if got := r.status().Recorded; !slices.Equal(got, []string{image}) {
+		t.Fatalf("recorded after a reboot = %v", got)
+	}
+
+	r.w.setOpen(dmName, 1)
+	r.revoke()
+
+	if err := r.sup.Kill(context.Background(), name); err != nil {
+		t.Fatal(err)
+	}
+
+	if st := r.status(); st.Kind != supervisor.KindTeardown || len(st.Recorded) != 0 {
+		t.Fatalf("status of a teardown = %+v", st)
+	}
+}
+
+// C4, 7.2: a standby opens no layer, so its record keeps none mapped.
+func TestAStandbyNamesNoRecordedLayer(t *testing.T) {
+	r := newRig(t)
+	r.spec = r.snapshotted()
+	r.standby()
+
+	if st := r.status(); st.Kind != supervisor.KindStandby || len(st.Recorded) != 0 {
+		t.Fatalf("status of a standby = %+v", st)
+	}
+}
+
 // S23: a switch that fails, or whose graph does not read back as
 // recorded, quits the daemon and starts one on the record.
 func TestAFailedSwitchRevivesOnTheRecord(t *testing.T) {

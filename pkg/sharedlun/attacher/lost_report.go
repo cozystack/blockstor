@@ -129,7 +129,7 @@ func (a *Attacher) sweepLost(ctx context.Context, space *crdv1alpha1.SharedSpace
 func (a *Attacher) nodeDevices(ctx context.Context) ([]dm.Device, []string, error) {
 	var (
 		devices []dm.Device
-		records []string
+		records thin.Records
 		err     error
 	)
 
@@ -147,7 +147,7 @@ func (a *Attacher) nodeDevices(ctx context.Context) ([]dm.Device, []string, erro
 		}
 	}
 
-	return devices, records, nil
+	return devices, records.Volumes, nil
 }
 
 // leftovers is what this node has of space: the dm UUIDs of its devices

@@ -113,7 +113,7 @@ type Thin interface {
 	Kill(ctx context.Context, rdName string, vn int32) (bool, error)
 	Refuse(ctx context.Context, rdName string, vn int32) error
 	Purge(ctx context.Context, rdName string, vn int32) (bool, error)
-	Records(ctx context.Context) ([]string, error)
+	Records(ctx context.Context) (thin.Records, error)
 	Allocation(ctx context.Context, image string) (int64, error)
 }
 
@@ -259,7 +259,7 @@ func (a *Attacher) sweepLV(ctx context.Context, vgName string, devs []string, lo
 		return nil
 	}
 
-	kill, err := a.orphan(ctx, logical)
+	kill, err := a.orphan(ctx, vgName, logical)
 	if err != nil || !kill {
 		return err
 	}
@@ -283,8 +283,8 @@ func (a *Attacher) sweepLV(ctx context.Context, vgName string, devs []string, lo
 
 // orphan reports whether an active LV is mapped here without permission
 // and without a Resource of this node to account for it.
-func (a *Attacher) orphan(ctx context.Context, logical *vg.LVInfo) (bool, error) {
-	kill, frozen, err := a.frozenOrphan(ctx, logical)
+func (a *Attacher) orphan(ctx context.Context, vgName string, logical *vg.LVInfo) (bool, error) {
+	kill, frozen, err := a.frozenOrphan(ctx, vgName, logical)
 	if frozen || err != nil {
 		return kill, err
 	}

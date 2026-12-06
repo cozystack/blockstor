@@ -201,7 +201,7 @@ func (a *Attacher) unmapChain(ctx context.Context, sp *space, vol *crdv1alpha1.S
 		return nil
 	}
 
-	needed, err := a.heldLayers(ctx, sp.shared.Name, vol.Name)
+	needed, err := a.heldLayers(ctx, sp, vol.Name)
 	if err != nil {
 		return err
 	}
@@ -247,7 +247,7 @@ func (a *Attacher) unmapDropped(ctx context.Context, sp *space, vol *crdv1alpha1
 		return nil
 	}
 
-	needed, err := a.heldLayers(ctx, sp.shared.Name, "")
+	needed, err := a.heldLayers(ctx, sp, "")
 	if err != nil {
 		return err
 	}
@@ -270,8 +270,9 @@ func (a *Attacher) unmapDropped(ctx context.Context, sp *space, vol *crdv1alpha1
 
 // heldLayers reads the space's volumes directly and returns the LVs of
 // the chains of those this node holds (attach.nodes or releasing), but
-// for the volume called except.
-func (a *Attacher) heldLayers(ctx context.Context, spaceID, except string) (map[string]bool, error) {
+// for the volume called except, and the LVs of the graphs this node's
+// supervisor recorded (C4, C5).
+func (a *Attacher) heldLayers(ctx context.Context, sp *space, except string) (map[string]bool, error) {
 	var list crdv1alpha1.SharedVolumeList
 
 	err := a.Reader.List(ctx, &list)
@@ -279,11 +280,14 @@ func (a *Attacher) heldLayers(ctx context.Context, spaceID, except string) (map[
 		return nil, fmt.Errorf("list shared volumes: %w", err)
 	}
 
-	out := map[string]bool{}
+	out, err := a.recordedLayers(ctx, sp.vgName)
+	if err != nil {
+		return nil, err
+	}
 
 	for i := range list.Items {
 		held := &list.Items[i]
-		if held.Spec.SharedSpaceID != spaceID || held.Name == except ||
+		if held.Spec.SharedSpaceID != sp.shared.Name || held.Name == except ||
 			(!attach.InNodes(&held.Spec.Attach, a.Node) && !attach.Releasing(&held.Spec.Attach, a.Node)) {
 			continue
 		}
@@ -296,10 +300,37 @@ func (a *Attacher) heldLayers(ctx context.Context, spaceID, except string) (map[
 	return out, nil
 }
 
+// recordedLayers is the LVs of the VG vgName that a graph this node's
+// supervisor recorded opens: a revive opens them whatever the volumes'
+// chains say by then (C4, C5).
+func (a *Attacher) recordedLayers(ctx context.Context, vgName string) (map[string]bool, error) {
+	out := map[string]bool{}
+
+	if a.Thin == nil {
+		return out, nil
+	}
+
+	records, err := a.Thin.Records(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list the layers the qsd pod recorded: %w", err)
+	}
+
+	prefix := "/dev/" + vgName + "/"
+
+	for image := range records.Layers {
+		if name, ok := strings.CutPrefix(image, prefix); ok {
+			out[name] = true
+		}
+	}
+
+	return out, nil
+}
+
 // frozenOrphan reports whether a mapped frozen layer is mapped here with
-// no volume this node holds listing it (C4). ok is false for an LV that
-// is not a frozen layer.
-func (a *Attacher) frozenOrphan(ctx context.Context, logical *vg.LVInfo) (bool, bool, error) {
+// no volume this node holds listing it and no graph its supervisor
+// recorded opening it (C4). ok is false for an LV that is not a frozen
+// layer.
+func (a *Attacher) frozenOrphan(ctx context.Context, vgName string, logical *vg.LVInfo) (bool, bool, error) {
 	if !hasTagPrefix(logical, layer.TagLayerPrefix) {
 		return false, false, nil
 	}
@@ -322,7 +353,12 @@ func (a *Attacher) frozenOrphan(ctx context.Context, logical *vg.LVInfo) (bool, 
 		}
 	}
 
-	return true, true, nil
+	recorded, err := a.recordedLayers(ctx, vgName)
+	if err != nil {
+		return false, true, err
+	}
+
+	return !recorded[logical.Name], true, nil
 }
 
 func hasTagPrefix(lv *vg.LVInfo, prefix string) bool {

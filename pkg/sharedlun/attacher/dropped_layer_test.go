@@ -153,3 +153,87 @@ func TestTheKillOfAVolumeWithoutItsObjectUnmapsItsLayers(t *testing.T) {
 		t.Fatalf("a layer of the gone volume is still mapped: %v", e.lvm.Commands())
 	}
 }
+
+// 7.2, C4, C5, review r1 MINOR 16: a layer the chain dropped stays
+// mapped, on the writer and on a standby, while a graph the node's
+// supervisor recorded still opens it; it goes once no record does.
+func TestAChainThatShrinksKeepsTheLayersARecordOpens(t *testing.T) {
+	t.Parallel()
+
+	for name, writer := range map[string]bool{"writer": true, "standby": false} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			nodes, writerNode := []string{self}, self
+			if !writer {
+				nodes, writerNode = []string{other, self}, other
+			}
+
+			e, fake := newThinEnv(t, crdv1alpha1.SharedVolumeAttach{Epoch: 3, Nodes: nodes, WriterNode: writerNode})
+			chained(t, e)
+			dropped(e, false)
+
+			if !writer {
+				e.setReport(t, other, crdv1alpha1.ResourceSharedStatus{
+					ObservedEpoch: 3, State: crdv1alpha1.ResourceSharedStateActive, ImageOpenEpoch: opened(3),
+				})
+			}
+
+			fake.recorded = []string{"/dev/" + vgName + "/" + layer.LVName(layerD)}
+
+			if _, err := e.sync(t); err != nil {
+				t.Fatal(err)
+			}
+
+			// The chain is mapped: the sync went past the unmap.
+			if !e.lvm.MappedReadOnly(layer.LVName(layerB)) {
+				t.Fatalf("the chain is not mapped: %v", e.lvm.Commands())
+			}
+
+			if lv, _ := e.lvm.LV(layer.LVName(layerD)); !lv.Active {
+				t.Fatalf("a layer a record opens was unmapped: %v", e.lvm.Commands())
+			}
+
+			fake.recorded = nil
+
+			if _, err := e.sync(t); err != nil {
+				t.Fatal(err)
+			}
+
+			if lv, _ := e.lvm.LV(layer.LVName(layerD)); lv.Active {
+				t.Fatalf("the dropped layer is still mapped: %v", e.lvm.Commands())
+			}
+		})
+	}
+}
+
+// C4, review r1 MINOR 16: the sweep keeps a frozen layer no held volume
+// lists while a graph the node's supervisor recorded opens it, as a
+// revive would; a record in another VG does not keep it.
+func TestSweepKeepsALayerARecordOpens(t *testing.T) {
+	t.Parallel()
+
+	for image, keep := range map[string]bool{
+		"/dev/" + vgName + "/" + layer.LVName(layerD): true,
+		"/dev/san_b/" + layer.LVName(layerD):          false,
+	} {
+		t.Run(image, func(t *testing.T) {
+			t.Parallel()
+
+			e, fake := newThinEnv(t, crdv1alpha1.SharedVolumeAttach{Epoch: 3, Nodes: []string{self}, WriterNode: self})
+			chained(t, e)
+			dropped(e, false)
+
+			fake.recorded = []string{image}
+
+			err := e.att.Sweep(t.Context(), "san-a")
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if lv, _ := e.lvm.LV(layer.LVName(layerD)); lv.Active != keep {
+				t.Fatalf("layer %+v, want kept %v; commands %v", lv, keep, e.lvm.Commands())
+			}
+		})
+	}
+}
