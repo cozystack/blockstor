@@ -195,22 +195,24 @@ func (a *Attacher) refreshShort(ctx context.Context, sp *space, frozen *vg.LVInf
 // a merge's result may have dropped one from the chain before the pass
 // that unmaps it, and the release confirms the drop too (review r2
 // MINOR 1). Without the volume's object its chain is not known, and
-// every closed layer no held volume lists goes.
-func (a *Attacher) unmapChain(ctx context.Context, sp *space, vol *crdv1alpha1.SharedVolume) error {
+// every closed layer no held volume lists goes. It returns the layers
+// vol dropped that stay mapped (ownDrops): a release must not confirm
+// while one stays (review r3 M2, MINOR 1).
+func (a *Attacher) unmapChain(ctx context.Context, sp *space, vol *crdv1alpha1.SharedVolume) ([]string, error) {
 	if vol == nil {
-		_, err := a.unmapDropped(ctx, sp, nil)
-
-		return err
+		return a.unmapDropped(ctx, sp, nil)
 	}
 
 	dropped := droppedLayers(sp, vol)
-	if len(vol.Spec.Chain) == 0 && len(dropped) == 0 {
-		return nil
+	if len(dropped) == 0 && !slices.ContainsFunc(vol.Spec.Chain, func(e crdv1alpha1.SharedChainEntry) bool {
+		return sp.lvs[e.LVName].Active
+	}) {
+		return nil, nil
 	}
 
 	chains, recorded, err := a.heldSplit(ctx, sp, vol.Name)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	for _, entry := range slices.Backward(vol.Spec.Chain) {
@@ -220,13 +222,53 @@ func (a *Attacher) unmapChain(ctx context.Context, sp *space, vol *crdv1alpha1.S
 
 		err = a.lvm().LVDeactivate(ctx, sp.vgName, sp.devs, entry.LVName)
 		if err != nil {
-			return fmt.Errorf("deactivate the layer %s/%s: %w", sp.vgName, entry.LVName, err)
+			return nil, fmt.Errorf("deactivate the layer %s/%s: %w", sp.vgName, entry.LVName, err)
 		}
 	}
 
-	_, err = a.unmapUnheld(ctx, sp, dropped, chains, recorded)
+	kept, err := a.unmapUnheld(ctx, sp, dropped, chains, recorded)
+	if err != nil {
+		return nil, err
+	}
 
-	return err
+	return a.ownDrops(ctx, sp, vol, kept)
+}
+
+// ownDrops is the layers of kept that vol itself dropped from its chain:
+// those whose SharedLayer lists vol in releasing, on a direct read. Only
+// these hold vol's confirmation back; a layer another volume dropped,
+// open by that volume's daemon or opened by its recorded graph, is that
+// volume's to confirm (review r3 M3). Without vol every layer of kept
+// counts.
+func (a *Attacher) ownDrops(ctx context.Context, sp *space, vol *crdv1alpha1.SharedVolume, kept []string,
+) ([]string, error) {
+	if vol == nil || len(kept) == 0 {
+		return kept, nil
+	}
+
+	var list crdv1alpha1.SharedLayerList
+
+	err := a.Reader.List(ctx, &list)
+	if err != nil {
+		return nil, fmt.Errorf("list shared layers: %w", err)
+	}
+
+	var out []string
+
+	for i := range list.Items {
+		spec := &list.Items[i].Spec
+		if spec.SharedSpaceID != sp.shared.Name || !slices.Contains(kept, spec.LVName) {
+			continue
+		}
+
+		if slices.ContainsFunc(spec.Releasing, func(r crdv1alpha1.SharedLayerRelease) bool { return r.Volume == vol.Name }) {
+			out = append(out, spec.LVName)
+		}
+	}
+
+	slices.Sort(out)
+
+	return out, nil
 }
 
 // unmapDropped unmaps the frozen layers this node maps that no volume it

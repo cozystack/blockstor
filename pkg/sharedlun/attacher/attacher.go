@@ -470,28 +470,48 @@ func (a *Attacher) syncVolume(ctx context.Context, res *crdv1alpha1.Resource, sp
 
 	state.open = have.Open
 
+	// confirmed: the node's release is confirmed, nothing the volume
+	// dropped still mapped here (review r3 M2).
+	var confirmed bool
+
 	switch attach.Decide(vol, a.Node, have) {
 	case attach.Activate:
 		state.thinMapped = isThin
 
 		return state, a.activate(ctx, res, sp, logical, vn)
 	case attach.Release:
-		return state, a.release(ctx, res, sp, vol, lvName, vn, epoch, isThin)
+		confirmed, err = a.release(ctx, res, sp, vol, lvName, vn, epoch, isThin)
 	case attach.Kill:
-		return state, a.kill(ctx, res, sp, vol, lvName, vn, epoch, isThin)
+		confirmed, err = a.kill(ctx, res, sp, vol, lvName, vn, epoch, isThin)
 	case attach.Standby:
 		return a.syncStandby(ctx, res, sp, vol, logical, vn, state)
 	case attach.Keep, attach.Wait:
+		return a.syncKept(ctx, res, sp, vol, logical, vn, have.Mapped, state)
 	}
 
-	if have.Mapped {
+	state.released = state.released && confirmed
+
+	return state, err
+}
+
+// syncKept keeps what the node maps of a volume, or reports it idle.
+func (a *Attacher) syncKept(ctx context.Context, res *crdv1alpha1.Resource, sp *space, vol *crdv1alpha1.SharedVolume,
+	logical vg.LVInfo, vn int32, mapped bool, state volumeState,
+) (volumeState, error) {
+	if mapped {
 		// A mapping kept, or waiting to be let go, is not released.
 		state.released = false
 
 		return state, a.keep(ctx, res, sp, vol, logical, vn)
 	}
 
-	return state, a.reportIdle(ctx, res, vn, epoch, member)
+	// A node out of attach.nodes starts a pass as released.
+	member := !state.released
+
+	confirmed, err := a.reportIdle(ctx, res, sp, vol, vn, member)
+	state.released = state.released && confirmed
+
+	return state, err
 }
 
 // syncNoVolume handles a mapping no SharedVolume permits: the direct
@@ -500,7 +520,9 @@ func (a *Attacher) syncNoVolume(ctx context.Context, res *crdv1alpha1.Resource, 
 	have attach.Local, isThin bool, state volumeState,
 ) (volumeState, error) {
 	if have.Mapped {
-		return state, a.kill(ctx, res, sp, nil, lvName, vn, 0, isThin)
+		_, err := a.kill(ctx, res, sp, nil, lvName, vn, 0, isThin)
+
+		return state, err
 	}
 
 	state.released = true
@@ -576,23 +598,60 @@ func (a *Attacher) syncStandby(ctx context.Context, res *crdv1alpha1.Resource, s
 	}
 
 	if state.thinMapped {
-		return state, a.kill(ctx, res, sp, vol, logical.Name, vn, vol.Spec.Attach.Epoch, true)
+		_, err := a.kill(ctx, res, sp, vol, logical.Name, vn, vol.Spec.Attach.Epoch, true)
+
+		return state, err
 	}
 
-	return state, a.reportIdle(ctx, res, vn, vol.Spec.Attach.Epoch, true)
+	_, err := a.reportIdle(ctx, res, sp, vol, vn, true)
+
+	return state, err
 }
 
 // reportIdle reports a volume this node does not map; a node out of
-// attach.nodes has released it under epoch.
-func (a *Attacher) reportIdle(ctx context.Context, res *crdv1alpha1.Resource, vn int32, epoch int64, member bool) error {
+// attach.nodes has released it under the volume's epoch. A release or a
+// kill cut short after the top went leaves the chain to this pass: its
+// layers are unmapped before the release is confirmed (review r3 M2).
+// The bool says whether a node out of attach.nodes confirmed it.
+func (a *Attacher) reportIdle(ctx context.Context, res *crdv1alpha1.Resource, sp *space, vol *crdv1alpha1.SharedVolume,
+	vn int32, member bool,
+) (bool, error) {
 	prev := sharedOf(res, vn)
-	report := inactive(epoch, prev.ReleasedEpoch)
+	epoch := vol.Spec.Attach.Epoch
 
-	if !member {
-		report.ReleasedEpoch = max(prev.ReleasedEpoch, epoch)
+	if member {
+		return false, a.report(ctx, res, vn, inactive(epoch, prev.ReleasedEpoch), nil)
 	}
 
-	return a.report(ctx, res, vn, report, nil)
+	if prev.ReleasedEpoch >= epoch {
+		return true, a.report(ctx, res, vn, inactive(epoch, prev.ReleasedEpoch), nil)
+	}
+
+	return a.letGo(ctx, res, sp, vol, vn, epoch)
+}
+
+// letGo unmaps what the release of the volume left of its chain and
+// reports it inactive, the release confirmed under epoch unless a layer
+// the volume dropped stays mapped (review r3 M2, MINOR 1). The bool
+// says whether it confirmed.
+func (a *Attacher) letGo(ctx context.Context, res *crdv1alpha1.Resource, sp *space, vol *crdv1alpha1.SharedVolume,
+	vn int32, epoch int64,
+) (bool, error) {
+	prev := sharedOf(res, vn)
+
+	stays, err := a.unmapChain(ctx, sp, vol)
+	if err != nil {
+		return false, err
+	}
+
+	if len(stays) > 0 {
+		a.Log.Info("not confirming the release: a layer the volume dropped stays mapped",
+			"resource", res.Spec.ResourceDefinitionName, "volume", vn, "epoch", epoch, "layers", stays)
+
+		return false, a.report(ctx, res, vn, inactive(epoch, prev.ReleasedEpoch), nil)
+	}
+
+	return true, a.report(ctx, res, vn, inactive(epoch, max(prev.ReleasedEpoch, epoch)), nil)
 }
 
 // thinVolume reports whether a volume is thin: by its object, or by
@@ -1097,12 +1156,18 @@ func (a *Attacher) keepThin(ctx context.Context, res *crdv1alpha1.Resource, sp *
 		a.Log.Info("the qsd pod does not run the image", "resource", rdName, "volume", vn, "reason", usage.Blocked)
 	}
 
-	runs, err := a.runsTheGraph(ctx, sp, vol, &usage, &prev, "/dev/"+sp.vgName+"/"+logical.Name, rdName, vn)
-	if !runs || err != nil {
+	runs, held, err := a.runsTheGraph(ctx, sp, vol, &usage, &prev, "/dev/"+sp.vgName+"/"+logical.Name, rdName, vn)
+	if !runs || err != nil || (held && prev.State != crdv1alpha1.ResourceSharedStateActive) {
 		return err
 	}
 
 	report := activeReport(&prev, vol, vn, logical.SizeKib, &usage, allocatedKib)
+	if held {
+		// Only the epoch waits: the growth, the cut and the merge's
+		// progress go out under the epoch already confirmed (review r3
+		// M3).
+		report.ObservedEpoch, report.ImageOpenEpoch = prev.ObservedEpoch, prev.ImageOpenEpoch
+	}
 	// The job's reports, or before the job the base's estimate: one of
 	// them is empty.
 	report.Layers = append(layerReports(plan, &prev, &usage, refreshed), a.baseEstimate(ctx, sp, vol, &prev)...)
@@ -1117,31 +1182,36 @@ func (a *Attacher) keepThin(ctx context.Context, res *crdv1alpha1.Resource, sp *
 }
 
 // runsTheGraph says whether the writer's daemon runs the volume's
-// recorded graph, so that its report may name the epoch; once it does,
-// the layers the new graph dropped are unmapped before that report
-// (7.2, C17).
+// recorded graph, so that its report may go out; once it does, the
+// layers the new graph dropped are unmapped before that report (7.2,
+// C17). The second result holds the report's epoch back while a layer
+// the volume itself dropped stays mapped: naming the epoch would confirm
+// the drop (review r2 MINOR 2, r3 M3).
 func (a *Attacher) runsTheGraph(ctx context.Context, sp *space, vol *crdv1alpha1.SharedVolume,
 	usage *thin.Usage, prev *crdv1alpha1.ResourceSharedStatus, image, rdName string, vn int32,
-) (bool, error) {
+) (bool, bool, error) {
 	behind := graphBehind(usage, prev, image, topID(vol))
 	if behind != "" {
 		a.Log.Info("not reporting the epoch: the daemon does not run the recorded graph", "resource", rdName,
 			"volume", vn, "epoch", vol.Spec.Attach.Epoch, "reason", behind)
 
-		return false, nil
+		return false, false, nil
 	}
 
 	kept, err := a.unmapDropped(ctx, sp, vol)
-	if err != nil || len(kept) == 0 {
-		return err == nil, err
+	if err != nil {
+		return false, false, err
 	}
 
-	// The report would confirm the drop while the layer stays mapped
-	// (review r2 MINOR 2).
-	a.Log.Info("not reporting the epoch: a layer the chain dropped stays mapped", "resource", rdName,
-		"volume", vn, "epoch", vol.Spec.Attach.Epoch, "layers", kept)
+	stays, err := a.ownDrops(ctx, sp, vol, kept)
+	if err != nil || len(stays) == 0 {
+		return err == nil, false, err
+	}
 
-	return false, nil
+	a.Log.Info("not reporting the epoch: a layer the chain dropped stays mapped", "resource", rdName,
+		"volume", vn, "epoch", vol.Spec.Attach.Epoch, "layers", stays)
+
+	return true, true, nil
 }
 
 // graphBehind says why the writer's report must not name the volume's
@@ -1287,30 +1357,23 @@ func (a *Attacher) reportKilled(ctx context.Context, res *crdv1alpha1.Resource, 
 // needs are unmapped after the top and before the report (C17).
 func (a *Attacher) release(ctx context.Context, res *crdv1alpha1.Resource, sp *space, vol *crdv1alpha1.SharedVolume,
 	lvName string, vn int32, epoch int64, isThin bool,
-) error {
-	prev := sharedOf(res, vn)
-
+) (bool, error) {
 	// Thin: the device goes, then the daemon flushes, closes the image
 	// and exits (7.3); only then may the LV go and imageOpenEpoch with
 	// it.
 	if isThin && a.Thin != nil {
 		err := a.Thin.Detach(ctx, res.Spec.ResourceDefinitionName, vn)
 		if err != nil {
-			return fmt.Errorf("detach %s/%s: %w", sp.vgName, lvName, err)
+			return false, fmt.Errorf("detach %s/%s: %w", sp.vgName, lvName, err)
 		}
 	}
 
 	err := a.lvm().LVDeactivate(ctx, sp.vgName, sp.devs, lvName)
 	if err != nil {
-		return fmt.Errorf("deactivate %s/%s: %w", sp.vgName, lvName, err)
+		return false, fmt.Errorf("deactivate %s/%s: %w", sp.vgName, lvName, err)
 	}
 
-	err = a.unmapChain(ctx, sp, vol)
-	if err != nil {
-		return err
-	}
-
-	return a.report(ctx, res, vn, inactive(epoch, max(prev.ReleasedEpoch, epoch)), nil)
+	return a.letGo(ctx, res, sp, vol, vn, epoch)
 }
 
 // kill takes the mapping away from a node that was overruled (D23). An
@@ -1319,7 +1382,7 @@ func (a *Attacher) release(ctx context.Context, res *crdv1alpha1.Resource, sp *s
 // object is gone, names the chain unmapped with the top (C4, C17).
 func (a *Attacher) kill(ctx context.Context, res *crdv1alpha1.Resource, sp *space, vol *crdv1alpha1.SharedVolume,
 	lvName string, vn int32, epoch int64, isThin bool,
-) error {
+) (bool, error) {
 	prev := sharedOf(res, vn)
 
 	a.Log.Info("killing a mapping this node is not permitted", "resource", res.Spec.ResourceDefinitionName,
@@ -1342,7 +1405,7 @@ func (a *Attacher) kill(ctx context.Context, res *crdv1alpha1.Resource, sp *spac
 
 			reportErr := a.report(ctx, res, vn, &report, nil)
 
-			return errors.Join(fmt.Errorf("kill the export of %s/%s: %w", sp.vgName, lvName, err), reportErr)
+			return true, errors.Join(fmt.Errorf("kill the export of %s/%s: %w", sp.vgName, lvName, err), reportErr)
 		}
 	}
 
@@ -1353,7 +1416,7 @@ func (a *Attacher) kill(ctx context.Context, res *crdv1alpha1.Resource, sp *spac
 			ReleasedEpoch: prev.ReleasedEpoch,
 		}
 
-		return a.report(ctx, res, vn, &report, nil)
+		return true, a.report(ctx, res, vn, &report, nil)
 	}
 
 	if err != nil {
@@ -1364,15 +1427,10 @@ func (a *Attacher) kill(ctx context.Context, res *crdv1alpha1.Resource, sp *spac
 
 		reportErr := a.report(ctx, res, vn, &report, nil)
 
-		return errors.Join(fmt.Errorf("kill %s/%s: %w", sp.vgName, lvName, err), reportErr)
+		return true, errors.Join(fmt.Errorf("kill %s/%s: %w", sp.vgName, lvName, err), reportErr)
 	}
 
-	err = a.unmapChain(ctx, sp, vol)
-	if err != nil {
-		return err
-	}
-
-	return a.report(ctx, res, vn, inactive(epoch, max(prev.ReleasedEpoch, epoch)), nil)
+	return a.letGo(ctx, res, sp, vol, vn, epoch)
 }
 
 func inactive(epoch, releasedEpoch int64) *crdv1alpha1.ResourceSharedStatus {

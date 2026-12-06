@@ -25,6 +25,23 @@ func dropped(e *env, open bool) {
 	})
 }
 
+// droppedBy records D's SharedLayer with volume in releasing: the
+// volume whose chain dropped it (7.2).
+func droppedBy(t *testing.T, e *env, volume string) {
+	t.Helper()
+
+	err := e.cli.Create(t.Context(), &crdv1alpha1.SharedLayer{
+		ObjectMeta: metav1.ObjectMeta{Name: layer.ObjectName("san-a", layerD)},
+		Spec: crdv1alpha1.SharedLayerSpec{
+			SharedSpaceID: "san-a", ID: layerD, LVName: layer.LVName(layerD),
+			Releasing: []crdv1alpha1.SharedLayerRelease{{Volume: volume, SinceEpoch: 4}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 // 7.2, C17, review r1 M1: once the writer's daemon runs the new graph,
 // a layer the chain dropped is unmapped before the report that names
 // the epoch.
@@ -78,6 +95,7 @@ func TestTheWriterKeepsALayerTheGraphMayStillRead(t *testing.T) {
 
 			// A merge's result drops D under a new epoch.
 			dropped(e, tc.open)
+			droppedBy(t, e, volKey)
 			nextEpoch(t, e)
 			fake.graph = tc.graph
 
