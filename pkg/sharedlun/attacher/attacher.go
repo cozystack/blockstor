@@ -32,6 +32,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -91,6 +92,10 @@ type Attacher struct {
 	// without asking for the image (attach.DrainsWait); DefaultDrainAfter
 	// when zero.
 	DrainAfter time.Duration
+	// Guard orders the orphan sweep against this node's syncs: a sync
+	// holds it shared, a sweep alone, so no grant a sync maps falls
+	// between the sweep's read and its kill (D23). nil orders nothing.
+	Guard *sync.RWMutex
 	// Now is the clock; time.Now when nil.
 	Now func() time.Time
 	// Log is the logger.
@@ -142,6 +147,11 @@ type space struct {
 // Sync brings this node's mappings of res's volumes in line with the
 // attach values, and reports.
 func (a *Attacher) Sync(ctx context.Context, res *crdv1alpha1.Resource) (Result, error) {
+	if a.Guard != nil {
+		a.Guard.RLock()
+		defer a.Guard.RUnlock()
+	}
+
 	sp, err := a.spaceOf(ctx, res)
 	if err != nil {
 		return Result{}, err
@@ -210,8 +220,14 @@ type volumeState struct {
 // permits and no Resource of this node accounts for (D23): left by a
 // node whose Resource was deleted while it was away, or by a crash
 // between a map and its report. It must run only after the informers
-// synced; every decision rests on a direct read.
+// synced; every decision rests on a direct read, and no sync runs
+// between a decision and its kill.
 func (a *Attacher) Sweep(ctx context.Context, spaceID string) error {
+	if a.Guard != nil {
+		a.Guard.Lock()
+		defer a.Guard.Unlock()
+	}
+
 	var shared crdv1alpha1.SharedSpace
 
 	err := a.Client.Get(ctx, client.ObjectKey{Name: spaceID}, &shared)

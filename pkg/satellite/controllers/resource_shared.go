@@ -175,7 +175,8 @@ func sharedAttacher(cli client.Client, cfg *Config) *attacher.Attacher {
 
 	return &attacher.Attacher{
 		Node: cfg.NodeName, Client: cli, Reader: reader, LVM: cfg.SharedLVM, Devices: cfg.SharedDevices,
-		Exec: sharedExec(cfg), Thin: thinPath(cfg), DM: sharedMapper(cfg), Log: log.Log.WithName("shared-attach"),
+		Exec: sharedExec(cfg), Thin: thinPath(cfg), DM: sharedMapper(cfg), Guard: cfg.SharedGuard,
+		Log: log.Log.WithName("shared-attach"),
 	}
 }
 

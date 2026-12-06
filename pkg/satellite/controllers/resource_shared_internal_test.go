@@ -214,3 +214,19 @@ func TestThinPathFollowsTheQSDStateDir(t *testing.T) {
 		t.Fatal("no thin path with a qsd pod")
 	}
 }
+
+// D23, review r1 MINOR 17: the reconciler's attacher and the sweep's
+// share one guard, made once before the reconcilers copy the config.
+func TestTheSweepAndTheSyncsShareTheGuard(t *testing.T) {
+	t.Parallel()
+
+	cfg := &Config{}
+	wireSharedDefaults(cfg)
+
+	copied := *cfg
+
+	sweeper, syncer := sharedAttacher(nil, cfg), sharedAttacher(nil, &copied)
+	if sweeper.Guard == nil || sweeper.Guard != syncer.Guard {
+		t.Fatalf("guards %p and %p", sweeper.Guard, syncer.Guard)
+	}
+}

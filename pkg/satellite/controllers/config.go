@@ -20,6 +20,7 @@ package controllers
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"k8s.io/client-go/tools/events"
@@ -169,6 +170,11 @@ type Config struct {
 	// SharedDevices finds a shared space's PVs on this node. Production
 	// wires vg.SysfsDevices over Exec.
 	SharedDevices member.Devices
+
+	// SharedGuard orders the shared orphan sweep against the syncs of
+	// the shared replicas (attacher.Attacher.Guard). NewManager makes
+	// one; nil orders nothing.
+	SharedGuard *sync.RWMutex
 
 	// ProbeHost lists what a probe of a pool's backing reads of the host
 	// (docs/storage-pool-lost.md 4.4); nil means dmsetup, losetup and

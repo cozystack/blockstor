@@ -20,6 +20,7 @@ package controllers
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -50,6 +51,10 @@ const sharedRunnerInterval = 10 * time.Second
 func wireSharedDefaults(cfg *Config) {
 	if cfg.SharedLVM == nil {
 		cfg.SharedLVM = &vg.Commands{Exec: cfg.Exec}
+	}
+
+	if cfg.SharedGuard == nil {
+		cfg.SharedGuard = &sync.RWMutex{}
 	}
 
 	if cfg.SharedDevices == nil {
