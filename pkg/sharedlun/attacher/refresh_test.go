@@ -30,7 +30,8 @@ func (m mappings) Run(_ context.Context, name string, args ...string) ([]byte, e
 // S25, growth before the release: a frozen layer this node maps already
 // is refreshed before the top is mapped over it when its mapping is
 // shorter than the LV in the metadata; one that is not, one a merge
-// holds writable, and a killed one are left alone.
+// holds writable, and a killed one are left alone; a killed one is
+// unmapped.
 func TestAShortMappingOfAFrozenLayerIsRefreshed(t *testing.T) {
 	t.Parallel()
 
@@ -66,6 +67,12 @@ func TestAShortMappingOfAFrozenLayerIsRefreshed(t *testing.T) {
 
 		if (refreshA >= 0) != tc.refresh || (tc.refresh && refreshA > top) || commandIndex(e.lvm, "lvchange --refresh "+layerB) >= 0 {
 			t.Fatalf("%s: commands %v", tc.name, e.lvm.Commands())
+		}
+
+		// A killed layer no daemon holds open is unmapped, not left
+		// mapped under the graph (review r1 B1).
+		if unmapped := commandIndex(e.lvm, "lvchange -an "+lvName); (unmapped >= 0) != tc.killed {
+			t.Fatalf("%s: unmapped %v: commands %v", tc.name, unmapped >= 0, e.lvm.Commands())
 		}
 	}
 }
