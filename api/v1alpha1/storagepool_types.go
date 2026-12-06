@@ -108,6 +108,12 @@ type StoragePoolSpec struct {
 // (docs/storage-pool-lost.md 4.4).
 const AnnotationProbeRequested = "blockstor.org/probe-requested"
 
+// ProbeHangs starts a probe's unknown when a read of the storage did not
+// return: the label read of a device, a command on the backing, or the
+// probe as a whole. Such a LUN neither answers nor has failed yet, so
+// `sp lost` tells the operator what to wait for rather than what to fix.
+const ProbeHangs = "a read of the storage does not return: "
+
 // StorageLost is the record of an `sp lost` call.
 type StorageLost struct {
 	// at is when the storage was declared lost.

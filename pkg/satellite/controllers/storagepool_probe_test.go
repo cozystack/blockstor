@@ -240,6 +240,12 @@ func TestASharedProbeReadsTheLabelsAfresh(t *testing.T) {
 				t.Fatalf("probe %+v", probe)
 			}
 
+			// A label read that hangs is told apart from every other
+			// unknown, so that `sp lost` says what to wait for.
+			if tc.unknown && !strings.HasPrefix(probe.Unknown, blockstoriov1alpha1.ProbeHangs+"the PV label read of [/dev/sdd]") {
+				t.Fatalf("a hanging label read answers %q", probe.Unknown)
+			}
+
 			want := []string{"device-mapper device san_a-pvc1", "device-mapper device bs-pvc2"}
 			if !slices.Equal(probe.Active, want) {
 				t.Fatalf("active %q, want %q", probe.Active, want)

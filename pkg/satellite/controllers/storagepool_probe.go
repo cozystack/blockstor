@@ -64,7 +64,16 @@ func (r *StoragePoolReconciler) answerProbe(ctx context.Context, pool *blockstor
 		return false
 	}
 
-	probe := r.probes.run(ctx, pool.Name, r.probeWait(), func(ctx context.Context) blockstoriov1alpha1.PoolProbe {
+	key, what := pool.Name, "the pool"
+	if apiv1.IsSharedPoolKind(pool.Spec.ProviderKind) {
+		// Every pool of a space on this node reads the same LUN: one
+		// probe of it that hangs answers the others at once, instead
+		// of each waiting its own bound in turn on the pool worker.
+		key = "shared space " + pool.Spec.SharedSpaceID
+		what = key
+	}
+
+	probe := r.probes.run(ctx, key, what, r.probeWait(), func(ctx context.Context) blockstoriov1alpha1.PoolProbe {
 		if apiv1.IsSharedPoolKind(pool.Spec.ProviderKind) {
 			return r.probeShared(ctx, pool)
 		}
@@ -99,25 +108,26 @@ func (r *StoragePoolReconciler) probeWait() time.Duration {
 // return even once killed, a `vgs` in uninterruptible sleep on a LUN
 // that stopped answering, then holds neither the pool worker nor the
 // pool checks behind it, and the probe answers unknown, which refuses
-// the call. While it has not returned, no second probe of the pool is
-// started and a new request is answered unknown at once: the late answer
-// of the first would be a report taken before the request. The zero
-// value is ready to use.
+// the call. While it has not returned, no second probe of its key (a
+// pool, or a shared space) is started and a new request is answered
+// unknown at once: the late answer of the first would be a report taken
+// before the request. The zero value is ready to use.
 type probeRuns struct {
 	mu       sync.Mutex
 	inflight map[string]time.Time
 }
 
-func (p *probeRuns) run(ctx context.Context, pool string, wait time.Duration,
+func (p *probeRuns) run(ctx context.Context, key, what string, wait time.Duration,
 	probe func(context.Context) blockstoriov1alpha1.PoolProbe,
 ) blockstoriov1alpha1.PoolProbe {
 	p.mu.Lock()
 
-	if since, busy := p.inflight[pool]; busy {
+	if since, busy := p.inflight[key]; busy {
 		p.mu.Unlock()
 
 		return blockstoriov1alpha1.PoolProbe{
-			Unknown: "a probe of the pool started at " + since.UTC().Format(time.RFC3339) + " has not returned",
+			Unknown: blockstoriov1alpha1.ProbeHangs + "a probe of " + what + " started at " +
+				since.UTC().Format(time.RFC3339) + " has not returned",
 		}
 	}
 
@@ -125,7 +135,7 @@ func (p *probeRuns) run(ctx context.Context, pool string, wait time.Duration,
 		p.inflight = map[string]time.Time{}
 	}
 
-	p.inflight[pool] = time.Now()
+	p.inflight[key] = time.Now()
 	p.mu.Unlock()
 
 	probeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), wait)
@@ -134,11 +144,15 @@ func (p *probeRuns) run(ctx context.Context, pool string, wait time.Duration,
 	go func() {
 		defer cancel()
 
-		done <- probe(probeCtx)
+		answer := probe(probeCtx)
 
+		// Free the key before the answer is taken: the next request,
+		// on this pool or another of its space, then probes afresh.
 		p.mu.Lock()
-		delete(p.inflight, pool)
+		delete(p.inflight, key)
 		p.mu.Unlock()
+
+		done <- answer
 	}()
 
 	timer := time.NewTimer(wait)
@@ -152,7 +166,8 @@ func (p *probeRuns) run(ctx context.Context, pool string, wait time.Duration,
 	}
 
 	return blockstoriov1alpha1.PoolProbe{
-		Unknown: "the probe has not returned within " + wait.String() + " (a command on the backing hangs)",
+		Unknown: blockstoriov1alpha1.ProbeHangs + "the probe has not returned within " + wait.String() +
+			" (a command on the backing hangs)",
 	}
 }
 
@@ -284,7 +299,7 @@ func (r *StoragePoolReconciler) probeShared(ctx context.Context, pool *blockstor
 	case err != nil:
 		probe.Unknown = err.Error()
 	case len(stuck) > 0:
-		probe.Unknown = fmt.Sprintf("the PV label read of %v did not return", stuck)
+		probe.Unknown = blockstoriov1alpha1.ProbeHangs + fmt.Sprintf("the PV label read of %v did not return", stuck)
 	default:
 		r.readSpaceVG(ctx, &space, found, &probe)
 	}
