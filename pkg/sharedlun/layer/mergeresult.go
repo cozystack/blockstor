@@ -64,7 +64,9 @@ func (m *Merge) dropped() string {
 // records match, and the writes before it are harmless (a snapshot of C
 // reads the same from H, a stale releasing drains); once it is written,
 // the flow finishes O's backing whatever moved the epoch since
-// (finishResult).
+// (finishResult). Until O's backing is H, the chain [.., H, O] does not
+// match the backing links, and a take or a restore of the volume is
+// refused for that pass and retried (review r2 MINOR 7).
 func recordResult(ctx context.Context, shared store.SharedStore, vol *crdv1alpha1.SharedVolume, m *Merge) error {
 	if m.Kind == crdv1alpha1.SharedVolumeMergeCommit {
 		err := repointSnapshots(ctx, shared, m.Into, m.Layer)

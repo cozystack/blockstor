@@ -274,8 +274,12 @@ func layerReports(plan *mergePlan, prev *crdv1alpha1.ResourceSharedStatus, usage
 // metadata of that many clusters by Q3's formula. The coordinator
 // extends H to it, up to the volume's cap, and the controller writes
 // spec.merge only then. C is frozen, so an estimate once reported is
-// kept rather than read again. A read that fails is logged and the
-// report goes without it: the merge waits, the volume does not.
+// kept rather than read again; the one kept is the last reported for H,
+// which may be a previous merge's into the same H. That one asked for
+// less than H holds now, so the error is an estimate too low, which the
+// growth round trip of the job covers (review r2 MINOR 5). A read that
+// fails is logged and the report goes without it: the merge waits, the
+// volume does not.
 func (a *Attacher) baseEstimate(ctx context.Context, sp *space, vol *crdv1alpha1.SharedVolume,
 	prev *crdv1alpha1.ResourceSharedStatus,
 ) []crdv1alpha1.ResourceSharedLayerStatus {

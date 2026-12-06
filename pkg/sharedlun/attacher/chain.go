@@ -238,7 +238,11 @@ func (a *Attacher) unmapChain(ctx context.Context, sp *space, vol *crdv1alpha1.S
 // lists them, because a daemon has one open or a recorded graph opens
 // it: a report must not confirm the drop while one stays (review r2
 // MINOR 2). The direct read of the held chains is made only when there
-// is a candidate.
+// is a candidate. That read is not ordered with the pass of another
+// volume granted the same layer meanwhile: its map may find the layer
+// active just before this unmap deactivates it. That volume is still
+// Activating then, its daemon not yet open on the layer, and its next
+// pass maps its chain again (review r2 MINOR 3).
 func (a *Attacher) unmapDropped(ctx context.Context, sp *space, vol *crdv1alpha1.SharedVolume) ([]string, error) {
 	dropped := droppedLayers(sp, vol)
 	if len(dropped) == 0 {
