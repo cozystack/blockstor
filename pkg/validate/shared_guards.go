@@ -254,14 +254,20 @@ func SharedReplicaCreate(replica *apiv1.Resource, pool *apiv1.StoragePool, stack
 // of a definition whose shared volumes already exist in another space or
 // format: a restore creates them before any replica (S10), so there is
 // no sibling to compare with. A definition without shared volumes passes.
+// A live volume elsewhere is named before one being deleted: waiting for
+// the deletion would not let the replica in (review r4 MINOR 9).
 func SharedVolumesInPool(pool *apiv1.StoragePool, vols []crdv1alpha1.SharedVolume) error {
+	var deleting *crdv1alpha1.SharedVolume
+
 	for i := range vols {
 		vol := &vols[i]
 
 		switch {
 		case volumeInPool(vol, pool):
 		case vol.DeletionTimestamp != nil:
-			return deletingVolume(vol)
+			if deleting == nil {
+				deleting = vol
+			}
 		case pool == nil:
 			return fmt.Errorf("%w: shared volume %s is in shared space %s, the new replica names no pool",
 				ErrSharedPoolMix, vol.Name, vol.Spec.SharedSpaceID)
@@ -269,6 +275,10 @@ func SharedVolumesInPool(pool *apiv1.StoragePool, vols []crdv1alpha1.SharedVolum
 			return fmt.Errorf("%w: shared volume %s is %s in %q, the new replica %s in %q", ErrSharedPoolMix,
 				vol.Name, vol.Spec.Format, vol.Spec.SharedSpaceID, pool.ProviderKind, pool.SharedSpaceID)
 		}
+	}
+
+	if deleting != nil {
+		return deletingVolume(deleting)
 	}
 
 	return nil

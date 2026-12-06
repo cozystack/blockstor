@@ -305,4 +305,13 @@ func TestSharedVolumesInPool(t *testing.T) {
 	if err := checks["a deleted one"].err; err == nil || !strings.Contains(err.Error(), "being deleted") {
 		t.Errorf("a deleted volume is not named so: %v", err)
 	}
+
+	// Review r4 MINOR 9: a live volume elsewhere wins over one being
+	// deleted, in either order.
+	mixed := append(deleting(vol("san-b", raw)), vol("san-a", qcow2)...)
+	for _, vols := range [][]crdv1alpha1.SharedVolume{mixed, {mixed[1], mixed[0]}} {
+		if err := validate.SharedVolumesInPool(&san, vols); err == nil || strings.Contains(err.Error(), "being deleted") {
+			t.Errorf("a live volume elsewhere is not named first: %v", err)
+		}
+	}
 }
