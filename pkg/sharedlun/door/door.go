@@ -408,17 +408,19 @@ func Activate(ctx context.Context, st store.Store, rdName, node string, opts att
 }
 
 // beforeGrant is what a grant of vol on node waits for or is refused by
-// before the gate's write: a chain without a layer left writable, and no
-// merge when the grant would leave two nodes.
+// before the gate's write: no merge when the grant would leave two
+// nodes, then a chain without a layer left writable. The cancel comes
+// first: a merge's layer stays writable until the coordinator lowers it
+// after the records are gone, and is returned before a new grant (S5).
 func beforeGrant(ctx context.Context, vols store.SharedStore, vol *crdv1alpha1.SharedVolume, node string,
 	reports attach.Reports, opts attach.Options, observeBy time.Time,
 ) error {
-	err := grantable(ctx, vols, vol)
+	err := cancelForJoin(ctx, vols, vol, node, reports, opts, mergeCancelBy(observeBy))
 	if err != nil {
 		return err
 	}
 
-	return cancelForJoin(ctx, vols, vol, node, reports, opts, mergeCancelBy(observeBy))
+	return grantable(ctx, vols, vol)
 }
 
 // grantable refuses a grant of a volume whose chain holds a layer the

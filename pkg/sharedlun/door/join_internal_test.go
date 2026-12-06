@@ -141,3 +141,46 @@ func TestOnlyAJoinCancelsAMerge(t *testing.T) {
 		t.Fatalf("a first attach cancelled the merge: %v", err)
 	}
 }
+
+// S5, review r1 MINOR 3: a join cancels the merge first and checks the
+// chain after, so a layer the merge left writable refuses the grant
+// until the coordinator lowers it, and that refusal does not hold the
+// cancel back.
+func TestAJoinChecksTheChainAfterTheCancel(t *testing.T) {
+	t.Parallel()
+
+	reports := attach.Reports{"n1": {Node: "n1", Online: true, Present: true, NodeExists: true, InUse: true}}
+
+	st := joinStore(t, false)
+
+	permit := func(permission crdv1alpha1.SharedLayerPermission) {
+		err := st.SharedLayers().PatchStatus(t.Context(), "san-a.0000000b", func(s *crdv1alpha1.SharedLayerStatus) {
+			s.Permission = permission
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	permit(crdv1alpha1.SharedLayerPermissionReadWrite)
+
+	vol := joinVolume(t, st)
+
+	err := beforeGrant(t.Context(), st, &vol, "n2", reports, joinOpts(), time.Now())
+	if !errors.Is(err, attach.ErrNotReady) {
+		t.Fatalf("join over a writable layer: %v", err)
+	}
+
+	if got := joinVolume(t, st); got.Spec.Merge != nil {
+		t.Fatalf("the merge was not cancelled before the chain was checked: %+v", got.Spec.Merge)
+	}
+
+	permit(crdv1alpha1.SharedLayerPermissionRead)
+
+	vol = joinVolume(t, st)
+
+	err = beforeGrant(t.Context(), st, &vol, "n2", reports, joinOpts(), time.Now())
+	if err != nil {
+		t.Fatalf("join once the layer is read-only: %v", err)
+	}
+}
