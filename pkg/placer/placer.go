@@ -448,6 +448,11 @@ func (p *Placer) buildPlan(ctx context.Context, rdName string, filter *apiv1.Aut
 
 	candidates = p.pinRestoreCopyPools(ctx, rdName, candidates)
 
+	candidates, err = p.keepSharedVolumePools(ctx, rdName, candidates)
+	if err != nil {
+		return nil, err
+	}
+
 	return p.assemblePlan(ctx, rdName, filter, candidates, requiredKib, gates)
 }
 

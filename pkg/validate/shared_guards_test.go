@@ -40,6 +40,42 @@ func guardPools() []apiv1.StoragePool {
 	}
 }
 
+// S10, review r2 M11: an autoplace of a definition whose shared volumes
+// exist must reach a pool of their space and format.
+func TestAutoplaceIntoVolumes(t *testing.T) {
+	t.Parallel()
+
+	pools := guardPools()
+
+	vol := func(space string, format crdv1alpha1.SharedVolumeFormat) []crdv1alpha1.SharedVolume {
+		return []crdv1alpha1.SharedVolume{{Spec: crdv1alpha1.SharedVolumeSpec{SharedSpaceID: space, Format: format}}}
+	}
+
+	raw, qcow2 := crdv1alpha1.SharedVolumeFormatRaw, crdv1alpha1.SharedVolumeFormatQcow2
+	byName := func(names ...string) *apiv1.AutoSelectFilter { return &apiv1.AutoSelectFilter{StoragePoolList: names} }
+	byKind := &apiv1.AutoSelectFilter{ProviderList: []string{apiv1.StoragePoolKindSharedLVMQcow2}}
+
+	for name, tc := range map[string]struct {
+		filter *apiv1.AutoSelectFilter
+		vols   []crdv1alpha1.SharedVolume
+		want   error
+	}{
+		"no volumes":                {byName("thin"), nil, nil},
+		"raw into its space":        {byName("san"), vol("san-a", raw), nil},
+		"raw into another space":    {byName("san"), vol("san-c", raw), validate.ErrSharedPoolMix},
+		"qcow2 into its pool":       {byName("san-thin"), vol("san-a", qcow2), nil},
+		"qcow2 by kind":             {byKind, vol("san-a", qcow2), nil},
+		"qcow2 into the raw pool":   {byName("san"), vol("san-a", qcow2), validate.ErrSharedPoolMix},
+		"into a local pool":         {byName("thin"), vol("san-a", raw), validate.ErrSharedPoolMix},
+		"into what the filter lets": {&apiv1.AutoSelectFilter{}, vol("san-a", raw), validate.ErrSharedPoolMix},
+	} {
+		err := validate.AutoplaceIntoVolumes(tc.filter, pools, tc.vols)
+		if !errors.Is(err, tc.want) || (tc.want == nil && err != nil) {
+			t.Errorf("%s: got %v, want %v", name, err, tc.want)
+		}
+	}
+}
+
 func replica(node, pool string, flags ...string) apiv1.Resource {
 	return apiv1.Resource{Name: "pvc", NodeName: node, Props: map[string]string{apiv1.KeyStorPoolName: pool}, Flags: flags}
 }
