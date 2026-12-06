@@ -213,18 +213,69 @@ func TestTakeOfAVolumeWithoutATop(t *testing.T) {
 	}
 }
 
+// S25: a take of a volume with a merge cancels the merge (epoch +1) and
+// asks for nothing while the merge's records stand.
+func TestATakeCancelsAMergeFirst(t *testing.T) {
+	t.Parallel()
+
+	st := setup(t, func(v *crdv1alpha1.SharedVolume) {
+		v.Spec.Chain = []crdv1alpha1.SharedChainEntry{{Layer: layer.ObjectName(space, idB), ID: idB, LVName: layer.LVName(idB)}}
+		v.Spec.Merge = &crdv1alpha1.SharedVolumeMerge{Kind: crdv1alpha1.SharedVolumeMergeStream, Layer: idB, Into: idA}
+	})
+
+	err := st.SharedLayers().Create(t.Context(), &crdv1alpha1.SharedLayer{
+		ObjectMeta: metav1.ObjectMeta{Name: layer.ObjectName(space, idB)},
+		Spec: crdv1alpha1.SharedLayerSpec{
+			SharedSpaceID: space, ID: idB, LVName: layer.LVName(idB), VirtualSizeKib: 1 << 20,
+			Merge: &crdv1alpha1.SharedLayerMerge{Volume: vname, Node: "node-a", Epoch: 3, Role: crdv1alpha1.SharedLayerMergeRoleStreamed},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	vol := volume(t, st)
+	epoch := vol.Spec.Attach.Epoch
+
+	plan, err := take.NewPlan(&vol, ids())
+	if err != nil {
+		t.Fatalf("plan: %v", err)
+	}
+
+	for range 2 {
+		res, err := step(t, st, plan)
+		if err != nil || res.Done {
+			t.Fatalf("%+v, %v", res, err)
+		}
+	}
+
+	if vol = volume(t, st); vol.Spec.Merge != nil || vol.Spec.NextTop != nil || vol.Spec.Attach.Epoch != epoch+1 {
+		t.Fatalf("volume %+v", vol.Spec)
+	}
+
+	_, err = st.SharedLayers().Update(t.Context(), layer.ObjectName(space, idB), func(l *crdv1alpha1.SharedLayer) (bool, error) {
+		l.Spec.Merge = nil
+
+		return true, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = step(t, st, plan)
+	if err != nil || volume(t, st).Spec.NextTop == nil {
+		t.Fatalf("the take did not go on once the records went: %v, %+v", err, volume(t, st).Spec)
+	}
+}
+
 // S7, S23: refused while attached on two nodes, or while another next
-// top or a merge is pending.
+// top is pending.
 func TestTakeRefusals(t *testing.T) {
 	t.Parallel()
 
 	for name, mutate := range map[string]func(*crdv1alpha1.SharedVolume){
 		"attached on two nodes": func(v *crdv1alpha1.SharedVolume) {
 			v.Spec.Attach = crdv1alpha1.SharedVolumeAttach{Epoch: 3, Nodes: []string{"node-a", "node-b"}, WriterNode: "node-a"}
-		},
-		"merging": func(v *crdv1alpha1.SharedVolume) {
-			v.Spec.Chain = []crdv1alpha1.SharedChainEntry{{Layer: layer.ObjectName(space, idB), ID: idB, LVName: layer.LVName(idB)}}
-			v.Spec.Merge = &crdv1alpha1.SharedVolumeMerge{Kind: crdv1alpha1.SharedVolumeMergeStream, Layer: idB, Into: idA}
 		},
 	} {
 		st := setup(t, mutate)

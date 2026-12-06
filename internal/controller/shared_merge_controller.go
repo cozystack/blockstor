@@ -46,6 +46,8 @@ type SharedMergeReconciler struct {
 	Shared store.SharedStore
 	// Store reads the reports of the volume's nodes.
 	Store store.Store
+	// Now is the clock the holds are compared with; nil means time.Now.
+	Now func() time.Time
 }
 
 // sharedMergePoll is how often a volume with merge records is looked at
@@ -74,7 +76,7 @@ func (r *SharedMergeReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return ctrl.Result{}, err
 	}
 
-	state, err := layer.StepMerge(ctx, r.Shared, reports, merge)
+	state, err := layer.StepMerge(ctx, r.Shared, reports, merge, r.now())
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -88,6 +90,14 @@ func (r *SharedMergeReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	}
 
 	return ctrl.Result{RequeueAfter: sharedMergePoll}, nil
+}
+
+func (r *SharedMergeReconciler) now() time.Time {
+	if r.Now != nil {
+		return r.Now()
+	}
+
+	return time.Now()
 }
 
 // reports are the reports of the volume's nodes; none once the volume is

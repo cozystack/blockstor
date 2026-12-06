@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -97,16 +98,20 @@ func Restore(ctx context.Context, shared store.SharedStore, from string, target 
 	}
 
 	refused := fmt.Errorf("%w: %w", ErrRestoreRefused, err)
-	if !created {
-		return refused
+
+	var undoErr error
+	if created {
+		undoErr = shared.SharedVolumes().Delete(ctx, name)
+		if errors.Is(undoErr, store.ErrNotFound) {
+			undoErr = nil
+		}
 	}
 
-	undoErr := shared.SharedVolumes().Delete(ctx, name)
-	if errors.Is(undoErr, store.ErrNotFound) {
-		undoErr = nil
-	}
+	// A merge that holds the chain for another volume is cancelled and
+	// kept off it until the retry (S25, HolderPending).
+	cancelErr := layer.CancelForHolder(ctx, shared, chain, name, time.Now().Add(layer.MergeHoldFor))
 
-	return errors.Join(refused, undoErr)
+	return errors.Join(refused, undoErr, cancelErr)
 }
 
 // chainOf is the chain of a volume restored from src: the layers below

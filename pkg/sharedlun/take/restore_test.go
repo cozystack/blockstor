@@ -21,6 +21,7 @@ package take_test
 import (
 	"errors"
 	"testing"
+	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -136,6 +137,60 @@ func TestRestoreRefusals(t *testing.T) {
 
 	if _, err := st.SharedVolumes().Get(t.Context(), restored); err != nil {
 		t.Fatalf("a foreign volume was deleted: %v", err)
+	}
+}
+
+// S25: a restore refused because a merge of another volume holds its
+// chain cancels that merge and keeps merges off its layers for the
+// retry; a refusal for another reason cancels nothing.
+func TestARefusedRestoreCancelsTheMergeThatHoldsItsChain(t *testing.T) {
+	t.Parallel()
+
+	const idC, idD = "0000000c", "0000000d"
+
+	st := setup(t, func(v *crdv1alpha1.SharedVolume) {
+		v.Spec.Chain = []crdv1alpha1.SharedChainEntry{
+			{Layer: layer.ObjectName(space, idC), ID: idC, LVName: layer.LVName(idC)},
+			{Layer: layer.ObjectName(space, idD), ID: idD, LVName: layer.LVName(idD)},
+		}
+		v.Spec.Merge = &crdv1alpha1.SharedVolumeMerge{Kind: crdv1alpha1.SharedVolumeMergeCommit, Layer: idC, Into: idD}
+	})
+
+	record := func(role crdv1alpha1.SharedLayerMergeRole) func(*crdv1alpha1.SharedLayer) {
+		return func(l *crdv1alpha1.SharedLayer) {
+			l.Spec.Merge = &crdv1alpha1.SharedLayerMerge{Volume: vname, Node: "node-a", Epoch: 3, Role: role}
+		}
+	}
+
+	frozenLayer(t, st, idC, "", record(crdv1alpha1.SharedLayerMergeRoleBase))
+	frozenLayer(t, st, idD, layer.ObjectName(space, idC), record(crdv1alpha1.SharedLayerMergeRoleTop))
+
+	epoch := volume(t, st).Spec.Attach.Epoch
+	before := time.Now()
+
+	err := restore(t, st, idD)
+	if !errors.Is(err, take.ErrRestoreRefused) {
+		t.Fatalf("restore: %v", err)
+	}
+
+	if vol := volume(t, st); vol.Spec.Merge != nil || vol.Spec.Attach.Epoch != epoch+1 {
+		t.Fatalf("the merge was not cancelled: %+v (%v)", vol.Spec, err)
+	}
+
+	for _, id := range []string{idC, idD} {
+		item, err := st.SharedLayers().Get(t.Context(), layer.ObjectName(space, id))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		hold := item.Spec.MergeHold
+		if hold == nil || hold.Reason != layer.MergeHoldHolderPending || hold.Until.Time.Before(before.Add(layer.MergeHoldFor)) {
+			t.Fatalf("hold on %s: %+v", id, hold)
+		}
+	}
+
+	if _, err := st.SharedVolumes().Get(t.Context(), restored); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("the refused volume stayed: %v", err)
 	}
 }
 

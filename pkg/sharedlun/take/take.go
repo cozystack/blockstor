@@ -65,9 +65,10 @@ type Plan struct {
 type ReportsFunc func(ctx context.Context, vol *crdv1alpha1.SharedVolume) (attach.Reports, error)
 
 // NewPlan decides the take of vol, with ids read from random (nil:
-// crypto/rand). A volume Takeable refuses is refused.
+// crypto/rand). A volume Takeable refuses is refused, except for a merge,
+// which the take cancels first (S25).
 func NewPlan(vol *crdv1alpha1.SharedVolume, random io.Reader) (Plan, error) {
-	err := Takeable(vol)
+	err := shaped(vol)
 	if err != nil {
 		return Plan{}, err
 	}
@@ -116,6 +117,21 @@ func ParsePlan(value string) (Plan, bool) {
 // Takeable refuses a volume the take cannot serve: one not in qcow2,
 // being deleted, attached on two nodes (S7) or with a merge (S23).
 func Takeable(vol *crdv1alpha1.SharedVolume) error {
+	err := shaped(vol)
+	if err != nil {
+		return err
+	}
+
+	if vol.Spec.Merge != nil {
+		return fmt.Errorf("%w: shared volume %s has a merge in progress", ErrInUse, vol.Name)
+	}
+
+	return nil
+}
+
+// shaped refuses a volume the take cannot serve whatever it waits for:
+// one not in qcow2, being deleted or attached on two nodes (S7).
+func shaped(vol *crdv1alpha1.SharedVolume) error {
 	switch {
 	case vol.Spec.Format != crdv1alpha1.SharedVolumeFormatQcow2:
 		return fmt.Errorf("%w: shared volume %s is not qcow2", ErrFailed, vol.Name)
@@ -124,8 +140,6 @@ func Takeable(vol *crdv1alpha1.SharedVolume) error {
 	case len(vol.Spec.Attach.Nodes) > 1:
 		return fmt.Errorf("%w: shared volume %s is attached on two nodes; a live migration is under way, "+
 			"retry once it is over", ErrInUse, vol.Name)
-	case vol.Spec.Merge != nil:
-		return fmt.Errorf("%w: shared volume %s has a merge in progress", ErrInUse, vol.Name)
 	}
 
 	return nil
@@ -166,18 +180,8 @@ func Step(ctx context.Context, shared store.SharedStore, reports ReportsFunc, na
 		return Result{}, fmt.Errorf("%w: the top of %s is no longer %s", ErrFailed, name, plan.Frozen)
 	}
 
-	err = Takeable(&vol)
-	if err != nil {
-		return Result{}, err
-	}
-
-	ready, err := nextTopReady(ctx, shared, &vol, plan)
+	ready, err := switchable(ctx, shared, reports, &vol, plan)
 	if err != nil || !ready {
-		return Result{}, err
-	}
-
-	settled, err := Settled(ctx, reports, &vol)
-	if err != nil || !settled {
 		return Result{}, err
 	}
 
@@ -187,6 +191,37 @@ func Step(ctx context.Context, shared store.SharedStore, reports ReportsFunc, na
 	}
 
 	return switchTop(ctx, shared, reports, name, plan, frozen, cut)
+}
+
+// switchable reports whether the switch of plan can be written now: the
+// volume's merge is cancelled and its records are gone (S25), the
+// coordinator created the next top, and every node runs the current
+// epoch.
+func switchable(ctx context.Context, shared store.SharedStore, reports ReportsFunc, vol *crdv1alpha1.SharedVolume,
+	plan Plan,
+) (bool, error) {
+	err := shaped(vol)
+	if err != nil {
+		return false, err
+	}
+
+	merging, err := layer.CancelFor(ctx, shared, vol.Name)
+	if err != nil {
+		return false, fmt.Errorf("cancel the merge of %s for the take: %w", vol.Name, err)
+	}
+
+	// A spec.merge is written only under records, and CancelFor cleared
+	// it.
+	if merging {
+		return false, nil
+	}
+
+	ready, err := nextTopReady(ctx, shared, vol, plan)
+	if err != nil || !ready {
+		return false, err
+	}
+
+	return Settled(ctx, reports, vol)
 }
 
 // Settled reports whether every node of the volume's attach.nodes

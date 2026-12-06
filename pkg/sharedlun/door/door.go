@@ -357,7 +357,7 @@ func Activate(ctx context.Context, st store.Store, rdName, node string, opts att
 			return granted, created, err
 		}
 
-		err = grantable(ctx, vols, vol)
+		err = beforeGrant(ctx, vols, vol, node, reports, volOpts, observeBy)
 		if err != nil {
 			return granted, created, err
 		}
@@ -376,6 +376,20 @@ func Activate(ctx context.Context, st store.Store, rdName, node string, opts att
 	}
 
 	return granted, created, nil
+}
+
+// beforeGrant is what a grant of vol on node waits for or is refused by
+// before the gate's write: a chain without a layer left writable, and no
+// merge when the grant would leave two nodes.
+func beforeGrant(ctx context.Context, vols store.SharedStore, vol *crdv1alpha1.SharedVolume, node string,
+	reports attach.Reports, opts attach.Options, observeBy time.Time,
+) error {
+	err := grantable(ctx, vols, vol)
+	if err != nil {
+		return err
+	}
+
+	return cancelForJoin(ctx, vols, vol, node, reports, opts, mergeCancelBy(observeBy))
 }
 
 // grantable refuses a grant of a volume whose chain holds a layer the
@@ -407,6 +421,59 @@ func grantable(ctx context.Context, vols store.SharedStore, vol *crdv1alpha1.Sha
 	}
 
 	return nil
+}
+
+// MergeCancelWait bounds the wait of a join for the cancel of the
+// volume's merge when the caller gives no time of its own: the writer's
+// report at the cancel's epoch, the close of the base's growth and the
+// clear of the records (docs/shared-lun-snapshots.md S25).
+const MergeCancelWait = 8 * time.Second
+
+func mergeCancelBy(observeBy time.Time) time.Time {
+	if observeBy.IsZero() {
+		return time.Now().Add(MergeCancelWait)
+	}
+
+	return observeBy
+}
+
+// cancelForJoin serves a make-available that would attach vol on a
+// second node while a merge holds it (S25, join without a refusal): it
+// cancels the merge and waits, bounded by deadline, until the merge's
+// records are gone; the grant is written after it in the same call. A
+// call that would not leave two nodes cancels nothing.
+func cancelForJoin(ctx context.Context, vols store.SharedStore, vol *crdv1alpha1.SharedVolume, node string,
+	reports attach.Reports, opts attach.Options, deadline time.Time,
+) error {
+	// A refused or unchanged call answers the current nodes, which never
+	// number two while a merge is set (S3); the gate's own call answers a
+	// refusal.
+	change, _ := attach.MakeAvailable(vol, node, reports, opts)
+	if len(change.Attach.Nodes) < 2 {
+		return nil
+	}
+
+	for {
+		merging, err := layer.CancelFor(ctx, vols, vol.Name)
+		if err != nil {
+			return fmt.Errorf("shared volume %s: cancel its merge for the join of %s: %w", vol.Name, node, err)
+		}
+
+		if !merging {
+			return nil
+		}
+
+		if !time.Now().Before(deadline) {
+			return fmt.Errorf("%w: shared volume %s: its merge is being cancelled for the join of %s; retry",
+				attach.ErrNotReady, vol.Name, node)
+		}
+
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("shared volume %s: wait for the cancel of its merge: %w", vol.Name, ctx.Err())
+		case <-time.After(observePoll):
+		}
+	}
 }
 
 // ObserveWait bounds the wait for the report a move asked for when the

@@ -14,6 +14,9 @@ import (
 	"github.com/cozystack/blockstor/pkg/store"
 )
 
+// mergeNow is the time the flow's steps compare the holds with.
+func mergeNow() time.Time { return time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC) }
+
 // observed is the writer's report at epoch, released at released.
 func observed(epoch, released int64) attach.Reports {
 	return attach.Reports{writer: {
@@ -25,7 +28,7 @@ func observed(epoch, released int64) attach.Reports {
 func step(t *testing.T, mem *store.InMemory, reports attach.Reports, m *layer.Merge, want layer.MergeStep) layer.MergeState {
 	t.Helper()
 
-	state, err := layer.StepMerge(context.Background(), mem, reports, m)
+	state, err := layer.StepMerge(context.Background(), mem, reports, m, mergeNow())
 	if err != nil {
 		t.Fatalf("step to %s: %v", want, err)
 	}
@@ -468,7 +471,7 @@ func TestAStartChecksTheFreshVolume(t *testing.T) {
 	stale := &staleStore{SharedStore: mem, vols: &staleVolumes{SharedVolumeStore: mem.SharedVolumes(), seen: volumeOf(t, mem)}}
 	bumpEpoch(t, mem, nil)
 
-	_, err := layer.StepMerge(context.Background(), stale, observed(3, 0), merge)
+	_, err := layer.StepMerge(context.Background(), stale, observed(3, 0), merge, mergeNow())
 	if !errors.Is(err, layer.ErrMergeWaits) || volumeOf(t, mem).Spec.Merge != nil {
 		t.Fatalf("start on a stale read: %v, merge %+v", err, volumeOf(t, mem).Spec.Merge)
 	}
@@ -505,5 +508,77 @@ func TestACancelWithoutAMergeKeepsTheEpoch(t *testing.T) {
 	err = layer.CancelMerge(context.Background(), mem, "vm-gone")
 	if err != nil {
 		t.Fatalf("a gone volume: %v", err)
+	}
+}
+
+// S25: a hold that has not expired closes records taken before it, and
+// an expired one keeps nothing off.
+func TestAHoldClosesRecordsThatHaveNotStarted(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name  string
+		until time.Time
+		want  layer.MergeStep
+	}{
+		{name: "held", until: mergeNow().Add(time.Minute), want: layer.MergeClosingGrowth},
+		{name: "expired", until: mergeNow(), want: layer.MergeRechecked},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			mem := mergeStore(t)
+			merge := takeCommit(t, mem)
+
+			err := layer.HoldMerge(context.Background(), mem, merge, tc.until)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			state := step(t, mem, observed(3, 0), merge, tc.want)
+			if held := tc.want == layer.MergeClosingGrowth; held != errors.Is(state.Waits, layer.ErrMergeWaits) {
+				t.Fatalf("waits %v", state.Waits)
+			}
+		})
+	}
+}
+
+// S25: a restore cancels the merges of other volumes that hold its
+// chain, never one of the volume it restores into.
+func TestCancelForHolderSparesTheHoldersOwnMerge(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	mem := mergeStore(t)
+	merge := takeCommit(t, mem)
+
+	step(t, mem, observed(3, 0), merge, layer.MergeRechecked)
+	layerStatus(t, mem, "0000000a", func(s *crdv1alpha1.SharedLayerStatus) { s.Permission = crdv1alpha1.SharedLayerPermissionReadWrite })
+	step(t, mem, observed(3, 0), merge, layer.MergeStarted)
+
+	chain := volumeOf(t, mem).Spec.Chain
+	until := mergeNow().Add(layer.MergeHoldFor)
+
+	err := layer.CancelForHolder(ctx, mem, chain, "vm-a-0001", until)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if volumeOf(t, mem).Spec.Merge == nil || spec(t, mem, "0000000a").MergeHold != nil {
+		t.Fatal("the holder's own merge was cancelled")
+	}
+
+	err = layer.CancelForHolder(ctx, mem, chain, "vm-b-0001", until)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if volumeOf(t, mem).Spec.Merge != nil || spec(t, mem, "0000000b").MergeHold == nil {
+		t.Fatal("another volume's restore did not cancel the merge")
+	}
+
+	held, err := layer.CancelFor(ctx, mem, "vm-a-0001")
+	if err != nil || !held {
+		t.Fatalf("records left: %v, %v", held, err)
 	}
 }

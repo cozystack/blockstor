@@ -27,6 +27,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	"github.com/cozystack/blockstor/pkg/naming"
 	"github.com/cozystack/blockstor/pkg/sharedlun/attach"
 	"github.com/cozystack/blockstor/pkg/store"
 )
@@ -123,9 +124,12 @@ func HeldMerge(volume string, layers []crdv1alpha1.SharedLayer) (*Merge, bool) {
 // reports the job gone, has released the volume or is fenced, close the
 // base's growth and clear the records. Only a merge whose records were
 // taken at the volume's current epoch, with no spec.merge written, is
-// started; any other goes to the clear. reports are the reports of the
-// volume's nodes.
-func StepMerge(ctx context.Context, shared store.SharedStore, reports attach.Reports, m *Merge) (MergeState, error) {
+// started; any other goes to the clear, and so does one a hold reached
+// before it started. reports are the reports of the volume's nodes, now
+// the time the holds are compared with.
+func StepMerge(ctx context.Context, shared store.SharedStore, reports attach.Reports, m *Merge,
+	now time.Time,
+) (MergeState, error) {
 	vol, err := shared.SharedVolumes().Get(ctx, m.Volume)
 	if errors.Is(err, store.ErrNotFound) {
 		return closeRecords(ctx, shared, m, nil)
@@ -144,7 +148,7 @@ func StepMerge(ctx context.Context, shared store.SharedStore, reports attach.Rep
 	case closing(layers, m):
 		return closeRecords(ctx, shared, m, layers)
 	case vol.Spec.Merge == nil && vol.Spec.Attach.Epoch == m.Epoch:
-		return startMerge(ctx, shared, &vol, layers, m)
+		return startMerge(ctx, shared, &vol, layers, m, now)
 	case vol.Spec.Merge != nil && sameMerge(vol.Spec.Merge, &vol, layers, m):
 		if writerGone(&vol, reports, m) {
 			return MergeState{Step: MergeCancelled}, CancelMerge(ctx, shared, m.Volume)
@@ -163,8 +167,16 @@ func StepMerge(ctx context.Context, shared store.SharedStore, reports attach.Rep
 // re-check closes the records instead: no spec.merge was written at
 // their epoch, so no job ran under them.
 func startMerge(ctx context.Context, shared store.SharedStore, vol *crdv1alpha1.SharedVolume,
-	layers map[string]*crdv1alpha1.SharedLayer, m *Merge,
+	layers map[string]*crdv1alpha1.SharedLayer, m *Merge, now time.Time,
 ) (MergeState, error) {
+	hold := held(layers, now)
+	if hold != nil {
+		state, err := closeRecords(ctx, shared, m, layers)
+		state.Waits = hold
+
+		return state, err
+	}
+
 	if !rechecked(layers, m) {
 		waits := Recheck(ctx, shared, m)
 		if errors.Is(waits, ErrMergeWaits) {
@@ -232,6 +244,61 @@ func CancelMerge(ctx context.Context, shared store.SharedStore, volume string) e
 	return nil
 }
 
+// CancelFor cancels the merge of the volume for a snapshot or a join
+// (S25) and reports whether any of its records still stand: what was
+// asked is written only once they are gone.
+func CancelFor(ctx context.Context, shared store.SharedStore, volume string) (bool, error) {
+	err := CancelMerge(ctx, shared, volume)
+	if err != nil {
+		return false, err
+	}
+
+	layers, err := shared.SharedLayers().List(ctx)
+	if err != nil {
+		return false, fmt.Errorf("list shared layers: %w", err)
+	}
+
+	_, held := HeldMerge(volume, layers)
+
+	return held, nil
+}
+
+// CancelForHolder cancels every merge that holds a layer of chain for
+// another volume than holder, a restore or a clone that would add a
+// holder (S25), and keeps merges off its layers until the time until
+// (HolderPending), so that the scheduler does not take them again before
+// the retry.
+func CancelForHolder(ctx context.Context, shared store.SharedStore, chain []crdv1alpha1.SharedChainEntry, holder string,
+	until time.Time,
+) error {
+	layers, err := shared.SharedLayers().ListDirect(ctx)
+	if err != nil {
+		return fmt.Errorf("read the layers: %w", err)
+	}
+
+	var errs []error
+
+	for _, entry := range chain {
+		idx := slices.IndexFunc(layers, func(l crdv1alpha1.SharedLayer) bool { return l.Name == entry.Layer })
+		if idx < 0 {
+			continue
+		}
+
+		rec := layers[idx].Spec.Merge
+		if rec == nil || naming.Same(rec.Volume, holder) {
+			continue
+		}
+
+		if m, ok := HeldMerge(rec.Volume, layers); ok {
+			errs = append(errs, HoldMerge(ctx, shared, m, until))
+		}
+
+		errs = append(errs, CancelMerge(ctx, shared, rec.Volume))
+	}
+
+	return errors.Join(errs...)
+}
+
 // HoldMerge keeps merges off every layer m touches until until, with the
 // reason HolderPending: a cancel for a restore or a clone (S25).
 func HoldMerge(ctx context.Context, shared store.SharedStore, m *Merge, until time.Time) error {
@@ -253,6 +320,19 @@ func HoldMerge(ctx context.Context, shared store.SharedStore, m *Merge, until ti
 	}
 
 	return errors.Join(errs...)
+}
+
+// held is the hold that keeps merges off one of the layers at now, as
+// ErrMergeWaits; nil when none does.
+func held(layers map[string]*crdv1alpha1.SharedLayer, now time.Time) error {
+	for _, item := range layers {
+		if hold := item.Spec.MergeHold; hold != nil && now.Before(hold.Until.Time) {
+			return fmt.Errorf("%w: %s: layer %s is held until %s", ErrMergeWaits, hold.Reason, item.Name,
+				hold.Until.UTC().Format(time.RFC3339))
+		}
+	}
+
+	return nil
 }
 
 // heldLayers reads the layers the merge touches; a layer that is gone
