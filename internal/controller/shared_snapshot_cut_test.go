@@ -276,7 +276,10 @@ func TestSharedSnapshotFailsWithAFailedSnapshotOfItsCut(t *testing.T) {
 			Name: "pvc-2.snap1", Annotations: annotations,
 			Labels: map[string]string{blockstoriov1alpha1.SnapshotLabelSharedSpace: "san-a"},
 		},
-		Spec: blockstoriov1alpha1.SnapshotSpec{ResourceDefinitionName: "pvc-2", SnapshotName: "snap1"},
+		Spec: blockstoriov1alpha1.SnapshotSpec{
+			ResourceDefinitionName: "pvc-2", SnapshotName: "snap1",
+			VolumeDefinitions: []blockstoriov1alpha1.SnapshotVolumeRef{{VolumeNumber: 0, SizeKib: 1 << 20}},
+		},
 	}
 	node := &blockstoriov1alpha1.Node{ObjectMeta: metav1.ObjectMeta{Name: "n1"}}
 	res := &blockstoriov1alpha1.Resource{
@@ -284,7 +287,8 @@ func TestSharedSnapshotFailsWithAFailedSnapshotOfItsCut(t *testing.T) {
 		Spec:       blockstoriov1alpha1.ResourceSpec{ResourceDefinitionName: "pvc-1", NodeName: "n1", StoragePool: "san"},
 	}
 
-	// Failed snapshots of another cut and of none.
+	// Failed snapshots of another cut, of none, and of the cut's batch
+	// with no volume in the cut, as one taken offline (review r3 MINOR 3).
 	anotherCut := *cut
 	anotherCut.ID = "0ddba11"
 	unrelated := []*blockstoriov1alpha1.Snapshot{
@@ -298,9 +302,16 @@ func TestSharedSnapshotFailsWithAFailedSnapshotOfItsCut(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{Name: "pvc-4.snap1"},
 			Spec:       blockstoriov1alpha1.SnapshotSpec{ResourceDefinitionName: "pvc-4", SnapshotName: "snap1"},
 		},
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "pvc-5.snap1", Annotations: annotations},
+			Spec: blockstoriov1alpha1.SnapshotSpec{
+				ResourceDefinitionName: "pvc-5", SnapshotName: "snap1",
+				VolumeDefinitions: []blockstoriov1alpha1.SnapshotVolumeRef{{VolumeNumber: 0, SizeKib: 1 << 20}},
+			},
+		},
 	}
 
-	for _, obj := range []client.Object{node, res, other, failed, unrelated[0], unrelated[1]} {
+	for _, obj := range []client.Object{node, res, other, failed, unrelated[0], unrelated[1], unrelated[2]} {
 		if err := cli.Create(t.Context(), obj); err != nil {
 			t.Fatal(err)
 		}

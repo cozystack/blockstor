@@ -145,7 +145,10 @@ func sharedCut(snap *blockstoriov1alpha1.Snapshot) (*take.Cut, error) {
 
 // cutFailed fails a take that waits on a cut another snapshot of which
 // already failed: that snapshot took its next tops back, so the cut
-// would never be ready and the take would wait out its deadline.
+// would never be ready and the take would wait out its deadline. A
+// snapshot of the batch none of whose volumes is in the cut, as one
+// taken offline, carries the cut's annotation too and does not count
+// (review r3 MINOR 3).
 func (r *SharedSnapshotReconciler) cutFailed(ctx context.Context, snap *blockstoriov1alpha1.Snapshot, cut *take.Cut) error {
 	if cut == nil {
 		return nil
@@ -164,12 +167,19 @@ func (r *SharedSnapshotReconciler) cutFailed(ctx context.Context, snap *blocksto
 			continue
 		}
 
-		if theirs, err := sharedCut(other); err == nil && theirs != nil && theirs.ID == cut.ID {
+		if theirs, err := sharedCut(other); err == nil && theirs != nil && theirs.ID == cut.ID && inCut(other, cut) {
 			return fmt.Errorf("%w: the snapshot %s of the cut %s failed", take.ErrFailed, other.Spec.SnapshotName, cut.ID)
 		}
 	}
 
 	return nil
+}
+
+// inCut reports whether a volume of snap is in the cut.
+func inCut(snap *blockstoriov1alpha1.Snapshot, cut *take.Cut) bool {
+	return slices.ContainsFunc(snap.Spec.VolumeDefinitions, func(vd blockstoriov1alpha1.SnapshotVolumeRef) bool {
+		return slices.Contains(cut.Volumes, store.SharedVolumeName(snap.Spec.ResourceDefinitionName, vd.VolumeNumber))
+	})
 }
 
 // clearCut takes the cut off the records of the snapshot's volumes.
