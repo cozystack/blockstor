@@ -255,6 +255,11 @@ func (r *SharedVolumeReconciler) ReconcileSharedVolume(ctx context.Context, req 
 		return reconcile.Result{}, err
 	}
 
+	err = r.reportDepth(ctx, &vol)
+	if err != nil {
+		return reconcile.Result{}, err
+	}
+
 	if vol.DeletionTimestamp.IsZero() || !slices.Contains(vol.Finalizers, blockstoriov1alpha1.SharedVolumeFinalizer) {
 		return reconcile.Result{RequeueAfter: cutDue}, nil
 	}
