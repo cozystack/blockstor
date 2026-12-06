@@ -85,7 +85,7 @@ func Restore(ctx context.Context, shared store.SharedStore, from string, target 
 	created := err == nil
 
 	if errors.Is(err, store.ErrAlreadyExists) {
-		err = ours(ctx, shared, name, from, chain)
+		created, err = ours(ctx, shared, name, from, chain)
 	}
 
 	if err != nil {
@@ -187,15 +187,31 @@ func newVolume(ctx context.Context, shared store.SharedStore, src *crdv1alpha1.S
 
 // ours accepts a volume of that name only when an earlier try of this
 // restore created it.
-func ours(ctx context.Context, shared store.SharedStore, name, from string, chain []crdv1alpha1.SharedChainEntry) error {
+func ours(ctx context.Context, shared store.SharedStore, name, from string, chain []crdv1alpha1.SharedChainEntry,
+) (bool, error) {
 	found, err := shared.SharedVolumes().Get(ctx, name)
 	if err != nil {
-		return fmt.Errorf("read shared volume %s: %w", name, err)
+		return false, fmt.Errorf("read shared volume %s: %w", name, err)
 	}
 
 	if found.Labels[LabelRestoredFrom] != from || !found.DeletionTimestamp.IsZero() || !slices.Equal(found.Spec.Chain, chain) {
-		return fmt.Errorf("%w: shared volume %s exists and is not this restore's", ErrRestoreRefused, name)
+		return false, fmt.Errorf("%w: shared volume %s exists and is not this restore's", ErrRestoreRefused, name)
 	}
 
-	return nil
+	return neverGranted(ctx, shared, name)
+}
+
+// neverGranted reads the volume directly: one never granted to any node
+// is still the restore's to take back when its check is refused, as a
+// retry finds it after a call that died before its undo. One granted
+// since is in use, and stays.
+func neverGranted(ctx context.Context, shared store.SharedStore, name string) (bool, error) {
+	vols, err := shared.SharedVolumes().ListDirect(ctx)
+	if err != nil {
+		return false, fmt.Errorf("read shared volume %s: %w", name, err)
+	}
+
+	i := slices.IndexFunc(vols, func(v crdv1alpha1.SharedVolume) bool { return v.Name == name })
+
+	return i >= 0 && vols[i].Spec.Attach.Epoch == 0, nil
 }

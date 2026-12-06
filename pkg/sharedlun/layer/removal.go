@@ -240,12 +240,19 @@ var ErrWritableLayer = errors.New("a layer of the chain is writable outside a me
 
 // CheckGrant refuses a grant of a volume whose chain holds a layer the
 // coordinator left with permission rw while no merge record names it: a
-// lapse after a crash is closed before anything new maps it (S5).
+// lapse after a crash is closed before anything new maps it (S5). It
+// also refuses a chain with a layer being removed (S22): a volume whose
+// reference check failed, a restore's left behind among them, is never
+// mapped over extents the removal frees.
 func CheckGrant(chain []crdv1alpha1.SharedChainEntry, layers map[string]crdv1alpha1.SharedLayer) error {
 	for _, entry := range chain {
 		layer, ok := layers[entry.Layer]
 		if !ok {
 			return fmt.Errorf("%w: layer %s is unknown", ErrWritableLayer, entry.Layer)
+		}
+
+		if layer.Spec.Removing || layer.Spec.RemoveConfirmed || layer.DeletionTimestamp != nil {
+			return fmt.Errorf("%w: layer %s is being removed", ErrReferenceRefused, entry.Layer)
 		}
 
 		if layer.Status.Permission == crdv1alpha1.SharedLayerPermissionReadWrite && layer.Spec.Merge == nil {

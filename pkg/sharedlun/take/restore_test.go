@@ -140,6 +140,56 @@ func TestRestoreRefusals(t *testing.T) {
 	}
 }
 
+// Review r1 M12: a retry that finds the volume an earlier call created
+// takes it back on a refused check while no node was ever granted it; a
+// volume granted since is in use and stays.
+func TestARetriedRestoreTakesBackItsVolume(t *testing.T) {
+	t.Parallel()
+
+	for name, granted := range map[string]bool{"never granted": false, "granted": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			st := setup(t, nil)
+			frozenLayer(t, st, idA, "", nil)
+
+			if err := restore(t, st, idA); err != nil {
+				t.Fatal(err)
+			}
+
+			if granted {
+				_, err := st.SharedVolumes().UpdateAttach(t.Context(), restored,
+					func(*crdv1alpha1.SharedVolume) (crdv1alpha1.SharedVolumeAttach, bool, error) {
+						return crdv1alpha1.SharedVolumeAttach{Epoch: 1, Nodes: []string{"n1"}, WriterNode: "n1"}, true, nil
+					})
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			// The removal of the layer starts after the first call.
+			_, err := st.SharedLayers().Update(t.Context(), layer.ObjectName(space, idA),
+				func(l *crdv1alpha1.SharedLayer) (bool, error) {
+					l.Spec.Removing = true
+
+					return true, nil
+				})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if err := restore(t, st, idA); !errors.Is(err, take.ErrRestoreRefused) {
+				t.Fatalf("the retry: %v", err)
+			}
+
+			_, err = st.SharedVolumes().Get(t.Context(), restored)
+			if gone := errors.Is(err, store.ErrNotFound); gone == granted {
+				t.Fatalf("gone %v: %v", gone, err)
+			}
+		})
+	}
+}
+
 // S25: a restore refused because a merge of another volume holds its
 // chain cancels that merge and keeps merges off its layers for the
 // retry; a refusal for another reason cancels nothing.

@@ -20,6 +20,7 @@ package layer_test
 
 import (
 	"bytes"
+	"errors"
 	"slices"
 	"testing"
 
@@ -199,6 +200,29 @@ func TestCheckGrant(t *testing.T) {
 
 	if err := layer.CheckGrant(entries("0000000c"), layers); err == nil {
 		t.Fatal("a chain through an unknown layer was granted")
+	}
+}
+
+// S22, review r1 M12: a chain with a layer being removed is not granted,
+// in any phase of the removal.
+func TestCheckGrantRefusesALayerBeingRemoved(t *testing.T) {
+	t.Parallel()
+
+	now := metav1.Now()
+
+	for name, mutate := range map[string]func(*crdv1alpha1.SharedLayer){
+		"removing":         func(l *crdv1alpha1.SharedLayer) { l.Spec.Removing = true },
+		"remove confirmed": func(l *crdv1alpha1.SharedLayer) { l.Spec.RemoveConfirmed = true },
+		"deleted":          func(l *crdv1alpha1.SharedLayer) { l.DeletionTimestamp = &now },
+	} {
+		base, removed := frozen("0000000a", ""), frozen("0000000b", "0000000a")
+		mutate(&removed)
+
+		layers := map[string]crdv1alpha1.SharedLayer{base.Name: base, removed.Name: removed}
+
+		if err := layer.CheckGrant(entries("0000000a", "0000000b"), layers); !errors.Is(err, layer.ErrReferenceRefused) {
+			t.Fatalf("%s: %v", name, err)
+		}
 	}
 }
 
