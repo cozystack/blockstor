@@ -54,6 +54,9 @@ const (
 	MergeStarted MergeStep = "Started"
 	// MergeRunning: the volume's spec.merge asks for the job.
 	MergeRunning MergeStep = "Running"
+	// MergeRecorded: the job completed and the result was written: the
+	// chains changed and the volume's spec.merge went (8.2).
+	MergeRecorded MergeStep = "Recorded"
 	// MergeCancelled: the volume's spec.merge was cleared (epoch +1)
 	// because its writer can no longer run the job.
 	MergeCancelled MergeStep = "Cancelled"
@@ -120,7 +123,8 @@ func HeldMerge(volume string, layers []crdv1alpha1.SharedLayer) (*Merge, bool) {
 // StepMerge moves the flow of a merge whose records were taken by one
 // step (S25, 8.2): re-check and mark the records rechecked; once the
 // coordinator recorded the permissions, write the volume's spec.merge;
-// cancel a job whose writer let go; and once the writer the records name
+// cancel a job whose writer let go; record the result of a job the
+// writer reported complete; and once the writer the records name
 // reports the job gone, has released the volume or is fenced, close the
 // base's growth and clear the records. Only a merge whose records were
 // taken at the volume's current epoch, with no spec.merge written, is
@@ -152,6 +156,10 @@ func StepMerge(ctx context.Context, shared store.SharedStore, reports attach.Rep
 	case vol.Spec.Merge != nil && sameMerge(vol.Spec.Merge, &vol, layers, m):
 		if writerGone(&vol, reports, m) {
 			return MergeState{Step: MergeCancelled}, CancelMerge(ctx, shared, m.Volume)
+		}
+
+		if completed(&vol, reports, m) {
+			return MergeState{Step: MergeRecorded}, recordResult(ctx, shared, &vol, m)
 		}
 
 		return MergeState{Step: MergeRunning}, nil
