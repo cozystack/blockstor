@@ -53,6 +53,9 @@ type SharedLayerReconciler struct {
 	// layer a failed take left Freezing can no longer be written; nil
 	// settles no layer.
 	Store store.Store
+	// Now is the clock the merge holds are compared with; nil means
+	// time.Now.
+	Now func() time.Time
 }
 
 // sharedLayerSettlePoll is how often a layer a failed take left Freezing
@@ -78,10 +81,12 @@ func (r *SharedLayerReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return r.release(ctx, &item, space, lost)
 	}
 
-	graph, err := r.graph(ctx)
+	world, err := r.world(ctx)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+
+	graph := world.Graph()
 
 	err = r.report(ctx, &item, graph)
 	if err != nil {
@@ -90,25 +95,23 @@ func (r *SharedLayerReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 
 	// A layer a volume still releases is referenced: nothing else
 	// moves it until the drop is confirmed (7.2).
-	if r.Store != nil && len(item.Spec.Releasing) > 0 {
-		left, err := layer.DrainReleasing(ctx, r.Shared, &item, func(ctx context.Context,
-			vol *blockstoriov1alpha1.SharedVolume,
-		) (attach.Reports, error) {
-			return volumeReports(ctx, r.Store, vol)
-		})
-		if err != nil || left {
-			return ctrl.Result{RequeueAfter: sharedLayerSettlePoll}, err
-		}
+	left, err := r.drain(ctx, &item)
+	if err != nil || left {
+		return ctrl.Result{RequeueAfter: sharedLayerSettlePoll}, err
 	}
 
 	if !lost && item.Status.Phase != blockstoriov1alpha1.SharedLayerPhaseReady {
 		return r.settle(ctx, &item)
 	}
 
+	if !lost && graph.Referenced(item.Name) {
+		return r.scheduleMerge(ctx, &item, world)
+	}
+
 	// A pass over the cache only proposes a removal; TryRemove decides on
 	// direct reads. A layer that is not Ready yet belongs to a take in
 	// progress, except in a lost space, where no take completes.
-	if !lost && item.Status.Phase != blockstoriov1alpha1.SharedLayerPhaseReady || graph.Referenced(item.Name) {
+	if graph.Referenced(item.Name) {
 		return ctrl.Result{}, nil
 	}
 
@@ -152,7 +155,9 @@ func (r *SharedLayerReconciler) settle(ctx context.Context, item *blockstoriov1a
 	return ctrl.Result{RequeueAfter: sharedLayerSettlePoll}, nil
 }
 
-func (r *SharedLayerReconciler) graph(ctx context.Context) (*layer.Graph, error) {
+// world is every volume, layer, snapshot reference and space, from the
+// cache.
+func (r *SharedLayerReconciler) world(ctx context.Context) (*layer.World, error) {
 	vols, err := r.Shared.SharedVolumes().List(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("list shared volumes: %w", err)
@@ -168,7 +173,37 @@ func (r *SharedLayerReconciler) graph(ctx context.Context) (*layer.Graph, error)
 		return nil, fmt.Errorf("list snapshot layers: %w", err)
 	}
 
-	return layer.Build(vols, layers, snaps), nil
+	spaces, err := r.Shared.SharedSpaces().List(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list shared spaces: %w", err)
+	}
+
+	byName := make(map[string]*blockstoriov1alpha1.SharedSpace, len(spaces))
+	for i := range spaces {
+		byName[spaces[i].Name] = &spaces[i]
+	}
+
+	return &layer.World{Volumes: vols, Layers: layers, Snaps: snaps, Spaces: byName}, nil
+}
+
+// drain removes the volumes that confirmed the drop from the layer's
+// releasing (7.2) and reports whether any are left. Without the node
+// reports nothing drains, and the entries hold the layer as references.
+func (r *SharedLayerReconciler) drain(ctx context.Context, item *blockstoriov1alpha1.SharedLayer) (bool, error) {
+	if len(item.Spec.Releasing) == 0 || r.Store == nil {
+		return false, nil
+	}
+
+	left, err := layer.DrainReleasing(ctx, r.Shared, item, func(ctx context.Context,
+		vol *blockstoriov1alpha1.SharedVolume,
+	) (attach.Reports, error) {
+		return volumeReports(ctx, r.Store, vol)
+	})
+	if err != nil {
+		return true, fmt.Errorf("drain the releasing of %s: %w", item.Name, err)
+	}
+
+	return left, nil
 }
 
 // report writes the layer's dependants and Hidden condition, for display.

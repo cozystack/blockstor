@@ -21,10 +21,24 @@ const (
 	mergeTop  = "0000000c"
 )
 
-// mergeFixture is volume pvc-1 over B and C, written on n1 alone at
-// epoch 3, on a space whose fence is enforced, with the records of a
-// commit of C into B taken.
+// mergeFixture is mergeWorld with the records of a commit of C into B
+// taken.
 func mergeFixture(t *testing.T) (client.Client, *layer.Merge) {
+	t.Helper()
+
+	cli, merge := mergeWorld(t)
+
+	if err := layer.TakeRecords(t.Context(), storek8s.New(cli), merge); err != nil {
+		t.Fatal(err)
+	}
+
+	return cli, merge
+}
+
+// mergeWorld is volume pvc-1 over B and C, written on n1 alone at epoch
+// 3, on a space with room whose fence is enforced, and the commit of C
+// into B its layers allow.
+func mergeWorld(t *testing.T) (client.Client, *layer.Merge) {
 	t.Helper()
 
 	base := readyLayer(mergeBase, blockstoriov1alpha1.SharedLayerPhaseReady)
@@ -64,13 +78,15 @@ func mergeFixture(t *testing.T) (client.Client, *layer.Merge) {
 		}
 	}
 
+	space.Status.TotalCapacity, space.Status.FreeCapacity = 1<<30, 1<<29
+
+	if err := cli.Status().Update(t.Context(), &space); err != nil {
+		t.Fatal(err)
+	}
+
 	merge := &layer.Merge{
 		Volume: store.SharedVolumeName("pvc-1", 0), Node: "n1", Epoch: 3, Kind: blockstoriov1alpha1.SharedVolumeMergeCommit,
 		Layer: base.Name, Into: top.Name,
-	}
-
-	if err := layer.TakeRecords(t.Context(), storek8s.New(cli), merge); err != nil {
-		t.Fatal(err)
 	}
 
 	return cli, merge
