@@ -631,7 +631,7 @@ Stacked on phase 2, numbered as phase 1's stage 6 so that stage numbers mean the
 
 Known gap of stage 6.3, left for later stages: a cut across running volumes written on several nodes answers 501 (S24, section 21). A take that times out after the writer switched no longer leaves its layer `Freezing` for good: the layer controller settles it once the writers report past it (5.2).
 
-Stage 6.4 so far: the supervisor runs, follows, pauses and resumes the job of a volume's `spec.merge` (8.2, what the supervisor does with a job). The records of S25, the re-check, the permissions, `status.writeGeneration`, H's growth under a commit with its `layers[]` report, and the controller's scheduling and result are not written yet.
+Stage 6.4 so far: the supervisor runs, follows, pauses and resumes the job of a volume's `spec.merge` (8.2, what the supervisor does with a job). H grows under a commit: the supervisor watches H like a top and holds the job at H's second mark, the writer hands the pod the merge only under the records of S25 that name it, refreshes its mapping of the layers the job writes and reports H's growth in `layers[]`, and the coordinator extends H while H's record keeps its growth open, up to the volume's cap. The controller writing the records, the re-check, the permissions, `status.writeGeneration` and the growth's close, and the controller's scheduling and result are not written yet.
 
 Until stage 6.4, deleting a snapshot or a volume leaves hidden layers that only go when nothing depends on them; that is safe and costs space, and the stage that makes it cheap follows. After stage 6.4, hidden layers of volumes that are never attached stay until section 21.
 
