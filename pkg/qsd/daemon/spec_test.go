@@ -222,8 +222,9 @@ func TestAStalledDrainGraphAnswersNothing(t *testing.T) {
 	mustJSON(t, args[1], &null)
 	mustJSON(t, args[3], &dbg)
 
-	rules, _ := dbg["inject-error"].([]any)
-	if null["latency-ns"] != float64(24*time.Hour) || len(rules) != 0 {
+	// QEMU refuses an empty inject-error as an unknown option: the key
+	// is left out.
+	if _, ok := dbg["inject-error"]; ok || null["latency-ns"] != float64(24*time.Hour) {
 		t.Fatalf("stalled drain: null %v, blkdebug %v", null, dbg)
 	}
 
@@ -237,7 +238,7 @@ func TestAStalledDrainGraphAnswersNothing(t *testing.T) {
 	mustJSON(t, args[1], &null)
 	mustJSON(t, args[3], &dbg)
 
-	rules, _ = dbg["inject-error"].([]any)
+	rules, _ := dbg["inject-error"].([]any)
 	if _, ok := null["latency-ns"]; ok || len(rules) != 3 {
 		t.Fatalf("another drain stalled: null %v, blkdebug %v", null, dbg)
 	}

@@ -238,6 +238,9 @@ type Supervisor struct {
 	actors   sync.WaitGroup
 	// checkedAt is when the stall check last ran, in Unix nanoseconds.
 	checkedAt atomic.Int64
+	// actorEnded, nil outside tests, runs between the end of a volume's
+	// actor and the removal of the volume.
+	actorEnded func()
 }
 
 // Start loads the recorded volumes and brings each up concurrently: an
@@ -646,6 +649,10 @@ func (s *Supervisor) spawn(rec *Record) *volume {
 
 	s.actors.Go(func() {
 		last := vol.run(s.ctx)
+
+		if s.actorEnded != nil {
+			s.actorEnded()
+		}
 
 		s.mu.Lock()
 		if s.volumes[rec.Spec.Name] == vol {
