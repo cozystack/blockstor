@@ -238,7 +238,27 @@ func wireReconcilers(mgr manager.Manager, store *storek8s.Store) error {
 		return err
 	}
 
+	err = wireSharedReconcilers(mgr, store)
+	if err != nil {
+		return err
+	}
+
 	return wireBackgroundRunnables(mgr, store)
+}
+
+// wireSharedReconcilers mirrors setupSharedVolumes in cmd/controller.
+func wireSharedReconcilers(mgr manager.Manager, store *storek8s.Store) error {
+	err := (&controller.SharedVolumeReconciler{Client: mgr.GetClient()}).SetupWithManager(mgr, store)
+	if err != nil {
+		return fmt.Errorf("shared-volume: %w", err)
+	}
+
+	err = (&controller.SharedAttachReconciler{Client: mgr.GetClient(), Store: store}).SetupWithManager(mgr)
+	if err != nil {
+		return fmt.Errorf("shared-attach: %w", err)
+	}
+
+	return nil
 }
 
 func wireNodeReconcilers(mgr manager.Manager, store *storek8s.Store) error {

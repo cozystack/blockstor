@@ -24,6 +24,7 @@ import (
 
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/naming"
+	"github.com/cozystack/blockstor/pkg/placer"
 )
 
 // registerAdvise wires `linstor advise resource` and the cluster-wide
@@ -119,7 +120,17 @@ func (s *Server) adviseOne(ctx context.Context, rd *apiv1.ResourceDefinition) (a
 		return adviceEntry{}, err
 	}
 
-	picks := pickAdvicePools(pools, &filter, disabled, int(filter.PlaceCount))
+	pools, err = placer.SharedSpaceCapacity(ctx, s.Store, pools, rd.Name)
+	if err != nil {
+		return adviceEntry{}, err //nolint:wrapcheck // bubbled to handler
+	}
+
+	nodeProps, err := placer.NodeProps(ctx, s.Store)
+	if err != nil {
+		return adviceEntry{}, err //nolint:wrapcheck // bubbled to handler
+	}
+
+	picks := pickAdvicePools(pools, &filter, disabled, nodeProps, int(filter.PlaceCount))
 
 	entry := adviceEntry{
 		Name:        rd.Name,
@@ -138,7 +149,10 @@ func (s *Server) adviseOne(ctx context.Context, rd *apiv1.ResourceDefinition) (a
 // advice surface — same pool filters as the placer (skip diskless,
 // skip disabled, match the SP filter) but no topology constraints.
 // Sort by FreeCapacity desc to mirror the placer's bias.
-func pickAdvicePools(pools []apiv1.StoragePool, filter *apiv1.AutoSelectFilter, disabled map[string]struct{}, want int) []adviceSuggestion {
+func pickAdvicePools(
+	pools []apiv1.StoragePool, filter *apiv1.AutoSelectFilter, disabled map[string]struct{},
+	nodeProps map[string]map[string]string, want int,
+) []adviceSuggestion {
 	candidates := make([]apiv1.StoragePool, 0, len(pools))
 
 	for i := range pools {
@@ -155,6 +169,11 @@ func pickAdvicePools(pools []apiv1.StoragePool, filter *apiv1.AutoSelectFilter, 
 			continue
 		}
 
+		// The placer takes a shared pool only when the filter names it.
+		if apiv1.IsSharedPoolKind(pool.ProviderKind) && !placer.FilterNamesPool(filter, &pool) {
+			continue
+		}
+
 		candidates = append(candidates, pool)
 	}
 
@@ -167,8 +186,9 @@ func pickAdvicePools(pools []apiv1.StoragePool, filter *apiv1.AutoSelectFilter, 
 	// Shared-LUN anti-affinity: the placer would refuse to put two
 	// replicas on pools sharing a backing LUN, so the advice surface
 	// must mirror that — otherwise we'd recommend a layout the
-	// resource-create would then reject.
-	candidates = dedupShared(candidates)
+	// resource-create would then reject. On the shared kinds the rule
+	// inverts and a space that cannot hold want replicas drops out.
+	candidates = placer.DedupSpaces(candidates, want, nodeProps)
 
 	if want > len(candidates) {
 		want = len(candidates)

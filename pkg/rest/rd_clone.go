@@ -2107,6 +2107,25 @@ func (s *Server) clonePoolsSupportSnapshots(ctx context.Context, w http.Response
 		return false
 	}
 
+	sharedErr := s.sharedSnapshotRefusal(ctx, src.Name)
+	if errors.Is(sharedErr, validate.ErrSharedSnapshot) {
+		writeCloneRefused(w, http.StatusBadRequest, src.Name, cloneName, &apiv1.APICallRc{
+			RetCode: apiCallRcError | apiCallRcFailSnapshotsNotSupported,
+			Message: "clone of resource definition '" + src.Name + "' refused: " + sharedErr.Error(),
+		})
+
+		return false
+	}
+
+	if sharedErr != nil {
+		writeCloneRefused(w, http.StatusInternalServerError, src.Name, cloneName, &apiv1.APICallRc{
+			RetCode: apiCallRcError,
+			Message: "clone of resource definition '" + src.Name + "' failed: " + scrubImplDetails(sharedErr.Error()),
+		})
+
+		return false
+	}
+
 	locs := s.nonSnapshotPoolLocations(ctx, resList, snap.Nodes)
 	if len(locs) == 0 {
 		return true

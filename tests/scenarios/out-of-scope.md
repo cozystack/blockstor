@@ -121,11 +121,10 @@ why, here's the workaround," not "we'll add it in a sprint."
 
 ## Shared LVM2 storage pools (SAN-style multi-attach)
 
-- **What:** `linstor sp create lvm --shared-space <uuid> --external-locking` for shared VGs across multiple nodes via sanlock / lvmlockd.
-- **Why deferred (today):** Cozystack runs HCI with node-local storage; shared LVM defeats the DRBD-replication premise. See wave2-06 6.W10 — REST handler currently returns 501 `unsupported in blockstor` text.
-- **API extensibility requirement:** `pkg/api/v1/storage_pool.go` and the StoragePool CRD MUST keep the wire shape extensible so the feature can land later without breaking changes. Specifically:
-  - Preserve `Props["StorDriver/SharedSpaceID"]` and `Props["StorDriver/ExternalLocking"]` keys round-trip through REST + store (no allow-list filtering that silently drops unknown StorDriver props).
-  - Reserve `SharedSpaceID` field on `apiv1.StoragePool` (already present per Bug 59) — do NOT drop it; it survives an unsupported-flag rejection so a future enable path doesn't need a schema migration.
-  - REST 501 path MUST preserve and echo the operator's submitted props in the error envelope so a future-enable wizard can resume from the same body.
-  - When shared-LVM lands, the wire shape should change in zero places — only the handler's "unsupported" check goes away and the satellite provider gets the sanlock plumbing.
+- **What:** `linstor sp create lvm --shared-space <id> --external-locking` for shared VGs across multiple nodes via sanlock / lvmlockd.
+- **Status:** no longer out of scope; designed in `docs/shared-lun.md`, without sanlock or lvmlockd. The earlier note here, a 501 `unsupported in blockstor` answer to `--shared-space`, never matched the code: the create path accepted `shared_space` and stored it as an anti-affinity label.
+- **What the API does now:**
+  - The shared pools are the kinds `SHARED_LVM` and `SHARED_LVM_THIN`, created through `blockstor storage-pool create shared-lvm|shared-lvm-thin ... --shared-space <id>`, `kubectl`, or a REST create naming the kind. LINSTOR clients see them as `LVM` / `LVM_THIN` with `shared_space`. Whether `LVM` plus `shared_space` on the create call maps to them is open (`docs/shared-lun.md` N1); until then it keeps creating an `LVM` pool with an anti-affinity label.
+  - `external_locking: true` is refused with 400 on create and modify (D6): blockstor arbitrates shared storage itself and has no external-lock mode. The wire always shows `false`.
+  - `SharedSpaceID` on `apiv1.StoragePool` and the CRD stays as is.
 - **Sources:** day2-storage-pool-shared.md

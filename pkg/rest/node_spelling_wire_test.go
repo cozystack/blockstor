@@ -237,7 +237,7 @@ func TestPoolPickersLeaveOutAnEvictedNodeInAnotherSpelling(t *testing.T) {
 	for _, spelling := range []string{"node-1", "Node-1", "NODE-1"} {
 		pools := []apiv1.StoragePool{{NodeName: spelling, StoragePoolName: "data", FreeCapacity: 100, TotalCapacity: 100}}
 
-		if picks := pickAdvicePools(pools, &apiv1.AutoSelectFilter{}, disabled, 1); len(picks) != 0 {
+		if picks := pickAdvicePools(pools, &apiv1.AutoSelectFilter{}, disabled, nil, 1); len(picks) != 0 {
 			t.Errorf("advise picked the pool on %s of the EVICTED Node-1: %+v", spelling, picks)
 		}
 
