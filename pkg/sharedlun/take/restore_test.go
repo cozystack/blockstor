@@ -19,6 +19,7 @@ limitations under the License.
 package take_test
 
 import (
+	"context"
 	"errors"
 	"testing"
 	"time"
@@ -306,5 +307,57 @@ func TestUnrestoreTakesBackOnlyItsOwnUngrantedVolume(t *testing.T) {
 				t.Fatalf("again: %v", err)
 			}
 		})
+	}
+}
+
+// grantedAfterRead is a store in which a grant of the volume lands just
+// after each direct read of it.
+type grantedAfterRead struct {
+	*store.InMemory
+}
+
+func (s grantedAfterRead) SharedVolumes() store.SharedVolumeStore {
+	return grantingVolumes{SharedVolumeStore: s.InMemory.SharedVolumes()}
+}
+
+type grantingVolumes struct {
+	store.SharedVolumeStore
+}
+
+func (v grantingVolumes) GetDirect(ctx context.Context, name string) (crdv1alpha1.SharedVolume, error) {
+	found, err := v.SharedVolumeStore.GetDirect(ctx, name)
+	if err != nil {
+		return found, err //nolint:wrapcheck // the store's own answer
+	}
+
+	_, err = v.UpdateAttach(ctx, name, func(*crdv1alpha1.SharedVolume) (crdv1alpha1.SharedVolumeAttach, bool, error) {
+		return crdv1alpha1.SharedVolumeAttach{Epoch: 1, Nodes: []string{"n1"}, WriterNode: "n1"}, true, nil
+	})
+
+	return found, err //nolint:wrapcheck // the store's own answer
+}
+
+// Review r2 MINOR 11: a grant written between the read that finds the
+// volume never granted and its delete keeps the volume.
+func TestUnrestoreKeepsAVolumeGrantedSinceItsRead(t *testing.T) {
+	t.Parallel()
+
+	st := setup(t, nil)
+	frozenLayer(t, st, idA, "", nil)
+
+	if err := restore(t, st, idA); err != nil {
+		t.Fatal(err)
+	}
+
+	target := &take.Target{Definition: "pvc-2", VolumeNumber: 0}
+
+	err := take.Unrestore(t.Context(), grantedAfterRead{InMemory: st}, layer.ObjectName(space, idA), target)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := st.SharedVolumes().GetDirect(t.Context(), restored)
+	if err != nil || got.Spec.Attach.Epoch != 1 {
+		t.Fatalf("the granted volume was taken back: %+v %v", got.Spec.Attach, err)
 	}
 }

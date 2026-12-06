@@ -182,3 +182,54 @@ func TestSharedVolumeUpdateChain(t *testing.T) {
 		t.Fatalf("ListDirect = %+v, %v", list, err)
 	}
 }
+
+// Review r2 MINOR 11: a delete guarded by the volume as it was read is
+// refused once the volume was written since.
+func TestSharedVolumeDeleteUnchanged(t *testing.T) {
+	t.Parallel()
+
+	st := sharedLayerStore(t)
+	ctx := context.Background()
+
+	vol := &crdv1alpha1.SharedVolume{
+		ObjectMeta: metav1.ObjectMeta{Name: "vm-a-00000"},
+		Spec: crdv1alpha1.SharedVolumeSpec{
+			SharedSpaceID: "san-a", ResourceDefinition: "vm-a", Format: crdv1alpha1.SharedVolumeFormatQcow2,
+			VirtualSizeKib: 1 << 20, PhysicalSizeKib: 4096,
+			Top: &crdv1alpha1.SharedVolumeTop{ID: "0000000a", LVName: "vm-a_00000", PhysicalSizeKib: 4096, Pristine: true},
+		},
+	}
+	if err := st.SharedVolumes().Create(ctx, vol); err != nil {
+		t.Fatal(err)
+	}
+
+	seen, err := st.SharedVolumes().GetDirect(ctx, vol.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = st.SharedVolumes().UpdateAttach(ctx, vol.Name,
+		func(*crdv1alpha1.SharedVolume) (crdv1alpha1.SharedVolumeAttach, bool, error) {
+			return crdv1alpha1.SharedVolumeAttach{Epoch: 1, Nodes: []string{"n1"}, WriterNode: "n1"}, true, nil
+		})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := st.SharedVolumes().DeleteUnchanged(ctx, &seen); !errors.Is(err, store.ErrChanged) {
+		t.Fatalf("a delete of the volume as it was before a grant: %v", err)
+	}
+
+	seen, err = st.SharedVolumes().GetDirect(ctx, vol.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := st.SharedVolumes().DeleteUnchanged(ctx, &seen); err != nil {
+		t.Fatalf("a delete of the volume as it is: %v", err)
+	}
+
+	if err := st.SharedVolumes().DeleteUnchanged(ctx, &seen); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("a delete of a gone volume: %v", err)
+	}
+}

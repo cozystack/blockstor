@@ -38,6 +38,9 @@ var (
 	ErrNotFound = errors.New("object not found")
 	// ErrAlreadyExists is returned when creating an object that already exists.
 	ErrAlreadyExists = errors.New("object already exists")
+	// ErrChanged is returned when a write guarded by the version of an
+	// object as it was read finds it changed since.
+	ErrChanged = errors.New("object changed since it was read")
 )
 
 // NodeStore persists Node objects. Create/Update take pointers so callers

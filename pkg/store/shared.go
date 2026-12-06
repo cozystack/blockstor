@@ -26,6 +26,8 @@ import (
 	"slices"
 	"sync"
 
+	"k8s.io/apimachinery/pkg/api/equality"
+
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/naming"
@@ -70,6 +72,10 @@ type SharedVolumeStore interface {
 	// Delete asks for the volume's deletion; its LV goes once the
 	// coordinator has removed it. ErrNotFound when it is gone.
 	Delete(ctx context.Context, name string) error
+	// DeleteUnchanged is Delete while the volume is still the object seen,
+	// as a direct read returned it: ErrChanged when it was written since,
+	// ErrNotFound when it is gone.
+	DeleteUnchanged(ctx context.Context, seen *crdv1alpha1.SharedVolume) error
 	// PatchStatus applies mutate to the object's status.
 	PatchStatus(ctx context.Context, name string, mutate func(*crdv1alpha1.SharedVolumeStatus)) error
 	// UpdateAttach writes the attach value decide returns for a fresh
@@ -524,6 +530,27 @@ func (s *inMemorySharedVolumes) Delete(_ context.Context, name string) error {
 	}
 
 	delete(s.m, name)
+
+	return nil
+}
+
+// DeleteUnchanged removes the volume while its spec, labels and UID are
+// still those of seen: the in-memory store keeps no resource version.
+func (s *inMemorySharedVolumes) DeleteUnchanged(_ context.Context, seen *crdv1alpha1.SharedVolume) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	vol, ok := s.m[seen.Name]
+	if !ok {
+		return fmt.Errorf("shared volume %q: %w", seen.Name, ErrNotFound)
+	}
+
+	if vol.UID != seen.UID || !equality.Semantic.DeepEqual(vol.Spec, seen.Spec) ||
+		!equality.Semantic.DeepEqual(vol.Labels, seen.Labels) {
+		return fmt.Errorf("shared volume %q: %w", seen.Name, ErrChanged)
+	}
+
+	delete(s.m, seen.Name)
 
 	return nil
 }

@@ -248,6 +248,25 @@ func (s *sharedVolumes) Delete(ctx context.Context, name string) error {
 	return nil
 }
 
+// DeleteUnchanged deletes the volume under the UID and the resource
+// version of seen: a write since refuses the delete.
+func (s *sharedVolumes) DeleteUnchanged(ctx context.Context, seen *crdv1alpha1.SharedVolume) error {
+	vol := &crdv1alpha1.SharedVolume{}
+	vol.Name = seen.Name
+	uid, resourceVersion := seen.UID, seen.ResourceVersion
+
+	err := s.c.Delete(ctx, vol, ctrlclient.Preconditions{UID: &uid, ResourceVersion: &resourceVersion})
+	if apierrors.IsConflict(err) {
+		return errors.Wrapf(store.ErrChanged, "shared volume %q", seen.Name)
+	}
+
+	if err != nil {
+		return sharedErr(err, "shared volume", seen.Name)
+	}
+
+	return nil
+}
+
 func (s *sharedVolumes) PatchStatus(ctx context.Context, name string, mutate func(*crdv1alpha1.SharedVolumeStatus)) error {
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		var vol crdv1alpha1.SharedVolume

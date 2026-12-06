@@ -101,10 +101,7 @@ func Restore(ctx context.Context, shared store.SharedStore, from string, target 
 
 	var undoErr error
 	if created {
-		undoErr = shared.SharedVolumes().Delete(ctx, name)
-		if errors.Is(undoErr, store.ErrNotFound) {
-			undoErr = nil
-		}
+		undoErr = takeBack(ctx, shared, name, from)
 	}
 
 	// A merge that holds the chain for another volume is cancelled and
@@ -190,8 +187,15 @@ func newVolume(ctx context.Context, shared store.SharedStore, src *crdv1alpha1.S
 // of several volumes when a later one is refused (S10, S22). A volume
 // that is not that restore's, or is gone, is left as it is.
 func Unrestore(ctx context.Context, shared store.SharedStore, from string, target *Target) error {
-	name := store.SharedVolumeName(target.Definition, target.VolumeNumber)
+	return takeBack(ctx, shared, store.SharedVolumeName(target.Definition, target.VolumeNumber), from)
+}
 
+// takeBack deletes the volume name a restore from the layer named from
+// made, while no node was ever granted it, on a direct read; the delete
+// holds only while the volume is still the one read, so a grant written
+// in between keeps it (review r2 MINOR 11). A volume that is not that
+// restore's, granted, or gone, is left as it is.
+func takeBack(ctx context.Context, shared store.SharedStore, name, from string) error {
 	found, err := shared.SharedVolumes().GetDirect(ctx, name)
 	if errors.Is(err, store.ErrNotFound) {
 		return nil
@@ -205,8 +209,8 @@ func Unrestore(ctx context.Context, shared store.SharedStore, from string, targe
 		return nil
 	}
 
-	err = shared.SharedVolumes().Delete(ctx, name)
-	if err != nil && !errors.Is(err, store.ErrNotFound) {
+	err = shared.SharedVolumes().DeleteUnchanged(ctx, &found)
+	if err != nil && !errors.Is(err, store.ErrNotFound) && !errors.Is(err, store.ErrChanged) {
 		return fmt.Errorf("take back shared volume %s: %w", name, err)
 	}
 
