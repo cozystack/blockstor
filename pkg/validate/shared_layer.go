@@ -32,7 +32,7 @@ var ErrSharedLayer = errors.New("invalid shared layer")
 // SharedLayer.spec (docs/shared-lun-snapshots.md 4.1, S22, S25): the
 // identity is immutable, removeConfirmed is set only after removing was,
 // is never cleared and keeps removing set, and a merge record is replaced
-// only after it was cleared.
+// only after it was cleared, its rechecked and closeGrowth set once.
 func SharedLayerChange(old, next *v1alpha1.SharedLayerSpec) error {
 	if old.SharedSpaceID != next.SharedSpaceID || old.ID != next.ID || old.LVName != next.LVName ||
 		old.VirtualSizeKib != next.VirtualSizeKib {
@@ -51,8 +51,26 @@ func SharedLayerChange(old, next *v1alpha1.SharedLayerSpec) error {
 		return fmt.Errorf("%w: removeConfirmed is set only in a write after the one that set removing", ErrSharedLayer)
 	}
 
-	if old.Merge != nil && next.Merge != nil && *old.Merge != *next.Merge {
+	return mergeRecordChange(old.Merge, next.Merge)
+}
+
+// mergeRecordChange: a record keeps its identity while it exists, and
+// rechecked and closeGrowth, once set, go only with the whole record.
+func mergeRecordChange(old, next *v1alpha1.SharedLayerMerge) error {
+	if old == nil || next == nil {
+		return nil
+	}
+
+	if old.Volume != next.Volume || old.Node != next.Node || old.Epoch != next.Epoch || old.Role != next.Role {
 		return fmt.Errorf("%w: a merge record is replaced only after it was cleared", ErrSharedLayer)
+	}
+
+	if old.Rechecked && !next.Rechecked {
+		return fmt.Errorf("%w: rechecked cannot be cleared", ErrSharedLayer)
+	}
+
+	if old.CloseGrowth && !next.CloseGrowth {
+		return fmt.Errorf("%w: closeGrowth cannot be cleared", ErrSharedLayer)
 	}
 
 	return nil

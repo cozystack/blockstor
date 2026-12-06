@@ -40,6 +40,13 @@ func mergeRecord(volume string) *v1alpha1.SharedLayerMerge {
 	return &v1alpha1.SharedLayerMerge{Volume: volume, Node: "n1", Epoch: 4, Role: v1alpha1.SharedLayerMergeRoleBase}
 }
 
+func flagged(rechecked, closeGrowth bool) *v1alpha1.SharedLayerSpec {
+	return layerSpec(func(s *v1alpha1.SharedLayerSpec) {
+		s.Merge = mergeRecord("vm-a")
+		s.Merge.Rechecked, s.Merge.CloseGrowth = rechecked, closeGrowth
+	})
+}
+
 // The in-process copy of the SharedLayer spec rules refuses what the CRD
 // refuses (tests/integration, TestSharedLayerCEL).
 func TestSharedLayerChange(t *testing.T) {
@@ -76,6 +83,30 @@ func TestSharedLayerChange(t *testing.T) {
 		{
 			name: "replace-record", old: merged,
 			next: layerSpec(func(s *v1alpha1.SharedLayerSpec) { s.Merge = mergeRecord("vm-b") }), msg: "replaced only after",
+		},
+		{name: "recheck", old: merged, next: flagged(true, false)},
+		{name: "close-growth", old: flagged(true, false), next: flagged(true, true)},
+		{name: "keep-a-closed-record", old: flagged(true, true), next: flagged(true, true)},
+		{name: "clear-a-closed-record", old: flagged(true, true), next: base},
+		{name: "uncheck", old: flagged(true, false), next: merged, msg: "rechecked cannot be cleared"},
+		{name: "reopen-growth", old: flagged(false, true), next: merged, msg: "closeGrowth cannot be cleared"},
+		{
+			name: "another-node", old: merged,
+			next: layerSpec(func(s *v1alpha1.SharedLayerSpec) { s.Merge = mergeRecord("vm-a"); s.Merge.Node = "n2" }),
+			msg:  "replaced only after",
+		},
+		{
+			name: "another-epoch", old: merged,
+			next: layerSpec(func(s *v1alpha1.SharedLayerSpec) { s.Merge = mergeRecord("vm-a"); s.Merge.Epoch++ }),
+			msg:  "replaced only after",
+		},
+		{
+			name: "another-role", old: merged,
+			next: layerSpec(func(s *v1alpha1.SharedLayerSpec) {
+				s.Merge = mergeRecord("vm-a")
+				s.Merge.Role = v1alpha1.SharedLayerMergeRoleTop
+			}),
+			msg: "replaced only after",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
