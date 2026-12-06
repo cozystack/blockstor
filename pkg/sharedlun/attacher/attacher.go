@@ -44,6 +44,7 @@ import (
 	"github.com/cozystack/blockstor/pkg/qsd/supervisor"
 	"github.com/cozystack/blockstor/pkg/sharedlun/attach"
 	"github.com/cozystack/blockstor/pkg/sharedlun/coordinator"
+	"github.com/cozystack/blockstor/pkg/sharedlun/layer"
 	"github.com/cozystack/blockstor/pkg/sharedlun/thin"
 	"github.com/cozystack/blockstor/pkg/sharedlun/vg"
 	"github.com/cozystack/blockstor/pkg/store"
@@ -237,37 +238,47 @@ func (a *Attacher) Sweep(ctx context.Context, spaceID string) error {
 	var errs []error
 
 	for i := range lvs {
-		if !lvs[i].Active {
-			continue
-		}
-
-		kill, err := a.orphan(ctx, &lvs[i])
-		if err != nil {
-			errs = append(errs, err)
-
-			continue
-		}
-
-		if kill {
-			a.Log.Info("killing a mapping no object permits", "lv", lvs[i].Name)
-
-			if rdName, vn, ok := lvs[i].Owner(); ok && a.Thin != nil && lvs[i].HasTag(vg.TagQcow2) {
-				_, err = a.Thin.Kill(ctx, rdName, vn)
-				if err != nil {
-					errs = append(errs, fmt.Errorf("kill the thin export of %s: %w", lvs[i].Name, err))
-
-					continue
-				}
-			}
-
-			err = a.LVM.LVKill(ctx, shared.Spec.VGName, devs, lvs[i].Name)
-			if err != nil {
-				errs = append(errs, fmt.Errorf("kill %s/%s: %w", shared.Spec.VGName, lvs[i].Name, err))
-			}
+		if lvs[i].Active {
+			errs = append(errs, a.sweepLV(ctx, shared.Spec.VGName, devs, &lvs[i]))
 		}
 	}
 
 	return errors.Join(errs...)
+}
+
+// sweepLV kills one active mapping that nothing permits, and unmaps a
+// killed frozen layer that nothing holds open, whoever lists it: the
+// chain maps it again read-only (D23).
+func (a *Attacher) sweepLV(ctx context.Context, vgName string, devs []string, logical *vg.LVInfo) error {
+	if logical.Killed && !logical.Open && hasTagPrefix(logical, layer.TagLayerPrefix) {
+		err := a.LVM.LVDeactivate(ctx, vgName, devs, logical.Name)
+		if err != nil {
+			return fmt.Errorf("deactivate the killed layer %s/%s: %w", vgName, logical.Name, err)
+		}
+
+		return nil
+	}
+
+	kill, err := a.orphan(ctx, logical)
+	if err != nil || !kill {
+		return err
+	}
+
+	a.Log.Info("killing a mapping no object permits", "lv", logical.Name)
+
+	if rdName, vn, ok := logical.Owner(); ok && a.Thin != nil && logical.HasTag(vg.TagQcow2) {
+		_, err = a.Thin.Kill(ctx, rdName, vn)
+		if err != nil {
+			return fmt.Errorf("kill the thin export of %s: %w", logical.Name, err)
+		}
+	}
+
+	err = a.LVM.LVKill(ctx, vgName, devs, logical.Name)
+	if err != nil {
+		return fmt.Errorf("kill %s/%s: %w", vgName, logical.Name, err)
+	}
+
+	return nil
 }
 
 // orphan reports whether an active LV is mapped here without permission

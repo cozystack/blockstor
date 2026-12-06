@@ -18,6 +18,7 @@ package attacher
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -101,6 +102,11 @@ func (a *Attacher) mapImage(ctx context.Context, sp *space, vol *crdv1alpha1.Sha
 // that grew after this node mapped it would read EIO past the mapping.
 func (a *Attacher) mapChain(ctx context.Context, sp *space, vol *crdv1alpha1.SharedVolume) error {
 	for _, entry := range vol.Spec.Chain {
+		err := a.settleKilledLayer(ctx, sp, entry.LVName)
+		if err != nil {
+			return err
+		}
+
 		if lv := sp.lvs[entry.LVName]; lv.Active {
 			err := a.refreshShort(ctx, sp, &lv)
 			if err != nil {
@@ -110,11 +116,41 @@ func (a *Attacher) mapChain(ctx context.Context, sp *space, vol *crdv1alpha1.Sha
 			continue
 		}
 
-		err := a.LVM.LVActivateReadOnly(ctx, sp.vgName, sp.devs, entry.LVName)
+		err = a.LVM.LVActivateReadOnly(ctx, sp.vgName, sp.devs, entry.LVName)
 		if err != nil {
 			return fmt.Errorf("activate the layer %s/%s read-only: %w", sp.vgName, entry.LVName, err)
 		}
 	}
+
+	return nil
+}
+
+// errLayerKilledOpen refuses to map a volume over a frozen layer whose
+// mapping was killed while a holder still has it open (D23): nothing may
+// be stacked over an error table.
+var errLayerKilledOpen = errors.New("a layer of the chain is killed and still open here")
+
+// settleKilledLayer brings a frozen layer whose mapping was killed back
+// to unmapped, so that the chain maps it again read-only: a killed table
+// answers every read with an error. A killed mapping still open is left
+// for its holder to close, and the volume is not mapped over it.
+func (a *Attacher) settleKilledLayer(ctx context.Context, sp *space, name string) error {
+	frozen, ok := sp.lvs[name]
+	if !ok || !frozen.Active || !frozen.Killed {
+		return nil
+	}
+
+	if frozen.Open {
+		return fmt.Errorf("%w: %s/%s", errLayerKilledOpen, sp.vgName, name)
+	}
+
+	err := a.LVM.LVDeactivate(ctx, sp.vgName, sp.devs, name)
+	if err != nil {
+		return fmt.Errorf("deactivate the killed layer %s/%s: %w", sp.vgName, name, err)
+	}
+
+	frozen.Active, frozen.Killed = false, false
+	sp.lvs[name] = frozen
 
 	return nil
 }
