@@ -261,10 +261,12 @@ func TestRestoreOfABrokenChain(t *testing.T) {
 }
 
 // S10, review r1 MINOR 10: the undo of a restore takes back its own
-// volume while no writer was ever granted it, also once an offline
-// snapshot raised its epoch (review r3, decision 1), and leaves a
+// volume while its top was never granted a writer, also once its epoch
+// was raised without a grant (review r3, decision 1), and leaves a
 // granted one, one granted and released, one a node holds without a
-// writer, one another restore made, and a gone one.
+// writer, one an offline snapshot gave a longer chain under a new
+// pristine top (review r4 MINOR 7), one another restore made, and a
+// gone one.
 func TestUnrestoreTakesBackOnlyItsOwnUngrantedVolume(t *testing.T) {
 	t.Parallel()
 
@@ -274,15 +276,17 @@ func TestUnrestoreTakesBackOnlyItsOwnUngrantedVolume(t *testing.T) {
 	releasing := crdv1alpha1.SharedVolumeAttach{Epoch: 2, Releasing: []crdv1alpha1.SharedVolumeRelease{{Node: "n1", SinceEpoch: 2}}}
 
 	for name, tc := range map[string]struct {
-		from   string
-		attach []crdv1alpha1.SharedVolumeAttach
-		gone   bool
+		from        string
+		attach      []crdv1alpha1.SharedVolumeAttach
+		snapshotted bool
+		gone        bool
 	}{
 		"its own":          {from: layer.ObjectName(space, idA), gone: true},
 		"after a snapshot": {from: layer.ObjectName(space, idA), attach: []crdv1alpha1.SharedVolumeAttach{{Epoch: 1}}, gone: true},
 		"granted":          {from: layer.ObjectName(space, idA), attach: []crdv1alpha1.SharedVolumeAttach{written}},
 		"released":         {from: layer.ObjectName(space, idA), attach: []crdv1alpha1.SharedVolumeAttach{written, releasing, {Epoch: 3}}},
 		"held, no writer":  {from: layer.ObjectName(space, idA), attach: []crdv1alpha1.SharedVolumeAttach{{Epoch: 1, Nodes: []string{"n1"}}}},
+		"snapshotted":      {from: layer.ObjectName(space, idA), snapshotted: true},
 		"another restore":  {from: layer.ObjectName(space, idB)},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -290,9 +294,14 @@ func TestUnrestoreTakesBackOnlyItsOwnUngrantedVolume(t *testing.T) {
 
 			st := setup(t, nil)
 			frozenLayer(t, st, idA, "", nil)
+			frozenLayer(t, st, idB, "", nil)
 
 			if err := restore(t, st, idA); err != nil {
 				t.Fatal(err)
+			}
+
+			if tc.snapshotted {
+				offlineSnapshot(t, st)
 			}
 
 			// The cache lags behind the grant below.
@@ -321,6 +330,30 @@ func TestUnrestoreTakesBackOnlyItsOwnUngrantedVolume(t *testing.T) {
 				t.Fatalf("again: %v", err)
 			}
 		})
+	}
+}
+
+// offlineSnapshot freezes the restored volume's top under a new
+// pristine top, as a snapshot of a volume no node holds does (S9).
+func offlineSnapshot(t *testing.T, st *store.InMemory) {
+	t.Helper()
+
+	const next = "0000000f"
+
+	_, err := st.SharedVolumes().UpdateChain(t.Context(), restored,
+		func(vol *crdv1alpha1.SharedVolume) (store.ChainWrite, bool, error) {
+			out := store.ChainOf(vol)
+			out.Chain = append(append([]crdv1alpha1.SharedChainEntry{}, vol.Spec.Chain...), crdv1alpha1.SharedChainEntry{
+				Layer: layer.ObjectName(space, vol.Spec.Top.ID), ID: vol.Spec.Top.ID, LVName: vol.Spec.Top.LVName,
+			})
+			out.Top = &crdv1alpha1.SharedVolumeTop{ID: next, LVName: layer.LVName(next), PhysicalSizeKib: 4096, Pristine: true}
+			out.Attach = *vol.Spec.Attach.DeepCopy()
+			out.Attach.Epoch++
+
+			return out, true, nil
+		})
+	if err != nil {
+		t.Fatal(err)
 	}
 }
 

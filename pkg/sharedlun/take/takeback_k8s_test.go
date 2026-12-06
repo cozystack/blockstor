@@ -60,8 +60,13 @@ func k8sRestored(t *testing.T, beforeDelete func(ctx context.Context, cli client
 		},
 	}
 
+	src := &crdv1alpha1.SharedLayer{
+		ObjectMeta: metav1.ObjectMeta{Name: takenFrom},
+		Spec:       crdv1alpha1.SharedLayerSpec{SharedSpaceID: "san-a", ID: "0000000a", LVName: "bsl_0000000a"},
+	}
+
 	api := fake.NewClientBuilder().WithScheme(scheme).
-		WithStatusSubresource(&crdv1alpha1.SharedVolume{}).WithObjects(vol).Build()
+		WithStatusSubresource(&crdv1alpha1.SharedVolume{}).WithObjects(vol, src).Build()
 
 	cache := interceptor.NewClient(api, interceptor.Funcs{
 		Get: func(ctx context.Context, cli client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {

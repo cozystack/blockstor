@@ -455,10 +455,12 @@ func grantable(ctx context.Context, vols store.SharedStore, vol *crdv1alpha1.Sha
 }
 
 // firstGrantable runs the reference check of S22 on the chain of a
-// volume never granted a writer, a restore's among them: one whose
-// check was refused, and whose take-back failed, is not attached on the
-// strength of its record alone, also after an offline snapshot raised
-// its epoch.
+// volume whose top was never granted a writer, a restore's among them:
+// one whose check was refused, and whose take-back failed, is not
+// attached on the strength of its record alone, also after an offline
+// snapshot raised its epoch. The first grant after each offline
+// snapshot checks again, as its new top is unwritten too (review r4
+// MINOR 7): extra reads, and a layer not Ready answers ErrNotReady.
 func firstGrantable(ctx context.Context, vols store.SharedStore, vol *crdv1alpha1.SharedVolume) error {
 	if !attach.Unwritten(vol) {
 		return nil

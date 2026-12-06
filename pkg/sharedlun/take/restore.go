@@ -59,8 +59,8 @@ type Target struct {
 // followed by the layer, its top a new pristine top. The reference is
 // written first and checked after (S22); a refused check deletes the
 // restore's own volume, made by this call or by an earlier try of the
-// same restore that died before its undo, while no writer was granted
-// it. A retry of the same restore finds the volume it created and checks
+// same restore that died before its undo, while its top was never
+// granted a writer and its chain is the one the restore wrote. A retry of the same restore finds the volume it created and checks
 // it again.
 func Restore(ctx context.Context, shared store.SharedStore, from string, target *Target, random io.Reader) error {
 	src, err := shared.SharedLayers().GetDirect(ctx, from)
@@ -103,7 +103,7 @@ func Restore(ctx context.Context, shared store.SharedStore, from string, target 
 	// The volume is this restore's, made now or by an earlier try that
 	// died before its undo; it is taken back unless a node was granted
 	// it since.
-	undoErr := takeBack(ctx, shared, name, from)
+	undoErr := takeBack(ctx, shared, name, from, chain)
 
 	// A merge that holds the chain for another volume is cancelled and
 	// kept off it until the retry (S25, HolderPending).
@@ -184,25 +184,42 @@ func newVolume(ctx context.Context, shared store.SharedStore, src *crdv1alpha1.S
 }
 
 // Unrestore takes back the volume a restore from the layer named made
-// for target, while no node was ever granted it: the undo of a restore
-// of several volumes when a later one is refused (S10, S22). A volume
-// that is not that restore's, or is gone, is left as it is.
+// for target, while its top was never granted a writer and its chain is
+// still the one the restore wrote: the undo of a restore of several
+// volumes when a later one is refused (S10, S22). A volume that is not
+// that restore's, or is gone, is left as it is.
 func Unrestore(ctx context.Context, shared store.SharedStore, from string, target *Target) error {
-	return takeBack(ctx, shared, store.SharedVolumeName(target.Definition, target.VolumeNumber), from)
+	src, err := shared.SharedLayers().GetDirect(ctx, from)
+	if err != nil {
+		return fmt.Errorf("read layer %s: %w", from, err)
+	}
+
+	chain, err := chainOf(ctx, shared, &src)
+	if err != nil {
+		return err
+	}
+
+	return takeBack(ctx, shared, store.SharedVolumeName(target.Definition, target.VolumeNumber), from, chain)
 }
 
 // takeBackTries bounds the reads of a take-back that keeps losing its
-// delete to writes that leave the volume never granted: a status write,
+// delete to writes that leave the top never granted a writer: a status
+// write,
 // as the coordinator's, changes the resourceVersion the delete holds to.
 const takeBackTries = 5
 
 // takeBack deletes the volume name a restore from the layer named from
-// made, while no writer was ever granted it, on a direct read; the
-// delete holds only while the volume is still the one read, so a grant
-// written in between keeps it (review r2 MINOR 11). A delete that lost
-// to another write reads the volume again (review r3 MINOR 7). A volume
-// that is not that restore's, granted, or gone, is left as it is.
-func takeBack(ctx context.Context, shared store.SharedStore, name, from string) error {
+// made, on a direct read, while its top was never granted a writer and
+// its chain is still chain, the one the restore wrote: an offline
+// snapshot leaves a pristine top too, over a longer chain (review r4
+// MINOR 7). The delete holds only while the volume is still the one
+// read, so a grant written in between keeps it (review r2 MINOR 11). A
+// delete that lost to another write reads the volume again (review r3
+// MINOR 7). A volume that is not that restore's, granted, snapshotted,
+// or gone, is left as it is.
+func takeBack(ctx context.Context, shared store.SharedStore, name, from string,
+	chain []crdv1alpha1.SharedChainEntry,
+) error {
 	for range takeBackTries {
 		found, err := shared.SharedVolumes().GetDirect(ctx, name)
 		if errors.Is(err, store.ErrNotFound) {
@@ -213,7 +230,8 @@ func takeBack(ctx context.Context, shared store.SharedStore, name, from string) 
 			return fmt.Errorf("read shared volume %s: %w", name, err)
 		}
 
-		if found.Labels[LabelRestoredFrom] != from || !attach.Unwritten(&found) {
+		if found.Labels[LabelRestoredFrom] != from || !attach.Unwritten(&found) ||
+			!slices.Equal(found.Spec.Chain, chain) {
 			return nil
 		}
 
