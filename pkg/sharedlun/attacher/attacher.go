@@ -782,7 +782,9 @@ func (a *Attacher) drain(ctx context.Context, rdName string, vn int32, vol *crdv
 // and the daemon quits, then the LV is deactivated, and only then does
 // the report say that the image is not open. A deactivation that is
 // refused ends the step before that report, so the image is never
-// reported closed while anything here can still write it.
+// reported closed while anything here can still write it. The chain's
+// frozen layers are mapped read-only before the report and stay mapped
+// (S19): a takeover then activates only the top.
 func (a *Attacher) standby(ctx context.Context, res *crdv1alpha1.Resource, sp *space, vol *crdv1alpha1.SharedVolume,
 	logical vg.LVInfo, vn int32,
 ) error {
@@ -807,7 +809,7 @@ func (a *Attacher) standby(ctx context.Context, res *crdv1alpha1.Resource, sp *s
 		}
 	}
 
-	err = a.unmapChain(ctx, sp, vol)
+	err = a.mapChain(ctx, sp, vol)
 	if err != nil {
 		return err
 	}
