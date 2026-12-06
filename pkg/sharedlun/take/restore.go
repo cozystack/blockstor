@@ -29,6 +29,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	"github.com/cozystack/blockstor/pkg/sharedlun/attach"
 	"github.com/cozystack/blockstor/pkg/sharedlun/layer"
 	"github.com/cozystack/blockstor/pkg/sharedlun/thin"
 	"github.com/cozystack/blockstor/pkg/store"
@@ -203,7 +204,7 @@ func takeBack(ctx context.Context, shared store.SharedStore, name, from string) 
 		return fmt.Errorf("read shared volume %s: %w", name, err)
 	}
 
-	if found.Labels[LabelRestoredFrom] != from || found.Spec.Attach.Epoch != 0 {
+	if found.Labels[LabelRestoredFrom] != from || !attach.Unwritten(&found) {
 		return nil
 	}
 

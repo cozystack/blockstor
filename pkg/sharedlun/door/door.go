@@ -455,11 +455,12 @@ func grantable(ctx context.Context, vols store.SharedStore, vol *crdv1alpha1.Sha
 }
 
 // firstGrantable runs the reference check of S22 on the chain of a
-// volume never granted, a restore's among them: one whose check was
-// refused, and whose take-back failed, is not attached on the strength
-// of its record alone.
+// volume never granted a writer, a restore's among them: one whose
+// check was refused, and whose take-back failed, is not attached on the
+// strength of its record alone, also after an offline snapshot raised
+// its epoch.
 func firstGrantable(ctx context.Context, vols store.SharedStore, vol *crdv1alpha1.SharedVolume) error {
-	if vol.Spec.Attach.Epoch != 0 {
+	if !attach.Unwritten(vol) {
 		return nil
 	}
 

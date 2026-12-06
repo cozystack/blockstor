@@ -685,6 +685,18 @@ func Inactive(vols []v1alpha1.SharedVolume, node string) bool {
 	return true
 }
 
+// Unwritten reports whether vol's top was never granted to a writer and
+// no node holds the volume (S9): only a grant with a writer clears the
+// top's pristine, and an offline snapshot's new top is pristine only
+// when no node holds the volume. A volume restored and never granted is
+// unwritten, also after an offline snapshot raised its epoch, which
+// attach.epoch alone does not tell (review r3, decision 1).
+func Unwritten(vol *v1alpha1.SharedVolume) bool {
+	top := vol.Spec.Top
+
+	return top != nil && top.Pristine && vol.Spec.Attach.WriterNode == "" && len(Holders(&vol.Spec.Attach)) == 0
+}
+
 // Holders are the nodes that may map the LV or are letting go of it.
 func Holders(cur *v1alpha1.SharedVolumeAttach) []string {
 	out := slices.Clone(cur.Nodes)

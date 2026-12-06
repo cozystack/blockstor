@@ -261,21 +261,29 @@ func TestRestoreOfABrokenChain(t *testing.T) {
 }
 
 // S10, review r1 MINOR 10: the undo of a restore takes back its own
-// volume while no node was ever granted it, and leaves a granted one,
-// one another restore made, and a gone one.
+// volume while no writer was ever granted it, also once an offline
+// snapshot raised its epoch (review r3, decision 1), and leaves a
+// granted one, one granted and released, one a node holds without a
+// writer, one another restore made, and a gone one.
 func TestUnrestoreTakesBackOnlyItsOwnUngrantedVolume(t *testing.T) {
 	t.Parallel()
 
 	target := &take.Target{Definition: "pvc-2", VolumeNumber: 0}
+	// A grant of a writer, and that writer letting go.
+	written := crdv1alpha1.SharedVolumeAttach{Epoch: 1, Nodes: []string{"n1"}, WriterNode: "n1"}
+	releasing := crdv1alpha1.SharedVolumeAttach{Epoch: 2, Releasing: []crdv1alpha1.SharedVolumeRelease{{Node: "n1", SinceEpoch: 2}}}
 
 	for name, tc := range map[string]struct {
-		from    string
-		granted bool
-		gone    bool
+		from   string
+		attach []crdv1alpha1.SharedVolumeAttach
+		gone   bool
 	}{
-		"its own":         {from: layer.ObjectName(space, idA), gone: true},
-		"granted":         {from: layer.ObjectName(space, idA), granted: true},
-		"another restore": {from: layer.ObjectName(space, idB)},
+		"its own":          {from: layer.ObjectName(space, idA), gone: true},
+		"after a snapshot": {from: layer.ObjectName(space, idA), attach: []crdv1alpha1.SharedVolumeAttach{{Epoch: 1}}, gone: true},
+		"granted":          {from: layer.ObjectName(space, idA), attach: []crdv1alpha1.SharedVolumeAttach{written}},
+		"released":         {from: layer.ObjectName(space, idA), attach: []crdv1alpha1.SharedVolumeAttach{written, releasing, {Epoch: 3}}},
+		"held, no writer":  {from: layer.ObjectName(space, idA), attach: []crdv1alpha1.SharedVolumeAttach{{Epoch: 1, Nodes: []string{"n1"}}}},
+		"another restore":  {from: layer.ObjectName(space, idB)},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -290,10 +298,10 @@ func TestUnrestoreTakesBackOnlyItsOwnUngrantedVolume(t *testing.T) {
 			// The cache lags behind the grant below.
 			st.LagSharedReads()
 
-			if tc.granted {
+			for _, next := range tc.attach {
 				_, err := st.SharedVolumes().UpdateAttach(t.Context(), restored,
 					func(*crdv1alpha1.SharedVolume) (crdv1alpha1.SharedVolumeAttach, bool, error) {
-						return crdv1alpha1.SharedVolumeAttach{Epoch: 1, Nodes: []string{"n1"}, WriterNode: "n1"}, true, nil
+						return next, true, nil
 					})
 				if err != nil {
 					t.Fatal(err)

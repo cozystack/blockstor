@@ -130,23 +130,31 @@ func ready(t *testing.T, st *store.InMemory, name string) {
 // S22, review r2 MINOR 12: the first grant of a volume runs the
 // reference check of its chain, so a restore whose check was refused
 // and whose take-back failed is not attached; a layer held by a merge of
-// another volume refuses it, as one not Ready does. A volume granted
-// before is not checked again.
+// another volume refuses it, as one not Ready, a chain that does not
+// match its layers and a layer gone do. A volume whose top a writer was
+// granted is not checked again; one only an offline snapshot moved to a
+// later epoch is (review r3, decision 1).
 func TestTheFirstGrantChecksTheReferences(t *testing.T) {
 	t.Parallel()
 
 	for name, tc := range map[string]struct {
-		mutate func(*crdv1alpha1.SharedLayer)
-		ready  bool
-		epoch  int64
-		ok     bool
+		mutate  func(*crdv1alpha1.SharedLayer)
+		ready   bool
+		gone    bool
+		epoch   int64
+		written bool
+		ok      bool
 	}{
-		"checked":            {ready: true, ok: true},
-		"held by a merge":    {mutate: mergedFor("pvc-9-00000"), ready: true},
-		"held by its merge":  {mutate: mergedFor("pvc-1-00000"), ready: true, ok: true},
-		"not ready":          {},
-		"granted before":     {mutate: mergedFor("pvc-9-00000"), ready: true, epoch: 3, ok: true},
-		"granted, not ready": {epoch: 3, ok: true},
+		"checked":               {ready: true, ok: true},
+		"held by a merge":       {mutate: mergedFor("pvc-9-00000"), ready: true},
+		"held by its merge":     {mutate: mergedFor("pvc-1-00000"), ready: true, ok: true},
+		"not ready":             {},
+		"chain inconsistent":    {mutate: backedBy("san-a.0000000b"), ready: true},
+		"layer gone":            {gone: true},
+		"after a snapshot":      {mutate: mergedFor("pvc-9-00000"), ready: true, epoch: 3},
+		"granted before":        {mutate: mergedFor("pvc-9-00000"), ready: true, epoch: 3, written: true, ok: true},
+		"granted, not ready":    {epoch: 3, written: true, ok: true},
+		"granted, inconsistent": {mutate: backedBy("san-a.0000000b"), ready: true, epoch: 3, written: true, ok: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -161,8 +169,10 @@ func TestTheFirstGrantChecksTheReferences(t *testing.T) {
 				tc.mutate(item)
 			}
 
-			if err := st.SharedLayers().Create(t.Context(), item); err != nil {
-				t.Fatal(err)
+			if !tc.gone {
+				if err := st.SharedLayers().Create(t.Context(), item); err != nil {
+					t.Fatal(err)
+				}
 			}
 
 			if tc.ready {
@@ -171,6 +181,7 @@ func TestTheFirstGrantChecksTheReferences(t *testing.T) {
 
 			vol := &crdv1alpha1.SharedVolume{ObjectMeta: metav1.ObjectMeta{Name: "pvc-1-00000"}}
 			vol.Spec.Chain = []crdv1alpha1.SharedChainEntry{{Layer: item.Name, ID: "0000000a", LVName: "bsl_0000000a"}}
+			vol.Spec.Top = &crdv1alpha1.SharedVolumeTop{ID: "0000000c", LVName: "bsl_0000000c", Pristine: !tc.written}
 			vol.Spec.Attach.Epoch = tc.epoch
 
 			err := grantable(t.Context(), st, vol)
@@ -179,6 +190,11 @@ func TestTheFirstGrantChecksTheReferences(t *testing.T) {
 			}
 		})
 	}
+}
+
+// backedBy puts the layer over the layer named.
+func backedBy(name string) func(*crdv1alpha1.SharedLayer) {
+	return func(l *crdv1alpha1.SharedLayer) { l.Spec.Backing = name }
 }
 
 // mergedFor holds the layer by a merge of the volume named.
