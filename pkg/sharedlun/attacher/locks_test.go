@@ -539,3 +539,100 @@ func TestLocksNotVisibleFallBack(t *testing.T) {
 		t.Fatal("the target did not get the image")
 	}
 }
+
+// unpublish is the controller's write for an unmake-available of node:
+// it leaves nodes for releasing at the next epoch.
+func (p *pair) unpublish(t *testing.T, node string) {
+	t.Helper()
+
+	var vol crdv1alpha1.SharedVolume
+
+	if err := p.e.cli.Get(t.Context(), client.ObjectKey{Name: volKey}, &vol); err != nil {
+		t.Fatal(err)
+	}
+
+	change, err := attach.UnmakeAvailable(&vol, node, nil)
+	if err != nil || !change.Changed {
+		t.Fatalf("unmake available %s: %+v %v", node, change, err)
+	}
+
+	vol.Spec.Attach = change.Attach
+
+	if err := p.e.cli.Update(t.Context(), &vol); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The stand's hang: the source gave the image up at its inactivation,
+// a request that is not the guest's still waits on its armed device,
+// and the source is unpublished while that request's opener holds the
+// device. A node in releasing never gets the image back, so the request
+// is failed at once instead of keeping the device, the release and the
+// target waiting for ever; the source reports Deactivating, never the
+// image open, and releases once the opener has closed the device. A
+// holder with QEMU's write lock keeps the device armed, and the wait
+// stays reported.
+func TestReleasedSourceFailsWhatWaitsOnItsDevice(t *testing.T) {
+	t.Parallel()
+
+	for _, locked := range []bool{false, true} {
+		t.Run(map[bool]string{false: "a stray request", true: "a holder with the write lock"}[locked], func(t *testing.T) {
+			t.Parallel()
+
+			p := newPair(t)
+
+			p.fb.holder = unlocked
+			p.syncB(t)
+
+			p.fa.holder = writeReleased
+			p.syncA(t)
+
+			if p.imageA(t) != nil || !p.fa.standby {
+				t.Fatalf("the source kept the image: %+v", sharedOf(p.e.replica(t, self)))
+			}
+
+			p.fa.holder, p.fa.waiting, p.fa.waitingSince = unlocked, true, time.Now()
+			p.fa.keptArmed = locked
+			p.fa.dev.Open = true
+			before := len(p.fa.events)
+
+			p.unpublish(t, self)
+			p.syncA(t)
+
+			rep := sharedOf(p.e.replica(t, self))
+			if rep.ImageOpenEpoch != nil || rep.State != crdv1alpha1.ResourceSharedStateDeactivating ||
+				rep.ReleasedEpoch >= rep.ObservedEpoch {
+				t.Fatalf("A's report while it lets go %+v", rep)
+			}
+
+			if !slices.Contains(p.fa.events, "refuse") {
+				t.Fatalf("nothing failed what waits on A: %v", p.fa.events)
+			}
+
+			if slices.Contains(p.fa.events[before:], "attach") {
+				t.Fatalf("A took the image while it lets go: %v", p.fa.events)
+			}
+
+			if locked {
+				if p.fa.refused != 0 || !rep.Waiting {
+					t.Fatalf("a device held with the write lock was refused: %+v, %v", rep, p.fa.events)
+				}
+
+				return
+			}
+
+			if p.fa.refused != 1 || rep.Waiting {
+				t.Fatalf("refused %d, report %+v", p.fa.refused, rep)
+			}
+
+			// The opener gets an error and closes the device.
+			p.fa.dev.Open = false
+			p.syncA(t)
+
+			if rep := sharedOf(p.e.replica(t, self)); rep.ReleasedEpoch != rep.ObservedEpoch ||
+				!slices.Contains(p.fa.events, "detach") {
+				t.Fatalf("A did not release: %+v, %v", rep, p.fa.events)
+			}
+		})
+	}
+}
