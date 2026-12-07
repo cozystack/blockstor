@@ -690,7 +690,7 @@ func TestAttachPVMemberDeviceIsIdempotent(t *testing.T) {
 	fx := storage.NewFakeExec()
 	probe := "vgs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o vg_name vg"
 	fx.Expect(probe, storage.FakeResponse{Stdout: []byte("  vg\n")})
-	pvsProbe := "pvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o pv_name,vg_name"
+	pvsProbe := "pvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --devices /dev/sda --noheadings -o pv_name,vg_name"
 	fx.Expect(pvsProbe, storage.FakeResponse{Stdout: []byte("  /dev/sda vg\n")})
 
 	dev := &apiv1.PhysicalDevice{
