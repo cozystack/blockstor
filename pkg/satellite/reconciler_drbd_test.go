@@ -135,7 +135,7 @@ func skipInitFalse() *bool { v := false; return &v }
 func TestApplyWritesResFile(t *testing.T) {
 	dir := t.TempDir()
 	fx := storage.NewFakeExec()
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-1_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-1_00000",
 		storage.FakeResponse{Stdout: []byte("")})
 
 	thin := lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "tp"}, fx)
@@ -217,9 +217,9 @@ func TestApplyMultiVolumeRDRendersOneResourceWithVolumes(t *testing.T) {
 	fx := storage.NewFakeExec()
 	// Two distinct pools, two distinct LV names — vol 0 on `fast`,
 	// vol 1 on `slow`. lvs returns empty (fresh create) for both.
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name fast/pvc-multi_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name fast/pvc-multi_00000",
 		storage.FakeResponse{Stdout: []byte("")})
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name slow/pvc-multi_00001",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name slow/pvc-multi_00001",
 		storage.FakeResponse{Stdout: []byte("")})
 
 	fast := lvm.NewThin(lvm.ThinConfig{VolumeGroup: "fast", ThinPool: "tp"}, fx)
@@ -337,7 +337,7 @@ func TestApplyMultiVolumeRDRendersOneResourceWithVolumes(t *testing.T) {
 func TestApplyInvokesDrbdadmAdjust(t *testing.T) {
 	dir := t.TempDir()
 	fx := storage.NewFakeExec()
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-1_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-1_00000",
 		storage.FakeResponse{Stdout: []byte("")})
 
 	thin := lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "tp"}, fx)
@@ -478,10 +478,10 @@ func TestApplyTriggersResizeOnGrow(t *testing.T) {
 	dir := t.TempDir()
 	fx := storage.NewFakeExec()
 	// Volume already exists.
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-grow_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-grow_00000",
 		storage.FakeResponse{Stdout: []byte("pvc-grow_00000\n")})
 	// VolumeStatus: 1 GiB on disk (1024*1024 KiB).
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-grow_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-grow_00000",
 		storage.FakeResponse{Stdout: []byte("/dev/vg/pvc-grow_00000|1048576\n")})
 
 	thin := lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "tp"}, fx)
@@ -518,7 +518,7 @@ func TestApplyTriggersResizeOnGrow(t *testing.T) {
 	// plus DRBD's internal metadata, as LINSTOR sizes it, so the DRBD
 	// device ends at the definition size rather than short of it.
 	want := []string{
-		"lvextend --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } activation { udev_sync=0 udev_rules=0 } --size 2098152k vg/pvc-grow_00000",
+		"lvextend --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } activation { udev_sync=0 udev_rules=0 } --size 2098152k vg/pvc-grow_00000",
 		"drbdadm resize --assume-clean pvc-grow",
 	}
 
@@ -547,10 +547,10 @@ func TestApplyThickResizeOmitsAssumeClean(t *testing.T) {
 	dir := t.TempDir()
 	fx := storage.NewFakeExec()
 	// Volume already exists (thick CreateVolume idempotent-skip probe).
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-grow_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-grow_00000",
 		storage.FakeResponse{Stdout: []byte("pvc-grow_00000\n")})
 	// VolumeStatus: 1 GiB on disk (1024*1024 KiB).
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-grow_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-grow_00000",
 		storage.FakeResponse{Stdout: []byte("/dev/vg/pvc-grow_00000|1048576\n")})
 
 	thick := lvm.NewThick(lvm.ThickConfig{VolumeGroup: "vg"}, fx)
@@ -582,7 +582,7 @@ func TestApplyThickResizeOmitsAssumeClean(t *testing.T) {
 	// lvextend must run (the grow happened, to the definition size plus
 	// DRBD's metadata) and drbdadm resize must follow WITHOUT
 	// --assume-clean.
-	wantLvextend := "lvextend --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } activation { udev_sync=0 udev_rules=0 } --size 2098152k vg/pvc-grow_00000"
+	wantLvextend := "lvextend --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } activation { udev_sync=0 udev_rules=0 } --size 2098152k vg/pvc-grow_00000"
 	if !slices.Contains(fx.CommandLines(), wantLvextend) {
 		t.Errorf("expected %q in calls; got %v", wantLvextend, fx.CommandLines())
 	}
@@ -607,7 +607,7 @@ func TestApplyThickResizeOmitsAssumeClean(t *testing.T) {
 func TestApplyNoResizeOnFreshCreate(t *testing.T) {
 	dir := t.TempDir()
 	fx := storage.NewFakeExec()
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-new_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-new_00000",
 		storage.FakeResponse{Stdout: []byte("")})
 
 	thin := lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "tp"}, fx)
@@ -636,7 +636,7 @@ func TestApplyNoResizeOnFreshCreate(t *testing.T) {
 	}
 
 	for _, line := range fx.CommandLines() {
-		if strings.HasPrefix(line, "lvextend --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } ") {
+		if strings.HasPrefix(line, "lvextend --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } ") {
 			t.Errorf("fresh create issued lvextend: %s", line)
 		}
 
@@ -720,7 +720,7 @@ func TestApplyDisklessReplicaSkipsResizeFanout(t *testing.T) {
 func TestApplyRendersAllowTwoPrimaries(t *testing.T) {
 	dir := t.TempDir()
 	fx := storage.NewFakeExec()
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-rwx_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-rwx_00000",
 		storage.FakeResponse{Stdout: []byte("")})
 
 	thin := lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "tp"}, fx)
@@ -772,7 +772,7 @@ func TestApplyRendersAllowTwoPrimaries(t *testing.T) {
 func TestApplyDropsLinstorOnlyOptions(t *testing.T) {
 	dir := t.TempDir()
 	fx := storage.NewFakeExec()
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-noeviction_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-noeviction_00000",
 		storage.FakeResponse{Stdout: []byte("")})
 
 	thin := lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "tp"}, fx)
@@ -844,7 +844,7 @@ func TestApplyDropsLinstorOnlyOptions(t *testing.T) {
 func TestApplyRendersRDProtocolIntoNetBlock(t *testing.T) {
 	dir := t.TempDir()
 	fx := storage.NewFakeExec()
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/backups_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/backups_00000",
 		storage.FakeResponse{Stdout: []byte("")})
 
 	thin := lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "tp"}, fx)
@@ -916,7 +916,7 @@ func TestApplyRendersRDProtocolIntoNetBlock(t *testing.T) {
 func TestApplySkipsDRBDWhenLayerStackOmits(t *testing.T) {
 	dir := t.TempDir()
 	fx := storage.NewFakeExec()
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-no-drbd_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-no-drbd_00000",
 		storage.FakeResponse{Stdout: []byte("")})
 
 	thin := lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "tp"}, fx)
@@ -963,11 +963,11 @@ func TestApplySkipsDRBDWhenLayerStackOmits(t *testing.T) {
 func TestApplyLayersLUKS(t *testing.T) {
 	dir := t.TempDir()
 	fx := storage.NewFakeExec()
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-luks_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-luks_00000",
 		storage.FakeResponse{Stdout: []byte("")})
 	// VolumeStatus query → reports the LV at a known path so the LUKS
 	// layer has a non-empty device to format/open.
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-luks_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-luks_00000",
 		storage.FakeResponse{Stdout: []byte("/dev/vg/pvc-luks_00000|1048576\n")})
 	// cryptsetup isLuks fails on a fresh device → format runs.
 	fx.Expect("cryptsetup isLuks /dev/vg/pvc-luks_00000",
@@ -1024,7 +1024,7 @@ func TestApplyLayersLUKS(t *testing.T) {
 func TestApplyLUKSFailsUnderALockedMasterKey(t *testing.T) {
 	dir := t.TempDir()
 	fx := storage.NewFakeExec()
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-luks-empty_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-luks-empty_00000",
 		storage.FakeResponse{Stdout: []byte("")})
 
 	thin := lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "tp"}, fx)
@@ -1072,9 +1072,9 @@ func TestApplyLUKSFailsUnderALockedMasterKey(t *testing.T) {
 func TestApplyLUKSStorageNeverDRBD(t *testing.T) {
 	dir := t.TempDir()
 	fx := storage.NewFakeExec()
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-luks-only_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-luks-only_00000",
 		storage.FakeResponse{Stdout: []byte("")})
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-luks-only_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-luks-only_00000",
 		storage.FakeResponse{Stdout: []byte("/dev/vg/pvc-luks-only_00000|1048576\n")})
 	// First reconcile: not yet a LUKS device → luksFormat will run.
 	fx.Expect("cryptsetup isLuks /dev/vg/pvc-luks-only_00000",
@@ -1112,9 +1112,9 @@ func TestApplyLUKSStorageNeverDRBD(t *testing.T) {
 	// luksOpen returns "already exists" because the mapper is still
 	// open from the previous reconcile. Format must NOT run again.
 	fx.Reset()
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-luks-only_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-luks-only_00000",
 		storage.FakeResponse{Stdout: []byte("pvc-luks-only_00000\n")})
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-luks-only_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-luks-only_00000",
 		storage.FakeResponse{Stdout: []byte("/dev/vg/pvc-luks-only_00000|1048576\n")})
 	fx.Expect("cryptsetup isLuks /dev/vg/pvc-luks-only_00000",
 		storage.FakeResponse{}) // success — already a LUKS device
@@ -1166,9 +1166,9 @@ func TestApplyLUKSStorageNeverDRBD(t *testing.T) {
 func TestApplyDRBDLUKSStorageStack(t *testing.T) {
 	dir := t.TempDir()
 	fx := storage.NewFakeExec()
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-stack_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-stack_00000",
 		storage.FakeResponse{Stdout: []byte("")})
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-stack_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-stack_00000",
 		storage.FakeResponse{Stdout: []byte("/dev/vg/pvc-stack_00000|1048576\n")})
 	fx.Expect("cryptsetup isLuks /dev/vg/pvc-stack_00000",
 		storage.FakeResponse{Err: errNotALUKSDevice})
@@ -1246,10 +1246,10 @@ func TestApplyDRBDResizeErrorSurfaces(t *testing.T) {
 	fx := storage.NewFakeExec()
 
 	// LV already exists — triggers the resize path in applyStorage.
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-resize-fail_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-resize-fail_00000",
 		storage.FakeResponse{Stdout: []byte("pvc-resize-fail_00000\n")})
 	// VolumeStatus reports current size 1 GiB; desired is 2 GiB.
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-resize-fail_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-resize-fail_00000",
 		storage.FakeResponse{Stdout: []byte("/dev/vg/pvc-resize-fail_00000|1048576\n")})
 	// drbdadm resize fails (e.g. peer not connected).
 	fx.Expect("drbdadm resize --assume-clean pvc-resize-fail",
@@ -1664,7 +1664,7 @@ func TestApplyInactiveDownsWhenSlotConclusivelyGone(t *testing.T) {
 func TestApplyLUKSWithoutCryptsetupWrapper(t *testing.T) {
 	dir := t.TempDir()
 	fx := storage.NewFakeExec()
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-no-cs_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-no-cs_00000",
 		storage.FakeResponse{Stdout: []byte("")})
 
 	thin := lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "tp"}, fx)
@@ -1715,10 +1715,10 @@ func TestApplyLUKSResizeChainsThroughMapper(t *testing.T) {
 	dir := t.TempDir()
 	fx := storage.NewFakeExec()
 	// LV already exists (resize path, not first create).
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-luks-grow_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-luks-grow_00000",
 		storage.FakeResponse{Stdout: []byte("pvc-luks-grow_00000\n")})
 	// VolumeStatus reports current size (1 GiB) — desired is 2 GiB.
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-luks-grow_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-luks-grow_00000",
 		storage.FakeResponse{Stdout: []byte("/dev/vg/pvc-luks-grow_00000|1048576\n")})
 	// isLuks succeeds → already a LUKS device, format skipped.
 	fx.Expect("cryptsetup isLuks /dev/vg/pvc-luks-grow_00000",
@@ -1802,11 +1802,11 @@ func TestApplyLUKSConvergeResizeAfterCrashRecovery(t *testing.T) {
 	dir := t.TempDir()
 	fx := storage.NewFakeExec()
 	// LV already exists at spec size — storage layer is in sync.
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-luks-conv_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-luks-conv_00000",
 		storage.FakeResponse{Stdout: []byte("pvc-luks-conv_00000\n")})
 	// VolumeStatus reports the LV already at 2 GiB — matches Spec —
 	// so applyStorage's grow predicate goes false, resized=false.
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-luks-conv_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-luks-conv_00000",
 		storage.FakeResponse{Stdout: []byte("/dev/vg/pvc-luks-conv_00000|2097152\n")})
 	// isLuks succeeds → already formatted.
 	fx.Expect("cryptsetup isLuks /dev/vg/pvc-luks-conv_00000",
@@ -1907,9 +1907,9 @@ func TestApplyLUKSConvergeResizeAfterCrashRecovery(t *testing.T) {
 func TestApplyLUKSConvergeNoOpWhenMapperMatches(t *testing.T) {
 	dir := t.TempDir()
 	fx := storage.NewFakeExec()
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-luks-steady_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-luks-steady_00000",
 		storage.FakeResponse{Stdout: []byte("pvc-luks-steady_00000\n")})
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-luks-steady_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-luks-steady_00000",
 		storage.FakeResponse{Stdout: []byte("/dev/vg/pvc-luks-steady_00000|1048576\n")})
 	fx.Expect("cryptsetup isLuks /dev/vg/pvc-luks-steady_00000",
 		storage.FakeResponse{})
@@ -1988,10 +1988,10 @@ func TestApplyLUKSConvergeNoOpWhenMapperMatches(t *testing.T) {
 func TestApplyAutoPrimaryWinnerReachesUpToDateViaSetGI(t *testing.T) {
 	dir := t.TempDir()
 	fx := storage.NewFakeExec()
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-seed_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-seed_00000",
 		storage.FakeResponse{Stdout: []byte("")})
 	// Device path resolution after CreateVolume → drives the set-gi seed.
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-seed_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-seed_00000",
 		storage.FakeResponse{Stdout: []byte("/dev/vg/pvc-seed_00000|1048576\n")})
 
 	thin := lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "tp"}, fx)
@@ -2117,9 +2117,9 @@ func TestApplyAutoPrimaryWinnerReachesUpToDateViaSetGI(t *testing.T) {
 	// Second Apply: .res persists → firstActivation=false → seed
 	// must NOT fire again.
 	fx.Reset()
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-seed_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-seed_00000",
 		storage.FakeResponse{Stdout: []byte("pvc-seed_00000\n")})
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-seed_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-seed_00000",
 		storage.FakeResponse{Stdout: []byte("/dev/vg/pvc-seed_00000|1048576\n")})
 
 	_, err = rec.Apply(t.Context(), dr)
@@ -2148,9 +2148,9 @@ func TestApplyAutoPrimaryWinnerReachesUpToDateViaSetGI(t *testing.T) {
 func TestApplyAutoPrimaryWinnerSeedsUpToDateOnThickLVM(t *testing.T) {
 	dir := t.TempDir()
 	fx := storage.NewFakeExec()
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-tw_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-tw_00000",
 		storage.FakeResponse{Stdout: []byte("")})
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-tw_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-tw_00000",
 		storage.FakeResponse{Stdout: []byte("/dev/vg/pvc-tw_00000|1048576\n")})
 
 	thick := lvm.NewThick(lvm.ThickConfig{VolumeGroup: "vg"}, fx)
@@ -2229,7 +2229,7 @@ func TestApplyAutoPrimaryWinnerSeedsUpToDateOnThickLVM(t *testing.T) {
 func TestApplyAutoPrimarySkippedWhenConnectedPeerHasData(t *testing.T) {
 	dir := t.TempDir()
 	fx := storage.NewFakeExec()
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-relo_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-relo_00000",
 		storage.FakeResponse{Stdout: []byte("")})
 	// The force-promote gate probes `drbdsetup status <rd> --json`. Hand
 	// back a connection whose peer-device is UpToDate so the gate fires.
@@ -2303,9 +2303,9 @@ func TestMigrateDstDisklessToDiskfulFlipRefusesDay0Skip(t *testing.T) {
 	dir := t.TempDir()
 	fx := storage.NewFakeExec()
 
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-mig_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-mig_00000",
 		storage.FakeResponse{Stdout: []byte("")})
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-mig_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-mig_00000",
 		storage.FakeResponse{Stdout: []byte("/dev/vg/pvc-mig_00000|1048576\n")})
 
 	// Kernel slot is loaded as intentional-Diskless (the connected
@@ -2381,9 +2381,9 @@ func TestFreshThinReplicaStillDay0SkipsWhenNoPeerConnected(t *testing.T) {
 	dir := t.TempDir()
 	fx := storage.NewFakeExec()
 
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-fresh_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-fresh_00000",
 		storage.FakeResponse{Stdout: []byte("")})
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-fresh_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-fresh_00000",
 		storage.FakeResponse{Stdout: []byte("/dev/vg/pvc-fresh_00000|1048576\n")})
 
 	// AnyConnectedPeerHasData probe: NO connection yet on a fresh
@@ -2445,7 +2445,7 @@ func TestDeleteResourceClosesLUKSMapper(t *testing.T) {
 	dir := t.TempDir()
 	fx := storage.NewFakeExec()
 	// DeleteVolume's idempotency probe sees the LV exists.
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-luks-del_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-luks-del_00000",
 		storage.FakeResponse{Stdout: []byte("pvc-luks-del_00000\n")})
 
 	thin := lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "tp"}, fx)
@@ -2593,10 +2593,10 @@ func TestApplyConvergesAfterMidApplyAbort(t *testing.T) {
 	fx := storage.NewFakeExec()
 
 	// applyStorage path (lvs idempotency probe + lvcreate).
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-abort_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-abort_00000",
 		storage.FakeResponse{Stdout: []byte("")})
 	// VolumeStatus query for the .res builder.
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-abort_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-abort_00000",
 		storage.FakeResponse{Stdout: []byte("/dev/vg/pvc-abort_00000|1048576\n")})
 	// First Apply: drbdadm adjust fails — the simulated mid-Apply abort.
 	fx.Expect("drbdadm adjust pvc-abort", storage.FakeResponse{Err: errDrbdadmAdjustFail})
@@ -2658,9 +2658,9 @@ func TestApplyConvergesAfterMidApplyAbort(t *testing.T) {
 	// (the .res file lingers from the aborted first pass) and skip
 	// create-md.
 	fx.Reset()
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-abort_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-abort_00000",
 		storage.FakeResponse{Stdout: []byte("pvc-abort_00000\n")})
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-abort_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-abort_00000",
 		storage.FakeResponse{Stdout: []byte("/dev/vg/pvc-abort_00000|1048576\n")})
 	// Steady-state kernel probe (Bug 47 / scenario 5.32): the first
 	// pass succeeded in loading the kernel slot via the original
@@ -2719,9 +2719,9 @@ func TestApplyLUKSFormatErrorWraps(t *testing.T) {
 	dir := t.TempDir()
 	fx := storage.NewFakeExec()
 
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-luks-format_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-luks-format_00000",
 		storage.FakeResponse{Stdout: []byte("")})
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-luks-format_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-luks-format_00000",
 		storage.FakeResponse{Stdout: []byte("/dev/vg/pvc-luks-format_00000|1048576\n")})
 	fx.Expect("cryptsetup isLuks /dev/vg/pvc-luks-format_00000",
 		storage.FakeResponse{Err: errNotALUKSDevice})
@@ -2787,7 +2787,7 @@ func TestApplyDRBDCreateMDErrorWraps(t *testing.T) {
 	dir := t.TempDir()
 	fx := storage.NewFakeExec()
 
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-md-fail_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-md-fail_00000",
 		storage.FakeResponse{Stdout: []byte("")})
 	// drbdadm create-md fails. Bug B.4: per-volume target.
 	fx.Expect(fmt.Sprintf("drbdadm create-md --force --max-peers=%d pvc-md-fail/0", drbd.LegacyPeerSlots),
@@ -2888,7 +2888,7 @@ func TestApplyDRBDLateVDDoesNotPinDiskless(t *testing.T) {
 
 	// Second pass (with a volume) expectations: lvs probe + create-md
 	// + drbdadm adjust. No drbdadm calls at all on the first pass.
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-late-vd_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-late-vd_00000",
 		storage.FakeResponse{Stdout: []byte("")})
 	fx.Expect(fmt.Sprintf("drbdadm create-md --force --max-peers=%d pvc-late-vd", drbd.LegacyPeerSlots),
 		storage.FakeResponse{})
@@ -3001,18 +3001,18 @@ func TestApplyDRBDAllocatesBackingForLateAddedVolume(t *testing.T) {
 
 	// vol-0 already exists on disk from the first activation pass:
 	// lvs probe reports the LV present (idempotency short-circuit).
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-late_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-late_00000",
 		storage.FakeResponse{Stdout: []byte("pvc-late_00000\n")})
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-late_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-late_00000",
 		storage.FakeResponse{Stdout: []byte("/dev/vg/pvc-late_00000|1048576\n")})
 
 	// vol-1 is NEW — lvs reports nothing, the satellite's CreateVolume
 	// flow then issues an lvcreate. After it lands, the next lvs
 	// query (issued by VolumeStatus to learn the device path) returns
 	// the freshly-created LV.
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-late_00001",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-late_00001",
 		storage.FakeResponse{Stdout: []byte("")})
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-late_00001",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-late_00001",
 		storage.FakeResponse{Stdout: []byte("/dev/vg/pvc-late_00001|1048576\n")})
 
 	// Per-volume HasMD probe (drbdadm dump-md <rd>/<vol>):
@@ -3221,13 +3221,13 @@ func TestApplyLateAddedVolumePerVolumeMetadataRunsDespitePreRenderedRes(t *testi
 	dir := t.TempDir()
 	fx := storage.NewFakeExec()
 
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-race_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-race_00000",
 		storage.FakeResponse{Stdout: []byte("pvc-race_00000\n")})
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-race_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-race_00000",
 		storage.FakeResponse{Stdout: []byte("/dev/vg/pvc-race_00000|1048576\n")})
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-race_00001",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-race_00001",
 		storage.FakeResponse{Stdout: []byte("pvc-race_00001\n")})
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-race_00001",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-race_00001",
 		storage.FakeResponse{Stdout: []byte("/dev/vg/pvc-race_00001|1048576\n")})
 
 	// vol-0 already has metadata; vol-1 does NOT (the late-added volume).
@@ -3339,16 +3339,16 @@ func TestApplyLateAddedVolumeWinnerSeedsUpToDate(t *testing.T) {
 	fx := storage.NewFakeExec()
 
 	// vol-0 already provisioned (idempotent lvs short-circuit).
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-late-win_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-late-win_00000",
 		storage.FakeResponse{Stdout: []byte("pvc-late-win_00000\n")})
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-late-win_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-late-win_00000",
 		storage.FakeResponse{Stdout: []byte("/dev/vg/pvc-late-win_00000|1048576\n")})
 
 	// vol-1 is NEW — lvs reports nothing, CreateVolume lvcreates it,
 	// then the path read returns the freshly-carved LV.
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-late-win_00001",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-late-win_00001",
 		storage.FakeResponse{Stdout: []byte("")})
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-late-win_00001",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-late-win_00001",
 		storage.FakeResponse{Stdout: []byte("/dev/vg/pvc-late-win_00001|1048576\n")})
 
 	// Per-volume HasMD probe: vol-0 stamped, vol-1 missing.
@@ -3482,13 +3482,13 @@ func TestApplyLateAddedVolumeNonWinnerTakesSkipInitSync(t *testing.T) {
 	dir := t.TempDir()
 	fx := storage.NewFakeExec()
 
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-late-lose_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-late-lose_00000",
 		storage.FakeResponse{Stdout: []byte("pvc-late-lose_00000\n")})
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-late-lose_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-late-lose_00000",
 		storage.FakeResponse{Stdout: []byte("/dev/vg/pvc-late-lose_00000|1048576\n")})
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-late-lose_00001",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-late-lose_00001",
 		storage.FakeResponse{Stdout: []byte("")})
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-late-lose_00001",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-late-lose_00001",
 		storage.FakeResponse{Stdout: []byte("/dev/vg/pvc-late-lose_00001|1048576\n")})
 	fx.Expect("drbdadm dump-md pvc-late-lose/0",
 		storage.FakeResponse{Stdout: []byte("version \"v09\";\nla-size-sect 2048;\n")})
@@ -3605,7 +3605,7 @@ func TestApplyAutoPrimaryForceErrorWraps(t *testing.T) {
 	dir := t.TempDir()
 	fx := storage.NewFakeExec()
 
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-seed-fail_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-seed-fail_00000",
 		storage.FakeResponse{Stdout: []byte("")})
 	fx.Expect("drbdadm primary --force pvc-seed-fail",
 		storage.FakeResponse{Err: errPrimaryForceFailed})
@@ -3661,11 +3661,11 @@ var errPrimaryForceFailed = errors.New("drbdadm: device busy")
 func TestApplyFirstActivationSeedsGiBeforeAdjust(t *testing.T) {
 	dir := t.TempDir()
 	fx := storage.NewFakeExec()
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-seed_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-seed_00000",
 		storage.FakeResponse{Stdout: []byte("")})
 	// VolumeStatus reports the LV's path after CreateVolume so the
 	// reconciler picks up the device for drbdmeta seeding.
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-seed_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-seed_00000",
 		storage.FakeResponse{Stdout: []byte("/dev/vg/pvc-seed_00000|1048576\n")})
 
 	thin := lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "tp"}, fx)
@@ -3789,7 +3789,7 @@ func TestApplyFirstActivationDiskReplaceInternalMetadata(t *testing.T) {
 	// the LINSTOR-managed recovery: the controller just dropped the
 	// stale Resource CRD and re-created it, so the provider does a
 	// fresh lvcreate (LVM-thin) before the DRBD bring-up.
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-w09-replace_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-w09-replace_00000",
 		storage.FakeResponse{Stdout: []byte("")})
 
 	thin := lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "tp"}, fx)
@@ -3909,9 +3909,9 @@ func TestApplyAdoptsExistingMetadataAfterDiskReplace(t *testing.T) {
 	// LV present — the LINSTOR-managed teardown didn't run (operator
 	// bypassed blockstor), so the lower disk + its metadata block are
 	// already in place by the time the next reconcile fires.
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-w09-adopt_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-w09-adopt_00000",
 		storage.FakeResponse{Stdout: []byte("pvc-w09-adopt_00000\n")})
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-w09-adopt_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-w09-adopt_00000",
 		storage.FakeResponse{Stdout: []byte("/dev/vg/pvc-w09-adopt_00000|1048576\n")})
 
 	// drbdadm dump-md returns a parseable metadata block — the
@@ -4008,7 +4008,7 @@ func TestApplyAdoptsExistingMetadataAfterDiskReplace(t *testing.T) {
 func TestApplyFirstActivationNoSkipOnLVMThick(t *testing.T) {
 	dir := t.TempDir()
 	fx := storage.NewFakeExec()
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-noseed_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-noseed_00000",
 		storage.FakeResponse{Stdout: []byte("")})
 
 	thick := lvm.NewThick(lvm.ThickConfig{VolumeGroup: "vg"}, fx)
@@ -4153,8 +4153,8 @@ func TestApplyFirstActivationSkipsInitialSyncOnThinOrZFS(t *testing.T) {
 				return lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "tp"}, ex)
 			},
 			poolName:   "lvm-thin1",
-			listProbe:  "lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-zskip_00000",
-			statProbe:  "lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-zskip_00000",
+			listProbe:  "lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-zskip_00000",
+			statProbe:  "lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-zskip_00000",
 			statReply:  "/dev/vg/pvc-zskip_00000|1048576\n",
 			wantDevice: "/dev/vg/pvc-zskip_00000",
 		},
@@ -4261,9 +4261,9 @@ func TestApplyFirstActivationSkipsInitialSyncOnThinOrZFS(t *testing.T) {
 func TestApplyFirstActivationSeedsEveryPeerSlotConsistently(t *testing.T) {
 	dir := t.TempDir()
 	fx := storage.NewFakeExec()
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-race_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-race_00000",
 		storage.FakeResponse{Stdout: []byte("")})
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-race_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-race_00000",
 		storage.FakeResponse{Stdout: []byte("/dev/vg/pvc-race_00000|1048576\n")})
 
 	thin := lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "tp"}, fx)
@@ -4372,9 +4372,9 @@ func TestApplyFirstActivationSeedsEveryPeerSlotConsistently(t *testing.T) {
 func TestApplyFirstActivationSeedsEveryMetadataSlotBlanket(t *testing.T) {
 	dir := t.TempDir()
 	fx := storage.NewFakeExec()
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-blanket_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-blanket_00000",
 		storage.FakeResponse{Stdout: []byte("")})
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-blanket_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-blanket_00000",
 		storage.FakeResponse{Stdout: []byte("/dev/vg/pvc-blanket_00000|1048576\n")})
 
 	thin := lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "tp"}, fx)
@@ -4499,9 +4499,9 @@ func TestApplyFirstActivationSeedsEveryMetadataSlotBlanket(t *testing.T) {
 func TestApplyFirstActivationSeedsLocalSlotBug284(t *testing.T) {
 	dir := t.TempDir()
 	fx := storage.NewFakeExec()
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-b284_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-b284_00000",
 		storage.FakeResponse{Stdout: []byte("")})
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-b284_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-b284_00000",
 		storage.FakeResponse{Stdout: []byte("/dev/vg/pvc-b284_00000|1048576\n")})
 
 	thin := lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "tp"}, fx)
@@ -4617,7 +4617,7 @@ func TestApplyDefersAdjustDuringSyncTarget(t *testing.T) {
 	fx := storage.NewFakeExec()
 
 	// First-pass storage probe: LV absent, lvcreate will run.
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-synctgt_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-synctgt_00000",
 		storage.FakeResponse{Stdout: []byte("")})
 
 	thin := lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "tp"}, fx)
@@ -4668,9 +4668,9 @@ func TestApplyDefersAdjustDuringSyncTarget(t *testing.T) {
 	// consult. The exact wire format mirrors what drbdsetup emits
 	// on a live mid-sync resource.
 	fx.Reset()
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-synctgt_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-synctgt_00000",
 		storage.FakeResponse{Stdout: []byte("pvc-synctgt_00000\n")})
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-synctgt_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-synctgt_00000",
 		storage.FakeResponse{Stdout: []byte("/dev/vg/pvc-synctgt_00000|2097152\n")})
 	fx.Expect("drbdsetup status pvc-synctgt",
 		storage.FakeResponse{Stdout: []byte(`pvc-synctgt role:Primary
@@ -4750,7 +4750,7 @@ func TestApplyDefersAdjustDuringPausedSyncS(t *testing.T) {
 
 			dir := t.TempDir()
 			fx := storage.NewFakeExec()
-			fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-paused_00000",
+			fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-paused_00000",
 				storage.FakeResponse{Stdout: []byte("")})
 
 			thin := lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "tp"}, fx)
@@ -4802,9 +4802,9 @@ func TestApplyDefersAdjustDuringPausedSyncS(t *testing.T) {
 			// defer only applies on the firstActivation=false branch
 			// — see the test rationale on TestApplyDefersAdjustDuringSyncTarget.
 			fx.Reset()
-			fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-paused_00000",
+			fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-paused_00000",
 				storage.FakeResponse{Stdout: []byte("pvc-paused_00000\n")})
-			fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-paused_00000",
+			fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-paused_00000",
 				storage.FakeResponse{Stdout: []byte("/dev/vg/pvc-paused_00000|2097152\n")})
 			fx.Expect("drbdsetup status pvc-paused",
 				storage.FakeResponse{Stdout: []byte(fmt.Sprintf(`pvc-paused role:Primary
@@ -4884,7 +4884,7 @@ func TestReconcilerDoesNotPropagateDiscardMyData(t *testing.T) {
 	dir := t.TempDir()
 	fx := storage.NewFakeExec()
 	// First-pass storage probe: LV absent, lvcreate will run.
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-discard_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-discard_00000",
 		storage.FakeResponse{Stdout: []byte("")})
 
 	thin := lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "tp"}, fx)
@@ -4937,9 +4937,9 @@ func TestReconcilerDoesNotPropagateDiscardMyData(t *testing.T) {
 	// connect/disconnect/down/up regardless of how many times it
 	// re-runs.
 	fx.Reset()
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-discard_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-discard_00000",
 		storage.FakeResponse{Stdout: []byte("pvc-discard_00000\n")})
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-discard_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-discard_00000",
 		storage.FakeResponse{Stdout: []byte("/dev/vg/pvc-discard_00000|1048576\n")})
 	// Steady-state kernel probe (Bug 47 / scenario 5.32): the
 	// reconciler now consults `drbdsetup status <rd>` before
@@ -5054,7 +5054,7 @@ func TestReconcilerRespectsOperatorDisconnect(t *testing.T) {
 	dir := t.TempDir()
 	fx := storage.NewFakeExec()
 	// First-pass storage probe: LV absent, lvcreate will run.
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-opdisc_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-opdisc_00000",
 		storage.FakeResponse{Stdout: []byte("")})
 
 	thin := lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "tp"}, fx)
@@ -5113,9 +5113,9 @@ func TestReconcilerRespectsOperatorDisconnect(t *testing.T) {
 	// keeps reporting peer StandAlone, reconciler keeps firing.
 	for pass := 2; pass <= 5; pass++ {
 		fx.Reset()
-		fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-opdisc_00000",
+		fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-opdisc_00000",
 			storage.FakeResponse{Stdout: []byte("pvc-opdisc_00000\n")})
-		fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-opdisc_00000",
+		fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-opdisc_00000",
 			storage.FakeResponse{Stdout: []byte("/dev/vg/pvc-opdisc_00000|1048576\n")})
 
 		if _, err := rec.Apply(t.Context(), dr); err != nil {
@@ -5228,7 +5228,7 @@ func TestOperatorDisconnectSurvives30sWindow(t *testing.T) {
 	dir := t.TempDir()
 	fx := storage.NewFakeExec()
 	// Pass 1: first activation — LV absent, lvcreate fires.
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-opdisc30s_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-opdisc30s_00000",
 		storage.FakeResponse{Stdout: []byte("")})
 
 	thin := lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "tp"}, fx)
@@ -5305,9 +5305,9 @@ func TestOperatorDisconnectSurvives30sWindow(t *testing.T) {
 	//     trip the forbidden-verb scan above.
 	for pass := steadyStartPass; pass <= passCount; pass++ {
 		fx.Reset()
-		fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-opdisc30s_00000",
+		fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-opdisc30s_00000",
 			storage.FakeResponse{Stdout: []byte("pvc-opdisc30s_00000\n")})
-		fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-opdisc30s_00000",
+		fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-opdisc30s_00000",
 			storage.FakeResponse{Stdout: []byte("/dev/vg/pvc-opdisc30s_00000|1048576\n")})
 		fx.Expect("drbdsetup status pvc-opdisc30s",
 			storage.FakeResponse{Stdout: []byte(
@@ -5423,7 +5423,7 @@ func TestOperatorDisconnectSurvives30sWindow(t *testing.T) {
 func TestApplyRendersExternalMetaDiskPath(t *testing.T) {
 	dir := t.TempDir()
 	fx := storage.NewFakeExec()
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-meta-0_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-meta-0_00000",
 		storage.FakeResponse{Stdout: []byte("")})
 
 	thin := lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "tp"}, fx)
@@ -5525,7 +5525,7 @@ func TestApplyRoutesMetaToSeparatePoolScenario5W05(t *testing.T) {
 	fx := storage.NewFakeExec()
 	// Only the data pool is queried for existing LVs; the meta carve
 	// is the open follow-up (see TestApplyProvisionsBothDataAndMeta).
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name data-vg/pvc-5w05-0_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name data-vg/pvc-5w05-0_00000",
 		storage.FakeResponse{Stdout: []byte("")})
 
 	data := lvm.NewThin(lvm.ThinConfig{VolumeGroup: "data-vg", ThinPool: "data-tp"}, fx)
@@ -5727,7 +5727,7 @@ func TestReconcilerPassesSkipDiskFlag(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			fx := storage.NewFakeExec()
-			fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-skipdisk_00000",
+			fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-skipdisk_00000",
 				storage.FakeResponse{Stdout: []byte("")})
 
 			thin := lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "tp"}, fx)
@@ -5829,7 +5829,7 @@ func TestReconcilerPassesSkipDiskFlag(t *testing.T) {
 func TestReconcilerCoercesAdjustToSkipDiskOnKernelDiskless(t *testing.T) {
 	dir := t.TempDir()
 	fx := storage.NewFakeExec()
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-bug280_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-bug280_00000",
 		storage.FakeResponse{Stdout: []byte("")})
 
 	// Kernel reports the local volume as Diskless — the post-detach
@@ -5924,7 +5924,7 @@ func TestApplyDropsPeerWhenRemovedFromDesired(t *testing.T) {
 	// LVM probe + size readback are issued on every Apply; allow both
 	// passes by registering the absent-volume response (empty stdout)
 	// and the size-table response — FakeExec returns them per call.
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-67_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-67_00000",
 		storage.FakeResponse{Stdout: []byte("")})
 
 	thin := lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "tp"}, fx)
@@ -6121,7 +6121,7 @@ func TestTemporarySecondaryFailureAutoRecovers(t *testing.T) {
 	// Pass 1: first activation — LV absent, lvcreate fires. Establishes
 	// the steady-state files (.res + md-marker) so subsequent passes
 	// hit firstActivation=false.
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-tempsec_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-tempsec_00000",
 		storage.FakeResponse{Stdout: []byte("")})
 
 	thin := lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "tp"}, fx)
@@ -6265,9 +6265,9 @@ func TestTemporarySecondaryFailureAutoRecovers(t *testing.T) {
 		// Steady-state storage probes: LV already present (carve done
 		// in pass 1) + size readback. These match every other
 		// firstActivation=false test in this file.
-		fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-tempsec_00000",
+		fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-tempsec_00000",
 			storage.FakeResponse{Stdout: []byte("pvc-tempsec_00000\n")})
-		fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-tempsec_00000",
+		fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-tempsec_00000",
 			storage.FakeResponse{Stdout: []byte("/dev/vg/pvc-tempsec_00000|1048576\n")})
 		// Kernel-state probe: stage the per-state drbdsetup status
 		// block. IsLoaded reads it as "loaded" (exit zero + non-empty
@@ -6358,7 +6358,7 @@ func TestApplyAutoMkfsXfsFiresOnceOnFirstActivation(t *testing.T) {
 	dir := t.TempDir()
 	fx := storage.NewFakeExec()
 	expectBlankMkfsTarget(fx, "/dev/drbd1000")
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-mkfs_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-mkfs_00000",
 		storage.FakeResponse{Stdout: []byte("")})
 
 	thin := lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "tp"}, fx)
@@ -6438,9 +6438,9 @@ func TestApplyAutoMkfsXfsFiresOnceOnFirstActivation(t *testing.T) {
 	// Second pass: marker persists → mkfs MUST NOT re-run. Wiping a
 	// populated filesystem on every reconcile is a data-loss bug.
 	fx.Reset()
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-mkfs_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-mkfs_00000",
 		storage.FakeResponse{Stdout: []byte("pvc-mkfs_00000\n")})
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-mkfs_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-mkfs_00000",
 		storage.FakeResponse{Stdout: []byte("/dev/vg/pvc-mkfs_00000|1048576\n")})
 
 	_, err = rec.Apply(t.Context(), dr)
@@ -6474,7 +6474,7 @@ func TestApplyAutoMkfsHonoursMkfsParams(t *testing.T) {
 	dir := t.TempDir()
 	fx := storage.NewFakeExec()
 	expectBlankMkfsTarget(fx, "/dev/drbd2000")
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-mkfsparams_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-mkfsparams_00000",
 		storage.FakeResponse{Stdout: []byte("")})
 
 	thin := lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "tp"}, fx)
@@ -6534,7 +6534,7 @@ func TestApplyAutoMkfsHonoursMkfsParams(t *testing.T) {
 func TestApplyAutoMkfsSkipsWithoutFileSystemType(t *testing.T) {
 	dir := t.TempDir()
 	fx := storage.NewFakeExec()
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-nomkfs_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-nomkfs_00000",
 		storage.FakeResponse{Stdout: []byte("")})
 
 	thin := lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "tp"}, fx)
@@ -6634,7 +6634,7 @@ func TestApplyAutoMkfsSkipsDisklessReplica(t *testing.T) {
 func TestApplyAutoMkfsSkipsWhenNotPrimary(t *testing.T) {
 	dir := t.TempDir()
 	fx := storage.NewFakeExec()
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-peer_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-peer_00000",
 		storage.FakeResponse{Stdout: []byte("")})
 
 	thin := lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "tp"}, fx)
@@ -6701,7 +6701,7 @@ func TestApplyAutoMkfsRetryAfterMissedFirstActivation(t *testing.T) {
 	dir := t.TempDir()
 	fx := storage.NewFakeExec()
 	expectBlankMkfsTarget(fx, "/dev/drbd6000")
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-bug311_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-bug311_00000",
 		storage.FakeResponse{Stdout: []byte("")})
 	// Inject a transient failure into `drbdadm primary --force` on
 	// the FIRST pass so runAutoPromote bails after create-md /
@@ -6763,9 +6763,9 @@ func TestApplyAutoMkfsRetryAfterMissedFirstActivation(t *testing.T) {
 	// success canned answer (empty stdout, nil err).
 	fx.Reset()
 	fx.Expect("drbdadm primary --force pvc-bug311", storage.FakeResponse{})
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-bug311_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-bug311_00000",
 		storage.FakeResponse{Stdout: []byte("pvc-bug311_00000\n")})
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-bug311_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-bug311_00000",
 		storage.FakeResponse{Stdout: []byte("/dev/vg/pvc-bug311_00000|1048576\n")})
 
 	_, err := rec.Apply(t.Context(), dr)
@@ -6824,7 +6824,7 @@ func TestApplyAutoMkfsRetryAfterMissedFirstActivation(t *testing.T) {
 func TestApplyAutoMkfsBlkidProbeSkipsPopulatedVolume(t *testing.T) {
 	dir := t.TempDir()
 	fx := storage.NewFakeExec()
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-blkid_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-blkid_00000",
 		storage.FakeResponse{Stdout: []byte("")})
 	// Pretend the device already has an ext4 filesystem — blkid -p -o
 	// export returns the upstream-canonical TYPE= line.
@@ -6891,9 +6891,9 @@ func TestApplyAutoMkfsMultiVolumeMkfsBoth(t *testing.T) {
 	dir := t.TempDir()
 	fx := storage.NewFakeExec()
 	expectBlankMkfsTarget(fx, "/dev/drbd7000", "/dev/drbd7001")
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-ganesha_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-ganesha_00000",
 		storage.FakeResponse{Stdout: []byte("")})
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-ganesha_00001",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-ganesha_00001",
 		storage.FakeResponse{Stdout: []byte("")})
 
 	thin := lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "tp"}, fx)
@@ -6991,7 +6991,7 @@ func TestApplyResFileUsesKernelHostnameNotLINSTORName(t *testing.T) {
 
 	dir := t.TempDir()
 	fx := storage.NewFakeExec()
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-1_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-1_00000",
 		storage.FakeResponse{Stdout: []byte("")})
 
 	thin := lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "tp"}, fx)
@@ -7091,7 +7091,7 @@ func TestApplyFallsBackToUpOnAdjust158(t *testing.T) {
 	// First pass: standard first-activation. LV absent, lvcreate +
 	// create-md + adjust all succeed; the .res + md-marker land on
 	// disk so the second pass takes the steady-state branch.
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-down158_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-down158_00000",
 		storage.FakeResponse{Stdout: []byte("")})
 
 	thin := lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "tp"}, fx)
@@ -7131,9 +7131,9 @@ func TestApplyFallsBackToUpOnAdjust158(t *testing.T) {
 	// adjust` fails with the verbatim 158 stderr the kernel emits
 	// when new-minor lands on a torn-down slot.
 	fx.Reset()
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-down158_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-down158_00000",
 		storage.FakeResponse{Stdout: []byte("pvc-down158_00000\n")})
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-down158_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-down158_00000",
 		storage.FakeResponse{Stdout: []byte("/dev/vg/pvc-down158_00000|1048576\n")})
 	fx.Expect("drbdsetup status pvc-down158", storage.FakeResponse{
 		Stdout: []byte("pvc-down158 role:Secondary\n  volume:0 disk:UpToDate\n"),
@@ -7187,7 +7187,7 @@ func TestApplyRecoversBitmapBothDisksWithoutDown(t *testing.T) {
 	dir := t.TempDir()
 	fx := storage.NewFakeExec()
 
-	lvName := "lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-tb-relocate_00000"
+	lvName := "lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-tb-relocate_00000"
 
 	fx.Expect(lvName, storage.FakeResponse{Stdout: []byte("")})
 
@@ -7220,7 +7220,7 @@ func TestApplyRecoversBitmapBothDisksWithoutDown(t *testing.T) {
 
 	fx.Reset()
 	fx.Expect(lvName, storage.FakeResponse{Stdout: []byte("pvc-tb-relocate_00000\n")})
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-tb-relocate_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-tb-relocate_00000",
 		storage.FakeResponse{Stdout: []byte("/dev/vg/pvc-tb-relocate_00000|1048576\n")})
 	fx.Expect("drbdsetup status pvc-tb-relocate", storage.FakeResponse{
 		Stdout: []byte("pvc-tb-relocate role:Primary\n  volume:0 disk:UpToDate open:yes\n"),
@@ -7274,7 +7274,7 @@ func applyOverStandAlonePeer(t *testing.T, statusJSON []byte) []string {
 	dir := t.TempDir()
 	fx := storage.NewFakeExec()
 
-	lvName := "lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-tb-relocate_00000"
+	lvName := "lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-tb-relocate_00000"
 
 	fx.Expect(lvName, storage.FakeResponse{Stdout: []byte("")})
 
@@ -7308,7 +7308,7 @@ func applyOverStandAlonePeer(t *testing.T, statusJSON []byte) []string {
 
 	fx.Reset()
 	fx.Expect(lvName, storage.FakeResponse{Stdout: []byte("pvc-tb-relocate_00000\n")})
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-tb-relocate_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-tb-relocate_00000",
 		storage.FakeResponse{Stdout: []byte("/dev/vg/pvc-tb-relocate_00000|1048576\n")})
 	fx.Expect("drbdsetup status pvc-tb-relocate", storage.FakeResponse{
 		Stdout: []byte("pvc-tb-relocate role:Primary\n  volume:0 disk:UpToDate open:yes\n"),
@@ -7637,9 +7637,9 @@ func TestApplyAutoMkfsMultiVolumeFormatsAllVolumes(t *testing.T) {
 	dir := t.TempDir()
 	fx := storage.NewFakeExec()
 	expectBlankMkfsTarget(fx, "/dev/drbd8000", "/dev/drbd8001")
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-bug311m_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-bug311m_00000",
 		storage.FakeResponse{Stdout: []byte("")})
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-bug311m_00001",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-bug311m_00001",
 		storage.FakeResponse{Stdout: []byte("")})
 
 	thin := lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "tp"}, fx)
@@ -7720,9 +7720,9 @@ func TestApplyAutoMkfsMultiVolumeSkipsPreFormattedVolume(t *testing.T) {
 	dir := t.TempDir()
 	fx := storage.NewFakeExec()
 	expectBlankMkfsTarget(fx, "/dev/drbd8501")
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-bug311s_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-bug311s_00000",
 		storage.FakeResponse{Stdout: []byte("")})
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-bug311s_00001",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-bug311s_00001",
 		storage.FakeResponse{Stdout: []byte("")})
 	// vol-0 already has an ext4 filesystem. blkid -p -o export returns
 	// the canonical TYPE= line; runAutoMkfs's probeMkfsTarget reads
@@ -7811,9 +7811,9 @@ func TestApplyAutoMkfsMultiVolumeStampsConditionOnlyAfterAll(t *testing.T) {
 	dir := t.TempDir()
 	fx := storage.NewFakeExec()
 	expectBlankMkfsTarget(fx, "/dev/drbd9000", "/dev/drbd9001")
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-bug311c_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-bug311c_00000",
 		storage.FakeResponse{Stdout: []byte("")})
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-bug311c_00001",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-bug311c_00001",
 		storage.FakeResponse{Stdout: []byte("")})
 	// vol-1's mkfs trips a transient kernel error on the first pass.
 	// vol-0 succeeds (no canned err) and is then formatted.
@@ -7873,13 +7873,13 @@ func TestApplyAutoMkfsMultiVolumeStampsConditionOnlyAfterAll(t *testing.T) {
 	// vol-1's canned mkfs error stays the same key; overwrite it with
 	// an empty success response so the retry can actually finish.
 	fx.Reset()
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-bug311c_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-bug311c_00000",
 		storage.FakeResponse{Stdout: []byte("pvc-bug311c_00000\n")})
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-bug311c_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-bug311c_00000",
 		storage.FakeResponse{Stdout: []byte("/dev/vg/pvc-bug311c_00000|131072\n")})
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-bug311c_00001",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-bug311c_00001",
 		storage.FakeResponse{Stdout: []byte("pvc-bug311c_00001\n")})
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-bug311c_00001",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-bug311c_00001",
 		storage.FakeResponse{Stdout: []byte("/dev/vg/pvc-bug311c_00001|307200\n")})
 	fx.Expect("blkid -p -o export /dev/drbd9000",
 		storage.FakeResponse{Stdout: []byte("DEVNAME=/dev/drbd9000\nTYPE=ext4\nUSAGE=filesystem\n")})
@@ -7991,7 +7991,7 @@ func (f *fakeSkipDiskClearer) Calls() []string {
 func TestBug278AutoClearSkipDiskOnHealthyReattach(t *testing.T) {
 	dir := t.TempDir()
 	fx := storage.NewFakeExec()
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-bug278_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-bug278_00000",
 		storage.FakeResponse{Stdout: []byte("")})
 
 	// Kernel reports the local volume as UpToDate with a real
@@ -8081,7 +8081,7 @@ func TestBug278AutoClearSkipDiskOnHealthyReattach(t *testing.T) {
 func TestBug278NoClearWhenKernelStillDiskless(t *testing.T) {
 	dir := t.TempDir()
 	fx := storage.NewFakeExec()
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-bug278-noclear_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-bug278-noclear_00000",
 		storage.FakeResponse{Stdout: []byte("")})
 
 	// Kernel reports the local volume as Diskless — the genuine
@@ -8158,12 +8158,12 @@ func TestApplyAutoMkfsStorageOnlyFormatsRawDevice(t *testing.T) {
 	expectBlankMkfsTarget(fx, "/dev/vg/pvc-local_00000")
 
 	// lvExists probe (lvcreate idempotency check).
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-local_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-local_00000",
 		storage.FakeResponse{Stdout: []byte("")})
 	// VolumeStatus query → must surface a non-empty DevicePath so the
 	// new storage-only mkfs path has something to format. Reports the
 	// LV path applyStorage records into the devices map.
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-local_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-local_00000",
 		storage.FakeResponse{Stdout: []byte("/dev/vg/pvc-local_00000|1048576\n")})
 
 	thin := lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "tp"}, fx)
@@ -8229,9 +8229,9 @@ func TestApplyAutoMkfsStorageOnlyFormatsRawDevice(t *testing.T) {
 	// Second apply: marker present → mkfs MUST NOT re-run (data-loss
 	// guard parity with the DRBD path).
 	fx.Reset()
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-local_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-local_00000",
 		storage.FakeResponse{Stdout: []byte("pvc-local_00000\n")})
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-local_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-local_00000",
 		storage.FakeResponse{Stdout: []byte("/dev/vg/pvc-local_00000|1048576\n")})
 
 	_, err = rec.Apply(t.Context(), dr)
@@ -8255,9 +8255,9 @@ func TestApplyAutoMkfsStorageOnlyFormatsRawDevice(t *testing.T) {
 func TestApplyAutoMkfsStorageOnlySkipsWithoutFileSystemType(t *testing.T) {
 	dir := t.TempDir()
 	fx := storage.NewFakeExec()
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-block_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-block_00000",
 		storage.FakeResponse{Stdout: []byte("")})
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-block_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-block_00000",
 		storage.FakeResponse{Stdout: []byte("/dev/vg/pvc-block_00000|1048576\n")})
 
 	thin := lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "tp"}, fx)

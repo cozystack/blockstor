@@ -38,7 +38,7 @@ import (
 	"github.com/cozystack/blockstor/pkg/storage/lvm"
 )
 
-const snapLVLookup = "lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-1_snap-1_00000"
+const snapLVLookup = "lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-1_snap-1_00000"
 
 func thinPool(node string) *blockstoriov1alpha1.StoragePool {
 	return &blockstoriov1alpha1.StoragePool{
