@@ -95,9 +95,9 @@ func TestGrowBeforeAttachAttachesWithoutResizingTheDevice(t *testing.T) {
 			}
 
 			fx := storage.NewFakeExec()
-			fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-key_00000",
+			fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-key_00000",
 				storage.FakeResponse{Stdout: []byte("pvc-key_00000\n")})
-			fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-key_00000",
+			fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-key_00000",
 				storage.FakeResponse{Stdout: []byte(keyDev + "|" + strconv.FormatInt(tc.onDisk, 10) + "\n")})
 			fx.Expect("cryptsetup isLuks "+keyDev, storage.FakeResponse{})
 			fx.Expect("cryptsetup luksDump "+keyDev, storage.FakeResponse{Stdout: []byte(

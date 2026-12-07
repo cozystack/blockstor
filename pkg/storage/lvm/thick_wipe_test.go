@@ -12,14 +12,14 @@ import (
 )
 
 const (
-	lvsVG      = "lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg"
-	lvsFinal   = "lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-1_00000"
-	lvsFresh   = "lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-1_00000.bsnew"
+	lvsVG      = "lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg"
+	lvsFinal   = "lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-1_00000"
+	lvsFresh   = "lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-1_00000.bsnew"
 	wipeFresh  = "wipefs --all --force /dev/vg/pvc-1_00000.bsnew"
 	wipeFinal  = "wipefs --all --force /dev/vg/pvc-1_00000"
-	renameLV   = "lvrename --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } activation { udev_sync=0 udev_rules=0 } vg pvc-1_00000.bsnew pvc-1_00000"
-	lvremove   = "lvremove --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --force vg/pvc-1_00000"
-	lvcreateLV = "lvcreate --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } activation { udev_sync=0 udev_rules=0 } --size 1048576k --name pvc-1_00000.bsnew -Wn -Zn vg"
+	renameLV   = "lvrename --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } activation { udev_sync=0 udev_rules=0 } vg pvc-1_00000.bsnew pvc-1_00000"
+	lvremove   = "lvremove --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --force vg/pvc-1_00000"
+	lvcreateLV = "lvcreate --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } activation { udev_sync=0 udev_rules=0 } --size 1048576k --name pvc-1_00000.bsnew -Wn -Zn vg"
 )
 
 var (
@@ -89,7 +89,7 @@ func TestThickCreateVolumeReplacesATemporaryLVACrashLeft(t *testing.T) {
 	}
 
 	lines := fx.CommandLines()
-	rm := slices.Index(lines, "lvremove --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --force vg/pvc-1_00000.bsnew")
+	rm := slices.Index(lines, "lvremove --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --force vg/pvc-1_00000.bsnew")
 	c, w, r := slices.Index(lines, lvcreateLV), slices.Index(lines, wipeFresh), slices.Index(lines, renameLV)
 
 	if rm < 0 || c < rm || w < c || r < w {
@@ -173,7 +173,7 @@ func TestThickDeleteVolumeRemovesALeftoverTemporaryLV(t *testing.T) {
 
 	lines := fx.CommandLines()
 	if !slices.Contains(lines, lvremove) ||
-		!slices.Contains(lines, "lvremove --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --force vg/pvc-1_00000.bsnew") {
+		!slices.Contains(lines, "lvremove --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --force vg/pvc-1_00000.bsnew") {
 		t.Errorf("want both LVs removed; got %v", lines)
 	}
 }
