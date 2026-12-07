@@ -20,7 +20,11 @@ import (
 	"github.com/cozystack/blockstor/pkg/qsd/vdpa"
 )
 
-var errFake = errors.New("fake failure")
+var (
+	errFake   = errors.New("fake failure")
+	errKilled = errors.New("fake: killed by SIGKILL")
+	errDied   = errors.New("fake: died by itself")
+)
 
 // world is the fake kernel and daemons of one node.
 type world struct {
@@ -132,9 +136,21 @@ type fakeHandle struct {
 	once   sync.Once
 	events chan qmp.Event
 	qmp    *fakeQMP
+	// exitErr is how the daemon ended: errKilled after a Kill, nil
+	// after its own quit.
+	exitErr error
 }
 
 func (h *fakeHandle) Exited() <-chan struct{} { return h.exited }
+
+func (h *fakeHandle) ExitErr() error {
+	<-h.exited
+
+	h.w.mu.Lock()
+	defer h.w.mu.Unlock()
+
+	return h.exitErr
+}
 
 func (h *fakeHandle) QMP() supervisor.QMP { return h.qmp }
 
@@ -236,6 +252,12 @@ func (w *world) Kill(handle supervisor.Handle) {
 	w.mu.Lock()
 	w.log("kill " + string(fh.kind))
 	w.killed = append(w.killed, fh.name)
+
+	select {
+	case <-fh.exited:
+	default:
+		fh.exitErr = errKilled
+	}
 	onKill := w.onKill
 	w.mu.Unlock()
 
@@ -578,6 +600,22 @@ func (w *world) Refresh(_ uint64, known []holders.FD) []holders.FD {
 	}
 
 	return out
+}
+
+// crash ends the daemon of h by itself, as the OOM killer or a crash
+// does: nothing asked for it.
+func (w *world) crash(h *fakeHandle) {
+	w.mu.Lock()
+	w.log("crash " + string(h.kind))
+
+	select {
+	case <-h.exited:
+	default:
+		h.exitErr = errDied
+	}
+	w.mu.Unlock()
+
+	h.die()
 }
 
 func (w *world) scanCount() int {

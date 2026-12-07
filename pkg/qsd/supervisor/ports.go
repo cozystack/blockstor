@@ -45,6 +45,9 @@ type QMP interface {
 // Handle is a running daemon.
 type Handle interface {
 	Exited() <-chan struct{}
+	// ExitErr is how the daemon exited: nil once it ended by its own
+	// quit. It waits for the exit.
+	ExitErr() error
 	QMP() QMP
 	Subscribe() (<-chan qmp.Event, func())
 }
