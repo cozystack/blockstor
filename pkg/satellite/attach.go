@@ -229,8 +229,9 @@ func pvInVG(ctx context.Context, exec storage.Exec, vg, devicePath string) bool 
 		return false
 	}
 
+	// Only the device is read: whether it is a PV of vg needs no other.
 	out, err := exec.Run(ctx, "pvs",
-		lvm.Args("--noheadings", "-o", "pv_name,vg_name")...)
+		lvm.Args("--devices", devicePath, "--noheadings", "-o", "pv_name,vg_name")...)
 	if err != nil {
 		return false
 	}
@@ -282,6 +283,10 @@ func deviceLeaf(path string) string {
 // Same "exit 0 AND stdout mentions the VG" rule as zpoolExists —
 // see that helper for the rationale. Empty VG name → false
 // defensively.
+//
+// No `--devices` here: the VG's PVs are not known, and limiting the
+// scan to the device being attached would miss a VG that exists
+// without it yet, which then gets a second vgcreate.
 func vgExists(ctx context.Context, exec storage.Exec, vg string) bool {
 	if vg == "" {
 		return false

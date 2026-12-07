@@ -179,11 +179,11 @@ func TestSnapshotReconcileDrainsOnDelete(t *testing.T) {
 	fx := storage.NewFakeExec()
 	// Apply seed: `lvs` for pvc-1_00000 returns empty so
 	// CreateVolume runs (lvcreate --thin …).
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-1_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-1_00000",
 		storage.FakeResponse{Stdout: []byte("")})
 	// Bug 212: DeleteSnapshot pre-checks LV existence. Stub the
 	// snapshot LV as present so lvremove still fires.
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-1_snap-1_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-1_snap-1_00000",
 		storage.FakeResponse{Stdout: []byte("pvc-1_snap-1_00000\n")})
 
 	rec := seedThinResource(t, fx, "pvc-1", "thin1")
@@ -205,7 +205,7 @@ func TestSnapshotReconcileDrainsOnDelete(t *testing.T) {
 	}
 
 	// lvremove against the snapshot LV MUST have fired.
-	wantCmd := "lvremove --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --force vg/pvc-1_snap-1_00000"
+	wantCmd := "lvremove --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --force vg/pvc-1_snap-1_00000"
 	if !slices.Contains(fx.CommandLines(), wantCmd) {
 		t.Errorf("DeleteSnapshot did not invoke %q on the provider; got %v",
 			wantCmd, fx.CommandLines())
@@ -351,12 +351,12 @@ func TestSnapshotReconcileKeepsIncompleteOnTransientError(t *testing.T) {
 
 	fx := storage.NewFakeExec()
 	// Seed: lvs returns empty so CreateVolume runs.
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-1_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-1_00000",
 		storage.FakeResponse{Stdout: []byte("")})
 	// Snapshot path: lvcreate -s fails with a transient-looking
 	// error. The error is NOT wrapped in ErrTerminal/ErrNotFound,
 	// so the reconciler classifies it as transient.
-	fx.Expect("lvcreate --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --snapshot --name pvc-1_snap-1_00000 vg/pvc-1_00000",
+	fx.Expect("lvcreate --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --snapshot --name pvc-1_snap-1_00000 vg/pvc-1_00000",
 		storage.FakeResponse{Err: errLvmTemporaryLock})
 
 	rec := seedThinResource(t, fx, "pvc-1", "thin1")
@@ -518,11 +518,11 @@ func TestSnapshotDeleteScenarioW02PerReplicaBackendTeardown(t *testing.T) {
 		// Apply seed for this node: lvs returns empty → CreateVolume
 		// runs and records the pool mapping the snapshot teardown
 		// will key off.
-		fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-1_00000",
+		fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-1_00000",
 			storage.FakeResponse{Stdout: []byte("")})
 		// Bug 212: DeleteSnapshot pre-checks LV existence. Report the
 		// snapshot LV as present so lvremove still fires on each node.
-		fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-1_snap-1_00000",
+		fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-1_snap-1_00000",
 			storage.FakeResponse{Stdout: []byte("pvc-1_snap-1_00000\n")})
 
 		rec := seedThinResource(t, fx, "pvc-1", "thin1")
@@ -544,7 +544,7 @@ func TestSnapshotDeleteScenarioW02PerReplicaBackendTeardown(t *testing.T) {
 		}
 
 		// Per-replica backend teardown MUST have fired on this node.
-		wantCmd := "lvremove --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --force vg/pvc-1_snap-1_00000"
+		wantCmd := "lvremove --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --force vg/pvc-1_snap-1_00000"
 		if !slices.Contains(fx.CommandLines(), wantCmd) {
 			t.Errorf("node %s: scenario 8.W02 expects %q; got %v",
 				node, wantCmd, fx.CommandLines())
@@ -693,10 +693,10 @@ func TestSnapshotReconcileStampsNodeStatusOnSuccess(t *testing.T) {
 
 	fx := storage.NewFakeExec()
 	// Seed: lvs returns empty so the seed CreateVolume pass runs.
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-1_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-1_00000",
 		storage.FakeResponse{Stdout: []byte("")})
 	// Snapshot path: lvcreate --snapshot succeeds.
-	fx.Expect("lvcreate --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --snapshot --name pvc-1_snap-1_00000 vg/pvc-1_00000",
+	fx.Expect("lvcreate --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --snapshot --name pvc-1_snap-1_00000 vg/pvc-1_00000",
 		storage.FakeResponse{Stdout: []byte("")})
 
 	rec := seedThinResource(t, fx, "pvc-1", "thin1")
@@ -806,11 +806,11 @@ func TestSnapshotReconcileNodeStatusIdempotentRestamp(t *testing.T) {
 
 	fx := storage.NewFakeExec()
 	// Seed lvs response + lvcreate --snapshot success.
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-1_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-1_00000",
 		storage.FakeResponse{Stdout: []byte("")})
 	// Provider is idempotent — lvcreate on an existing LV returns
 	// success without re-running, mimicking the production short-circuit.
-	fx.Expect("lvcreate --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --snapshot --name pvc-1_snap-1_00000 vg/pvc-1_00000",
+	fx.Expect("lvcreate --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --snapshot --name pvc-1_snap-1_00000 vg/pvc-1_00000",
 		storage.FakeResponse{Stdout: []byte("")})
 
 	rec := seedThinResource(t, fx, "pvc-1", "thin1")

@@ -57,7 +57,7 @@ func applyVolumeFileSystemDR(t *testing.T, dr *intent.DesiredResource, blank ...
 	expectBlankMkfsTarget(fx, blank...)
 
 	for _, vol := range []string{"_00000", "_00001"} {
-		fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/"+dr.Name+vol,
+		fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/"+dr.Name+vol,
 			storage.FakeResponse{Stdout: []byte("")})
 	}
 
