@@ -314,6 +314,94 @@ func TestGiveUpAfterAKillDrainsTheLog(t *testing.T) {
 	}
 }
 
+// The stand's hang: the give-up's quit waits on a daemon that does not
+// answer, the stall check kills it meanwhile, and the quit then meets a
+// closed connection, which it takes for success. The daemon ended by the
+// kill with requests in its reconnect log, so the give-up drains them
+// before it answers, as after a kill of its own. A daemon that ends by
+// its quit leaves what waits on the device alone: those requests ask for
+// the image back.
+func TestGiveUpDrainsWhenTheDaemonDiedDuringItsQuit(t *testing.T) {
+	for _, killed := range []bool{true, false} {
+		t.Run(map[bool]string{true: "killed during the quit", false: "quit"}[killed], func(t *testing.T) {
+			r := newRig(t)
+			r.grant()
+
+			if _, err := r.sup.Put(context.Background(), &r.spec); err != nil {
+				t.Fatal(err)
+			}
+
+			r.w.setOpen(dmName, 1)
+			r.w.set(r.w.inflight, "/dev/vdz", 1)
+
+			gate := make(chan struct{})
+
+			r.w.mu.Lock()
+			r.w.quitGate = gate
+			image := r.w.handles[len(r.w.handles)-1]
+			r.w.mu.Unlock()
+
+			done := make(chan error, 1)
+
+			go func() {
+				_, err := r.sup.Standby(context.Background(), &r.spec)
+				done <- err
+			}()
+
+			eventually(t, "the quit", func() bool { return slices.Contains(r.w.callLog(), "quit image") })
+
+			if killed {
+				// What the stall check does to a daemon that does
+				// not answer, while the quit waits on it.
+				r.w.Kill(image)
+			}
+
+			close(gate)
+
+			if !killed {
+				if err := <-done; err != nil {
+					t.Fatalf("standby: %v", err)
+				}
+
+				if slices.Contains(r.w.callLog(), "attach drain") {
+					t.Fatalf("a quit daemon's waiting requests drained: %v", r.w.callLog())
+				}
+
+				return
+			}
+
+			eventually(t, "the drain daemon", func() bool { return slices.Contains(r.w.callLog(), "attach drain") })
+
+			select {
+			case err := <-done:
+				t.Fatalf("answered with requests in flight: %v", err)
+			case <-time.After(20 * time.Millisecond):
+			}
+
+			r.w.set(r.w.inflight, "/dev/vdz", 0)
+
+			var err error
+
+			eventually(t, "the answer", func() bool {
+				select {
+				case err = <-done:
+					return true
+				default:
+					return false
+				}
+			})
+
+			if err != nil {
+				t.Fatalf("standby: %v", err)
+			}
+
+			if calls := strings.Join(r.w.callLog(), "|"); !strings.Contains(calls, "attach drain|quit drain") {
+				t.Fatalf("the drain daemon did not quit: %s", calls)
+			}
+		})
+	}
+}
+
 // inc1: a pod killed while its image daemon had requests in flight
 // leaves them in the reconnect log, and the next daemon on the device
 // would resubmit them. The new pod, without the permit, fails them with

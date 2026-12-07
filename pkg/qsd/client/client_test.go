@@ -67,6 +67,8 @@ type handle struct {
 
 func (h *handle) Exited() <-chan struct{} { return h.exited }
 
+func (*handle) ExitErr() error { return nil }
+
 func (h *handle) QMP() supervisor.QMP { return h.mon }
 
 func (*handle) Subscribe() (<-chan qmp.Event, func()) { return make(chan qmp.Event), func() {} }
