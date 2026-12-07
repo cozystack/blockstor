@@ -671,6 +671,11 @@ func (a *Attacher) keepWriter(ctx context.Context, res *crdv1alpha1.Resource, sp
 		return fmt.Errorf("watch %s/%s: %w", sp.vgName, logical.Name, err)
 	}
 
+	// Kept while not a member: in releasing, with the device still open.
+	if usage.Standby && !attach.InNodes(&vol.Spec.Attach, a.Node) {
+		return a.releaseStandby(ctx, res, vol, vn, &usage)
+	}
+
 	if attach.GivesUp(vol, a.Node, usage.Holder, reports) {
 		return a.standby(ctx, res, sp, vol, logical, vn)
 	}
@@ -691,6 +696,48 @@ func (a *Attacher) keepWriter(ctx context.Context, res *crdv1alpha1.Resource, sp
 	}
 
 	return a.activate(ctx, res, sp, logical, vn)
+}
+
+// releaseStandby is a node in releasing whose standby device is still
+// open (8.3, 9.2). Such a node never gets the image back: it is not
+// made available again before it let go (attach.MakeAvailable), so a
+// request that waits on its device asks for nothing, and while it waits
+// it keeps its opener, and with it the device, the release and the next
+// writer's activation waiting for ever. What waits is failed at once by
+// a refuse, which the pod declines while a holder has QEMU's write lock
+// (R4): that device stays armed and the wait is reported. The node
+// reports Deactivating meanwhile, never the image open, and the release
+// follows once the device is closed (Decide).
+func (a *Attacher) releaseStandby(ctx context.Context, res *crdv1alpha1.Resource, vol *crdv1alpha1.SharedVolume,
+	vn int32, usage *thin.Usage,
+) error {
+	rdName := res.Spec.ResourceDefinitionName
+	epoch := vol.Spec.Attach.Epoch
+	waiting := usage.Waiting
+
+	if waiting {
+		err := a.Thin.Refuse(ctx, rdName, vn)
+
+		switch {
+		case errors.Is(err, thin.ErrNotRefused):
+			a.Log.Info("letting go, but the device is held with the write lock: it stays armed", "resource", rdName,
+				"volume", vn, "epoch", epoch)
+		case err != nil:
+			return fmt.Errorf("refuse on %s/%d: %w", rdName, vn, err)
+		default:
+			a.Log.Info("failing requests that wait on a device this node lets go", "resource", rdName, "volume", vn,
+				"epoch", epoch, "since", usage.WaitingSince, "holder", usage.Holder)
+
+			waiting = false
+		}
+	}
+
+	prev := sharedOf(res, vn)
+
+	return a.report(ctx, res, vn, &crdv1alpha1.ResourceSharedStatus{
+		VolumeNumber: vn, ObservedEpoch: epoch, State: crdv1alpha1.ResourceSharedStateDeactivating,
+		ReleasedEpoch: prev.ReleasedEpoch, Waiting: waiting, Holder: usage.Holder,
+	}, nil)
 }
 
 // gaveUp reports whether prev says that the node gave the image up at
