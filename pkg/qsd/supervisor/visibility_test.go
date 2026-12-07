@@ -320,10 +320,20 @@ func TestGiveUpAfterAKillDrainsTheLog(t *testing.T) {
 // kill with requests in its reconnect log, so the give-up drains them
 // before it answers, as after a kill of its own. A daemon that ends by
 // its quit leaves what waits on the device alone: those requests ask for
-// the image back.
+// the image back. A daemon that dies by itself meanwhile, killed by the
+// OOM killer or crashed, ends the same way.
 func TestGiveUpDrainsWhenTheDaemonDiedDuringItsQuit(t *testing.T) {
-	for _, killed := range []bool{true, false} {
-		t.Run(map[bool]string{true: "killed during the quit", false: "quit"}[killed], func(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		end  func(w *world, h *fakeHandle)
+	}{
+		{"the stall check's kill during the quit", func(w *world, h *fakeHandle) { w.Kill(h) }},
+		{"a death of its own during the quit", (*world).crash},
+		{"quit", nil},
+	} {
+		killed := tc.end != nil
+
+		t.Run(tc.name, func(t *testing.T) {
 			r := newRig(t)
 			r.grant()
 
@@ -351,9 +361,8 @@ func TestGiveUpDrainsWhenTheDaemonDiedDuringItsQuit(t *testing.T) {
 			eventually(t, "the quit", func() bool { return slices.Contains(r.w.callLog(), "quit image") })
 
 			if killed {
-				// What the stall check does to a daemon that does
-				// not answer, while the quit waits on it.
-				r.w.Kill(image)
+				// The daemon ends while the quit waits on it.
+				tc.end(r.w, image)
 			}
 
 			close(gate)

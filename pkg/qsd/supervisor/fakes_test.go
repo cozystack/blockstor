@@ -23,6 +23,7 @@ import (
 var (
 	errFake   = errors.New("fake failure")
 	errKilled = errors.New("fake: killed by SIGKILL")
+	errDied   = errors.New("fake: died by itself")
 )
 
 // world is the fake kernel and daemons of one node.
@@ -588,6 +589,22 @@ func (w *world) Refresh(_ uint64, known []holders.FD) []holders.FD {
 	}
 
 	return out
+}
+
+// crash ends the daemon of h by itself, as the OOM killer or a crash
+// does: nothing asked for it.
+func (w *world) crash(h *fakeHandle) {
+	w.mu.Lock()
+	w.log("crash " + string(h.kind))
+
+	select {
+	case <-h.exited:
+	default:
+		h.exitErr = errDied
+	}
+	w.mu.Unlock()
+
+	h.die()
 }
 
 func (w *world) scanCount() int {
