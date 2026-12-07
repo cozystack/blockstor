@@ -107,7 +107,7 @@ func TestEnsureMetadataStampsCondition(t *testing.T) {
 	}
 
 	fx := storage.NewFakeExec()
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-stamp_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-stamp_00000",
 		storage.FakeResponse{Stdout: []byte("")})
 
 	thin := lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "tp"}, fx)
@@ -182,7 +182,7 @@ func TestEnsureMetadataStampsFoundWhenMetadataExists(t *testing.T) {
 	}
 
 	fx := storage.NewFakeExec()
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-found_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-found_00000",
 		storage.FakeResponse{Stdout: []byte("")})
 	fx.Expect("drbdadm dump-md pvc-found/0",
 		storage.FakeResponse{Stdout: []byte("version \"v09\";\nmax-peers 7;\n")})
@@ -253,9 +253,9 @@ func TestApplyDRBDDerivesFirstActivationFromCondition(t *testing.T) {
 	fx := storage.NewFakeExec()
 	// Storage provider sees an existing LV — the apply skips the
 	// CreateVolume + create-md path.
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-cond_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-cond_00000",
 		storage.FakeResponse{Stdout: []byte("pvc-cond_00000\n")})
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-cond_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-cond_00000",
 		storage.FakeResponse{Stdout: []byte("/dev/vg/pvc-cond_00000|1048576\n")})
 
 	thin := lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "tp"}, fx)
@@ -329,9 +329,9 @@ func TestApplyDRBDFallsBackToFileWhenConditionAbsent(t *testing.T) {
 	}
 
 	fx := storage.NewFakeExec()
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-fallback_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-fallback_00000",
 		storage.FakeResponse{Stdout: []byte("pvc-fallback_00000\n")})
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-fallback_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-fallback_00000",
 		storage.FakeResponse{Stdout: []byte("/dev/vg/pvc-fallback_00000|1048576\n")})
 
 	thin := lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "tp"}, fx)

@@ -50,9 +50,9 @@ func TestApplyDRBDSkipsWriteWhenResUnchanged(t *testing.T) {
 	// LV already exists for both passes — so buildResFile resolves
 	// the same /dev/vg/... disk path each time and the rendered
 	// body is bytewise identical across reconciles.
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-idem_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-idem_00000",
 		storage.FakeResponse{Stdout: []byte("pvc-idem_00000\n")})
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-idem_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-idem_00000",
 		storage.FakeResponse{Stdout: []byte("/dev/vg/pvc-idem_00000|1048576\n")})
 
 	thin := lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "tp"}, fx)
@@ -108,9 +108,9 @@ func TestApplyDRBDSkipsWriteWhenResUnchanged(t *testing.T) {
 	// Second Apply: identical DesiredResource → identical body →
 	// the writer must short-circuit on bytes.Equal.
 	fx.Reset()
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-idem_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-idem_00000",
 		storage.FakeResponse{Stdout: []byte("pvc-idem_00000\n")})
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-idem_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-idem_00000",
 		storage.FakeResponse{Stdout: []byte("/dev/vg/pvc-idem_00000|1048576\n")})
 
 	_, err = rec.Apply(t.Context(), dr)
@@ -145,7 +145,7 @@ func TestApplyDRBDSkipsWriteWhenResUnchanged(t *testing.T) {
 func TestApplyDRBDWritesWhenContentDiffers(t *testing.T) {
 	dir := t.TempDir()
 	fx := storage.NewFakeExec()
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-diff_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-diff_00000",
 		storage.FakeResponse{Stdout: []byte("")})
 
 	thin := lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "tp"}, fx)
@@ -198,9 +198,9 @@ func TestApplyDRBDWritesWhenContentDiffers(t *testing.T) {
 
 	// Second Apply with a different peer address — body must change.
 	fx.Reset()
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-diff_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-diff_00000",
 		storage.FakeResponse{Stdout: []byte("pvc-diff_00000\n")})
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-diff_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-diff_00000",
 		storage.FakeResponse{Stdout: []byte("/dev/vg/pvc-diff_00000|1048576\n")})
 
 	dr2 := []*intent.DesiredResource{

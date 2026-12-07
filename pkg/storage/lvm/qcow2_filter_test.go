@@ -13,6 +13,64 @@ import (
 	"github.com/cozystack/blockstor/pkg/storage/lvm"
 )
 
+// vduseSys is a sysfs root that lists VDUSE disks, each given as
+// <volume>/<virtio device>/<disk>.
+func vduseSys(t *testing.T, disks ...string) string {
+	t.Helper()
+
+	sys := t.TempDir()
+
+	for _, disk := range disks {
+		vol, rest, _ := strings.Cut(disk, "/")
+		virtio, name, _ := strings.Cut(rest, "/")
+
+		err := os.MkdirAll(filepath.Join(sys, "bus", "vdpa", "devices", hostdev.VDUSEPrefix+vol, virtio, "block", name), 0o755)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	return sys
+}
+
+// mapperDir is a /dev/mapper with the given device names.
+func mapperDir(t *testing.T, names ...string) string {
+	t.Helper()
+
+	dir := t.TempDir()
+
+	for _, name := range names {
+		err := os.WriteFile(filepath.Join(dir, name), nil, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	return dir
+}
+
+// sysBlock is a /sys/block whose loop devices are backed by the given
+// files, by device name.
+func sysBlock(t *testing.T, loops map[string]string) string {
+	t.Helper()
+
+	dir := t.TempDir()
+
+	for name, backing := range loops {
+		err := os.MkdirAll(filepath.Join(dir, name, "loop"), 0o755)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		err = os.WriteFile(filepath.Join(dir, name, "loop", "backing_file"), []byte(backing+"\n"), 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	return dir
+}
+
 // docs/shared-lun-qcow2.md 9.2, R1: on a node with qcow2 volumes, LVM
 // does not scan their consumer devices nor their VDUSE disks and the
 // partitions of those; a host's own virtio disks stay scanned. A node
@@ -20,18 +78,61 @@ import (
 func TestFilterForQcow2Devices(t *testing.T) {
 	t.Parallel()
 
-	if got := lvm.FilterFor(nil, false); got != lvm.ConfigFilter {
+	if got := lvm.FilterIn(t.TempDir(), vduseSys(t), mapperDir(t)); got != lvm.ConfigFilter {
 		t.Fatalf("without devices: %s", got)
 	}
 
-	want := `devices { filter=['r|^/dev/drbd|','r|^/dev/zd|','r|^/dev/mapper/bs-|','r|^/dev/vdc[0-9]*$|','r|^/dev/vde[0-9]*$|'] }`
-	if got := lvm.FilterFor([]string{"vdc", "vde"}, true); got != want {
+	want := `devices { filter=['r|^/dev/mapper/bs-|','r|^/dev/vdc[0-9]*$|','r|^/dev/vde[0-9]*$|',` +
+		`'r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 }`
+	if got := lvm.FilterIn(t.TempDir(), vduseSys(t, "pvc-1/virtio3/vdc", "pvc-2/virtio5/vde"),
+		mapperDir(t, hostdev.DMPrefix+"pvc-1")); got != want {
 		t.Fatalf("with devices:\n got %s\nwant %s", got, want)
 	}
 
-	want = `devices { filter=['r|^/dev/drbd|','r|^/dev/zd|','r|^/dev/mapper/bs-|'] }`
-	if got := lvm.FilterFor(nil, true); got != want {
+	want = `devices { filter=['r|^/dev/mapper/bs-|','r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 }`
+	if got := lvm.FilterIn(t.TempDir(), vduseSys(t), mapperDir(t, hostdev.DMPrefix+"pvc-1")); got != want {
 		t.Fatalf("with consumer devices only: %s", got)
+	}
+}
+
+// The filter of a node with kubelet block-volume loops and qcow2
+// volumes rejects both, and the base devices, in one filter that turns
+// the devices file off once: neither kind of reject is lost to the
+// other.
+func TestTheFilterRejectsKubeletLoopsAndQcow2DevicesTogether(t *testing.T) {
+	t.Parallel()
+
+	filter := lvm.FilterIn(
+		sysBlock(t, map[string]string{
+			"loop18": "/var/lib/kubelet/plugins/kubernetes.io/csi/volumeDevices/pvc-x/dev/uuid",
+			"loop0":  "/var/tmp/pool.img",
+		}),
+		vduseSys(t, "pvc-1/virtio3/vdc"),
+		mapperDir(t, hostdev.DMPrefix+"pvc-1"),
+	)
+
+	want := `devices { filter=['r|^/dev/loop18$|','r|^/dev/mapper/bs-|','r|^/dev/vdc[0-9]*$|',` +
+		`'r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 }`
+	if filter != want {
+		t.Fatalf("filter:\n got %s\nwant %s", filter, want)
+	}
+
+	for _, path := range []string{
+		"/dev/loop18", "/dev/mapper/" + hostdev.DMPrefix + "pvc-1", "/dev/vdc", "/dev/vdc1", "/dev/drbd1000", "/dev/zd0",
+	} {
+		if accepts(t, filter, path) {
+			t.Errorf("%s is scanned under %s", path, filter)
+		}
+	}
+
+	for _, path := range []string{"/dev/loop0", "/dev/vda", "/dev/sdb", "/dev/mapper/vg-lv"} {
+		if !accepts(t, filter, path) {
+			t.Errorf("%s is not scanned under %s", path, filter)
+		}
+	}
+
+	if n := strings.Count(filter, "use_devicesfile=0"); n != 1 {
+		t.Fatalf("use_devicesfile=0 %d times in %s", n, filter)
 	}
 }
 
@@ -66,16 +167,8 @@ func accepts(t *testing.T, filter, path string) bool {
 func TestTheFilterRejectsEveryVolumeDevice(t *testing.T) {
 	t.Parallel()
 
-	sys := t.TempDir()
-
-	for _, dev := range []string{hostdev.VDUSEPrefix + "pvc-1/virtio3/block/vdc", hostdev.VDUSEPrefix + "pvc-2/virtio5/block/vdf"} {
-		err := os.MkdirAll(filepath.Join(sys, "bus", "vdpa", "devices", dev), 0o755)
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	filter := lvm.FilterFor(hostdev.Disks(sys), true)
+	filter := lvm.FilterIn(t.TempDir(), vduseSys(t, "pvc-1/virtio3/vdc", "pvc-2/virtio5/vdf"),
+		mapperDir(t, hostdev.DMPrefix+"pvc-1"))
 
 	for _, path := range []string{
 		"/dev/vdc", "/dev/vdc1", "/dev/vdc15", "/dev/vdf", "/dev/vdf2",
