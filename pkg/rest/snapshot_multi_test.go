@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
@@ -126,10 +127,10 @@ func TestSnapshotCreateMultiFansOut(t *testing.T) {
 	}
 }
 
-// TestSnapshotCreateMultiPartialFailure pins the best-effort semantic:
-// an invalid entry returns an error rc in its slot but doesn't abort
-// the valid sibling, where LINSTOR rolls the whole batch back (known
-// delta 139); the status is LINSTOR's for the error rc.
+// TestSnapshotCreateMultiPartialFailure pins the batch as LINSTOR's
+// transaction: an invalid entry refuses the whole batch, no entry is
+// created, and the answer is LINSTOR's status for the error rc, naming
+// the refused entry.
 func TestSnapshotCreateMultiPartialFailure(t *testing.T) {
 	st := store.NewInMemory()
 	ctx := context.Background()
@@ -147,10 +148,10 @@ func TestSnapshotCreateMultiPartialFailure(t *testing.T) {
 	base, stop := startServerWithStore(t, st)
 	defer stop()
 
-	// Entry 1 has empty name (invalid); entry 2 is good.
+	// Entry 1 is good; entry 2 names no resource definition.
 	body := []byte(`{"snapshots":[
-		{"resource_name":"pvc-ok","name":""},
-		{"resource_name":"pvc-ok","name":"snap-ok"}
+		{"resource_name":"pvc-ok","name":"snap-ok"},
+		{"resource_name":"pvc-gone","name":"snap-gone"}
 	]}`)
 
 	resp := httpPost(t, base+"/v1/actions/snapshot/multi", body)
@@ -169,16 +170,74 @@ func TestSnapshotCreateMultiPartialFailure(t *testing.T) {
 		t.Fatalf("decode body: %v", err)
 	}
 
-	if len(rcs) != 2 {
-		t.Fatalf("ApiCallRc count: got %d, want 2", len(rcs))
+	if len(rcs) != 1 || rcs[0].RetCode&apiCallRcError == 0 || !strings.Contains(rcs[0].Message, "pvc-gone/snap-gone") {
+		t.Fatalf("want one error rc naming the refused entry, got %#v", rcs)
 	}
 
-	if rcs[0].RetCode&apiCallRcError == 0 {
-		t.Errorf("rc[0] should be error-marked; got %#v", rcs[0])
+	if _, err := st.Snapshots().Get(ctx, "pvc-ok", "snap-ok"); err == nil {
+		t.Error("the accepted entry of a refused batch was created")
+	}
+}
+
+// refusingSnapshotWrites fails the create of one snapshot, as a snapshot of
+// that name created between the batch's check and its write would.
+type refusingSnapshotWrites struct {
+	store.SnapshotStore
+
+	fail string
+}
+
+func (f refusingSnapshotWrites) Create(ctx context.Context, snap *apiv1.Snapshot) error {
+	if snap.ResourceName == f.fail {
+		return store.ErrAlreadyExists
 	}
 
-	if rcs[1].RetCode&maskInfo == 0 {
-		t.Errorf("rc[1] should be info-marked; got %#v", rcs[1])
+	return f.SnapshotStore.Create(ctx, snap) //nolint:wrapcheck // the store's own answer
+}
+
+type refusingSnapshotWritesStore struct {
+	*store.InMemory
+
+	fail string
+}
+
+func (f refusingSnapshotWritesStore) Snapshots() store.SnapshotStore {
+	return refusingSnapshotWrites{SnapshotStore: f.InMemory.Snapshots(), fail: f.fail}
+}
+
+// A write refused after the batch's check, a snapshot of the same name
+// created meanwhile, deletes what the batch already wrote: the batch
+// still leaves no snapshot.
+func TestSnapshotCreateMultiUndoesARefusedWrite(t *testing.T) {
+	st := store.NewInMemory()
+	ctx := context.Background()
+
+	for _, rd := range []string{"pvc-a", "pvc-b"} {
+		if err := st.ResourceDefinitions().Create(ctx, &apiv1.ResourceDefinition{Name: rd}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	base, stop := startServerWithStore(t, refusingSnapshotWritesStore{InMemory: st, fail: "pvc-b"})
+	defer stop()
+
+	resp := httpPost(t, base+"/v1/actions/snapshot/multi", []byte(`{"snapshots":[
+		{"resource_name":"pvc-a","name":"s1"},
+		{"resource_name":"pvc-b","name":"s1"}
+	]}`))
+	defer func() { _ = resp.Body.Close() }()
+
+	var rcs []apiv1.APICallRc
+	if err := json.NewDecoder(resp.Body).Decode(&rcs); err != nil {
+		t.Fatal(err)
+	}
+
+	if resp.StatusCode < http.StatusBadRequest || len(rcs) == 0 || !strings.Contains(rcs[0].Message, "pvc-b/s1") {
+		t.Fatalf("%d %#v", resp.StatusCode, rcs)
+	}
+
+	if _, err := st.Snapshots().Get(ctx, "pvc-a", "s1"); err == nil {
+		t.Error("the batch left the snapshot it wrote before the refused write")
 	}
 }
 
@@ -207,6 +266,65 @@ func TestRcErrorStatusFollowsLinstor(t *testing.T) {
 
 			if got := rcErrorStatus(tc.rcs, http.StatusCreated); got != tc.want {
 				t.Fatalf("status %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+// countingSnapshots counts the creates of snapshots.
+type countingSnapshots struct {
+	store.SnapshotStore
+
+	creates *atomic.Int32
+}
+
+func (c countingSnapshots) Create(ctx context.Context, snap *apiv1.Snapshot) error {
+	c.creates.Add(1)
+
+	return c.SnapshotStore.Create(ctx, snap) //nolint:wrapcheck // the store's own answer
+}
+
+type countingSnapshotsStore struct {
+	*store.InMemory
+
+	creates *atomic.Int32
+}
+
+func (c countingSnapshotsStore) Snapshots() store.SnapshotStore {
+	return countingSnapshots{SnapshotStore: c.InMemory.Snapshots(), creates: c.creates}
+}
+
+// A batch whose entry names a snapshot that exists, or names one twice,
+// is refused before anything of it is written.
+func TestSnapshotCreateMultiChecksNamesBeforeWriting(t *testing.T) {
+	for name, entries := range map[string]string{
+		"exists":      `{"resource_name":"pvc-a","name":"s1"},{"resource_name":"pvc-b","name":"old"}`,
+		"named twice": `{"resource_name":"pvc-a","name":"s1"},{"resource_name":"PVC-A","name":"S1"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			st := store.NewInMemory()
+			ctx := context.Background()
+
+			for _, rd := range []string{"pvc-a", "pvc-b"} {
+				if err := st.ResourceDefinitions().Create(ctx, &apiv1.ResourceDefinition{Name: rd}); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			if err := st.Snapshots().Create(ctx, &apiv1.Snapshot{Name: "old", ResourceName: "pvc-b"}); err != nil {
+				t.Fatal(err)
+			}
+
+			creates := &atomic.Int32{}
+
+			base, stop := startServerWithStore(t, countingSnapshotsStore{InMemory: st, creates: creates})
+			defer stop()
+
+			resp := httpPost(t, base+"/v1/actions/snapshot/multi", []byte(`{"snapshots":[`+entries+`]}`))
+			defer func() { _ = resp.Body.Close() }()
+
+			if resp.StatusCode < http.StatusBadRequest || creates.Load() != 0 {
+				t.Fatalf("status %d after %d creates", resp.StatusCode, creates.Load())
 			}
 		})
 	}

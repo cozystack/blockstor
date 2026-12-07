@@ -130,8 +130,9 @@ func TestSnapshotCreateAllowsAllOnlineTargets(t *testing.T) {
 
 // TestSnapshotCreateMultiRefusesOfflineEntry pins the offline pre-check
 // on the multi-create batch path: the entry whose target is offline
-// gets an error ApiCallRc and is NOT persisted, while a sibling entry
-// whose targets are all online still succeeds (best-effort batch).
+// refuses the batch with an error ApiCallRc, and no entry is persisted,
+// not even the sibling whose targets are all online (LINSTOR's
+// transaction).
 func TestSnapshotCreateMultiRefusesOfflineEntry(t *testing.T) {
 	st := store.NewInMemory()
 	// pvc-a: target offline; pvc-b: target online.
@@ -142,8 +143,8 @@ func TestSnapshotCreateMultiRefusesOfflineEntry(t *testing.T) {
 	defer stop()
 
 	body := []byte(`{"snapshots":[
-		{"resource_name":"pvc-a","name":"snap-a"},
-		{"resource_name":"pvc-b","name":"snap-b"}
+		{"resource_name":"pvc-b","name":"snap-b"},
+		{"resource_name":"pvc-a","name":"snap-a"}
 	]}`)
 
 	resp := httpPost(t, base+"/v1/actions/snapshot/multi", body)
@@ -154,11 +155,11 @@ func TestSnapshotCreateMultiRefusesOfflineEntry(t *testing.T) {
 		t.Fatalf("decode: %v", err)
 	}
 
-	if len(rcs) != 2 {
-		t.Fatalf("ApiCallRc count: got %d, want 2", len(rcs))
+	if resp.StatusCode != http.StatusInternalServerError || len(rcs) != 1 {
+		t.Fatalf("status %d, rcs %#v: want 500 and the refusal alone", resp.StatusCode, rcs)
 	}
 
-	// Entry 0 (pvc-a, offline target) must be an error naming n1.
+	// The refusal of pvc-a, whose target is offline, must name n1.
 	if rcs[0].RetCode&apiCallRcError == 0 {
 		t.Errorf("pvc-a entry should carry an error rc, got %#v", rcs[0])
 	}
@@ -175,8 +176,8 @@ func TestSnapshotCreateMultiRefusesOfflineEntry(t *testing.T) {
 	}
 
 	bSnaps, _ := st.Snapshots().ListByDefinition(ctx, "pvc-b")
-	if len(bSnaps) != 1 {
-		t.Errorf("online multi entry pvc-b not persisted: %d rows", len(bSnaps))
+	if len(bSnaps) != 0 {
+		t.Errorf("the online sibling pvc-b of a refused batch was persisted: %d rows", len(bSnaps))
 	}
 }
 

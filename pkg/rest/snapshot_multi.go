@@ -29,6 +29,8 @@ import (
 	"github.com/cockroachdb/errors"
 
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
+	"github.com/cozystack/blockstor/pkg/naming"
+	"github.com/cozystack/blockstor/pkg/store"
 )
 
 // registerSnapshotMulti wires `POST /v1/actions/snapshot/multi`. The
@@ -66,8 +68,9 @@ type multiSnapshotCreateEntry struct {
 
 // handleSnapshotCreateMulti POSTs one snapshot per entry. The wire
 // path matches upstream LINSTOR's `/v1/actions/snapshot/multi`
-// action shape. Per-entry errors land in the ApiCallRc envelope
-// rather than aborting the batch.
+// action shape. The batch is all or nothing, as upstream's one
+// transaction: a refused entry refuses the batch, its refusals are the
+// answer, with upstream's status for them, and no entry is created.
 //
 // b353: every entry in the batch is stamped with the same
 // crypto/rand-generated GroupID + SuspendIO=true so the
@@ -116,29 +119,106 @@ func (s *Server) handleSnapshotCreateMulti(w http.ResponseWriter, r *http.Reques
 	// controller never sees more siblings than were created).
 	groupSize := clampInt32(len(body.Snapshots))
 
-	created := make([]snapshotRef, 0, len(body.Snapshots))
+	// The batch is all or nothing, as LINSTOR creates it in one
+	// transaction: every entry is checked before any is written, and a
+	// refused entry leaves no snapshot of the batch.
+	snaps, refused := s.prepareMulti(r.Context(), body.Snapshots, groupID, groupSize)
+	if len(refused) > 0 {
+		writeSnapshotCreateAnswer(w, refused, nil)
+
+		return
+	}
+
+	created, refused := s.createMulti(r.Context(), body.Snapshots, snaps)
+	if len(refused) > 0 {
+		writeSnapshotCreateAnswer(w, refused, nil)
+
+		return
+	}
 
 	for i := range body.Snapshots {
-		rc := s.createOneFromMulti(r.Context(), &body.Snapshots[i], groupID, groupSize)
-		if rc.RetCode&apiCallRcError == 0 {
-			created = append(created, snapshotRef{rd: body.Snapshots[i].ResourceName, name: body.Snapshots[i].Name})
-		}
-
-		results = append(results, rc)
+		results = append(results, apiv1.APICallRc{
+			RetCode: maskInfo,
+			Message: "snapshot created: " + body.Snapshots[i].ResourceName + "/" + body.Snapshots[i].Name,
+		})
 	}
 
 	// Answer once the takes are over, as LINSTOR does: linstor-csi caches
-	// the view it reads right after this call. A batch with a refused
-	// entry is answered at once: its siblings were stamped with the full
-	// GroupSize, so the group never assembles and no take starts until
-	// the controller's suspend deadline aborts it, past the point a
-	// client still waits for the refusal.
-	var failures []apiv1.APICallRc
-	if len(created) == len(body.Snapshots) {
-		failures = takeFailureRcs(created, s.waitSnapshotsSettled(r.Context(), created))
-	}
+	// the view it reads right after this call.
+	failures := takeFailureRcs(created, s.waitSnapshotsSettled(r.Context(), created))
 
 	writeSnapshotCreateAnswer(w, results, failures)
+}
+
+// prepareMulti checks every entry of a batch and builds its snapshot
+// without writing anything: the snapshots in the entries' order, or the
+// refusal of every entry that cannot be created.
+func (s *Server) prepareMulti(ctx context.Context, entries []multiSnapshotCreateEntry, groupID string, groupSize int32,
+) ([]apiv1.Snapshot, []apiv1.APICallRc) {
+	snaps := make([]apiv1.Snapshot, 0, len(entries))
+
+	var refused []apiv1.APICallRc
+
+	seen := map[snapshotRef]bool{}
+
+	for i := range entries {
+		snap, refusal := s.prepareOneFromMulti(ctx, &entries[i], groupID, groupSize)
+		if refusal == nil {
+			ref := snapshotRef{rd: naming.Key(entries[i].ResourceName), name: naming.Key(entries[i].Name)}
+			if seen[ref] {
+				refusal = &apiv1.APICallRc{
+					RetCode: apiCallRcError | apiCallRcFailExistsSnapshotDfn,
+					Message: entries[i].ResourceName + "/" + entries[i].Name + ": named twice in the batch",
+				}
+			}
+
+			seen[ref] = true
+		}
+
+		if refusal != nil {
+			refused = append(refused, *refusal)
+
+			continue
+		}
+
+		snaps = append(snaps, snap)
+	}
+
+	return snaps, refused
+}
+
+// createMulti writes the checked snapshots of a batch. A write refused
+// by the store, a snapshot created meanwhile under the same name or a
+// store error, deletes the snapshots this batch already wrote, so the
+// batch still leaves none.
+func (s *Server) createMulti(ctx context.Context, entries []multiSnapshotCreateEntry, snaps []apiv1.Snapshot,
+) ([]snapshotRef, []apiv1.APICallRc) {
+	created := make([]snapshotRef, 0, len(snaps))
+
+	for i := range snaps {
+		err := s.Store.Snapshots().Create(ctx, &snaps[i])
+		if err == nil {
+			created = append(created, snapshotRef{rd: snaps[i].ResourceName, name: snaps[i].Name})
+
+			continue
+		}
+
+		refused := []apiv1.APICallRc{multiSnapshotEntryErr(&entries[i], err)}
+
+		for _, ref := range created {
+			undoErr := s.Store.Snapshots().Delete(ctx, ref.rd, ref.name)
+			if undoErr != nil && !errors.Is(undoErr, store.ErrNotFound) {
+				refused = append(refused, apiv1.APICallRc{
+					RetCode: apiCallRcError,
+					Message: ref.rd + "/" + ref.name + ": undo of the batch: " + scrubImplDetails(undoErr.Error()),
+				})
+			}
+		}
+
+		return nil, refused
+	}
+
+	return created, nil
 }
 
 // clampInt32 narrows a non-negative count to int32, saturating at
@@ -175,10 +255,8 @@ func newSnapshotGroupID() (string, error) {
 	return hex.EncodeToString(buf[:]), nil
 }
 
-// createOneFromMulti turns one multi-entry into the existing
-// per-snapshot create pipeline and packages the result as an
-// ApiCallRc. Validation failures + store errors all land in the
-// returned envelope rather than 4xx the whole batch.
+// prepareOneFromMulti checks one multi-entry and builds its snapshot,
+// or returns its refusal; it writes nothing.
 //
 // `groupID` is the crypto/rand-generated transactional-batch
 // handle stamped onto every entry's apiv1.Snapshot.GroupID. The
@@ -186,11 +264,11 @@ func newSnapshotGroupID() (string, error) {
 // Spec.GroupID + a metadata.label so the controller-side
 // SnapshotReconciler can list same-Group siblings via a label
 // selector. b353.
-func (s *Server) createOneFromMulti(
+func (s *Server) prepareOneFromMulti(
 	ctx context.Context, entry *multiSnapshotCreateEntry, groupID string, groupSize int32,
-) apiv1.APICallRc {
+) (apiv1.Snapshot, *apiv1.APICallRc) {
 	if entry.ResourceName == "" || entry.Name == "" {
-		return apiv1.APICallRc{
+		return apiv1.Snapshot{}, &apiv1.APICallRc{
 			RetCode: apiCallRcError,
 			Message: "snapshot create-multiple entry needs resource_name + name",
 		}
@@ -209,19 +287,17 @@ func (s *Server) createOneFromMulti(
 
 	err := s.hydrateSnapshotFromRD(ctx, &snap, entry.ResourceName)
 	if err != nil {
-		return multiSnapshotEntryErr(entry, err)
+		rc := multiSnapshotEntryErr(entry, err)
+
+		return apiv1.Snapshot{}, &rc
 	}
 
 	// Fail-fast offline pre-check, same contract as the per-RD create
 	// path: refuse before stamping SuspendIO so a snapshot that can
 	// never complete doesn't freeze the reachable replicas. In a
-	// multi-RD batch the per-entry refusal lands in the ApiCallRc
-	// envelope (best-effort batch semantics) — the controller's
-	// transactional GroupID gate then resumes any sibling that did
-	// get suspended once this entry never acks, but refusing here
-	// avoids the freeze entirely for the offline-target entry.
+	// multi-RD batch the refusal of one entry refuses the batch.
 	if offline := s.offlineTargetNodes(ctx, snap.Nodes); len(offline) > 0 {
-		return apiv1.APICallRc{
+		return apiv1.Snapshot{}, &apiv1.APICallRc{
 			RetCode: apiCallRcError,
 			Message: entry.ResourceName + "/" + entry.Name +
 				": targeted node(s) " + strings.Join(offline, ", ") +
@@ -229,15 +305,23 @@ func (s *Server) createOneFromMulti(
 		}
 	}
 
-	err = s.Store.Snapshots().Create(ctx, &snap)
-	if err != nil {
-		return multiSnapshotEntryErr(entry, err)
+	// A snapshot of that name refuses the entry before anything of the
+	// batch is written; one created meanwhile is caught by the write.
+	_, err = s.Store.Snapshots().Get(ctx, entry.ResourceName, entry.Name)
+	if err == nil {
+		return apiv1.Snapshot{}, &apiv1.APICallRc{
+			RetCode: apiCallRcError | apiCallRcFailExistsSnapshotDfn,
+			Message: entry.ResourceName + "/" + entry.Name + ": snapshot already exists",
+		}
 	}
 
-	return apiv1.APICallRc{
-		RetCode: maskInfo,
-		Message: "snapshot created: " + entry.ResourceName + "/" + entry.Name,
+	if !errors.Is(err, store.ErrNotFound) {
+		rc := multiSnapshotEntryErr(entry, err)
+
+		return apiv1.Snapshot{}, &rc
 	}
+
+	return snap, nil
 }
 
 // multiSnapshotEntryErr packages a per-entry failure into an ApiCallRc
