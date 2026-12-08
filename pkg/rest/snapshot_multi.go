@@ -24,10 +24,12 @@ import (
 	"encoding/hex"
 	"math"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/cockroachdb/errors"
 
+	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/naming"
 	"github.com/cozystack/blockstor/pkg/store"
@@ -137,6 +139,8 @@ func (s *Server) handleSnapshotCreateMulti(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	setSharedBatch(snaps, groupID)
+
 	created, refused := s.createMulti(r.Context(), body.Snapshots, snaps)
 	if len(refused) > 0 {
 		writeSnapshotCreateAnswer(w, refused, nil)
@@ -216,6 +220,40 @@ func (s *Server) cutMulti(ctx context.Context, w http.ResponseWriter, snaps []ap
 	}
 
 	return true
+}
+
+// setSharedBatch records on the shared snapshots of a checked batch with
+// more than one of them the batch they are taken in (S46): the batch is
+// all or nothing after its write too, so none of them is SUCCESSFUL
+// unless every one of them is, and a failed one takes the others down.
+// A batch with one shared entry needs no record: its take is the
+// snapshot's own.
+func setSharedBatch(snaps []apiv1.Snapshot, groupID string) {
+	shared := 0
+
+	for i := range snaps {
+		if snaps[i].SharedSpaceID != "" {
+			shared++
+		}
+	}
+
+	for i := range snaps {
+		if snaps[i].SharedSpaceID == "" {
+			continue
+		}
+
+		delete(snaps[i].Annotations, crdv1alpha1.SnapshotAnnotationSharedBatch)
+
+		if shared < 2 {
+			continue
+		}
+
+		if snaps[i].Annotations == nil {
+			snaps[i].Annotations = map[string]string{}
+		}
+
+		snaps[i].Annotations[crdv1alpha1.SnapshotAnnotationSharedBatch] = groupID + ":" + strconv.Itoa(shared)
+	}
 }
 
 // prepareMulti checks every entry of a batch and builds its snapshot

@@ -283,6 +283,13 @@ const SnapshotAnnotationSharedTakePrefix = "blockstor.org/shared-take-"
 // JSON without its deadline, the same on every snapshot of a batch.
 const SnapshotAnnotationSharedCut = "blockstor.org/shared-cut"
 
+// SnapshotAnnotationSharedBatch is the multi-snapshot request a shared
+// snapshot belongs to when the request has more than one shared entry:
+// "<id>:<size>", the same on every one of them (S46). A snapshot of the
+// batch is SUCCESSFUL only once every snapshot of the batch names its
+// layers, and fails with any of them.
+const SnapshotAnnotationSharedBatch = "blockstor.org/shared-batch"
+
 // SnapshotStatusFlagFailed is stamped on Status.Flags by the
 // satellite reconciler when CreateSnapshot returned a terminal
 // error (e.g. parent volume missing, unknown resource, source

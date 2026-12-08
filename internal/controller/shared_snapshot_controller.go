@@ -142,7 +142,7 @@ func (r *SharedSnapshotReconciler) stepInTime(ctx context.Context, snap *blockst
 ) ([]blockstoriov1alpha1.SnapshotSharedLayer, bool, error) {
 	layers, done, err := r.step(ctx, snap, plans, cut)
 	if err == nil && !done {
-		err = r.cutFailed(ctx, snap, cut)
+		err = errors.Join(r.cutFailed(ctx, snap, cut), r.batchFailed(ctx, snap))
 	}
 
 	if (err != nil || !done) && r.now().After(snap.CreationTimestamp.Add(sharedTakeDeadline)) {
@@ -306,7 +306,10 @@ func (r *SharedSnapshotReconciler) step(ctx context.Context, snap *blockstoriov1
 }
 
 // nameInTime names the layers, which fails once the take outlives its
-// deadline waiting for a merge to let go of them.
+// deadline waiting for a merge to let go of them. It reports true once
+// the layers stand and every snapshot of the request the snapshot was
+// taken in names its own (S46): a snapshot of a batch is not SUCCESSFUL
+// alone.
 func (r *SharedSnapshotReconciler) nameInTime(ctx context.Context, snap *blockstoriov1alpha1.Snapshot,
 	layers []blockstoriov1alpha1.SnapshotSharedLayer,
 ) (bool, error) {
@@ -315,7 +318,11 @@ func (r *SharedSnapshotReconciler) nameInTime(ctx context.Context, snap *blockst
 		err = fmt.Errorf("%w: the take did not complete in %s: a merge holds its layer", take.ErrFailed, sharedTakeDeadline)
 	}
 
-	return named, err
+	if err != nil || !named {
+		return false, err
+	}
+
+	return r.batchReady(ctx, snap)
 }
 
 // name writes the layers on the snapshot, then the check of S22; a
@@ -329,9 +336,13 @@ func (r *SharedSnapshotReconciler) name(ctx context.Context, snap *blockstoriov1
 ) (bool, error) {
 	rd, name := snap.Spec.ResourceDefinitionName, snap.Spec.SnapshotName
 
-	err := r.Shared.SnapshotLayers().Set(ctx, rd, name, layers)
-	if err != nil {
-		return false, fmt.Errorf("name the layers of %s: %w", snap.Name, err)
+	// A snapshot waiting for its batch named its layers on an earlier
+	// pass; the check is made again all the same.
+	if !slices.Equal(snap.Spec.SharedLayers, layers) {
+		err := r.Shared.SnapshotLayers().Set(ctx, rd, name, layers)
+		if err != nil {
+			return false, fmt.Errorf("name the layers of %s: %w", snap.Name, err)
+		}
 	}
 
 	names := make([]string, 0, len(layers))
@@ -339,7 +350,7 @@ func (r *SharedSnapshotReconciler) name(ctx context.Context, snap *blockstoriov1
 		names = append(names, ref.Layer)
 	}
 
-	err = layer.CheckReferences(ctx, r.Shared, &layer.Check{Layers: names})
+	err := layer.CheckReferences(ctx, r.Shared, &layer.Check{Layers: names})
 	if err == nil {
 		return true, nil
 	}
@@ -420,6 +431,13 @@ func (r *SharedSnapshotReconciler) fail(ctx context.Context, snap *blockstoriov1
 	err := r.clearCut(ctx, snap, plans, cut)
 	if err != nil {
 		return ctrl.Result{}, err
+	}
+
+	// A snapshot that named its layers and failed with its batch (S46)
+	// names them no more: a failed snapshot is never restored from.
+	err = r.Shared.SnapshotLayers().Set(ctx, snap.Spec.ResourceDefinitionName, snap.Spec.SnapshotName, nil)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return ctrl.Result{}, fmt.Errorf("take the layers off %s: %w", snap.Name, err)
 	}
 
 	// The layer of a take that failed after its switch is hidden: a merge
