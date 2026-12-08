@@ -128,8 +128,19 @@ func TestSharedSnapshotOfSeveralRunningVolumes(t *testing.T) {
 
 // S24, review r1 MINOR 15: an entry of a batch refused FAIL_IN_USE
 // refuses the batch, so no sibling waits in a cut for a volume that
-// never stages: the refusal comes before any write of the batch.
+// never stages: the refusal comes before any write of the batch. It is
+// the answer also when the refused volume runs on another node than its
+// siblings', which the cut of the batch could not hold: the batch
+// checks its entries before it makes its cut.
 func TestABatchWithARefusedSharedEntryWritesNothing(t *testing.T) {
+	for _, writer := range []string{"n1", "n2"} {
+		t.Run("written on "+writer, func(t *testing.T) { batchWithARefusedSharedEntry(t, writer) })
+	}
+}
+
+func batchWithARefusedSharedEntry(t *testing.T, writer string) {
+	t.Helper()
+
 	st := seedQcow2Definition(t, runningOn("n1"))
 	addRunningVolume(t, st)
 
@@ -154,7 +165,7 @@ func TestABatchWithARefusedSharedEntryWritesNothing(t *testing.T) {
 	pending.Name = store.SharedVolumeName("pvc-w", 0)
 	pending.Spec = crdv1alpha1.SharedVolumeSpec{
 		SharedSpaceID: "san-a", ResourceDefinition: "pvc-w", Format: crdv1alpha1.SharedVolumeFormatQcow2, VirtualSizeKib: 1 << 20,
-		Attach:  crdv1alpha1.SharedVolumeAttach{Epoch: 3, Nodes: []string{"n1"}, WriterNode: "n1"},
+		Attach:  crdv1alpha1.SharedVolumeAttach{Epoch: 3, Nodes: []string{writer}, WriterNode: writer},
 		NextTop: &crdv1alpha1.SharedVolumeTop{ID: "0000000e", LVName: "bsl_0000000e", PhysicalSizeKib: 4096, Pristine: true},
 	}
 

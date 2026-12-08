@@ -327,78 +327,14 @@ func (s *Server) sharedRunning(ctx context.Context, entries []multiSnapshotCreat
 	return running, mixed, rds, nil
 }
 
-// multiSharedCut is the cut of the running volumes of the shared entries
-// of a batch that the batch takes, nil when there is none to cut; false
-// when an answer has been written.
-func (s *Server) multiSharedCut(ctx context.Context, w http.ResponseWriter, entries []multiSnapshotCreateEntry,
-	rds []string,
-) (*take.Cut, bool) {
-	taken, err := s.sharedTakenRDs(ctx, entries, rds)
-	if err != nil {
-		writeStoreError(w, err)
-
-		return nil, false
-	}
-
-	cut, err := s.sharedCutOf(ctx, taken)
-	if !s.answerSharedCut(w, "", err) {
-		return nil, false
-	}
-
-	return cut, true
-}
-
-// sharedTakenRDs keeps of rds, the shared definitions of a batch, those
-// whose entry the batch takes: an entry its volumes refuse (FAIL_IN_USE)
-// is left out of the cut, or its siblings would wait for a volume that
-// never stages (S24). An entry that fails on its own create is left out
-// too, as is one whose snapshot exists already, which its create would
-// refuse (a retried batch). An error is a read that failed.
-func (s *Server) sharedTakenRDs(ctx context.Context, entries []multiSnapshotCreateEntry, rds []string) ([]string, error) {
-	var taken []string
-
-	for i := range entries {
-		entry := &entries[i]
-		if entry.Name == "" || !slices.ContainsFunc(rds, func(rd string) bool { return naming.Same(rd, entry.ResourceName) }) {
-			continue
-		}
-
-		_, err := s.Store.Snapshots().Get(ctx, entry.ResourceName, entry.Name)
-		if err == nil {
-			continue
-		}
-
-		if !errors.Is(err, store.ErrNotFound) {
-			return nil, fmt.Errorf("read snapshot %s/%s: %w", entry.ResourceName, entry.Name, err)
-		}
-
-		snap := apiv1.Snapshot{Name: entry.Name, ResourceName: entry.ResourceName, VolumeDefinitions: entry.VolumeDefs}
-
-		if s.hydrateSnapshotFromRD(ctx, &snap, entry.ResourceName) != nil {
-			continue
-		}
-
-		refusal, err := splitRefusal(s.sharedSnapshotVolumesRefusal(ctx, entry.ResourceName, &snap))
-		if err != nil {
-			return nil, err
-		}
-
-		if refusal == nil {
-			taken = append(taken, entry.ResourceName)
-		}
-	}
-
-	return taken, nil
-}
-
 // prepareSharedFromMulti makes snap, an entry of a multi-snapshot on a
 // definition in a shared qcow2 pool, a layer on the LUN taken by the
 // controller alone, outside the suspend group of its siblings. The batch
 // runs no qcow2 volume beside other entries (handleSnapshotCreateMulti);
-// its running volumes switch in one cut, recorded on every shared entry
-// (S24, S41).
-func prepareSharedFromMulti(snap *apiv1.Snapshot, space string, cut *take.Cut) {
-	setSharedCut(snap, cut)
+// its running volumes switch in one cut, which the batch records on
+// every shared entry once all are checked (S24, S41).
+func prepareSharedFromMulti(snap *apiv1.Snapshot, space string) {
+	setSharedCut(snap, nil)
 	snap.SharedSpaceID, snap.Nodes = space, nil
 	snap.GroupID, snap.GroupSize = "", 0
 	snap.Snapshots = makeSnapshotPerNode(snap.Name, snap.Nodes, snap.VolumeDefinitions)

@@ -30,7 +30,6 @@ import (
 
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/naming"
-	"github.com/cozystack/blockstor/pkg/sharedlun/take"
 	"github.com/cozystack/blockstor/pkg/store"
 	"github.com/cozystack/blockstor/pkg/validate"
 )
@@ -109,11 +108,6 @@ func (s *Server) handleSnapshotCreateMulti(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	cut, ok := s.multiSharedCut(r.Context(), w, body.Snapshots, sharedRDs)
-	if !ok {
-		return
-	}
-
 	groupID, err := newSnapshotGroupID()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "generate snapshot group id: "+err.Error())
@@ -143,11 +137,25 @@ func (s *Server) handleSnapshotCreateMulti(w http.ResponseWriter, r *http.Reques
 	// The batch is all or nothing, as LINSTOR creates it in one
 	// transaction: every entry is checked before any is written, and a
 	// refused entry leaves no snapshot of the batch.
-	snaps, refused := s.prepareMulti(r.Context(), body.Snapshots, groupID, groupSize, cut)
+	snaps, refused := s.prepareMulti(r.Context(), body.Snapshots, groupID, groupSize)
 	if len(refused) > 0 {
 		writeSnapshotCreateAnswer(w, refused, nil)
 
 		return
+	}
+
+	// The batch takes every shared entry once none is refused, so the
+	// cut holds the running volumes of all of them (S24). It is made
+	// after the check, which answers a refused entry first.
+	cut, err := s.sharedCutOf(r.Context(), sharedRDs)
+	if !s.answerSharedCut(w, "", err) {
+		return
+	}
+
+	for i := range snaps {
+		if snaps[i].SharedSpaceID != "" {
+			setSharedCut(&snaps[i], cut)
+		}
 	}
 
 	created, refused := s.createMulti(r.Context(), body.Snapshots, snaps)
@@ -192,7 +200,6 @@ func (s *Server) sharedMultiEntries(ctx context.Context, entries []multiSnapshot
 // without writing anything: the snapshots in the entries' order, or the
 // refusal of every entry that cannot be created.
 func (s *Server) prepareMulti(ctx context.Context, entries []multiSnapshotCreateEntry, groupID string, groupSize int32,
-	cut *take.Cut,
 ) ([]apiv1.Snapshot, []apiv1.APICallRc) {
 	snaps := make([]apiv1.Snapshot, 0, len(entries))
 
@@ -201,7 +208,7 @@ func (s *Server) prepareMulti(ctx context.Context, entries []multiSnapshotCreate
 	seen := map[snapshotRef]bool{}
 
 	for i := range entries {
-		snap, refusal := s.prepareOneFromMulti(ctx, &entries[i], groupID, groupSize, cut)
+		snap, refusal := s.prepareOneFromMulti(ctx, &entries[i], groupID, groupSize)
 		if refusal == nil {
 			ref := snapshotRef{rd: naming.Key(entries[i].ResourceName), name: naming.Key(entries[i].Name)}
 			if seen[ref] {
@@ -347,7 +354,7 @@ func (s *Server) multiSharedRefusal(ctx context.Context, entry *multiSnapshotCre
 }
 
 func (s *Server) prepareOneFromMulti(
-	ctx context.Context, entry *multiSnapshotCreateEntry, groupID string, groupSize int32, cut *take.Cut,
+	ctx context.Context, entry *multiSnapshotCreateEntry, groupID string, groupSize int32,
 ) (apiv1.Snapshot, *apiv1.APICallRc) {
 	if entry.ResourceName == "" || entry.Name == "" {
 		return apiv1.Snapshot{}, &apiv1.APICallRc{
@@ -382,7 +389,7 @@ func (s *Server) prepareOneFromMulti(
 	}
 
 	if space != "" {
-		prepareSharedFromMulti(&snap, space, cut)
+		prepareSharedFromMulti(&snap, space)
 
 		// A shared entry its volumes refuse refuses the batch here,
 		// before any write: a sibling written first would wait in the
