@@ -570,7 +570,8 @@ func (c *Commands) run(ctx context.Context, devs []string, name string, args ...
 // MetadataSection cuts the volume group's section out of a vgcfgbackup
 // file: from the line that opens `<vg> {` to the end. The lines before it
 // (generator, description, creation host and time) change with every
-// backup and are not part of what is compared (5.2).
+// backup and are not part of what is compared (5.2); MetadataDigest drops
+// the node-local text inside the section as well.
 func MetadataSection(text []byte, vgName string) ([]byte, error) {
 	open := vgName + " {"
 
@@ -593,7 +594,7 @@ func MetadataSection(text []byte, vgName string) ([]byte, error) {
 var seqnoLine = regexp.MustCompile(`(?m)^\s*seqno = (\d+)\s*$`)
 
 // MetadataDigest returns the sequence number and the SHA-256 of a section
-// MetadataSection returned.
+// MetadataSection returned, taken over NormalizeSection of it.
 func MetadataDigest(section []byte) (int64, string, error) {
 	match := seqnoLine.FindSubmatch(section)
 	if match == nil {
@@ -605,10 +606,67 @@ func MetadataDigest(section []byte) (int64, string, error) {
 		return 0, "", fmt.Errorf("seqno: %w", err)
 	}
 
-	sum := sha256.Sum256(section)
+	sum := sha256.Sum256(NormalizeSection(section))
 
 	return seqno, hex.EncodeToString(sum[:]), nil
 }
+
+// LegacyDigest is the SHA-256 of a section as it is: the digest that
+// builds before NormalizeSection recorded. Such a record holds the
+// device-name hints and the comments of the node that recorded it.
+func LegacyDigest(section []byte) string {
+	sum := sha256.Sum256(section)
+
+	return hex.EncodeToString(sum[:])
+}
+
+// NormalizeSection drops from a section the text that is not shared
+// metadata but depends on the node that printed it:
+//
+//   - a PV's `device = "/dev/sdX"	# Hint only` line: the kernel name of
+//     the PV on the reading node, which LVM itself calls a hint; another
+//     node, a reboot or an iSCSI re-login gives the same PV another name;
+//   - every comment, from a `#` outside a quoted string to the end of the
+//     line: the exporter writes them (`# 4 Megabytes`, `# informational`,
+//     an LV's creation time in the node's local time zone) and the parser
+//     ignores them.
+//
+// Every value stays: ids, seqno, status, flags, tags, extents, segments,
+// creation_host and creation_time. MetadataNormalizeSed is the same for
+// the operator's sha256sum (docs/shared-lun.md D58).
+func NormalizeSection(section []byte) []byte {
+	out := make([]byte, 0, len(section))
+
+	for line := range bytes.Lines(section) {
+		body, newline := bytes.CutSuffix(line, []byte("\n"))
+		if hintLine.Match(body) {
+			continue
+		}
+
+		out = append(out, commentTail.ReplaceAll(body, nil)...)
+		if newline {
+			out = append(out, '\n')
+		}
+	}
+
+	return out
+}
+
+// MetadataNormalizeSed is the sed program that normalizes a section the
+// way NormalizeSection does.
+const MetadataNormalizeSed = `/` + hintPattern + `/d; s/` + commentPattern + `//`
+
+const (
+	hintPattern    = `^[[:blank:]]*device = "[^"]*"[[:blank:]]*# Hint only[[:blank:]]*$`
+	commentPattern = `[[:blank:]]*#[^"]*$`
+)
+
+var (
+	hintLine = regexp.MustCompile(hintPattern)
+	// A comment starts at a `#` with no quote after it on its line: a `#`
+	// inside a string, as a tag may hold, has the closing quote after it.
+	commentTail = regexp.MustCompile(commentPattern)
+)
 
 // LVName is the name of the LV of a volume: `<definition>_<volume number>`,
 // the name every LVM provider uses (pkg/storage/lvm).

@@ -58,13 +58,13 @@ func (c *Coordinator) write(ctx context.Context, space *crdv1alpha1.SharedSpace,
 		return err
 	}
 
-	seqno, sum, err := vg.MetadataDigest(section)
+	seqno, sum, differs, err := c.against(ctx, space, section)
 	if err != nil {
-		return fmt.Errorf("metadata of %s: %w", space.Spec.VGName, err)
+		return err
 	}
 
-	if mismatch(space, seqno, sum) {
-		proven, err := c.recordPending(ctx, space, seqno, sum)
+	if differs {
+		proven, err := c.recordPending(ctx, space, section, seqno, sum)
 		if !proven {
 			c.markInconsistent(ctx, space, seqno, sum)
 
@@ -200,6 +200,86 @@ func mismatch(space *crdv1alpha1.SharedSpace, seqno int64, sum string) bool {
 	return space.Status.VGMetadataSHA256 != "" && (sum != space.Status.VGMetadataSHA256 || seqno != space.Status.VGSeqno)
 }
 
+// against digests the on-disk section and compares it with the space's
+// record: its seqno, its digest (vg.MetadataDigest) and whether it
+// differs. A record that a build before the normalized digest wrote is
+// vg.LegacyDigest of the text its coordinator read, device-name hints and
+// comments included. It still matches when the seqno is the same and
+// either the on-disk text hashes to it as it is (no hint changed), or
+// this node's copy of that seqno hashes to it and normalizes to the
+// on-disk digest (a hint changed: another node, a reboot, a re-login).
+// Such a record is rewritten with the normalized digest at once, so the
+// next coordinator, which may not hold the copy, compares the new way.
+func (c *Coordinator) against(ctx context.Context, space *crdv1alpha1.SharedSpace, section []byte) (
+	int64, string, bool, error,
+) {
+	seqno, sum, err := vg.MetadataDigest(section)
+	if err != nil {
+		return 0, "", false, fmt.Errorf("metadata of %s: %w", space.Spec.VGName, err)
+	}
+
+	if !mismatch(space, seqno, sum) {
+		return seqno, sum, false, nil
+	}
+
+	if seqno != space.Status.VGSeqno || !c.legacyRecord(space, section, sum) {
+		return seqno, sum, true, nil
+	}
+
+	c.migrateRecord(ctx, space, seqno, sum)
+
+	return seqno, sum, false, nil
+}
+
+// legacyRecord: the space's record is the legacy digest of metadata whose
+// normalized digest is sum.
+func (c *Coordinator) legacyRecord(space *crdv1alpha1.SharedSpace, section []byte, sum string) bool {
+	recorded := space.Status.VGMetadataSHA256
+	if vg.LegacyDigest(section) == recorded {
+		return true
+	}
+
+	text, err := os.ReadFile(c.backupPath(space.Status.VGSeqno))
+	if err != nil || vg.LegacyDigest(text) != recorded {
+		return false
+	}
+
+	_, copySum, err := vg.MetadataDigest(text)
+
+	return err == nil && copySum == sum
+}
+
+// migrateRecord replaces a legacy record of seqno with its normalized
+// digest. It changes nothing but the form of the record, so a refusal is
+// logged and left for the next pass or the next write's record, never a
+// stop or a pending write.
+func (c *Coordinator) migrateRecord(ctx context.Context, space *crdv1alpha1.SharedSpace, seqno int64, sum string) {
+	legacy := space.Status.VGMetadataSHA256
+	migrated := false
+
+	err := c.updateSpace(ctx, func(fresh *crdv1alpha1.SharedSpace) bool {
+		if !naming.Same(fresh.Status.Coordinator.Node, c.cfg.Node) ||
+			fresh.Status.VGSeqno != seqno || fresh.Status.VGMetadataSHA256 != legacy {
+			return false
+		}
+
+		fresh.Status.VGMetadataSHA256 = sum
+		migrated = true
+
+		return true
+	})
+	if err != nil || !migrated {
+		c.cfg.Log.Info("the legacy metadata record matches; it is rewritten with the next record",
+			"space", c.cfg.SpaceID, "seqno", seqno, "err", err)
+
+		return
+	}
+
+	space.Status.VGMetadataSHA256 = sum
+	c.cfg.Log.Info("rewrote the legacy metadata record with the normalized digest", "space", c.cfg.SpaceID,
+		"seqno", seqno, "sha256", sum)
+}
+
 // recordPending ends a stop that this node's own write caused (B7): the
 // on-disk metadata is exactly what this node read right after one of its
 // commands, and the space still holds exactly the record that this node
@@ -209,11 +289,14 @@ func mismatch(space *crdv1alpha1.SharedSpace, seqno int64, sum string) bool {
 // note proves the difference; err whether the record failed again, in
 // which case the space waits with MetadataConsistent Unknown, reason
 // RecordPending, and is never marked as changed behind the coordinator.
-func (c *Coordinator) recordPending(ctx context.Context, space *crdv1alpha1.SharedSpace, seqno int64,
-	sum string,
+//
+// A note that a build before the normalized digest wrote holds legacy
+// digests (vg.LegacyDigest); its result is compared in that form.
+func (c *Coordinator) recordPending(ctx context.Context, space *crdv1alpha1.SharedSpace, section []byte,
+	seqno int64, sum string,
 ) (bool, error) {
 	pending, ok := c.readPending()
-	if !ok || pending.Seqno != seqno || pending.Sum != sum ||
+	if !ok || pending.Seqno != seqno || pending.Sum != sum && pending.Sum != vg.LegacyDigest(section) ||
 		pending.BaseSeqno != space.Status.VGSeqno || pending.BaseSum != space.Status.VGMetadataSHA256 {
 		return false, nil
 	}
@@ -282,13 +365,13 @@ func (c *Coordinator) consistent(ctx context.Context, space *crdv1alpha1.SharedS
 		return false, err
 	}
 
-	seqno, sum, err := vg.MetadataDigest(section)
+	seqno, sum, differs, err := c.against(ctx, space, section)
 	if err != nil {
-		return false, fmt.Errorf("metadata of %s: %w", space.Spec.VGName, err)
+		return false, err
 	}
 
-	if mismatch(space, seqno, sum) {
-		proven, err := c.recordPending(ctx, space, seqno, sum)
+	if differs {
+		proven, err := c.recordPending(ctx, space, section, seqno, sum)
 		if !proven && (!stopped || cond.Reason == ReasonRecordPending) {
 			c.markInconsistent(ctx, space, seqno, sum)
 		}
