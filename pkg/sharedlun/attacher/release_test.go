@@ -47,7 +47,7 @@ func TestSyncReleasesOnAStaleInUse(t *testing.T) {
 	}
 
 	result, err := e.sync(t)
-	if err != nil || !result.Released {
+	if err != nil || result.Released {
 		t.Fatalf("result %+v err %v", result, err)
 	}
 
@@ -58,5 +58,12 @@ func TestSyncReleasesOnAStaleInUse(t *testing.T) {
 	got := e.replica(t, self)
 	if report := sharedOf(got); report.State != crdv1alpha1.ResourceSharedStateInactive || report.ReleasedEpoch != 7 || got.Status.InUse {
 		t.Fatalf("report %+v inUse %v", report, got.Status.InUse)
+	}
+
+	e.drain(t)
+
+	result, err = e.sync(t)
+	if err != nil || !result.Released {
+		t.Fatalf("drained: %+v %v", result, err)
 	}
 }

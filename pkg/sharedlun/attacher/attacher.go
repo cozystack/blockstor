@@ -84,8 +84,10 @@ type Attacher struct {
 // Result says what the caller does next.
 type Result struct {
 	// Released is true once nothing of the replica is mapped and its
-	// node is in no volume's attach.nodes: a replica being deleted may
-	// then drop its finalizer.
+	// node is in no volume's attach.nodes or attach.releasing: a replica
+	// being deleted may then drop its finalizer. Its release is drained
+	// from attach.releasing only on its report, so the replica stays
+	// until the controller has read it.
 	Released bool
 }
 
@@ -264,7 +266,8 @@ func ownerOf(logical *vg.LVInfo) (string, int32, bool) {
 }
 
 // syncVolume handles one volume; it reports whether nothing of it is
-// mapped here and this node is out of its attach.nodes.
+// mapped here and this node is in neither its attach.nodes nor its
+// attach.releasing.
 func (a *Attacher) syncVolume(ctx context.Context, res *crdv1alpha1.Resource, sp space, logical vg.LVInfo, vn int32) (bool, error) {
 	rdName := res.Spec.ResourceDefinitionName
 	lvName := vg.LVName(rdName, vn)
@@ -286,11 +289,18 @@ func (a *Attacher) syncVolume(ctx context.Context, res *crdv1alpha1.Resource, sp
 
 	epoch := vol.Spec.Attach.Epoch
 	member := attach.InNodes(&vol.Spec.Attach, a.Node)
+	// gone: the volume no longer counts on this node. A node in
+	// attach.releasing is out of nodes, but its entry drains only on
+	// the release its replica reports; a replica that went before the
+	// controller read that report would take it along, and on a space
+	// with persistent reservations nothing else drains the entry, so
+	// the LV would stay forever (6.1).
+	gone := !member && !attach.Releasing(&vol.Spec.Attach, a.Node)
 
 	// The coordinator of the space maps an LV it creates; on its own
 	// node that mapping is its work, not an attachment (D23).
 	if logical.HasTag(vg.TagCreating) && naming.Same(vol.Status.CreatingNode, a.Node) {
-		return !member, nil
+		return gone, nil
 	}
 
 	// B1 of review r3: a killed mapping (the error target) is no
@@ -315,9 +325,9 @@ func (a *Attacher) syncVolume(ctx context.Context, res *crdv1alpha1.Resource, sp
 	case attach.Activate:
 		return false, a.activate(ctx, res, sp, logical, vn)
 	case attach.Release:
-		return !member, a.release(ctx, res, sp, lvName, vn, epoch)
+		return gone, a.release(ctx, res, sp, lvName, vn, epoch)
 	case attach.Kill:
-		return !member, a.kill(ctx, res, sp, lvName, vn, epoch)
+		return gone, a.kill(ctx, res, sp, lvName, vn, epoch)
 	case attach.Keep, attach.Wait:
 	}
 
@@ -332,7 +342,7 @@ func (a *Attacher) syncVolume(ctx context.Context, res *crdv1alpha1.Resource, sp
 		report.ReleasedEpoch = max(prev.ReleasedEpoch, epoch)
 	}
 
-	return !member, a.report(ctx, res, vn, report, nil)
+	return gone, a.report(ctx, res, vn, report, nil)
 }
 
 // activate is the intent-before-action sequence of 6.1.
