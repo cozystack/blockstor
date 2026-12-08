@@ -161,21 +161,53 @@ func repointSnapshots(ctx context.Context, shared store.SharedStore, dropped, ke
 	return errors.Join(errs...)
 }
 
+// ErrRebackRefused: the result of a commit would make O's backing other
+// than C's backing H; the backing links are what a restore builds its
+// chain from, so a wrong one loses data silently (stand run Z5).
+var ErrRebackRefused = errors.New("the layer above a commit is not rebacked")
+
 // rebackAbove makes H the backing of a frozen O, whose header the commit
-// rewrote.
+// rewrote. O's backing changes only from C to C's own backing, H, read
+// directly: never to an empty or unknown layer.
 func rebackAbove(ctx context.Context, shared store.SharedStore, m *Merge) error {
 	if m.Above == "" {
 		return nil
 	}
 
-	_, err := shared.SharedLayers().Update(ctx, m.Above, func(item *crdv1alpha1.SharedLayer) (bool, error) {
-		if item.Spec.Backing == m.Layer {
+	if m.Layer == "" || m.Into == "" {
+		return fmt.Errorf("%w: the merge of %s does not name H and C for %s", ErrRebackRefused, m.Volume, m.Above)
+	}
+
+	// Rebacked already: C may be gone since.
+	above, err := shared.SharedLayers().GetDirect(ctx, m.Above)
+	if errors.Is(err, store.ErrNotFound) || err == nil && above.Spec.Backing == m.Layer {
+		return nil
+	}
+
+	if err != nil {
+		return fmt.Errorf("read %s: %w", m.Above, err)
+	}
+
+	top, err := shared.SharedLayers().GetDirect(ctx, m.Into)
+	if err != nil {
+		return fmt.Errorf("%w: read %s: %w", ErrRebackRefused, m.Into, err)
+	}
+
+	if top.Spec.Backing != m.Layer {
+		return fmt.Errorf("%w: %s is backed by %q, not by %s", ErrRebackRefused, m.Into, top.Spec.Backing, m.Layer)
+	}
+
+	_, err = shared.SharedLayers().Update(ctx, m.Above, func(item *crdv1alpha1.SharedLayer) (bool, error) {
+		switch item.Spec.Backing {
+		case m.Layer:
 			return false, nil
+		case m.Into:
+			item.Spec.Backing = m.Layer
+
+			return true, nil
 		}
 
-		item.Spec.Backing = m.Layer
-
-		return true, nil
+		return false, fmt.Errorf("%w: %s is backed by %q, not by %s", ErrRebackRefused, m.Above, item.Spec.Backing, m.Into)
 	})
 	if err != nil {
 		return fmt.Errorf("back %s by %s: %w", m.Above, m.Layer, err)
