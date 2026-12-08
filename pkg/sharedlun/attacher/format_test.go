@@ -98,6 +98,14 @@ func fsEnv(t *testing.T, cur crdv1alpha1.SharedVolumeAttach, probe func() ([]byt
 
 	e := newEnv(t, cur, nil)
 
+	return e, withFileSystem(t, e, probe)
+}
+
+// withFileSystem puts FileSystem/Type ext4 on the volume definition and
+// gives the attacher a shell that answers blkid with probe.
+func withFileSystem(t *testing.T, e *env, probe func() ([]byte, error)) *shell {
+	t.Helper()
+
 	var rd crdv1alpha1.ResourceDefinition
 
 	err := e.cli.Get(t.Context(), client.ObjectKey{Name: rdName}, &rd)
@@ -117,7 +125,7 @@ func fsEnv(t *testing.T, cur crdv1alpha1.SharedVolumeAttach, probe func() ([]byt
 	sh := &shell{blkid: probe}
 	e.att.Exec = sh
 
-	return e, sh
+	return sh
 }
 
 func formattedCondition(res *crdv1alpha1.Resource) bool {
