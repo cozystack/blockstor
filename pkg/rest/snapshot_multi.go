@@ -37,11 +37,9 @@ import (
 // registerSnapshotMulti wires `POST /v1/actions/snapshot/multi`. The
 // linstor CLI's `snapshot create-multiple` and a few operator
 // bookkeeping flows (consistency groups, scheduled-snapshot jobs)
-// fan out one snapshot per (rd, snap, nodes) tuple here. Best-
-// effort: per-entry outcomes land in the ApiCallRc envelope so
-// partial successes are visible — matches upstream LINSTOR's
-// behaviour (the controller cannot two-phase-commit across the
-// store + satellite reconciler chain either).
+// fan out one snapshot per (rd, snap, nodes) tuple here. The batch
+// is all or nothing, as upstream LINSTOR's one transaction
+// (handleSnapshotCreateMulti).
 func (s *Server) registerSnapshotMulti(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/actions/snapshot/multi",
 		s.requireStore(s.handleSnapshotCreateMulti))
