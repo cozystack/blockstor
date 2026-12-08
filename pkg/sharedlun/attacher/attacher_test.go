@@ -152,6 +152,27 @@ func (e *env) setReport(t *testing.T, node string, report crdv1alpha1.ResourceSh
 	}
 }
 
+// drain is the controller's write on self's confirmed release: the
+// entry leaves attach.releasing at the next epoch (attach.Settle).
+func (e *env) drain(t *testing.T) {
+	t.Helper()
+
+	var vol crdv1alpha1.SharedVolume
+
+	err := e.cli.Get(t.Context(), client.ObjectKey{Name: volKey}, &vol)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	vol.Spec.Attach.Epoch++
+	vol.Spec.Attach.Releasing = nil
+
+	err = e.cli.Update(t.Context(), &vol)
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 func (e *env) setLV(mutate func(*vg.LVInfo)) {
 	lv, _ := e.lvm.LV(lvName)
 	mutate(&lv)
@@ -372,15 +393,24 @@ func TestSyncReleases(t *testing.T) {
 
 	e.setLV(func(lv *vg.LVInfo) { lv.Open = false })
 
+	// D36: the release is reported, and the replica stays until the
+	// controller drained it on that report.
 	result, err = e.sync(t)
-	if err != nil || !result.Released {
-		t.Fatalf("closed: %+v %v", result, err)
+	if err != nil || result.Released {
+		t.Fatalf("closed, still in releasing: %+v %v", result, err)
 	}
 
 	res := e.replica(t, self)
 	if got := sharedOf(res); got.State != crdv1alpha1.ResourceSharedStateInactive || got.ReleasedEpoch != 5 ||
 		len(res.Status.Volumes) != 0 || res.Status.InUse {
 		t.Fatalf("report %+v volumes %+v inUse %v", got, res.Status.Volumes, res.Status.InUse)
+	}
+
+	e.drain(t)
+
+	result, err = e.sync(t)
+	if err != nil || !result.Released {
+		t.Fatalf("drained: %+v %v", result, err)
 	}
 }
 
