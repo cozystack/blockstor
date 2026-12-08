@@ -68,8 +68,13 @@ type SharedVolumeFence struct {
 // Every change of it carries epoch+1, and every confirmation a node
 // writes names the epoch it answers (docs/shared-lun.md, D31).
 //
+// The epoch rule compares field by field, an absent list or string
+// counting as empty: a client may write nodes: [] while a typed client
+// drops the empty field (omitempty), and the two must not read as a
+// change. A field added to this struct must be added to that rule.
+//
 // +kubebuilder:validation:XValidation:rule="!has(self.writerNode) || self.writerNode.size() == 0 || (has(self.nodes) && self.writerNode in self.nodes)",message="writerNode must be empty or a member of nodes"
-// +kubebuilder:validation:XValidation:rule="self == oldSelf || self.epoch == oldSelf.epoch + 1",message="every change of attach must set epoch to the old epoch plus one"
+// +kubebuilder:validation:XValidation:rule="self == oldSelf || self.epoch == oldSelf.epoch + 1 || (self.epoch == oldSelf.epoch && (has(self.nodes) ? self.nodes : []) == (has(oldSelf.nodes) ? oldSelf.nodes : []) && (has(self.writerNode) ? self.writerNode : \"\") == (has(oldSelf.writerNode) ? oldSelf.writerNode : \"\") && (has(self.releasing) ? self.releasing : []) == (has(oldSelf.releasing) ? oldSelf.releasing : []) && (has(self.fenced) ? self.fenced : []) == (has(oldSelf.fenced) ? oldSelf.fenced : []))",message="every change of attach must set epoch to the old epoch plus one"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.writerNode) || oldSelf.writerNode.size() == 0 || (has(self.writerNode) && self.writerNode == oldSelf.writerNode) || !has(self.nodes) || !(oldSelf.writerNode in self.nodes)",message="writerNode may change only when the old writer leaves nodes in the same write"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.nodes) || oldSelf.nodes.all(n, (has(self.nodes) && n in self.nodes) || (has(self.releasing) && self.releasing.exists(r, r.node == n && r.sinceEpoch == self.epoch)) || (has(self.fenced) && self.fenced.exists(f, f.node == n && f.epoch == self.epoch)))",message="a node that leaves nodes must enter releasing with sinceEpoch equal to the new epoch, or fenced"
 type SharedVolumeAttach struct {

@@ -152,7 +152,13 @@ spec:
                     && self.writerNode in self.nodes)'
                 - message: every change of attach must set epoch to the old epoch
                     plus one
-                  rule: self == oldSelf || self.epoch == oldSelf.epoch + 1
+                  rule: 'self == oldSelf || self.epoch == oldSelf.epoch + 1 || (self.epoch
+                    == oldSelf.epoch && (has(self.nodes) ? self.nodes : []) == (has(oldSelf.nodes)
+                    ? oldSelf.nodes : []) && (has(self.writerNode) ? self.writerNode
+                    : "") == (has(oldSelf.writerNode) ? oldSelf.writerNode : "") &&
+                    (has(self.releasing) ? self.releasing : []) == (has(oldSelf.releasing)
+                    ? oldSelf.releasing : []) && (has(self.fenced) ? self.fenced :
+                    []) == (has(oldSelf.fenced) ? oldSelf.fenced : []))'
                 - message: writerNode may change only when the old writer leaves nodes
                     in the same write
                   rule: '!has(oldSelf.writerNode) || oldSelf.writerNode.size() ==

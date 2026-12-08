@@ -28,6 +28,9 @@ import (
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	blockstoriov1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
@@ -215,6 +218,146 @@ func TestSharedVolumeAttachCEL(t *testing.T) {
 			expectRefusal(t, err, tc.msg)
 		})
 	}
+}
+
+// explicitEmptyAttach is spec.attach as a client that writes empty lists
+// and an empty writerNode leaves it; a typed client drops all of them.
+const explicitEmptyAttach = `{"epoch":6,"nodes":[],"writerNode":"","releasing":[],"fenced":[]}`
+
+// createExplicitEmpty creates a SharedVolume whose stored spec.attach is
+// explicitEmptyAttach, as kubectl would leave it.
+func createExplicitEmpty(ctx context.Context, t *testing.T, c client.Client, name string) {
+	t.Helper()
+
+	obj, err := runtime.DefaultUnstructuredConverter.ToUnstructured(
+		newSharedVolume(name, blockstoriov1alpha1.SharedVolumeFormatQcow2, blockstoriov1alpha1.SharedVolumeAttach{}))
+	if err != nil {
+		t.Fatalf("convert: %v", err)
+	}
+
+	attach := map[string]any{
+		"epoch":      int64(6),
+		"nodes":      []any{},
+		"writerNode": "",
+		"releasing":  []any{},
+		"fenced":     []any{},
+	}
+
+	err = unstructured.SetNestedField(obj, attach, "spec", "attach")
+	if err != nil {
+		t.Fatalf("set attach: %v", err)
+	}
+
+	u := &unstructured.Unstructured{Object: obj}
+	u.SetGroupVersionKind(blockstoriov1alpha1.GroupVersion.WithKind("SharedVolume"))
+
+	err = c.Create(ctx, u)
+	if err != nil {
+		t.Fatalf("create with explicit empty attach: %v", err)
+	}
+}
+
+func patchAttach(ctx context.Context, c client.Client, name, attach string) error {
+	sv := &blockstoriov1alpha1.SharedVolume{ObjectMeta: metav1.ObjectMeta{Name: name}}
+
+	err := c.Patch(ctx, sv, client.RawPatch(types.MergePatchType, []byte(`{"spec":{"attach":`+attach+`}}`)))
+	if err != nil {
+		return fmt.Errorf("merge patch spec.attach %s: %w", attach, err)
+	}
+
+	return nil
+}
+
+// TestSharedVolumeAttachEmptyVsAbsentCEL pins that the epoch rule reads an
+// absent list as an empty one: a kubectl patch with nodes: [] must not make
+// every later controller update, which omits the empty field, look like a
+// change of attach without an epoch bump.
+func TestSharedVolumeAttachEmptyVsAbsentCEL(t *testing.T) {
+	env := harness.Start(t)
+	ctx := context.Background()
+
+	t.Run("explicit-empty-then-typed-update", func(t *testing.T) {
+		createExplicitEmpty(ctx, t, env.Client, "ee-typed")
+
+		sv := &blockstoriov1alpha1.SharedVolume{}
+
+		err := env.Client.Get(ctx, client.ObjectKey{Name: "ee-typed"}, sv)
+		if err != nil {
+			t.Fatalf("get: %v", err)
+		}
+
+		sv.Spec.PhysicalSizeKib *= 2
+
+		err = env.Client.Update(ctx, sv)
+		if err != nil {
+			t.Fatalf("typed update omitting the empty fields refused: %v", err)
+		}
+	})
+
+	t.Run("absent-then-explicit-empty", func(t *testing.T) {
+		sv := newSharedVolume("ee-patch", blockstoriov1alpha1.SharedVolumeFormatQcow2,
+			blockstoriov1alpha1.SharedVolumeAttach{Epoch: 6})
+
+		err := env.Client.Create(ctx, sv)
+		if err != nil {
+			t.Fatalf("create: %v", err)
+		}
+
+		err = patchAttach(ctx, env.Client, "ee-patch", explicitEmptyAttach)
+		if err != nil {
+			t.Fatalf("explicit empty lists at the same epoch refused: %v", err)
+		}
+	})
+
+	t.Run("explicit-empty-then-nodes-without-bump", func(t *testing.T) {
+		createExplicitEmpty(ctx, t, env.Client, "ee-grow")
+
+		sv := &blockstoriov1alpha1.SharedVolume{}
+
+		err := env.Client.Get(ctx, client.ObjectKey{Name: "ee-grow"}, sv)
+		if err != nil {
+			t.Fatalf("get: %v", err)
+		}
+
+		sv.Spec.Attach.Nodes = []string{"a"}
+		expectRefusal(t, env.Client.Update(ctx, sv), "old epoch plus one")
+	})
+
+	t.Run("releasing-emptied-explicitly-without-bump", func(t *testing.T) {
+		sv := newSharedVolume("ee-rel", blockstoriov1alpha1.SharedVolumeFormatQcow2,
+			blockstoriov1alpha1.SharedVolumeAttach{Epoch: 6, Releasing: celRel("a", 6)})
+
+		err := env.Client.Create(ctx, sv)
+		if err != nil {
+			t.Fatalf("create: %v", err)
+		}
+
+		expectRefusal(t, patchAttach(ctx, env.Client, "ee-rel", `{"releasing":[]}`), "old epoch plus one")
+	})
+
+	t.Run("fenced-emptied-explicitly-without-bump", func(t *testing.T) {
+		sv := newSharedVolume("ee-fen", blockstoriov1alpha1.SharedVolumeFormatQcow2,
+			blockstoriov1alpha1.SharedVolumeAttach{Epoch: 6, Fenced: celFence("a", 6)})
+
+		err := env.Client.Create(ctx, sv)
+		if err != nil {
+			t.Fatalf("create: %v", err)
+		}
+
+		expectRefusal(t, patchAttach(ctx, env.Client, "ee-fen", `{"fenced":[]}`), "old epoch plus one")
+	})
+
+	t.Run("writer-cleared-explicitly-without-bump", func(t *testing.T) {
+		sv := newSharedVolume("ee-wr", blockstoriov1alpha1.SharedVolumeFormatQcow2,
+			blockstoriov1alpha1.SharedVolumeAttach{Epoch: 6, Nodes: []string{"a"}, WriterNode: "a"})
+
+		err := env.Client.Create(ctx, sv)
+		if err != nil {
+			t.Fatalf("create: %v", err)
+		}
+
+		expectRefusal(t, patchAttach(ctx, env.Client, "ee-wr", `{"writerNode":""}`), "old epoch plus one")
+	})
 }
 
 func TestSharedVolumeImmutablesCEL(t *testing.T) {
