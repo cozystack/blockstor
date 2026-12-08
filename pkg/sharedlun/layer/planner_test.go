@@ -44,6 +44,31 @@ func layerIn(w *layer.World, id string) *crdv1alpha1.SharedLayer {
 
 func planNow() time.Time { return time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC) }
 
+// capped gives the volume the cap limit, its current top the LV top,
+// the hidden layer B the LV hidden and the space free KiB free with no
+// reserve.
+func capped(limit, top, hidden, free int64) func(w *layer.World) {
+	return func(w *layer.World) {
+		vol := &w.Volumes[0]
+		vol.Spec.MaxPhysicalSizeKib = limit
+		vol.Status.Top = &crdv1alpha1.SharedVolumeTopStatus{ID: vol.Spec.Top.ID, PhysicalSizeKib: top}
+		layerIn(w, "0000000b").Status.PhysicalSizeKib = hidden
+		w.Spaces[space].Status = crdv1alpha1.SharedSpaceStatus{TotalCapacity: 1 << 30, FreeCapacity: free}
+	}
+}
+
+// baseCapped gives the volume the cap limit, the commit's base A the LV
+// base, the committed layer B the LV committed and the space free KiB
+// free with no reserve.
+func baseCapped(limit, base, committed, free int64) func(w *layer.World) {
+	return func(w *layer.World) {
+		w.Volumes[0].Spec.MaxPhysicalSizeKib = limit
+		layerIn(w, "0000000a").Status.PhysicalSizeKib = base
+		layerIn(w, "0000000b").Status.PhysicalSizeKib = committed
+		w.Spaces[space].Status = crdv1alpha1.SharedSpaceStatus{TotalCapacity: 1 << 30, FreeCapacity: free}
+	}
+}
+
 func name(id string) string { return layer.ObjectName(space, id) }
 
 // 8.2: a hidden layer with one direct dependant is merged: by a commit
@@ -56,6 +81,9 @@ func TestThePlannerChoosesTheMerge(t *testing.T) {
 	commit := layer.Merge{
 		Volume: "vm-a-0001", Node: writer, Epoch: 3, Kind: crdv1alpha1.SharedVolumeMergeCommit,
 		Layer: name("0000000a"), Into: name("0000000b"),
+	}
+	stream := layer.Merge{
+		Volume: "vm-a-0001", Node: writer, Epoch: 3, Kind: crdv1alpha1.SharedVolumeMergeStream, Layer: name("0000000b"),
 	}
 
 	for _, tc := range []struct {
@@ -72,9 +100,7 @@ func TestThePlannerChoosesTheMerge(t *testing.T) {
 			Volume: "vm-a-0001", Node: writer, Epoch: 3, Kind: crdv1alpha1.SharedVolumeMergeCommit,
 			Layer: name("0000000a"), Into: name("0000000b"), Above: name("0000000c"),
 		}},
-		{name: "a stream", layer: "0000000b", want: &layer.Merge{
-			Volume: "vm-a-0001", Node: writer, Epoch: 3, Kind: crdv1alpha1.SharedVolumeMergeStream, Layer: name("0000000b"),
-		}},
+		{name: "a stream", layer: "0000000b", want: &stream},
 		{name: "a stream on an unenforced fence", world: func(w *layer.World) {
 			w.Spaces[space].Spec.ReservationsEnforced = false
 		}, layer: "0000000b", want: &layer.Merge{
@@ -105,6 +131,30 @@ func TestThePlannerChoosesTheMerge(t *testing.T) {
 			w.Spaces[space].Spec.Qcow2.GrowthReservePercent = 10
 			w.Spaces[space].Status = crdv1alpha1.SharedSpaceStatus{TotalCapacity: 10000, FreeCapacity: 2001}
 		}, layer: "0000000a", want: &commit},
+		// A top at its cap takes nothing from a stream, however large H.
+		{
+			name: "a stream into a top at its cap", world: capped(1118208, 1118208, 1118208, 94208),
+			layer: "0000000b", want: &stream,
+		},
+		// A top below its cap takes at most its room to the cap.
+		{
+			name: "a stream needs the top's room to its cap", world: capped(10000, 9000, 5000, 1001),
+			layer: "0000000b", want: &stream,
+		},
+		// H's image's end bounds a stream's data below its LV.
+		{name: "a stream needs H's allocation", world: func(w *layer.World) {
+			capped(10000, 4096, 5000, 501)(w)
+			layerIn(w, "0000000b").Status.AllocatedKib = 500
+		}, layer: "0000000b", want: &stream},
+		// A commit's base takes at most its room to the cap.
+		{
+			name: "a commit needs the base's room to its cap", world: baseCapped(10000, 9000, 5000, 1001),
+			layer: "0000000a", want: &commit,
+		},
+		{
+			name: "a commit into a base at its cap", world: baseCapped(10000, 10000, 5000, 1),
+			layer: "0000000a", want: &commit,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -236,6 +286,22 @@ func TestThePlannerSaysWhyAMergeWaits(t *testing.T) {
 		{name: "no room", world: room(1000, 0), reason: layer.WaitNoSpace},
 		{name: "no room past the reserve", world: room(2000, 10), reason: layer.WaitNoSpace},
 		{name: "an unknown space", world: func(w *layer.World) { w.Spaces = nil }, reason: layer.WaitNoSpace},
+		{
+			name: "a stream past the top's room to its cap", world: capped(10000, 9000, 5000, 1000),
+			layer: "0000000b", reason: layer.WaitNoSpace,
+		},
+		{name: "a stream past H's allocation", world: func(w *layer.World) {
+			capped(10000, 4096, 5000, 500)(w)
+			layerIn(w, "0000000b").Status.AllocatedKib = 500
+		}, layer: "0000000b", reason: layer.WaitNoSpace},
+		{
+			name: "a commit past the base's room to its cap", world: baseCapped(10000, 9000, 5000, 1000),
+			reason: layer.WaitNoSpace,
+		},
+		{
+			name: "a commit with nothing free", world: baseCapped(10000, 10000, 5000, 0),
+			reason: layer.WaitNoSpace,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

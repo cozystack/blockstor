@@ -1480,6 +1480,7 @@ func allowed() map[string]string {
 		"pkg/sharedlun/layer/mergeflow.go: layers[rec.Layer]":   sharedLayerNames,
 		"pkg/sharedlun/layer/mergeflow.go: out[rec.Layer]":      sharedLayerNames,
 		"pkg/sharedlun/layer/planner.go: w.layers[m.dropped()]": sharedLayerNames,
+		"pkg/sharedlun/layer/planner.go: w.layers[m.Layer]":     sharedLayerNames,
 		"pkg/sharedlun/layer/planner.go: w.layers[rec.Layer]":   sharedLayerNames,
 		"pkg/sharedlun/take/take.go: Name: frozen":              sharedLayerNames,
 		"pkg/store/shared_layer.go: s.m[name]":                  sharedLayerNames,

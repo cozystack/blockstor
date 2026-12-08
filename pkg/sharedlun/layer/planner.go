@@ -237,8 +237,7 @@ func (w *World) volumeHeld(volume string) bool {
 // spaceFor checks the space (8.2, space before a merge): a commit runs
 // only under an enforced fence (7.3), and either merge only when the
 // space's free capacity exceeds what the merge may take plus the growth
-// reserve of QN5. A stream takes up to H's LV in the top, a commit up to
-// C's LV in H, which bounds C's allocated and zero clusters.
+// reserve of QN5. What the merge may take is mergeNeed.
 func (w *World) spaceFor(vol *crdv1alpha1.SharedVolume, m *Merge) error {
 	space, ok := w.Spaces[vol.Spec.SharedSpaceID]
 	if !ok {
@@ -249,7 +248,7 @@ func (w *World) spaceFor(vol *crdv1alpha1.SharedVolume, m *Merge) error {
 		return waits(WaitFenceNotEnforced, "the fence of %s is not enforced", space.Name)
 	}
 
-	need := w.layers[m.dropped()].Status.PhysicalSizeKib
+	need := w.mergeNeed(vol, m)
 	reserve := space.Status.TotalCapacity * int64(space.Spec.Qcow2.GrowthReservePercent) / percent
 
 	if free := space.Status.FreeCapacity; free <= need+reserve {
@@ -261,6 +260,51 @@ func (w *World) spaceFor(vol *crdv1alpha1.SharedVolume, m *Merge) error {
 }
 
 const percent = 100
+
+// mergeNeed is what the merge's target may still grow by (8.2, space
+// before a merge): the data of the dropped layer, but never more than
+// the target's room to its cap, since no layer grows past the volume's
+// cap. The target is the top for a stream and H for a commit; a target
+// at its cap needs nothing. A stream copies H's allocated clusters, so
+// H's image's end bounds its data when known, its LV otherwise; a
+// commit also writes C's zero clusters as data, which C's image's end
+// does not count, so C's LV stands for its data. A target that needs
+// more than this grows through its own threshold as any top does.
+func (w *World) mergeNeed(vol *crdv1alpha1.SharedVolume, m *Merge) int64 {
+	src := w.layers[m.dropped()]
+
+	need := src.Status.PhysicalSizeKib
+	if m.Kind == crdv1alpha1.SharedVolumeMergeStream && src.Status.AllocatedKib > 0 {
+		need = src.Status.AllocatedKib
+	}
+
+	limit := vol.Spec.MaxPhysicalSizeKib
+	if limit <= 0 {
+		return need
+	}
+
+	return max(0, min(need, limit-w.targetSize(vol, m)))
+}
+
+// targetSize is the current LV size of the layer the merge writes: the
+// volume's top for a stream, as the coordinator last saw it for the
+// current top and its floor otherwise, and H's LV for a commit.
+func (w *World) targetSize(vol *crdv1alpha1.SharedVolume, m *Merge) int64 {
+	if m.Kind == crdv1alpha1.SharedVolumeMergeCommit {
+		return w.layers[m.Layer].Status.PhysicalSizeKib
+	}
+
+	top := vol.Spec.Top
+	if top == nil {
+		return 0
+	}
+
+	if cur := vol.Status.Top; cur != nil && cur.ID == top.ID && cur.PhysicalSizeKib > 0 {
+		return cur.PhysicalSizeKib
+	}
+
+	return top.PhysicalSizeKib
+}
 
 // ScheduleMerge plans the merge of the hidden layer name and takes its
 // records (S25); the merge's flow goes on from them. A merge that cannot
