@@ -1267,7 +1267,7 @@ func (a *Attacher) keepThin(ctx context.Context, res *crdv1alpha1.Resource, sp *
 func (a *Attacher) runsTheGraph(ctx context.Context, sp *space, vol *crdv1alpha1.SharedVolume,
 	usage *thin.Usage, prev *crdv1alpha1.ResourceSharedStatus, image, rdName string, vn int32,
 ) (bool, bool, error) {
-	behind := graphBehind(usage, prev, image, topID(vol))
+	behind := graphBehind(usage, prev, image, topID(vol), mergedAhead(vol, usage))
 	if behind != "" {
 		a.Log.Info("not reporting the epoch: the daemon does not run the recorded graph", "resource", rdName,
 			"volume", vn, "epoch", vol.Spec.Attach.Epoch, "reason", behind)
@@ -1294,14 +1294,18 @@ func (a *Attacher) runsTheGraph(ctx context.Context, sp *space, vol *crdv1alpha1
 // graphBehind says why the writer's report must not name the volume's
 // epoch yet, empty when it may: a report says what runs (S23), so it
 // waits while the daemon writes another top than the recorded image, or
-// runs the recorded one unconfirmed. A daemon that does not run is
-// started from the record, and the report is the intent's, unless the
-// pod's record starts it on another top: a switch staged for a cut that
-// a restart interrupted (S24). A pod that
-// does not say what runs is believed only while the top its last Active
-// report served is still the recorded one: an activation's report left
-// no daemon on another top.
-func graphBehind(usage *thin.Usage, prev *crdv1alpha1.ResourceSharedStatus, image, top string) string {
+// runs the recorded one unconfirmed. A daemon whose job of the volume's
+// spec.merge completed runs the record less the merged layer, which is
+// what that record asks for, until the controller writes the result
+// (8.2): it is ahead, not behind, and its report, the job's Done in it,
+// goes out, so that the controller records the result. A daemon that
+// does not run is started from the record, and the report is the
+// intent's, unless the pod's record starts it on another top: a switch
+// staged for a cut that a restart interrupted (S24). A pod that does not
+// say what runs is believed only while the top its last Active report
+// served is still the recorded one: an activation's report left no
+// daemon on another top.
+func graphBehind(usage *thin.Usage, prev *crdv1alpha1.ResourceSharedStatus, image, top string, ahead bool) string {
 	graph := usage.Graph
 	if graph == nil {
 		if prev.State == crdv1alpha1.ResourceSharedStateActive && prev.TopID != top {
@@ -1318,11 +1322,22 @@ func graphBehind(usage *thin.Usage, prev *crdv1alpha1.ResourceSharedStatus, imag
 		return ""
 	case graph.Top != image:
 		return "the daemon writes " + graph.Top + ", not " + image
-	case !graph.Live:
+	case !graph.Live && !ahead:
 		return "the daemon's graph is not confirmed"
 	}
 
 	return ""
+}
+
+// mergedAhead reports whether the pod says the job of the volume's
+// spec.merge completed: the supervisor dropped the merged layer from the
+// running graph, read the graph back, and keeps the daemon running ahead
+// of the record until the controller records the result (8.2). A failed
+// or cancelled job left the graph as recorded, which the pod confirms.
+func mergedAhead(vol *crdv1alpha1.SharedVolume, usage *thin.Usage) bool {
+	report := mergeReport(vol, usage.Merge)
+
+	return report != nil && report.State == crdv1alpha1.ResourceSharedMergeDone
 }
 
 // ceilKib is bytes in KiB, rounded up.
