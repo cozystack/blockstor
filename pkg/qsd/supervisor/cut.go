@@ -370,6 +370,28 @@ func (s *Supervisor) stage(ctx context.Context, cut *CutSpec, name string, persi
 	return true, nil
 }
 
+// restage records, through persist, a put of the switch the volume name
+// has staged for the cut id already, the same graph with the rest of its
+// spec as put now: the volume stays staged, whether or not the cut runs.
+// It reports false, persisting nothing, when the cut ended or does not
+// count the volume as staged.
+func (s *Supervisor) restage(cutID, name string, persist func() error) (bool, error) {
+	s.cuts.mu.Lock()
+	defer s.cuts.mu.Unlock()
+
+	entry := s.cuts.cuts[cutID]
+	if entry == nil || entry.ended() || !entry.staged[name] {
+		return false, nil
+	}
+
+	err := persist()
+	if err != nil {
+		return false, err
+	}
+
+	return true, nil
+}
+
 // unstage drops name from the volumes staged for the cut id, which can
 // then no longer take: a cut that has not run yet fails at once.
 func (s *Supervisor) unstage(ctx context.Context, cutID, name string) {
@@ -822,7 +844,7 @@ func (v *volume) stageCut(ctx context.Context, spec *VolumeSpec) (bool, error) {
 		return false, nil
 	}
 
-	return v.sup.stage(ctx, cut, v.rec.Spec.Name, func() error {
+	persist := func() error {
 		next := v.rec
 		next.Staged = spec
 
@@ -834,7 +856,19 @@ func (v *volume) stageCut(ctx context.Context, spec *VolumeSpec) (bool, error) {
 		v.rec = next
 
 		return nil
-	})
+	}
+
+	// The satellite puts the volume's spec again on every pass, the cut
+	// still on it: while the cut runs, the same switch stays staged.
+	if staged := v.rec.Staged; staged != nil && staged.Cut != nil && staged.Cut.ID == cut.ID &&
+		sameGraph(&staged.Spec, &spec.Spec) {
+		restaged, err := v.sup.restage(cut.ID, v.rec.Spec.Name, persist)
+		if err != nil || restaged {
+			return restaged, err
+		}
+	}
+
+	return v.sup.stage(ctx, cut, v.rec.Spec.Name, persist)
 }
 
 // name is the volume's name as its actor last published it.

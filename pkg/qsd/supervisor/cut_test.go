@@ -376,6 +376,80 @@ func TestACutWaitsForTheDaemonsOfItsVolumes(t *testing.T) {
 	eventually(t, "the cut taken", func() bool { return r.cutOf(name).Result == supervisor.CutTaken })
 }
 
+// S24, stand regression: the satellite puts a volume's spec again on
+// every pass, the cut still on it, and a fresh volume's passes come
+// often. A put of the switch already staged, while the cut runs and
+// before the volume's turn to switch, keeps it staged: the cut takes,
+// the volume switching in it with the rest of its spec as put last. A
+// put that changes what the cut switches fails the cut, as a volume
+// leaving it; the devices are resumed.
+func TestAPutDuringTheCutKeepsTheSameSwitchStaged(t *testing.T) {
+	const otherTop = "/dev/san_a/bsl_0dd5e7a1"
+
+	for _, tc := range []struct {
+		name   string
+		change func(*supervisor.VolumeSpec)
+		result string
+	}{
+		{name: "the same spec", change: func(*supervisor.VolumeSpec) {}, result: supervisor.CutTaken},
+		{name: "a new allocation", change: func(s *supervisor.VolumeSpec) { s.Allocated += 64 << 20 }, result: supervisor.CutTaken},
+		{name: "the cut dropped", change: func(s *supervisor.VolumeSpec) { s.Cut = nil }, result: supervisor.CutFailed},
+		{name: "another top", change: func(s *supervisor.VolumeSpec) { s.Image = otherTop }, result: supervisor.CutFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRig(t)
+			first, second := r.cutPair()
+
+			gate := make(chan struct{})
+
+			r.w.mu.Lock()
+			r.w.lvBytes[otherTop] = 4 * gib
+			r.w.switchGates = map[string]chan struct{}{name: gate}
+			r.w.mu.Unlock()
+
+			r.put(&first)
+			r.put(&second)
+
+			// The cut runs: both devices held, the first switch waiting.
+			eventually(t, "both devices suspended", func() bool {
+				return r.w.dm(dmName).suspended && r.w.dm(dmName2).suspended
+			})
+
+			again := second
+			tc.change(&again)
+			r.put(&again)
+
+			close(gate)
+
+			eventually(t, "the cut ended", func() bool { return r.cutOf(name).Result != "" })
+
+			if cut := r.cutOf(name); cut.Result != tc.result {
+				t.Fatalf("cut = %+v, want %s", cut, tc.result)
+			}
+
+			eventually(t, "both devices resumed", func() bool {
+				return !r.w.dm(dmName).suspended && !r.w.dm(dmName2).suspended
+			})
+
+			if tc.result != supervisor.CutTaken {
+				return
+			}
+
+			for _, sw := range r.switches() {
+				if !slices.Equal(sw.suspended, []string{dmName, dmName2}) {
+					t.Fatalf("the switch of %s saw %v suspended", sw.volume, sw.suspended)
+				}
+			}
+
+			rec, found, err := supervisor.Store{Root: r.root}.Get(name2)
+			if err != nil || !found || rec.Staged != nil || rec.Spec.Image != nextTop2 ||
+				rec.Spec.Allocated != again.Allocated {
+				t.Fatalf("record of the second volume = %+v, %v, %v", rec, found, err)
+			}
+		})
+	}
+}
+
 // S24: a put of the volume without the cut, as after the controller
 // cleared it, drops the staged switch, which then runs alone; the cut
 // can no longer take.
