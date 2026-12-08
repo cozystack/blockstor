@@ -92,6 +92,8 @@ type fakeThin struct {
 	// allocation is what the pod reads of a frozen layer's allocation, by
 	// image; nil fails the read.
 	allocation map[string]int64
+	// unserved: the device exists but no image daemon serves it.
+	unserved bool
 }
 
 func (f *fakeThin) Refuse(context.Context, string, int32) error {
@@ -152,6 +154,7 @@ func (f *fakeThin) Observe(context.Context, string, int32) (thin.Usage, error) {
 	usage := thin.Usage{
 		Requested: f.want, Allocated: f.allocated, Standby: f.standby, Waiting: f.waiting, Holder: f.holder,
 		Graph: f.graph, Cut: f.cut, Layers: f.layers, Merge: f.merge,
+		Serving: f.dev.Exists && !f.standby && !f.dev.Killed && !f.unserved,
 	}
 
 	if usage.Graph == nil && !f.oldPod && f.got != nil {

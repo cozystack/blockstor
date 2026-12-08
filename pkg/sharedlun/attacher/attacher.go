@@ -766,7 +766,8 @@ func (a *Attacher) activate(ctx context.Context, res *crdv1alpha1.Resource, sp *
 	}
 
 	// The LV of a thin volume holds its qcow2 image, never a
-	// filesystem: the thin path takes over and nothing is formatted.
+	// filesystem: the thin path takes over and formats the consumer's
+	// device once the daemon serves it (formatThin).
 	if isThin {
 		return a.keepThin(ctx, res, sp, vol, logical, vn)
 	}
@@ -1233,8 +1234,8 @@ func (a *Attacher) keepThin(ctx context.Context, res *crdv1alpha1.Resource, sp *
 		a.Log.Info("the qsd pod does not run the image", "resource", rdName, "volume", vn, "reason", usage.Blocked)
 	}
 
-	runs, held, err := a.runsTheGraph(ctx, sp, vol, &usage, &prev, "/dev/"+sp.vgName+"/"+logical.Name, rdName, vn)
-	if !runs || err != nil || (held && prev.State != crdv1alpha1.ResourceSharedStateActive) {
+	ready, held, err := a.readyToReport(ctx, res, sp, vol, &usage, &prev, logical.Name, path, vn)
+	if !ready || err != nil {
 		return err
 	}
 
@@ -1256,6 +1257,25 @@ func (a *Attacher) keepThin(ctx context.Context, res *crdv1alpha1.Resource, sp *
 		VolumeNumber: vn, StoragePool: res.Spec.StoragePool, DevicePath: path,
 		AppliedSizeKib: vol.Spec.VirtualSizeKib, AllocatedKib: logical.SizeKib,
 	})
+}
+
+// readyToReport says whether the writer's Active report may go out: the
+// daemon runs the recorded graph (runsTheGraph), and a report whose epoch
+// is held back goes out only over an earlier Active one. A filesystem
+// volume's device is formatted then, before its first report, so that the
+// filesystem goes into the image the report names (formatThin). The
+// second result is runsTheGraph's.
+func (a *Attacher) readyToReport(ctx context.Context, res *crdv1alpha1.Resource, sp *space,
+	vol *crdv1alpha1.SharedVolume, usage *thin.Usage, prev *crdv1alpha1.ResourceSharedStatus, lvName, device string,
+	vn int32,
+) (bool, bool, error) {
+	runs, held, err := a.runsTheGraph(ctx, sp, vol, usage, prev, "/dev/"+sp.vgName+"/"+lvName,
+		res.Spec.ResourceDefinitionName, vn)
+	if !runs || err != nil || (held && prev.State != crdv1alpha1.ResourceSharedStateActive) {
+		return false, held, err
+	}
+
+	return true, held, a.formatThin(ctx, res, vol, vn, device, usage)
 }
 
 // runsTheGraph says whether the writer's daemon runs the volume's

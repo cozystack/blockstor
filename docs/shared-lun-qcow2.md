@@ -652,7 +652,8 @@ An `lvcreate` that fails sets the `Created` condition False on the volume and re
 2. `lvchange -ay`. Activation reads the VG metadata, so the device has the LV's current size.
 3. The satellite writes the permit (5.3).
 4. `PUT /v1/daemons/<name>` with the spec. The supervisor checks the permit, starts the daemon, puts the device on the vDPA bus and binds it, limits the request size (7.4), resizes the image if the spec's virtual size is larger, creates the `dm-linear`, seeds the watcher with the volume's last `allocatedKib`, arms the first mark, and answers with the path.
-5. The satellite reports `Active`, the device path and `refreshedSizeKib`.
+5. A filesystem volume (`FileSystem/Type`, which linstor-csi writes for a `Filesystem` PVC) is formatted here, at its first activation, by the rule of a thick volume (phase 1, 6.2): only a volume created empty, never one whose definition carries the restore marker of a restore or a clone; only by the sole node in `nodes` with `releasing` empty, which here is the writer; not when any replica of the definition carries `FilesystemFormatted`; and only when `blkid -p` reads the device as empty. The difference is the device: the LV holds the image and is never formatted. `mkfs` runs on the consumer's device, and only while the pod reports the image daemon running under the permit behind it with nothing blocked, and nobody has the device open. What `mkfs` writes goes through the daemon into the image and grows it under the growth watcher, which already runs; the class's `FileSystem/MkfsParams` are passed as for a thick volume. A failed `mkfs` leaves the intent in place, the device unreported, and the next pass tries again.
+6. The satellite reports `Active`, the device path and `refreshedSizeKib`.
 
 `make-available` answers when the path is reported, within the 10 s bound it already has; linstor-csi retries past it. Whether the steps fit routinely is part of X1.
 
