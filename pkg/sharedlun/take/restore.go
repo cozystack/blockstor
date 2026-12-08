@@ -81,6 +81,14 @@ func Restore(ctx context.Context, shared store.SharedStore, from string, target 
 
 	name := store.SharedVolumeName(target.Definition, target.VolumeNumber)
 
+	// A chain the backing links make shorter than the volumes record is
+	// refused before anything is written: the restore would read zeros
+	// where the source reads its older data (stand run Z5).
+	err = layer.CheckSegment(ctx, shared, chain, name)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrRestoreRefused, err)
+	}
+
 	vol, err := newVolume(ctx, shared, &src, chain, target, random)
 	if err != nil {
 		return nil, err

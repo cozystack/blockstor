@@ -190,7 +190,59 @@ func CheckReferences(ctx context.Context, shared store.SharedStore, check *Check
 		read[name] = layer
 	}
 
-	return consistent(check.Chain, read)
+	err := consistent(check.Chain, read)
+	if err != nil {
+		return err
+	}
+
+	return CheckSegment(ctx, shared, check.Chain, check.Volume)
+}
+
+// CheckSegment checks a chain against the chains the volumes record, read
+// directly: every other volume that lists a layer of the chain lists the
+// same layers below it. The backing links alone do not do: a chain built
+// from a broken link is consistent with that link, and on stand run Z5 a
+// restore of a layer whose backing the result of a commit had cleared
+// built a chain of that layer alone, which read zeros where the volume
+// it came from read its older data. A layer's chain never differs
+// between volumes, since a commit runs only on a segment one volume
+// holds (S15). self is the volume the chain is written for.
+func CheckSegment(ctx context.Context, shared store.SharedStore, chain []crdv1alpha1.SharedChainEntry, self string) error {
+	if len(chain) == 0 {
+		return nil
+	}
+
+	vols, err := shared.SharedVolumes().ListDirect(ctx)
+	if err != nil {
+		return fmt.Errorf("read the volumes: %w", err)
+	}
+
+	return segmentsAgree(chain, vols, self)
+}
+
+func segmentsAgree(chain []crdv1alpha1.SharedChainEntry, vols []crdv1alpha1.SharedVolume, self string) error {
+	want := chainLayers(chain)
+
+	for i := range vols {
+		vol := &vols[i]
+		if vol.Name == self {
+			continue
+		}
+
+		recorded := chainLayers(vol.Spec.Chain)
+
+		for depth, name := range recorded {
+			under := slices.Index(want, name)
+			if under < 0 || slices.Equal(recorded[:depth], want[:under]) {
+				continue
+			}
+
+			return fmt.Errorf("%w: the chain lists %v under %s, volume %s records %v", ErrReferenceRefused,
+				want[:under], name, vol.Name, recorded[:depth])
+		}
+	}
+
+	return nil
 }
 
 func chainLayers(chain []crdv1alpha1.SharedChainEntry) []string {
