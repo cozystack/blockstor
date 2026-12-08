@@ -330,6 +330,27 @@ func startMerge(ctx context.Context, shared store.SharedStore, vol *crdv1alpha1.
 		return MergeState{Step: MergeWaitingForExtension}, nil
 	}
 
+	return writeChecked(ctx, shared, vol, layers, m)
+}
+
+// writeChecked writes the volume's spec.merge after the last check that
+// can still refuse it: no snapshot names H, and every taken snapshot
+// names its layer, read directly. A refused merge closes its records.
+func writeChecked(ctx context.Context, shared store.SharedStore, vol *crdv1alpha1.SharedVolume,
+	layers map[string]*crdv1alpha1.SharedLayer, m *Merge,
+) (MergeState, error) {
+	err := namesDirect(ctx, shared, m.Layer)
+	if errors.Is(err, ErrMergeWaits) {
+		state, cerr := closeRecords(ctx, shared, m, layers)
+		state.Waits = err
+
+		return state, cerr
+	}
+
+	if err != nil {
+		return MergeState{}, err
+	}
+
 	return MergeState{Step: MergeStarted}, writeMerge(ctx, shared, volumeMerge(vol, layers, m), m)
 }
 

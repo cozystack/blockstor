@@ -94,6 +94,16 @@ func referencedDirect(ctx context.Context, shared store.SharedStore, name string
 		return true, fmt.Errorf("read the snapshots for %s: %w", name, err)
 	}
 
+	unresolved, err := shared.SnapshotLayers().UnresolvedDirect(ctx)
+	if err != nil {
+		return true, fmt.Errorf("read the snapshots for %s: %w", name, err)
+	}
+
+	// What the snapshots name is not known: the layer stays.
+	if _, ok := unresolvedSnapshot(vols, layers, unresolved); ok {
+		return true, nil
+	}
+
 	return Build(vols, layers, snaps).Referenced(name), nil
 }
 

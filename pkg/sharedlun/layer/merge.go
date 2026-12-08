@@ -184,7 +184,7 @@ func Recheck(ctx context.Context, shared store.SharedStore, m *Merge, now time.T
 		return fmt.Errorf("%w: the merge of %s does not name its layers", ErrMergeWaits, m.Volume)
 	}
 
-	vols, layers, snaps, err := readDirect(ctx, shared)
+	vols, layers, snaps, err := readResolved(ctx, shared)
 	if err != nil {
 		return err
 	}

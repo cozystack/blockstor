@@ -81,6 +81,9 @@ type World struct {
 	Layers  []crdv1alpha1.SharedLayer
 	Snaps   []store.SnapshotLayerRef
 	Spaces  map[string]*crdv1alpha1.SharedSpace
+	// Unresolved are the taken snapshots that name no layer
+	// (store.SnapshotLayerStore.Unresolved).
+	Unresolved []store.SnapshotLayerRef
 
 	graph  *Graph
 	layers map[string]*crdv1alpha1.SharedLayer
@@ -119,6 +122,13 @@ func PlanMerge(w *World, name string, now time.Time) (*Merge, error) {
 	hidden, ok := w.layers[name]
 	if !ok || !w.graph.Hidden(name) {
 		return nil, nil //nolint:nilnil // no merge to plan
+	}
+
+	// Which layers are hidden is not known while a taken snapshot names
+	// no layer.
+	err := unresolvedWaits(w.Volumes, w.Layers, w.Unresolved)
+	if err != nil {
+		return nil, err
 	}
 
 	deps := w.graph.Dependants(name)

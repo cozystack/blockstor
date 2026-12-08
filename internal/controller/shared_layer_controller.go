@@ -180,6 +180,11 @@ func (r *SharedLayerReconciler) world(ctx context.Context) (*layer.World, error)
 		return nil, fmt.Errorf("list snapshot layers: %w", err)
 	}
 
+	unresolved, err := r.Shared.SnapshotLayers().Unresolved(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list snapshot layers: %w", err)
+	}
+
 	spaces, err := r.Shared.SharedSpaces().List(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("list shared spaces: %w", err)
@@ -190,7 +195,7 @@ func (r *SharedLayerReconciler) world(ctx context.Context) (*layer.World, error)
 		byName[spaces[i].Name] = &spaces[i]
 	}
 
-	return &layer.World{Volumes: vols, Layers: layers, Snaps: snaps, Spaces: byName}, nil
+	return &layer.World{Volumes: vols, Layers: layers, Snaps: snaps, Spaces: byName, Unresolved: unresolved}, nil
 }
 
 // drain removes the volumes that confirmed the drop from the layer's
