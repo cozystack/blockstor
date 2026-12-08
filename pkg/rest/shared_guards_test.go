@@ -234,8 +234,8 @@ func TestSharedSnapshotRefused(t *testing.T) {
 		t.Fatalf("got %d %s", rec.Code, rec.Body.String())
 	}
 
-	rc := srv.createOneFromMulti(t.Context(), &multiSnapshotCreateEntry{ResourceName: "pvc-s", Name: "s1"}, "g", 1, nil)
-	if rc.RetCode&apiCallRcError == 0 || !strings.Contains(rc.Message, "shared pools have no snapshots") {
+	_, rc := srv.prepareOneFromMulti(t.Context(), &multiSnapshotCreateEntry{ResourceName: "pvc-s", Name: "s1"}, "g", 1, nil)
+	if rc == nil || rc.RetCode&apiCallRcError == 0 || !strings.Contains(rc.Message, "shared pools have no snapshots") {
 		t.Fatalf("multi-snapshot entry: %+v", rc)
 	}
 

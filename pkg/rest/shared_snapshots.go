@@ -391,40 +391,38 @@ func (s *Server) sharedTakenRDs(ctx context.Context, entries []multiSnapshotCrea
 	return taken, nil
 }
 
-// createSharedFromMulti is an entry of a multi-snapshot on a definition
-// in a shared qcow2 pool: a layer on the LUN taken by the controller
-// alone, outside the suspend group of its siblings. The batch runs no
-// qcow2 volume beside other entries (handleSnapshotCreateMulti); its
-// running volumes switch in one cut, recorded on every shared entry
+// prepareSharedFromMulti makes snap, an entry of a multi-snapshot on a
+// definition in a shared qcow2 pool, a layer on the LUN taken by the
+// controller alone, outside the suspend group of its siblings. The batch
+// runs no qcow2 volume beside other entries (handleSnapshotCreateMulti);
+// its running volumes switch in one cut, recorded on every shared entry
 // (S24, S41).
-func (s *Server) createSharedFromMulti(ctx context.Context, entry *multiSnapshotCreateEntry, snap *apiv1.Snapshot,
-	space string, cut *take.Cut,
-) apiv1.APICallRc {
+func prepareSharedFromMulti(snap *apiv1.Snapshot, space string, cut *take.Cut) {
+	setSharedCut(snap, cut)
+	snap.SharedSpaceID, snap.Nodes = space, nil
+	snap.GroupID, snap.GroupSize = "", 0
+	snap.Snapshots = makeSnapshotPerNode(snap.Name, snap.Nodes, snap.VolumeDefinitions)
+}
+
+// sharedMultiRefusal is the refusal of a shared entry of a batch whose
+// volumes cannot be taken now, or the error of reading them; nil when
+// the entry may be written.
+func (s *Server) sharedMultiRefusal(ctx context.Context, entry *multiSnapshotCreateEntry, snap *apiv1.Snapshot,
+) *apiv1.APICallRc {
 	refusal, err := splitRefusal(s.sharedSnapshotVolumesRefusal(ctx, entry.ResourceName, snap))
 	if err != nil {
-		return multiSnapshotEntryErr(entry, err)
+		rc := multiSnapshotEntryErr(entry, err)
+
+		return &rc
 	}
 
 	if refusal != nil {
 		_, rc := sharedRefusalRc(entry.ResourceName, entry.ResourceName+"/"+entry.Name+": "+refusal.Error(), refusal)
 
-		return rc
+		return &rc
 	}
 
-	setSharedCut(snap, cut)
-	snap.SharedSpaceID, snap.Nodes = space, nil
-	snap.GroupID, snap.GroupSize = "", 0
-	snap.Snapshots = makeSnapshotPerNode(snap.Name, snap.Nodes, snap.VolumeDefinitions)
-
-	err = s.Store.Snapshots().Create(ctx, snap)
-	if err != nil {
-		return multiSnapshotEntryErr(entry, err)
-	}
-
-	return apiv1.APICallRc{
-		RetCode: maskInfo,
-		Message: "snapshot created: " + entry.ResourceName + "/" + entry.Name,
-	}
+	return nil
 }
 
 // writeSharedInUse answers FAIL_IN_USE, which linstor-csi retries.

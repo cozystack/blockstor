@@ -3,6 +3,7 @@
 package rest
 
 import (
+	"encoding/json"
 	"net/http"
 	"slices"
 	"strings"
@@ -124,10 +125,10 @@ func TestSharedSnapshotOfSeveralRunningVolumes(t *testing.T) {
 	}
 }
 
-// S24, review r1 MINOR 15: an entry of a batch refused FAIL_IN_USE is
-// left out of the cut of the others, which would otherwise wait for a
-// volume that never stages.
-func TestABatchCutsOnlyTheEntriesItTakes(t *testing.T) {
+// S24, review r1 MINOR 15: an entry of a batch refused FAIL_IN_USE
+// refuses the batch, so no sibling waits in a cut for a volume that
+// never stages: nothing of the batch is written.
+func TestABatchWithARefusedSharedEntryWritesNothing(t *testing.T) {
 	st := seedQcow2Definition(t, runningOn("n1"))
 	addRunningVolume(t, st)
 
@@ -163,27 +164,25 @@ func TestABatchCutsOnlyTheEntriesItTakes(t *testing.T) {
 	base, stop := startServerWithStore(t, st)
 	defer stop()
 
-	_, body := sharedCall(t, http.MethodPost, base+"/v1/actions/snapshot/multi",
+	code, body := sharedCall(t, http.MethodPost, base+"/v1/actions/snapshot/multi",
 		`{"snapshots":[{"resource_name":"pvc-q","name":"m1"},{"resource_name":"pvc-w","name":"m1"}]}`)
-	if !strings.Contains(body, "snapshot created: pvc-q/m1") || !strings.Contains(body, "pvc-w/m1") {
-		t.Fatalf("batch: %s", body)
+
+	var rcs []apiv1.APICallRc
+	if code < http.StatusBadRequest || json.Unmarshal([]byte(body), &rcs) != nil || len(rcs) == 0 ||
+		rcs[0].RetCode&apiCallRcFailInUse != apiCallRcFailInUse || !strings.Contains(rcs[0].Message, "pvc-w/m1") {
+		t.Fatalf("batch: %d %s", code, body)
 	}
 
-	stored, err := st.Snapshots().Get(ctx, "pvc-q", "m1")
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	cut, err := take.ParseCut(stored.Annotations[crdv1alpha1.SnapshotAnnotationSharedCut])
-	if err != nil || !slices.Equal(cut.Volumes, []string{store.SharedVolumeName("pvc-q", 0), store.SharedVolumeName("pvc-q", 1)}) {
-		t.Fatalf("the cut %+v, %v", cut, err)
+	for _, rd := range []string{"pvc-q", "pvc-w"} {
+		if _, err := st.Snapshots().Get(ctx, rd, "m1"); err == nil {
+			t.Errorf("the refused batch left %s/m1", rd)
+		}
 	}
 }
 
 // S24, review r2 MINOR 9: an entry whose snapshot exists already, as in a
-// retried batch, is refused at its create, so it is left out of the cut
-// of the others too.
-func TestABatchLeavesAnExistingSnapshotOutOfItsCut(t *testing.T) {
+// retried batch, refuses the batch before anything of it is written.
+func TestABatchWithAnExistingSnapshotWritesNothing(t *testing.T) {
 	st := seedQcow2Definition(t, runningOn("n1"))
 	addRunningVolume(t, st)
 
@@ -227,20 +226,17 @@ func TestABatchLeavesAnExistingSnapshotOutOfItsCut(t *testing.T) {
 	base, stop := startServerWithStore(t, st)
 	defer stop()
 
-	_, body := sharedCall(t, http.MethodPost, base+"/v1/actions/snapshot/multi",
+	code, body := sharedCall(t, http.MethodPost, base+"/v1/actions/snapshot/multi",
 		`{"snapshots":[{"resource_name":"pvc-q","name":"m1"},{"resource_name":"pvc-w","name":"m1"}]}`)
-	if !strings.Contains(body, "snapshot created: pvc-q/m1") {
-		t.Fatalf("batch: %s", body)
+
+	var rcs []apiv1.APICallRc
+	if code < http.StatusBadRequest || json.Unmarshal([]byte(body), &rcs) != nil || len(rcs) == 0 ||
+		rcs[0].RetCode&apiCallRcFailExistsSnapshotDfn != apiCallRcFailExistsSnapshotDfn {
+		t.Fatalf("batch: %d %s", code, body)
 	}
 
-	stored, err := st.Snapshots().Get(ctx, "pvc-q", "m1")
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	cut, err := take.ParseCut(stored.Annotations[crdv1alpha1.SnapshotAnnotationSharedCut])
-	if err != nil || !slices.Equal(cut.Volumes, []string{store.SharedVolumeName("pvc-q", 0), store.SharedVolumeName("pvc-q", 1)}) {
-		t.Fatalf("the cut %+v, %v", cut, err)
+	if _, err := st.Snapshots().Get(ctx, "pvc-q", "m1"); err == nil {
+		t.Error("the refused batch left pvc-q/m1")
 	}
 }
 

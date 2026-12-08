@@ -275,8 +275,8 @@ func TestASharedSnapshotOfASealedChainIsRefusedForGood(t *testing.T) {
 		"/v1/resource-definitions/pvc-q/snapshots": {`{"name":"s1"}`, http.StatusBadRequest},
 		"/v1/resource-definitions/pvc-q/clone":     {`{"name":"pvc-c"}`, http.StatusBadRequest},
 		// linstor-csi takes its snapshots through the multi action, which
-		// answers a refused entry in its list of messages.
-		"/v1/actions/snapshot/multi": {`{"snapshots":[{"resource_name":"pvc-q","name":"s1"}]}`, http.StatusCreated},
+		// refuses the batch with LINSTOR's status for the entry's code.
+		"/v1/actions/snapshot/multi": {`{"snapshots":[{"resource_name":"pvc-q","name":"s1"}]}`, http.StatusInternalServerError},
 	} {
 		code, got := sharedCall(t, http.MethodPost, base+path, call.body)
 
