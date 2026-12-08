@@ -92,17 +92,8 @@ func (s *Server) handleSnapshotCreateMulti(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	running, mixed, sharedRDs, err := s.sharedRunning(r.Context(), body.Snapshots)
-	if err != nil {
-		writeStoreError(w, err)
-
-		return
-	}
-
-	if running > 0 && mixed {
-		writeError(w, http.StatusNotImplemented, errSharedGroupOnline.Error()+
-			"; a running qcow2 volume is not cut beside the suspend group of other pools")
-
+	sharedRDs, ok := s.refuseMixedMulti(r.Context(), w, body.Snapshots)
+	if !ok {
 		return
 	}
 
@@ -142,18 +133,8 @@ func (s *Server) handleSnapshotCreateMulti(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	// The batch takes every shared entry once none is refused, so the
-	// cut holds the running volumes of all of them (S24). It is made
-	// after the check, which answers a refused entry first.
-	cut, err := s.sharedCutOf(r.Context(), sharedRDs)
-	if !s.answerSharedCut(w, "", err) {
+	if !s.cutMulti(r.Context(), w, snaps, sharedRDs) {
 		return
-	}
-
-	for i := range snaps {
-		if snaps[i].SharedSpaceID != "" {
-			setSharedCut(&snaps[i], cut)
-		}
 	}
 
 	created, refused := s.createMulti(r.Context(), body.Snapshots, snaps)
@@ -192,6 +173,49 @@ func (s *Server) sharedMultiEntries(ctx context.Context, entries []multiSnapshot
 	}
 
 	return count
+}
+
+// refuseMixedMulti answers 501 to a batch with a running qcow2 volume
+// beside entries of other pools (S24), and a read that failed as such;
+// otherwise it returns the definitions of the batch's shared entries,
+// and true.
+func (s *Server) refuseMixedMulti(ctx context.Context, w http.ResponseWriter, entries []multiSnapshotCreateEntry,
+) ([]string, bool) {
+	running, mixed, sharedRDs, err := s.sharedRunning(ctx, entries)
+	if err != nil {
+		writeStoreError(w, err)
+
+		return nil, false
+	}
+
+	if running > 0 && mixed {
+		writeError(w, http.StatusNotImplemented, errSharedGroupOnline.Error()+
+			"; a running qcow2 volume is not cut beside the suspend group of other pools")
+
+		return nil, false
+	}
+
+	return sharedRDs, true
+}
+
+// cutMulti records on the shared snapshots of a checked batch the cut of
+// its running qcow2 volumes; false when an answer has been written. The
+// batch takes every shared entry once none is refused, so the cut holds
+// the running volumes of all of them (S24). It is made after the check,
+// which answers a refused entry first.
+func (s *Server) cutMulti(ctx context.Context, w http.ResponseWriter, snaps []apiv1.Snapshot, sharedRDs []string) bool {
+	cut, err := s.sharedCutOf(ctx, sharedRDs)
+	if !s.answerSharedCut(w, "", err) {
+		return false
+	}
+
+	for i := range snaps {
+		if snaps[i].SharedSpaceID != "" {
+			setSharedCut(&snaps[i], cut)
+		}
+	}
+
+	return true
 }
 
 // prepareMulti checks every entry of a batch and builds its snapshot
@@ -323,15 +347,6 @@ func newSnapshotGroupID() (string, error) {
 	return hex.EncodeToString(buf[:]), nil
 }
 
-// prepareOneFromMulti checks one multi-entry and builds its snapshot,
-// or returns its refusal; it writes nothing.
-//
-// `groupID` is the crypto/rand-generated transactional-batch
-// handle stamped onto every entry's apiv1.Snapshot.GroupID. The
-// store-side wireToCRDSnapshot mirrors it onto the CRD's
-// Spec.GroupID + a metadata.label so the controller-side
-// SnapshotReconciler can list same-Group siblings via a label
-// selector. b353.
 // multiSharedRefusal is the answer to an entry of a definition the
 // snapshot path does not take for its shared volumes, and true; false
 // when the entry may go on.
@@ -351,6 +366,15 @@ func (s *Server) multiSharedRefusal(ctx context.Context, entry *multiSnapshotCre
 	return apiv1.APICallRc{}, false
 }
 
+// prepareOneFromMulti checks one multi-entry and builds its snapshot,
+// or returns its refusal; it writes nothing.
+//
+// `groupID` is the crypto/rand-generated transactional-batch
+// handle stamped onto every entry's apiv1.Snapshot.GroupID. The
+// store-side wireToCRDSnapshot mirrors it onto the CRD's
+// Spec.GroupID + a metadata.label so the controller-side
+// SnapshotReconciler can list same-Group siblings via a label
+// selector. b353.
 func (s *Server) prepareOneFromMulti(
 	ctx context.Context, entry *multiSnapshotCreateEntry, groupID string, groupSize int32,
 ) (apiv1.Snapshot, *apiv1.APICallRc) {
@@ -386,33 +410,8 @@ func (s *Server) prepareOneFromMulti(
 		return apiv1.Snapshot{}, &rc
 	}
 
-	if space != "" {
-		prepareSharedFromMulti(&snap, space)
-
-		// A shared entry its volumes refuse refuses the batch here,
-		// before any write: a sibling written first would wait in the
-		// cut for a volume that never stages.
-		if rc := s.sharedMultiRefusal(ctx, entry, &snap); rc != nil {
-			return apiv1.Snapshot{}, rc
-		}
-	} else {
-		if rc, refused := s.multiSharedRefusal(ctx, entry); refused {
-			return apiv1.Snapshot{}, &rc
-		}
-
-		// Fail-fast offline pre-check, same contract as the per-RD
-		// create path: refuse before stamping SuspendIO so a snapshot
-		// that can never complete doesn't freeze the reachable
-		// replicas. In a multi-RD batch the refusal of one entry
-		// refuses the batch.
-		if offline := s.offlineTargetNodes(ctx, snap.Nodes); len(offline) > 0 {
-			return apiv1.Snapshot{}, &apiv1.APICallRc{
-				RetCode: apiCallRcError,
-				Message: entry.ResourceName + "/" + entry.Name +
-					": targeted node(s) " + strings.Join(offline, ", ") +
-					" are offline; retry once they reconnect",
-			}
-		}
+	if rc := s.checkPoolFromMulti(ctx, entry, &snap, space); rc != nil {
+		return apiv1.Snapshot{}, rc
 	}
 
 	// A snapshot of that name refuses the entry before anything of the
@@ -432,6 +431,42 @@ func (s *Server) prepareOneFromMulti(
 	}
 
 	return snap, nil
+}
+
+// checkPoolFromMulti checks an entry against its pool: a shared entry is
+// made a shared snapshot, and refused when its volumes cannot be taken
+// now; any other entry is refused on a shared pool without snapshots
+// and when a node it targets is offline. Nil when the entry may go on.
+func (s *Server) checkPoolFromMulti(ctx context.Context, entry *multiSnapshotCreateEntry, snap *apiv1.Snapshot,
+	space string,
+) *apiv1.APICallRc {
+	if space != "" {
+		prepareSharedFromMulti(snap, space)
+
+		// A shared entry its volumes refuse refuses the batch here,
+		// before any write: a sibling written first would wait in the
+		// cut for a volume that never stages.
+		return s.sharedMultiRefusal(ctx, entry, snap)
+	}
+
+	if rc, refused := s.multiSharedRefusal(ctx, entry); refused {
+		return &rc
+	}
+
+	// Fail-fast offline pre-check, same contract as the per-RD create
+	// path: refuse before stamping SuspendIO so a snapshot that can
+	// never complete doesn't freeze the reachable replicas. In a
+	// multi-RD batch the refusal of one entry refuses the batch.
+	if offline := s.offlineTargetNodes(ctx, snap.Nodes); len(offline) > 0 {
+		return &apiv1.APICallRc{
+			RetCode: apiCallRcError,
+			Message: entry.ResourceName + "/" + entry.Name +
+				": targeted node(s) " + strings.Join(offline, ", ") +
+				" are offline; retry once they reconnect",
+		}
+	}
+
+	return nil
 }
 
 // multiSnapshotEntryErr packages a per-entry failure into an ApiCallRc
