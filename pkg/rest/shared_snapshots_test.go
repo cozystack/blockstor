@@ -26,6 +26,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -465,6 +466,73 @@ func TestSharedMultiSnapshot(t *testing.T) {
 
 	if _, err := attached.Snapshots().Get(t.Context(), "pvc-q", "m1"); err == nil {
 		t.Fatal("a refused entry was written")
+	}
+}
+
+// recordingSnapshotsStore names the definition of every snapshot write,
+// refused or not.
+type recordingSnapshotsStore struct {
+	refusingSnapshotWritesStore
+
+	mu      *sync.Mutex
+	written *[]string
+}
+
+func (r recordingSnapshotsStore) Snapshots() store.SnapshotStore {
+	return recordingSnapshots{SnapshotStore: r.refusingSnapshotWritesStore.Snapshots(), mu: r.mu, written: r.written}
+}
+
+type recordingSnapshots struct {
+	store.SnapshotStore
+
+	mu      *sync.Mutex
+	written *[]string
+}
+
+func (r recordingSnapshots) Create(ctx context.Context, snap *apiv1.Snapshot) error {
+	r.mu.Lock()
+	*r.written = append(*r.written, snap.ResourceName)
+	r.mu.Unlock()
+
+	return r.SnapshotStore.Create(ctx, snap) //nolint:wrapcheck // the store's own answer
+}
+
+// S24: a batch writes its shared entries after every other one, so a
+// write refused after the check rolls back no shared snapshot, whose
+// take the controller starts as soon as it is written.
+func TestABatchWritesItsSharedEntriesLast(t *testing.T) {
+	st := seedQcow2Definition(t, nil)
+
+	if err := st.ResourceDefinitions().Create(t.Context(), &apiv1.ResourceDefinition{Name: "pvc-b"}); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		mu      sync.Mutex
+		written []string
+	)
+
+	base, stop := startServerWithStore(t, recordingSnapshotsStore{
+		refusingSnapshotWritesStore: refusingSnapshotWritesStore{InMemory: st, fail: "pvc-b"},
+		mu:                          &mu, written: &written,
+	})
+	defer stop()
+
+	code, body := sharedCall(t, http.MethodPost, base+"/v1/actions/snapshot/multi",
+		`{"snapshots":[{"resource_name":"pvc-q","name":"m1"},{"resource_name":"pvc-b","name":"m1"}]}`)
+	if code < http.StatusBadRequest || !strings.Contains(body, "pvc-b/m1") {
+		t.Fatalf("batch: %d %s", code, body)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+
+	if !slices.Equal(written, []string{"pvc-b"}) {
+		t.Fatalf("written %q: a shared snapshot was written before the refused write", written)
+	}
+
+	if _, err := st.Snapshots().Get(t.Context(), "pvc-q", "m1"); err == nil {
+		t.Fatal("the refused batch left the shared snapshot")
 	}
 }
 

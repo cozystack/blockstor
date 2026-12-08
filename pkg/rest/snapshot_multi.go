@@ -230,11 +230,29 @@ func (s *Server) prepareMulti(ctx context.Context, entries []multiSnapshotCreate
 // by the store, a snapshot created meanwhile under the same name or a
 // store error, deletes the snapshots this batch already wrote, so the
 // batch still leaves none.
+//
+// The shared entries are written last: the controller starts the take
+// of a shared snapshot as soon as it is written (S24), and a rollback
+// would delete it under a live take. Written after every other entry,
+// only a failed write of another shared entry can roll one back.
 func (s *Server) createMulti(ctx context.Context, entries []multiSnapshotCreateEntry, snaps []apiv1.Snapshot,
 ) ([]snapshotRef, []apiv1.APICallRc) {
 	created := make([]snapshotRef, 0, len(snaps))
 
+	order := make([]int, 0, len(snaps))
 	for i := range snaps {
+		if snaps[i].SharedSpaceID == "" {
+			order = append(order, i)
+		}
+	}
+
+	for i := range snaps {
+		if snaps[i].SharedSpaceID != "" {
+			order = append(order, i)
+		}
+	}
+
+	for _, i := range order {
 		err := s.Store.Snapshots().Create(ctx, &snaps[i])
 		if err == nil {
 			created = append(created, snapshotRef{rd: snaps[i].ResourceName, name: snaps[i].Name})
