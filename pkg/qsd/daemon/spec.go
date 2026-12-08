@@ -56,6 +56,7 @@ const (
 	keyFile      = "file"
 	keyDiscard   = "discard"
 	keyBacking   = "backing"
+	keyReadOnly  = "read-only"
 	discardUnmap = "unmap"
 )
 
@@ -320,27 +321,44 @@ func imageGraph(full *Spec) []map[string]any {
 	var backing any
 
 	for _, frozen := range full.Backing {
-		nodes = append(nodes,
-			map[string]any{
-				keyDriver:   full.Driver,
-				keyNodeName: LayerProtocol(frozen.ID),
-				"filename":  frozen.Image,
-				"read-only": true,
-				"cache":     map[string]any{"direct": true, "no-flush": false},
-				"aio":       full.AIO,
-			},
-			map[string]any{
-				keyDriver:   "qcow2",
-				keyNodeName: LayerFormat(frozen.ID),
-				keyFile:     LayerProtocol(frozen.ID),
-				"read-only": true,
-				keyBacking:  backing,
-			},
-		)
+		nodes = append(nodes, layerNodes(full, frozen, backing, true)...)
 		backing = LayerFormat(frozen.ID)
 	}
 
-	return append(nodes, topNodes(full, NodeProtocol, NodeFormat, backing)...)
+	return append(nodes, topNodes(full, full.Image, NodeProtocol, NodeFormat, backing, false)...)
+}
+
+// LayerNodes are the protocol and the qcow2 node of a frozen layer of
+// spec's chain as an image daemon opens it, over the qcow2 node backing
+// (nil for none), read-only or read-write as readOnly says. They are
+// also the options of a blockdev-reopen of the layer: QEMU takes the
+// complete options of a node there, as at blockdev-add, and puts an
+// option it is not given back to its default, so a reopen is built from
+// the same options as the open (docs/shared-lun-snapshots.md 8.2).
+func LayerNodes(spec *Spec, frozen Layer, backing any, readOnly bool) []map[string]any {
+	full := spec.withDefaults()
+
+	return layerNodes(&full, frozen, backing, readOnly)
+}
+
+func layerNodes(full *Spec, frozen Layer, backing any, readOnly bool) []map[string]any {
+	return []map[string]any{
+		{
+			keyDriver:   full.Driver,
+			keyNodeName: LayerProtocol(frozen.ID),
+			"filename":  frozen.Image,
+			keyReadOnly: readOnly,
+			"cache":     map[string]any{"direct": true, "no-flush": false},
+			"aio":       full.AIO,
+		},
+		{
+			keyDriver:   "qcow2",
+			keyNodeName: LayerFormat(frozen.ID),
+			keyFile:     LayerProtocol(frozen.ID),
+			keyReadOnly: readOnly,
+			keyBacking:  backing,
+		},
+	}
 }
 
 // TopNodes are the protocol and the qcow2 node of spec's image under
@@ -350,15 +368,27 @@ func imageGraph(full *Spec) []map[string]any {
 func TopNodes(spec *Spec, protocol, format string) []map[string]any {
 	full := spec.withDefaults()
 
-	return topNodes(&full, protocol, format, nil)
+	return topNodes(&full, full.Image, protocol, format, nil, false)
 }
 
-func topNodes(full *Spec, protocol, format string, backing any) []map[string]any {
-	return []map[string]any{
+// FrozenTopNodes are the nodes of a layer that a switch froze in a
+// running daemon: the options of the top it was opened as, on image
+// under the names protocol and format, over the qcow2 node backing (nil
+// for none), read-only or read-write as readOnly says. They are the
+// options of a blockdev-reopen of such a layer, as LayerNodes are of a
+// layer the daemon was started over.
+func FrozenTopNodes(spec *Spec, image, protocol, format string, backing any, readOnly bool) []map[string]any {
+	full := spec.withDefaults()
+
+	return topNodes(&full, image, protocol, format, backing, readOnly)
+}
+
+func topNodes(full *Spec, image, protocol, format string, backing any, readOnly bool) []map[string]any {
+	nodes := []map[string]any{
 		{
 			keyDriver:   full.Driver,
 			keyNodeName: protocol,
-			"filename":  full.Image,
+			"filename":  image,
 			"cache":     map[string]any{"direct": true, "no-flush": false},
 			"aio":       full.AIO,
 			keyDiscard:  discardUnmap,
@@ -371,6 +401,16 @@ func topNodes(full *Spec, protocol, format string, backing any) []map[string]any
 			keyDiscard:  discardUnmap,
 		},
 	}
+
+	// A top is opened read-write by default; only a frozen one being
+	// reopened says otherwise.
+	if readOnly {
+		for _, node := range nodes {
+			node[keyReadOnly] = true
+		}
+	}
+
+	return nodes
 }
 
 // stalledLatency is the delay of every request to a drain daemon under

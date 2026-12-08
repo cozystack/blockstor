@@ -92,6 +92,14 @@ func (c *Client) BlockdevSnapshot(ctx context.Context, node, overlay string) err
 	return c.Execute(ctx, "blockdev-snapshot", map[string]any{"node": node, "overlay": overlay}, nil)
 }
 
+// BlockdevReopen reopens the nodes named in options, each with its
+// complete options as at blockdev-add: an option left out goes back to
+// its default, a qcow2 node's backing included. The reopen of all of
+// them is one transaction: when it fails, none changed.
+func (c *Client) BlockdevReopen(ctx context.Context, options []map[string]any) error {
+	return c.Execute(ctx, "blockdev-reopen", map[string]any{"options": options}, nil)
+}
+
 // BlockdevDel removes a node nothing uses any more.
 func (c *Client) BlockdevDel(ctx context.Context, node string) error {
 	return c.Execute(ctx, "blockdev-del", map[string]any{keyNodeName: node}, nil)

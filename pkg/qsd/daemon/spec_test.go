@@ -338,3 +338,66 @@ func TestImageGraphWithAChain(t *testing.T) {
 		t.Error("Same compares the chain")
 	}
 }
+
+// blockdev-reopen takes the complete options of a node and puts the
+// ones it is not given back to their defaults, so the reopen of a
+// frozen layer for a commit (docs/shared-lun-snapshots.md 8.2) must be
+// the open: LayerNodes read-only are the layer's --blockdev arguments,
+// read-write differ only in read-only, and FrozenTopNodes read-write are
+// the top's arguments, under the names a switch left it.
+func TestReopenOptionsAreTheOpenOptions(t *testing.T) {
+	spec := daemon.Spec{Name: "bsq-v", Image: "/dev/vg/top", Backing: []daemon.Layer{
+		{ID: "0000000a", Image: "/dev/vg/a"}, {ID: "0000000b", Image: "/dev/vg/b"},
+	}}
+
+	args, err := spec.Args(daemon.Layout{Root: "/run/blockstor/qsd"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var opened []string
+
+	for i := 0; i+1 < len(args); i += 2 {
+		if args[i] == "--blockdev" {
+			opened = append(opened, args[i+1])
+		}
+	}
+
+	encode := func(nodes []map[string]any) string {
+		out := make([]string, 0, len(nodes))
+
+		for _, node := range nodes {
+			raw, err := json.Marshal(node)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			out = append(out, string(raw))
+		}
+
+		return strings.Join(out, "\n")
+	}
+
+	layers := daemon.LayerNodes(&spec, spec.Backing[0], nil, true)
+	layers = append(layers, daemon.LayerNodes(&spec, spec.Backing[1], daemon.LayerFormat("0000000a"), true)...)
+
+	if got, want := encode(layers), strings.Join(opened[:4], "\n"); got != want {
+		t.Fatalf("reopen read-only:\n%s\nopen:\n%s", got, want)
+	}
+
+	got := encode(daemon.LayerNodes(&spec, spec.Backing[0], nil, false))
+	if want := strings.ReplaceAll(strings.Join(opened[:2], "\n"), `"read-only":true`, `"read-only":false`); got != want {
+		t.Fatalf("reopen read-write:\n%s\nwant:\n%s", got, want)
+	}
+
+	top := daemon.FrozenTopNodes(&spec, spec.Image, daemon.NodeProtocol, daemon.NodeFormat, daemon.LayerFormat("0000000b"), false)
+	if got, want := encode(top), strings.Join(opened[4:], "\n"); got != want {
+		t.Fatalf("a frozen top:\n%s\nopen:\n%s", got, want)
+	}
+
+	for _, node := range daemon.FrozenTopNodes(&spec, spec.Image, "proto-top1", "fmt-top1", nil, true) {
+		if node["read-only"] != true || node["discard"] != "unmap" {
+			t.Fatalf("a frozen top reopened read-only: %v", node)
+		}
+	}
+}

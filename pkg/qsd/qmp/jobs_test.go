@@ -32,6 +32,13 @@ func TestJobCommandArguments(t *testing.T) {
 		{func() error { return cli.BlockJobResume(ctx, "merge") }, "block-job-resume", `{"device":"merge"}`},
 		{func() error { return cli.BlockJobCancel(ctx, "merge") }, "block-job-cancel", `{"device":"merge","force":true}`},
 		{func() error { return cli.BlockJobDismiss(ctx, "merge") }, "block-job-dismiss", `{"id":"merge"}`},
+		{func() error {
+			return cli.BlockdevReopen(ctx, []map[string]any{
+				{"driver": "host_device", "node-name": "proto-1", "filename": "/dev/vg/a", "read-only": false},
+				{"driver": "qcow2", "node-name": "fmt-1", "file": "proto-1", "backing": nil, "read-only": false},
+			})
+		}, "blockdev-reopen", `{"options":[{"driver":"host_device","filename":"/dev/vg/a","node-name":"proto-1","read-only":false},` +
+			`{"backing":null,"driver":"qcow2","file":"proto-1","node-name":"fmt-1","read-only":false}]}`},
 	}
 
 	for _, step := range steps {
