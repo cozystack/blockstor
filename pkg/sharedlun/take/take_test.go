@@ -171,6 +171,8 @@ func TestTakeOfAPristineTopNamesTheLayerBelow(t *testing.T) {
 		v.Spec.Top = &crdv1alpha1.SharedVolumeTop{ID: idB, LVName: layer.LVName(idB), PhysicalSizeKib: 4096, Pristine: true}
 		v.Spec.Chain = []crdv1alpha1.SharedChainEntry{{Layer: layer.ObjectName(space, idA), ID: idA, LVName: layer.LVName(idA)}}
 	})
+	frozenLayer(t, st, idA, "", nil)
+
 	vol := volume(t, st)
 
 	plan, err := take.NewPlan(&vol, ids())

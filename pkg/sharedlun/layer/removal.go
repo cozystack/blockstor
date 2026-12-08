@@ -141,6 +141,11 @@ func confirm(ctx context.Context, shared store.SharedStore, name string) (Remova
 // not let stand; the caller undoes it and answers FAIL_IN_USE.
 var ErrReferenceRefused = errors.New("layer reference refused")
 
+// ErrHeldByMerge: the reference was refused because a merge record
+// holds the layer; the error is ErrReferenceRefused too. A take waits
+// for the merge to be cancelled rather than fail (S25).
+var ErrHeldByMerge = errors.New("held by a merge")
+
 // Check is what a reference write asks of the layers it references.
 type Check struct {
 	// Layers are the layers the new object references.
@@ -204,7 +209,7 @@ func usable(layer *crdv1alpha1.SharedLayer, check *Check) error {
 	case layer.Status.Phase != crdv1alpha1.SharedLayerPhaseReady && !freezingAllowed(layer, check):
 		return fmt.Errorf("%w: layer %s is not Ready (%q)", ErrReferenceRefused, layer.Name, layer.Status.Phase)
 	case layer.Spec.Merge != nil && layer.Spec.Merge.Volume != check.Volume:
-		return fmt.Errorf("%w: layer %s is held by a merge of %s", ErrReferenceRefused, layer.Name, layer.Spec.Merge.Volume)
+		return fmt.Errorf("%w: layer %s is %w of %s", ErrReferenceRefused, layer.Name, ErrHeldByMerge, layer.Spec.Merge.Volume)
 	}
 
 	return nil

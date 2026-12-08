@@ -107,12 +107,23 @@ func (r *SharedSnapshotReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		return ctrl.Result{RequeueAfter: sharedTakePoll}, nil
 	}
 
-	err = r.name(ctx, &snap, layers)
+	named, err := r.nameInTime(ctx, &snap, layers)
 	if err != nil {
 		return r.fail(ctx, &snap, plans, cut, err)
 	}
 
+	if !named {
+		return ctrl.Result{RequeueAfter: sharedTakePoll}, nil
+	}
+
 	err = r.markSnapshotSuccessful(ctx, &snap)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+
+	// The snapshot names the layers: they are no merge's any more, and
+	// the take's holds go (S25).
+	err = r.release(ctx, &snap, plans)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -294,16 +305,33 @@ func (r *SharedSnapshotReconciler) step(ctx context.Context, snap *blockstoriov1
 	return layers, done, nil
 }
 
+// nameInTime names the layers, which fails once the take outlives its
+// deadline waiting for a merge to let go of them.
+func (r *SharedSnapshotReconciler) nameInTime(ctx context.Context, snap *blockstoriov1alpha1.Snapshot,
+	layers []blockstoriov1alpha1.SnapshotSharedLayer,
+) (bool, error) {
+	named, err := r.name(ctx, snap, layers)
+	if err == nil && !named && r.now().After(snap.CreationTimestamp.Add(sharedTakeDeadline)) {
+		err = fmt.Errorf("%w: the take did not complete in %s: a merge holds its layer", take.ErrFailed, sharedTakeDeadline)
+	}
+
+	return named, err
+}
+
 // name writes the layers on the snapshot, then the check of S22; a
-// refused reference is taken back.
+// refused reference is taken back. It reports whether the layers stand.
+// A layer a merge record holds is not a failure: the take holds its
+// layers off merges (take.Hold), so the record is one a re-check rolls
+// back or one taken before the hold, which is cancelled here; the take
+// names the layers again once it is gone.
 func (r *SharedSnapshotReconciler) name(ctx context.Context, snap *blockstoriov1alpha1.Snapshot,
 	layers []blockstoriov1alpha1.SnapshotSharedLayer,
-) error {
+) (bool, error) {
 	rd, name := snap.Spec.ResourceDefinitionName, snap.Spec.SnapshotName
 
 	err := r.Shared.SnapshotLayers().Set(ctx, rd, name, layers)
 	if err != nil {
-		return fmt.Errorf("name the layers of %s: %w", snap.Name, err)
+		return false, fmt.Errorf("name the layers of %s: %w", snap.Name, err)
 	}
 
 	names := make([]string, 0, len(layers))
@@ -313,12 +341,55 @@ func (r *SharedSnapshotReconciler) name(ctx context.Context, snap *blockstoriov1
 
 	err = layer.CheckReferences(ctx, r.Shared, &layer.Check{Layers: names})
 	if err == nil {
-		return nil
+		return true, nil
 	}
 
 	undoErr := r.Shared.SnapshotLayers().Set(ctx, rd, name, nil)
 
-	return errors.Join(fmt.Errorf("%w: %w", take.ErrFailed, err), undoErr)
+	if errors.Is(err, layer.ErrHeldByMerge) && undoErr == nil {
+		return false, r.cancelMerges(ctx, names)
+	}
+
+	return false, errors.Join(fmt.Errorf("%w: %w", take.ErrFailed, err), undoErr)
+}
+
+// cancelMerges cancels every merge whose record holds one of the layers
+// (S25).
+func (r *SharedSnapshotReconciler) cancelMerges(ctx context.Context, names []string) error {
+	for _, name := range names {
+		item, err := r.Shared.SharedLayers().GetDirect(ctx, name)
+		if err != nil {
+			return fmt.Errorf("read layer %s: %w", name, err)
+		}
+
+		if item.Spec.Merge == nil {
+			continue
+		}
+
+		_, err = layer.CancelFor(ctx, r.Shared, item.Spec.Merge.Volume, layer.MergeHoldTakePending, r.now())
+		if err != nil {
+			return fmt.Errorf("cancel the merge that holds layer %s: %w", name, err)
+		}
+	}
+
+	return nil
+}
+
+// release lifts the holds of the snapshot's takes from their layers
+// (take.Release).
+func (r *SharedSnapshotReconciler) release(ctx context.Context, snap *blockstoriov1alpha1.Snapshot,
+	plans map[int32]take.Plan,
+) error {
+	space := snap.Labels[blockstoriov1alpha1.SnapshotLabelSharedSpace]
+
+	for _, plan := range plans {
+		err := take.Release(ctx, r.Shared, space, plan)
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
 }
 
 // fail records a take that cannot complete as FAILED, after clearing the
@@ -347,6 +418,13 @@ func (r *SharedSnapshotReconciler) fail(ctx context.Context, snap *blockstoriov1
 	}
 
 	err := r.clearCut(ctx, snap, plans, cut)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+
+	// The layer of a take that failed after its switch is hidden: a merge
+	// or a removal takes it once the hold is gone (5.2, 8.2).
+	err = r.release(ctx, snap, plans)
 	if err != nil {
 		return ctrl.Result{}, err
 	}

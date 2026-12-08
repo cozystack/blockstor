@@ -218,7 +218,7 @@ func Step(ctx context.Context, shared store.SharedStore, reports ReportsFunc, na
 	frozen := layer.ObjectName(vol.Spec.SharedSpaceID, plan.Frozen)
 
 	if plan.Next == "" {
-		return named(&vol, plan, frozen)
+		return named(ctx, shared, &vol, plan, frozen, now)
 	}
 
 	if vol.Spec.Top != nil && vol.Spec.Top.ID == plan.Next {
@@ -239,7 +239,7 @@ func Step(ctx context.Context, shared store.SharedStore, reports ReportsFunc, na
 		return Result{}, err
 	}
 
-	err = createLayer(ctx, shared, &vol, plan, frozen)
+	err = createLayer(ctx, shared, &vol, plan, frozen, now)
 	if err != nil {
 		return Result{}, err
 	}
@@ -360,13 +360,104 @@ func Settle(ctx context.Context, shared store.SharedStore, reports ReportsFunc, 
 }
 
 // named serves a pristine top: the snapshot names the layer under it.
-func named(vol *crdv1alpha1.SharedVolume, plan Plan, frozen string) (Result, error) {
+// The layer is held off merges first, and a merge that holds it already
+// is cancelled and waited for (S25): the snapshot's check of S22 would
+// refuse a layer under a merge record.
+func named(ctx context.Context, shared store.SharedStore, vol *crdv1alpha1.SharedVolume, plan Plan, frozen string,
+	now time.Time,
+) (Result, error) {
 	n := len(vol.Spec.Chain)
 	if n == 0 || vol.Spec.Chain[n-1].ID != plan.Frozen {
 		return Result{}, fmt.Errorf("%w: %s no longer lies under the top of %s", ErrFailed, plan.Frozen, vol.Name)
 	}
 
+	merging, err := Hold(ctx, shared, frozen, now)
+	if err != nil || merging {
+		return Result{}, err
+	}
+
 	return Result{Layer: frozen, Done: true}, nil
+}
+
+// HoldFor is how long a take holds the layer it names off merges: longer
+// than a take may last (the shared snapshot controller's deadline), so
+// the hold covers the take whatever step it is at; a take that ends
+// releases it (Release).
+const HoldFor = layer.CancelHoldFor
+
+// Hold keeps merges off the layer a take names until the take ends
+// (S25): a layer no snapshot names yet is hidden, which would make it a
+// merge's, and the planner and the re-check refuse a held layer. It
+// then reads the layer directly and reports whether a merge record
+// written before the hold still stands; that merge is cancelled, and the
+// take waits for its records to go.
+func Hold(ctx context.Context, shared store.SharedStore, frozen string, now time.Time) (bool, error) {
+	until := metav1.NewTime(now.Add(HoldFor))
+
+	_, err := shared.SharedLayers().Update(ctx, frozen, func(item *crdv1alpha1.SharedLayer) (bool, error) {
+		if hold := item.Spec.MergeHold; hold != nil && !hold.Until.Before(&until) {
+			return false, nil
+		}
+
+		item.Spec.MergeHold = takeHold(until)
+
+		return true, nil
+	})
+	if errors.Is(err, store.ErrNotFound) {
+		return false, fmt.Errorf("%w: layer %s is gone", ErrFailed, frozen)
+	}
+
+	if err != nil {
+		return false, fmt.Errorf("hold layer %s off merges: %w", frozen, err)
+	}
+
+	item, err := shared.SharedLayers().GetDirect(ctx, frozen)
+	if err != nil {
+		return false, fmt.Errorf("read layer %s: %w", frozen, err)
+	}
+
+	rec := item.Spec.Merge
+	if rec == nil {
+		return false, nil
+	}
+
+	_, err = layer.CancelFor(ctx, shared, rec.Volume, layer.MergeHoldTakePending, now)
+	if err != nil {
+		return true, fmt.Errorf("cancel the merge of %s that holds layer %s: %w", rec.Volume, frozen, err)
+	}
+
+	return true, nil
+}
+
+// Release lifts the hold of the take of plan from its layer once the
+// take ended (S25): a snapshot that names the layer keeps it from
+// merges by itself, and the layer of a take that failed is hidden and
+// goes to a merge or a removal (8.2). A hold of another reason is kept.
+func Release(ctx context.Context, shared store.SharedStore, space string, plan Plan) error {
+	if space == "" || plan.Frozen == "" {
+		return nil
+	}
+
+	frozen := layer.ObjectName(space, plan.Frozen)
+
+	_, err := shared.SharedLayers().Update(ctx, frozen, func(item *crdv1alpha1.SharedLayer) (bool, error) {
+		if hold := item.Spec.MergeHold; hold == nil || hold.Reason != layer.MergeHoldTakePending {
+			return false, nil
+		}
+
+		item.Spec.MergeHold = nil
+
+		return true, nil
+	})
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return fmt.Errorf("release layer %s: %w", frozen, err)
+	}
+
+	return nil
+}
+
+func takeHold(until metav1.Time) *crdv1alpha1.SharedLayerMergeHold {
+	return &crdv1alpha1.SharedLayerMergeHold{Reason: layer.MergeHoldTakePending, Until: until}
 }
 
 // topID is the id of the volume's top, empty for a volume older than
@@ -468,8 +559,15 @@ func Abandon(ctx context.Context, shared store.SharedStore, name string, plan Pl
 }
 
 // createLayer creates the SharedLayer of the top that is frozen, with no
-// phase: nothing references it until the volume's write.
-func createLayer(ctx context.Context, shared store.SharedStore, vol *crdv1alpha1.SharedVolume, plan Plan, frozen string) error {
+// phase: nothing references it until the volume's write. It is created
+// held off merges (Hold): from the switch on it is Ready, and until the
+// take writes the snapshot no snapshot names it, and a hidden layer with
+// the top as its one dependant is a stream's (8.2). The hold is in the
+// object from its first version, so no merge planned from any cache can
+// take the layer of a take in progress.
+func createLayer(ctx context.Context, shared store.SharedStore, vol *crdv1alpha1.SharedVolume, plan Plan, frozen string,
+	now time.Time,
+) error {
 	want := crdv1alpha1.SharedLayerSpec{
 		SharedSpaceID:  vol.Spec.SharedSpaceID,
 		ID:             plan.Frozen,
@@ -477,6 +575,7 @@ func createLayer(ctx context.Context, shared store.SharedStore, vol *crdv1alpha1
 		VirtualSizeKib: vol.Spec.VirtualSizeKib,
 		Backing:        backing(vol),
 		Origin:         &crdv1alpha1.SharedLayerOrigin{ResourceDefinition: vol.Spec.ResourceDefinition, VolumeNumber: vol.Spec.VolumeNumber},
+		MergeHold:      takeHold(metav1.NewTime(now.Add(HoldFor))),
 	}
 
 	err := shared.SharedLayers().Create(ctx, &crdv1alpha1.SharedLayer{
@@ -501,7 +600,11 @@ func createLayer(ctx context.Context, shared store.SharedStore, vol *crdv1alpha1
 		return fmt.Errorf("%w: layer %s exists and is not the top of %s", ErrFailed, frozen, vol.Name)
 	}
 
-	return nil
+	// Created by an earlier pass, maybe of a controller from before the
+	// hold: it is held before the switch makes it Ready.
+	_, err = Hold(ctx, shared, frozen, now)
+
+	return err
 }
 
 // frozenLV is the LV of the top: its own, or the volume's LV for a volume
