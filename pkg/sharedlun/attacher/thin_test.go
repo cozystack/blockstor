@@ -67,6 +67,8 @@ type fakeThin struct {
 	recordPasses int
 	// records are the names Records answers.
 	records []string
+	// unserved: the device exists but no image daemon serves it.
+	unserved bool
 }
 
 func (f *fakeThin) Refuse(context.Context, string, int32) error {
@@ -126,6 +128,7 @@ func (f *fakeThin) Observe(context.Context, string, int32) (thin.Usage, error) {
 
 	usage := thin.Usage{
 		Requested: f.want, Allocated: f.allocated, Standby: f.standby, Waiting: f.waiting, Holder: f.holder,
+		Serving: f.dev.Exists && !f.standby && !f.dev.Killed && !f.unserved,
 	}
 	if f.waiting {
 		usage.WaitingSince = f.waitingSince

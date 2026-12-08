@@ -593,7 +593,8 @@ func (a *Attacher) activate(ctx context.Context, res *crdv1alpha1.Resource, sp s
 	}
 
 	// The LV of a thin volume holds its qcow2 image, never a
-	// filesystem: the thin path takes over and nothing is formatted.
+	// filesystem: the thin path takes over and formats the consumer's
+	// device once the daemon serves it (formatThin).
 	if isThin {
 		return a.keepThin(ctx, res, sp, vol, logical, vn)
 	}
@@ -961,16 +962,9 @@ func (a *Attacher) keepThin(ctx context.Context, res *crdv1alpha1.Resource, sp s
 		opened = &epoch
 	}
 
-	if !logical.Active {
-		err := a.LVM.LVActivate(ctx, sp.vgName, sp.devs, logical.Name)
-		if err != nil {
-			return fmt.Errorf("activate %s/%s: %w", sp.vgName, logical.Name, err)
-		}
-	} else if prev.RefreshedSizeKib != 0 && logical.SizeKib > prev.RefreshedSizeKib {
-		err := a.LVM.LVRefresh(ctx, sp.vgName, sp.devs, logical.Name)
-		if err != nil {
-			return fmt.Errorf("refresh %s/%s: %w", sp.vgName, logical.Name, err)
-		}
+	err := a.thinLV(ctx, sp, logical, prev.RefreshedSizeKib)
+	if err != nil {
+		return err
 	}
 
 	allocatedKib, err := a.allocated(ctx, vol)
@@ -998,6 +992,11 @@ func (a *Attacher) keepThin(ctx context.Context, res *crdv1alpha1.Resource, sp s
 		a.Log.Info("the qsd pod does not run the image", "resource", rdName, "volume", vn, "reason", usage.Blocked)
 	}
 
+	err = a.formatThin(ctx, res, vol, vn, path, &usage)
+	if err != nil {
+		return err
+	}
+
 	report := crdv1alpha1.ResourceSharedStatus{
 		VolumeNumber: vn, ObservedEpoch: epoch, State: crdv1alpha1.ResourceSharedStateActive,
 		ReleasedEpoch: prev.ReleasedEpoch, ImageOpenEpoch: opened, RefreshedSizeKib: logical.SizeKib,
@@ -1013,6 +1012,28 @@ func (a *Attacher) keepThin(ctx context.Context, res *crdv1alpha1.Resource, sp s
 		VolumeNumber: vn, StoragePool: res.Spec.StoragePool, DevicePath: path,
 		AppliedSizeKib: vol.Spec.VirtualSizeKib, AllocatedKib: logical.SizeKib,
 	})
+}
+
+// thinLV activates the writer's LV, or refreshes it when the coordinator
+// extended it past the size the writer last saw (refreshedKib).
+func (a *Attacher) thinLV(ctx context.Context, sp space, logical vg.LVInfo, refreshedKib int64) error {
+	if !logical.Active {
+		err := a.LVM.LVActivate(ctx, sp.vgName, sp.devs, logical.Name)
+		if err != nil {
+			return fmt.Errorf("activate %s/%s: %w", sp.vgName, logical.Name, err)
+		}
+
+		return nil
+	}
+
+	if refreshedKib != 0 && logical.SizeKib > refreshedKib {
+		err := a.LVM.LVRefresh(ctx, sp.vgName, sp.devs, logical.Name)
+		if err != nil {
+			return fmt.Errorf("refresh %s/%s: %w", sp.vgName, logical.Name, err)
+		}
+	}
+
+	return nil
 }
 
 // ceilKib is bytes in KiB, rounded up.

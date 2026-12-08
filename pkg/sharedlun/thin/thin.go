@@ -114,6 +114,11 @@ type Usage struct {
 	Blocked string
 	// Standby: the node has the consumer's device without the image.
 	Standby bool
+	// Serving: the image daemon runs under the permit behind the
+	// consumer's device, which exists, and nothing blocks the volume or
+	// holds a call on its device. Only then does a write to the device
+	// reach the image.
+	Serving bool
 	// Waiting: requests wait on the standby device for the image (9.2).
 	Waiting bool
 	// WaitingSince is when they started to wait; zero while none do.
@@ -191,6 +196,8 @@ func (e *Exporter) Observe(ctx context.Context, rdName string, vn int32) (Usage,
 
 	usage := Usage{
 		Allocated: st.Highest, Blocked: st.Blocked, Standby: st.Kind == supervisor.KindStandby, Waiting: st.Waiting,
+		Serving: st.Kind == supervisor.KindImage && st.Running && st.Permit && st.DevicePath != "" &&
+			st.Blocked == "" && st.Stuck == "",
 	}
 	if st.Requested > st.LVSize {
 		usage.Requested = st.Requested

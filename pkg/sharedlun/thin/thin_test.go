@@ -277,6 +277,45 @@ func TestObserveAndDevice(t *testing.T) {
 	}
 }
 
+// The volume is serving only while its image daemon runs under the
+// permit behind a device that exists and nothing blocks it: the format
+// of a filesystem volume writes through the device only then.
+func TestObserveServing(t *testing.T) {
+	t.Parallel()
+
+	serving := supervisor.Status{
+		Name: name, Kind: supervisor.KindImage, Running: true, Permit: true, DevicePath: "/dev/mapper/bs-pvc-1_00000",
+	}
+
+	for label, tc := range map[string]struct {
+		mutate func(st *supervisor.Status)
+		want   bool
+	}{
+		"serving":           {mutate: func(*supervisor.Status) {}, want: true},
+		"standby":           {mutate: func(st *supervisor.Status) { st.Kind = supervisor.KindStandby }},
+		"teardown":          {mutate: func(st *supervisor.Status) { st.Kind = supervisor.KindTeardown }},
+		"daemon not up":     {mutate: func(st *supervisor.Status) { st.Running = false }},
+		"no permit":         {mutate: func(st *supervisor.Status) { st.Permit = false }},
+		"no device":         {mutate: func(st *supervisor.Status) { st.DevicePath = "" }},
+		"blocked":           {mutate: func(st *supervisor.Status) { st.Blocked = "WaitingForSpace" }},
+		"device call stuck": {mutate: func(st *supervisor.Status) { st.Stuck = "suspend since 12:00" }},
+	} {
+		t.Run(label, func(t *testing.T) {
+			t.Parallel()
+
+			exp, p := setup(t)
+			st := serving
+			tc.mutate(&st)
+			p.status[name] = st
+
+			usage, err := exp.Observe(t.Context(), "pvc-1", 0)
+			if err != nil || usage.Serving != tc.want {
+				t.Fatalf("usage %+v %v, want serving %v", usage, err, tc.want)
+			}
+		})
+	}
+}
+
 // QN8: the pod's holder state and waiting time reach the satellite, and
 // Refuse goes to the volume's device.
 func TestObserveHolderAndRefuse(t *testing.T) {
