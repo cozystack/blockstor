@@ -233,8 +233,10 @@ func sharedRequeue(result attacher.Result) time.Duration {
 }
 
 // deleteShared lets a replica of a shared pool go once nothing of it is
-// mapped and its node is in no volume's attach.nodes. The LV stays: it
-// goes only with its SharedVolume (D12).
+// mapped and its node is in no volume's attach.nodes or attach.releasing:
+// the controller drains a release on the report this replica carries, so
+// the replica stays until it has. The LV stays: it goes only with its
+// SharedVolume (D12).
 func (r *ResourceReconciler) deleteShared(ctx context.Context, res *blockstoriov1alpha1.Resource) (ctrl.Result, error) {
 	result, err := sharedAttacher(r.Client, &r.Config).Sync(ctx, res)
 	if err != nil {

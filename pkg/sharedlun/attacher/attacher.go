@@ -113,8 +113,10 @@ type Thin interface {
 // Result says what the caller does next.
 type Result struct {
 	// Released is true once nothing of the replica is mapped and its
-	// node is in no volume's attach.nodes: a replica being deleted may
-	// then drop its finalizer.
+	// node is in no volume's attach.nodes or attach.releasing: a replica
+	// being deleted may then drop its finalizer. Its release is drained
+	// from attach.releasing only on its report, so the replica stays
+	// until the controller has read it.
 	Released bool
 	// Requeue is when to look again: Poll, or thin.Poll while a thin
 	// volume is mapped here and its writes need watching (6.3).
@@ -353,7 +355,12 @@ func (a *Attacher) syncVolume(ctx context.Context, res *crdv1alpha1.Resource, sp
 
 	epoch := vol.Spec.Attach.Epoch
 	member := attach.InNodes(&vol.Spec.Attach, a.Node)
-	state.released = !member
+	// A node in attach.releasing is out of nodes, but its entry drains
+	// only on the release its replica reports; a replica that went
+	// before the controller read that report would take it along, and
+	// on a space with persistent reservations nothing else drains the
+	// entry, so the LV would stay forever (D36).
+	state.released = !member && !attach.Releasing(&vol.Spec.Attach, a.Node)
 
 	// The coordinator of the space maps an LV it creates; on its own
 	// node that mapping is its work, not an attachment (D23).
