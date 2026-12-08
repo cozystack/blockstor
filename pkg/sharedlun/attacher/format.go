@@ -31,7 +31,9 @@ import (
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	"github.com/cozystack/blockstor/pkg/effectiveprops"
 	"github.com/cozystack/blockstor/pkg/naming"
+	"github.com/cozystack/blockstor/pkg/sharedlun/thin"
 	"github.com/cozystack/blockstor/pkg/sharedlun/vg"
+	"github.com/cozystack/blockstor/pkg/store"
 )
 
 // Runner runs a command on the node; storage.Exec is one.
@@ -69,10 +71,14 @@ const (
 // format is the counterpart for a shared volume of the auto-mkfs a local
 // STORAGE-only volume gets (runStorageOnlyMkfs): a volume that carries
 // FileSystem/Type is formatted once, before its device is first reported,
-// so linstor-csi finds a filesystem to mount.
+// so linstor-csi finds a filesystem to mount. A raw volume is formatted
+// on its LV, while nobody has the LV open; a qcow2 volume on its
+// consumer's device (formatThin).
 //
 // One node formats, and only once:
 //
+//   - only a volume created empty: never one restored or cloned from a
+//     snapshot, whose definition carries the restore marker;
 //   - only the node that holds the volume alone, with nobody letting go,
 //     and while the device is not open. A second consumer is never the
 //     first holder and never formats;
@@ -85,11 +91,54 @@ const (
 func (a *Attacher) format(ctx context.Context, res *crdv1alpha1.Resource, sp space, vol *crdv1alpha1.SharedVolume,
 	logical vg.LVInfo, vn int32,
 ) error {
-	if !a.mayFormat(res, vol, logical) {
+	if logical.Open {
 		return nil
 	}
 
-	fsProps, err := a.fileSystems(ctx, res)
+	return a.formatDevice(ctx, res, vol, vn, "/dev/"+sp.vgName+"/"+logical.Name)
+}
+
+// formatThin is format for a qcow2 volume. Its LV holds the image and
+// is always open, by the daemon; the filesystem belongs on the consumer's
+// device, the export of the image, and mkfs writes through the daemon
+// into the image, which grows under the growth loop like any write. So
+// it formats only on the writer, while the image daemon serves the device
+// under the permit (thin.Usage.Serving) and nobody has the device open.
+//
+// As for a raw volume, the device is reported only once it carries its
+// filesystem: only a replica that has not reported the device Active
+// formats, and a failed format leaves the intent in place, so the next
+// pass takes the image again and retries it.
+func (a *Attacher) formatThin(ctx context.Context, res *crdv1alpha1.Resource, vol *crdv1alpha1.SharedVolume,
+	vn int32, device string, usage *thin.Usage,
+) error {
+	if sharedOf(res, vn).State == crdv1alpha1.ResourceSharedStateActive || !usage.Serving || usage.Standby ||
+		!naming.Same(vol.Spec.Attach.WriterNode, a.Node) || !a.mayFormat(res, vol) {
+		return nil
+	}
+
+	dev, err := a.Thin.Device(ctx, res.Spec.ResourceDefinitionName, vn)
+	if err != nil {
+		return fmt.Errorf("inspect the device of %s/%d: %w", res.Spec.ResourceDefinitionName, vn, err)
+	}
+
+	if !dev.Exists || dev.Open || dev.Killed {
+		return nil
+	}
+
+	return a.formatDevice(ctx, res, vol, vn, device)
+}
+
+// formatDevice is the part of format common to both formats: device is
+// what the consumer will mount.
+func (a *Attacher) formatDevice(ctx context.Context, res *crdv1alpha1.Resource, vol *crdv1alpha1.SharedVolume,
+	vn int32, device string,
+) error {
+	if !a.mayFormat(res, vol) {
+		return nil
+	}
+
+	fsProps, createdEmpty, err := a.fileSystems(ctx, res)
 	if err != nil {
 		return err
 	}
@@ -97,7 +146,7 @@ func (a *Attacher) format(ctx context.Context, res *crdv1alpha1.Resource, sp spa
 	props := fsProps[vn]
 	fsType := strings.TrimSpace(props[fsTypeProp])
 
-	if fsType == "" {
+	if fsType == "" || !createdEmpty {
 		return nil
 	}
 
@@ -105,8 +154,6 @@ func (a *Attacher) format(ctx context.Context, res *crdv1alpha1.Resource, sp spa
 	if err != nil || done {
 		return err
 	}
-
-	device := "/dev/" + sp.vgName + "/" + logical.Name
 
 	switch a.probe(ctx, device) {
 	case probedFilesystem:
@@ -132,10 +179,10 @@ func (a *Attacher) format(ctx context.Context, res *crdv1alpha1.Resource, sp spa
 }
 
 // mayFormat is the first half of format's rule: an attacher that can run
-// commands, a device nobody has open, this node the sole holder, and a
-// replica not yet marked.
-func (a *Attacher) mayFormat(res *crdv1alpha1.Resource, vol *crdv1alpha1.SharedVolume, logical vg.LVInfo) bool {
-	return a.Exec != nil && !logical.Open && soleHolder(&vol.Spec.Attach, a.Node) &&
+// commands, this node the sole holder, and a replica not yet marked.
+// Whether the device is open is the caller's to check.
+func (a *Attacher) mayFormat(res *crdv1alpha1.Resource, vol *crdv1alpha1.SharedVolume) bool {
+	return a.Exec != nil && soleHolder(&vol.Spec.Attach, a.Node) &&
 		!apimeta.IsStatusConditionTrue(res.Status.Conditions, crdv1alpha1.ConditionFilesystemFormatted)
 }
 
@@ -161,21 +208,25 @@ func soleHolder(cur *crdv1alpha1.SharedVolumeAttach, node string) bool {
 }
 
 // fileSystems resolves FileSystem/* per volume over the definition, its
-// group and the replica, as the local apply chain does.
-func (a *Attacher) fileSystems(ctx context.Context, res *crdv1alpha1.Resource) (map[int32]map[string]string, error) {
+// group and the replica, as the local apply chain does. The second
+// result says that the definition was created empty: a restore or a
+// clone carries the restore marker, and its volumes hold the
+// snapshot's bytes, which are never formatted over.
+func (a *Attacher) fileSystems(ctx context.Context, res *crdv1alpha1.Resource,
+) (map[int32]map[string]string, bool, error) {
 	var rd crdv1alpha1.ResourceDefinition
 
 	err := a.Reader.Get(ctx, client.ObjectKey{Name: naming.Key(res.Spec.ResourceDefinitionName)}, &rd)
 	if err != nil {
-		return nil, fmt.Errorf("get definition %s: %w", res.Spec.ResourceDefinitionName, err)
+		return nil, false, fmt.Errorf("get definition %s: %w", res.Spec.ResourceDefinitionName, err)
 	}
 
 	props, err := effectiveprops.VolumeFileSystemProps(ctx, a.Reader, res, &rd)
 	if err != nil {
-		return nil, fmt.Errorf("resolve the filesystem of %s: %w", res.Spec.ResourceDefinitionName, err)
+		return nil, false, fmt.Errorf("resolve the filesystem of %s: %w", res.Spec.ResourceDefinitionName, err)
 	}
 
-	return props, nil
+	return props, rd.Spec.Props[store.RestoreFromSnapshotProp] == "", nil
 }
 
 // formattedElsewhere reports, on a direct read, whether a replica of the

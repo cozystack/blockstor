@@ -63,6 +63,8 @@ type fakeThin struct {
 	// standbyErr is the pod's answer to a standby: a call that failed
 	// or timed out.
 	standbyErr error
+	// unserved: the device exists but no image daemon serves it.
+	unserved bool
 }
 
 func (f *fakeThin) Refuse(context.Context, string, int32) error {
@@ -122,6 +124,7 @@ func (f *fakeThin) Observe(context.Context, string, int32) (thin.Usage, error) {
 
 	usage := thin.Usage{
 		Requested: f.want, Allocated: f.allocated, Standby: f.standby, Waiting: f.waiting, Holder: f.holder,
+		Serving: f.dev.Exists && !f.standby && !f.dev.Killed && !f.unserved,
 	}
 	if f.waiting {
 		usage.WaitingSince = f.waitingSince
