@@ -136,7 +136,8 @@ type Usage struct {
 	// Serving: the image daemon runs under the permit behind the
 	// consumer's device, which exists, and nothing blocks the volume or
 	// holds a call on its device. Only then does a write to the device
-	// reach the image.
+	// reach the image. Which image it reaches is Graph's to say: Serving
+	// does not confirm that the daemon runs the recorded graph.
 	Serving bool
 	// Waiting: requests wait on the standby device for the image (9.2).
 	Waiting bool
