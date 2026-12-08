@@ -474,13 +474,7 @@ func (a *Attacher) syncVolume(ctx context.Context, res *crdv1alpha1.Resource, sp
 	}
 
 	epoch := vol.Spec.Attach.Epoch
-	member := attach.InNodes(&vol.Spec.Attach, a.Node)
-	// A node in attach.releasing is out of nodes, but its entry drains
-	// only on the release its replica reports; a replica that went
-	// before the controller read that report would take it along, and
-	// on a space with persistent reservations nothing else drains the
-	// entry, so the LV would stay forever (D36).
-	state.released = !member && !attach.Releasing(&vol.Spec.Attach, a.Node)
+	state.released = outOf(&vol.Spec.Attach, a.Node)
 
 	// The coordinator of the space maps an LV it creates; on its own
 	// node that mapping is its work, not an attachment (D23).
@@ -540,6 +534,16 @@ func (a *Attacher) syncKept(ctx context.Context, res *crdv1alpha1.Resource, sp *
 	state.released = state.released && confirmed
 
 	return state, err
+}
+
+// outOf reports whether node is in neither attach.nodes nor
+// attach.releasing. A node in attach.releasing is out of nodes, but its
+// entry drains only on the release its replica reports; a replica that
+// went before the controller read that report would take it along, and
+// on a space with persistent reservations nothing else drains the
+// entry, so the LV would stay forever (D36).
+func outOf(cur *crdv1alpha1.SharedVolumeAttach, node string) bool {
+	return !attach.InNodes(cur, node) && !attach.Releasing(cur, node)
 }
 
 // syncNoVolume handles a mapping no SharedVolume permits: the direct
