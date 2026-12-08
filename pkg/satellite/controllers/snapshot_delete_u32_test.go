@@ -76,16 +76,16 @@ func TestU32_SnapshotDeleteIdempotentRetryUntilBackingGone(t *testing.T) {
 
 	fx := storage.NewFakeExec()
 	// Apply seed: parent volume lvs returns empty so CreateVolume runs.
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/ccu3-u32_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/ccu3-u32_00000",
 		storage.FakeResponse{Stdout: []byte("")})
 	// Snapshot LV exists, so lvremove fires (the busy probe is the
 	// existence pre-check; the snapshot is on disk and held busy).
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/ccu3-u32_snap_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/ccu3-u32_snap_00000",
 		storage.FakeResponse{Stdout: []byte("ccu3-u32_snap_00000\n")})
 
 	// PASS 1: lvremove fails — backing transiently busy (e.g. a consumer
 	// still has the snapshot block device open, or an lvm metadata lock).
-	lvremoveCmd := "lvremove --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --force vg/ccu3-u32_snap_00000"
+	lvremoveCmd := "lvremove --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --force vg/ccu3-u32_snap_00000"
 	fx.Expect(lvremoveCmd, storage.FakeResponse{
 		Err: errors.New("logical volume vg/ccu3-u32_snap_00000 in use"),
 	})

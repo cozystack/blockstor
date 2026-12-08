@@ -34,7 +34,7 @@ import (
 // volume on the registered LVM-thin pool ends up calling lvcreate.
 func TestApplyCreatesVolumeViaProvider(t *testing.T) {
 	fx := storage.NewFakeExec()
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-1_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-1_00000",
 		storage.FakeResponse{Stdout: []byte("")})
 
 	thin := lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "tp"}, fx)
@@ -62,7 +62,7 @@ func TestApplyCreatesVolumeViaProvider(t *testing.T) {
 	if !slices.Contains(fx.CommandLines(),
 		// 1 GiB of data plus the internal metadata for 15 peer slots,
 		// in KiB: LVM rounds it up to a whole extent, as LINSTOR does.
-		"lvcreate --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --thin --virtualsize 1049096k --name pvc-1_00000 vg/tp") {
+		"lvcreate --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --thin --virtualsize 1049096k --name pvc-1_00000 vg/tp") {
 		t.Errorf("expected lvcreate; got %v", fx.CommandLines())
 	}
 }
@@ -136,9 +136,9 @@ func TestApplyDisklessSkipsStorage(t *testing.T) {
 // every input gets a result, regardless of individual outcome.
 func TestApplyHandlesMultipleResources(t *testing.T) {
 	fx := storage.NewFakeExec()
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-1_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-1_00000",
 		storage.FakeResponse{Stdout: []byte("")})
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-2_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-2_00000",
 		storage.FakeResponse{Stdout: []byte("")})
 
 	thin := lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "tp"}, fx)

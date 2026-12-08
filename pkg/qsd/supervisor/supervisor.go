@@ -130,6 +130,9 @@ var (
 
 	// errGone: the actor ended before it took the request.
 	errGone = errors.New("qsd: the volume's actor ended")
+
+	// errNotExited: a daemon asked to quit has not exited yet.
+	errNotExited = errors.New("qsd: the daemon has not exited")
 )
 
 // Volume kinds as GET /v1/daemons shows them.
@@ -1939,9 +1942,15 @@ func (v *volume) quit(ctx context.Context) {
 	v.quitOrKill(ctx)
 }
 
-// quitOrKill is quit, and reports whether the daemon had to be killed:
-// then requests it had in flight are left in its reconnect log, and the
-// next daemon on the device resubmits them.
+// quitOrKill is quit, and reports whether the daemon ended without
+// completing its requests: then those it had in flight are left in its
+// reconnect log, and the next daemon on the device resubmits them. That
+// is a daemon killed here because it did not quit, and also one that
+// died by other means while or before it was asked to quit: the stall
+// check's kill, the OOM killer, a crash. A quit that meets such a dead
+// daemon ends in a closed connection, which the quit takes for success,
+// so the daemon's exit decides, not the quit's answer, and not the order
+// in which the exit and the quit came.
 func (v *volume) quitOrKill(ctx context.Context) bool {
 	if v.handle == nil {
 		return false
@@ -1957,9 +1966,27 @@ func (v *volume) quitOrKill(ctx context.Context) bool {
 		killed = true
 	}
 
+	exit := exitOf(v.handle)
+	if !killed && exit != nil {
+		v.sup.logInfo("the daemon did not end by its quit", "volume", v.rec.Spec.Name, "exit", exit)
+
+		killed = true
+	}
+
 	v.handle, v.ready = nil, false
 
 	return killed
+}
+
+// exitOf is how a daemon that was asked to quit ended; one that has not
+// ended yet counts as not ended by its quit.
+func exitOf(h Handle) error {
+	select {
+	case <-h.Exited():
+		return h.ExitErr() //nolint:wrapcheck // reported as it is
+	default:
+		return errNotExited
+	}
 }
 
 // handOut gives the volume to the peer that asked for it (5.6): the

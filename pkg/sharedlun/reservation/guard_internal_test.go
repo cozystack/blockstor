@@ -28,10 +28,10 @@ import (
 	"time"
 )
 
-// stuckWait is the guard's wait in these tests. It applies to the paths
-// that answer too, so it is long enough for a healthy command of the fake
-// under -race on a loaded machine; a stuck command would hold forever
-// without the guard, so any bound proves it is left behind.
+// stuckWait is the wait of the guards these tests make themselves, not
+// the fake target's. Only a command that does not return reaches it; one
+// would hold forever without the guard, so any bound proves it is left
+// behind. The fake target's guard gives a command up as it blocks.
 const stuckWait = time.Second
 
 // stuckMap is node-b on a map over sdc and sdd, registered on both, with
@@ -40,7 +40,6 @@ func stuckMap(t *testing.T) (*FakeTarget, Multipath, func()) {
 	t.Helper()
 
 	target := NewFakeTarget()
-	target.Guard.Wait = stuckWait
 	target.Multipath = map[string][]string{"node-a": {"sda"}, "node-b": {"sdc", "sdd"}}
 
 	a, err := target.Opener("node-a").Open("")
@@ -176,15 +175,9 @@ func TestAStuckPathIsLeftOut(t *testing.T) {
 	kb := Key("node-b", 1)
 	sent := target.Sent("node-b/sdd register")
 
-	start := time.Now()
-
 	err := mp.Register(kb, kb)
 	if err != nil {
 		t.Fatalf("want the check decided by the path that answered, got %v", err)
-	}
-
-	if took := time.Since(start); took > 3*stuckWait {
-		t.Fatalf("the check waited %v for a stuck path", took)
 	}
 
 	if !target.Guard.Stuck("node-b/sdd") {

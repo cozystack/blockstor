@@ -218,6 +218,7 @@ type qemuHandle struct {
 }
 
 func (h qemuHandle) Exited() <-chan struct{}             { return h.exited }
+func (qemuHandle) ExitErr() error                        { return nil }
 func (h qemuHandle) QMP() QMP                            { return h.cli }
 func (qemuHandle) Subscribe() (<-chan qmp.Event, func()) { return nil, func() {} }
 

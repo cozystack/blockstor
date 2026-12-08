@@ -43,7 +43,7 @@ func TestThinKind(t *testing.T) {
 func TestThinCreateVolumeIssuesLvcreate(t *testing.T) {
 	fx := storage.NewFakeExec()
 	// Idempotency check: pretend the volume does not exist yet.
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-1_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-1_00000",
 		storage.FakeResponse{Stdout: []byte("")})
 
 	p := lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "thinpool"}, fx)
@@ -57,7 +57,7 @@ func TestThinCreateVolumeIssuesLvcreate(t *testing.T) {
 		t.Fatalf("CreateVolume: %v", err)
 	}
 
-	want := "lvcreate --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --thin --virtualsize 1048576k --name pvc-1_00000 vg/thinpool"
+	want := "lvcreate --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --thin --virtualsize 1048576k --name pvc-1_00000 vg/thinpool"
 	if !slices.Contains(fx.CommandLines(), want) {
 		t.Errorf("expected %q in calls; got %v", want, fx.CommandLines())
 	}
@@ -87,7 +87,7 @@ func TestThinCreateVolumeGrossSizeRounding(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			fx := storage.NewFakeExec()
-			fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-1_00000",
+			fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-1_00000",
 				storage.FakeResponse{Stdout: []byte("")})
 
 			p := lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "thinpool"}, fx)
@@ -101,7 +101,7 @@ func TestThinCreateVolumeGrossSizeRounding(t *testing.T) {
 				t.Fatalf("CreateVolume: %v", err)
 			}
 
-			want := "lvcreate --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --thin --virtualsize " +
+			want := "lvcreate --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --thin --virtualsize " +
 				tc.wantArg + " --name pvc-1_00000 vg/thinpool"
 			if !slices.Contains(fx.CommandLines(), want) {
 				t.Errorf("size_kib=%d expected lvcreate %q; got %v",
@@ -116,7 +116,7 @@ func TestThinCreateVolumeGrossSizeRounding(t *testing.T) {
 // them safe.
 func TestThinCreateVolumeIdempotent(t *testing.T) {
 	fx := storage.NewFakeExec()
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-1_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-1_00000",
 		storage.FakeResponse{Stdout: []byte("pvc-1_00000\n")})
 
 	p := lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "thinpool"}, fx)
@@ -131,7 +131,7 @@ func TestThinCreateVolumeIdempotent(t *testing.T) {
 	}
 
 	for _, line := range fx.CommandLines() {
-		if line == "lvcreate" || (len(line) > 9 && line[:9] == "lvcreate --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } ") {
+		if line == "lvcreate" || (len(line) > 9 && line[:9] == "lvcreate --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } ") {
 			t.Errorf("idempotent CreateVolume issued lvcreate: %s", line)
 		}
 	}
@@ -141,7 +141,7 @@ func TestThinCreateVolumeIdempotent(t *testing.T) {
 func TestThinDeleteVolume(t *testing.T) {
 	fx := storage.NewFakeExec()
 	// Pretend the LV exists so Delete actually fires.
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-1_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-1_00000",
 		storage.FakeResponse{Stdout: []byte("pvc-1_00000\n")})
 
 	p := lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "thinpool"}, fx)
@@ -154,7 +154,7 @@ func TestThinDeleteVolume(t *testing.T) {
 		t.Fatalf("DeleteVolume: %v", err)
 	}
 
-	want := "lvremove --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --force vg/pvc-1_00000"
+	want := "lvremove --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --force vg/pvc-1_00000"
 	if !slices.Contains(fx.CommandLines(), want) {
 		t.Errorf("expected %q in calls; got %v", want, fx.CommandLines())
 	}
@@ -163,7 +163,7 @@ func TestThinDeleteVolume(t *testing.T) {
 // TestThinDeleteVolumeIdempotent: missing LV → swallow, no lvremove.
 func TestThinDeleteVolumeIdempotent(t *testing.T) {
 	fx := storage.NewFakeExec()
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-1_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-1_00000",
 		storage.FakeResponse{Stdout: []byte("")})
 
 	p := lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "thinpool"}, fx)
@@ -177,7 +177,7 @@ func TestThinDeleteVolumeIdempotent(t *testing.T) {
 	}
 
 	for _, line := range fx.CommandLines() {
-		if len(line) > 9 && line[:9] == "lvremove --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } " {
+		if len(line) > 9 && line[:9] == "lvremove --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } " {
 			t.Errorf("idempotent DeleteVolume issued lvremove: %s", line)
 		}
 	}
@@ -187,7 +187,7 @@ func TestThinDeleteVolumeIdempotent(t *testing.T) {
 // returns DevicePath + sizes.
 func TestThinVolumeStatusParsesLvs(t *testing.T) {
 	fx := storage.NewFakeExec()
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-1_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-1_00000",
 		storage.FakeResponse{Stdout: []byte("/dev/vg/pvc-1_00000|1048576.00\n")})
 
 	p := lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "thinpool"}, fx)
@@ -216,7 +216,7 @@ func TestThinVolumeStatusParsesLvs(t *testing.T) {
 // TestThinVolumeStatusMissing: empty lvs output → NOT_PROVISIONED.
 func TestThinVolumeStatusMissing(t *testing.T) {
 	fx := storage.NewFakeExec()
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-1_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-1_00000",
 		storage.FakeResponse{Stdout: []byte("")})
 
 	p := lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "thinpool"}, fx)
@@ -241,7 +241,7 @@ func TestThinVolumeStatusMissing(t *testing.T) {
 // TestThinPoolStatusParsesVgsLvs: PoolStatus reports free + total + can-snap.
 func TestThinPoolStatusParsesVgsLvs(t *testing.T) {
 	fx := storage.NewFakeExec()
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_size,data_percent,lv_attr --units k --nosuffix vg/thinpool",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_size,data_percent,lv_attr --units k --nosuffix vg/thinpool",
 		storage.FakeResponse{Stdout: []byte("104857600.00|25.00|twi-aotz--\n")})
 
 	p := lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "thinpool"}, fx)
@@ -282,7 +282,7 @@ func TestThinPoolStatusNearFull(t *testing.T) {
 	fx := storage.NewFakeExec()
 	// 13 GiB thinpool data LV (13631488 KiB) at 99.25% allocated —
 	// the shape `lvs --units k --nosuffix` actually emits.
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_size,data_percent,lv_attr --units k --nosuffix vg/thinpool",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_size,data_percent,lv_attr --units k --nosuffix vg/thinpool",
 		storage.FakeResponse{Stdout: []byte("13631488.00|99.25|twi-aotz--\n")})
 
 	p := lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "thinpool"}, fx)
@@ -327,7 +327,7 @@ func TestThinCreateSnapshot(t *testing.T) {
 	}
 
 	// LV layout: snapshot taken of the resource's volume 0.
-	want := "lvcreate --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --snapshot --name pvc-1_snap-1_00000 vg/pvc-1_00000"
+	want := "lvcreate --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --snapshot --name pvc-1_snap-1_00000 vg/pvc-1_00000"
 	if !slices.Contains(fx.CommandLines(), want) {
 		t.Errorf("expected %q in calls; got %v", want, fx.CommandLines())
 	}
@@ -349,10 +349,10 @@ func TestThinRestoreVolumeFromSnapshotIssuesThinSnapshotLvcreate(t *testing.T) {
 	fx := storage.NewFakeExec()
 	// Target LV not yet present → restore proceeds past the
 	// idempotency short-circuit.
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-2_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-2_00000",
 		storage.FakeResponse{Stdout: []byte("")})
 	// Source snapshot LV exists → clone source is found.
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-1_snap-1_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-1_snap-1_00000",
 		storage.FakeResponse{Stdout: []byte("  pvc-1_snap-1_00000")})
 
 	p := lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "thinpool"}, fx)
@@ -364,7 +364,7 @@ func TestThinRestoreVolumeFromSnapshotIssuesThinSnapshotLvcreate(t *testing.T) {
 		t.Fatalf("RestoreVolumeFromSnapshot: %v", err)
 	}
 
-	want := "lvcreate --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --snapshot --setactivationskip n --activate y --name pvc-2_00000 vg/pvc-1_snap-1_00000"
+	want := "lvcreate --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --snapshot --setactivationskip n --activate y --name pvc-2_00000 vg/pvc-1_snap-1_00000"
 	if !slices.Contains(fx.CommandLines(), want) {
 		t.Errorf("expected %q in calls; got %v", want, fx.CommandLines())
 	}
@@ -382,9 +382,9 @@ func TestThinRestoreVolumeFromSnapshotIssuesThinSnapshotLvcreate(t *testing.T) {
 // TestThinExecError surfaces the wrapped exec error verbatim.
 func TestThinExecError(t *testing.T) {
 	fx := storage.NewFakeExec()
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-1_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-1_00000",
 		storage.FakeResponse{Stdout: []byte("")}) // not exists
-	fx.Expect("lvcreate --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --thin --virtualsize 1048576k --name pvc-1_00000 vg/thinpool",
+	fx.Expect("lvcreate --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --thin --virtualsize 1048576k --name pvc-1_00000 vg/thinpool",
 		storage.FakeResponse{Err: errLVCreateFailed})
 
 	p := lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "thinpool"}, fx)
@@ -403,7 +403,7 @@ var errLVCreateFailed = errors.New("lvcreate: insufficient free space")
 
 // TestThinResizeVolumeIssuesLvextend pins the lvextend command shape.
 // CSI ControllerExpandVolume → REST PUT → reconciler ResizeVolume,
-// so the wire-visible behaviour is "lvextend --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --size <newKiB>k
+// so the wire-visible behaviour is "lvextend --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --size <newKiB>k
 // vg/lv". Refactors that change the args will fail loudly here.
 func TestThinResizeVolumeIssuesLvextend(t *testing.T) {
 	fx := storage.NewFakeExec()
@@ -421,7 +421,7 @@ func TestThinResizeVolumeIssuesLvextend(t *testing.T) {
 	// Bug 305: the udev-less activation section shares the SINGLE
 	// `--config` that also carries the device filter — a repeated
 	// `--config` is rejected by the LVM CLI.
-	want := "lvextend --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } activation { udev_sync=0 udev_rules=0 } --size 2097152k vg/pvc-1_00000"
+	want := "lvextend --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } activation { udev_sync=0 udev_rules=0 } --size 2097152k vg/pvc-1_00000"
 	if !slices.Contains(fx.CommandLines(), want) {
 		t.Errorf("expected %q; got %v", want, fx.CommandLines())
 	}
@@ -434,7 +434,7 @@ func TestThinDeleteSnapshot(t *testing.T) {
 	fx := storage.NewFakeExec()
 	// Pretend the snapshot LV exists so DeleteSnapshot actually
 	// proceeds past the missing-LV idempotency short-circuit.
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-1_snap-1_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-1_snap-1_00000",
 		storage.FakeResponse{Stdout: []byte("pvc-1_snap-1_00000\n")})
 
 	p := lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "tp"}, fx)
@@ -447,7 +447,7 @@ func TestThinDeleteSnapshot(t *testing.T) {
 		t.Fatalf("DeleteSnapshot: %v", err)
 	}
 
-	want := "lvremove --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --force vg/pvc-1_snap-1_00000"
+	want := "lvremove --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --force vg/pvc-1_snap-1_00000"
 	if !slices.Contains(fx.CommandLines(), want) {
 		t.Errorf("expected %q; got %v", want, fx.CommandLines())
 	}
@@ -462,7 +462,7 @@ func TestThinDeleteSnapshot(t *testing.T) {
 // "pool absent" signal that flips Status.PoolMissing=true.
 func TestThinPoolStatusEmptyOutput(t *testing.T) {
 	fx := storage.NewFakeExec()
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_size,data_percent,lv_attr --units k --nosuffix vg/missing",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_size,data_percent,lv_attr --units k --nosuffix vg/missing",
 		storage.FakeResponse{Stdout: []byte("")})
 
 	p := lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "missing"}, fx)
@@ -482,7 +482,7 @@ func TestThinPoolStatusEmptyOutput(t *testing.T) {
 // error, not a slice-out-of-bounds panic.
 func TestThinPoolStatusBadColumns(t *testing.T) {
 	fx := storage.NewFakeExec()
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_size,data_percent,lv_attr --units k --nosuffix vg/tp",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_size,data_percent,lv_attr --units k --nosuffix vg/tp",
 		storage.FakeResponse{Stdout: []byte("only-one-col\n")})
 
 	p := lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "tp"}, fx)
@@ -499,7 +499,7 @@ func TestThinPoolStatusBadColumns(t *testing.T) {
 // panic on float coercion.
 func TestThinPoolStatusBadDataPercent(t *testing.T) {
 	fx := storage.NewFakeExec()
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_size,data_percent,lv_attr --units k --nosuffix vg/tp",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_size,data_percent,lv_attr --units k --nosuffix vg/tp",
 		storage.FakeResponse{Stdout: []byte("104857600.00|inactive|twi-aotz--\n")})
 
 	p := lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "tp"}, fx)
@@ -518,7 +518,7 @@ func TestThinPoolStatusBadDataPercent(t *testing.T) {
 // (which previously sat at 75%).
 func TestThinPoolStatusGarbageFromLvs(t *testing.T) {
 	fx := storage.NewFakeExec()
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_size,data_percent,lv_attr --units k --nosuffix vg/thinpool",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_size,data_percent,lv_attr --units k --nosuffix vg/thinpool",
 		storage.FakeResponse{Stdout: []byte("not-a-number|25.00|twi-aotz--\n")})
 
 	p := lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "thinpool"}, fx)
@@ -530,10 +530,10 @@ func TestThinPoolStatusGarbageFromLvs(t *testing.T) {
 }
 
 // TestThinCreateSnapshotErrorWraps: lvcreate -s failure must
-// surface with the "lvcreate --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } -s" wrap keyword for operator grep.
+// surface with the "lvcreate --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } -s" wrap keyword for operator grep.
 func TestThinCreateSnapshotErrorWraps(t *testing.T) {
 	fx := storage.NewFakeExec()
-	fx.Expect("lvcreate --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --snapshot --name pvc-1_snap-1_00000 vg/pvc-1_00000",
+	fx.Expect("lvcreate --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --snapshot --name pvc-1_snap-1_00000 vg/pvc-1_00000",
 		storage.FakeResponse{Err: errLVMCmdFailed})
 
 	p := lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "thinpool"}, fx)
@@ -552,14 +552,14 @@ func TestThinCreateSnapshotErrorWraps(t *testing.T) {
 }
 
 // TestThinDeleteSnapshotErrorWraps: lvremove on a snapshot LV must
-// surface with the "lvremove --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } -f" wrap keyword.
+// surface with the "lvremove --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } -f" wrap keyword.
 func TestThinDeleteSnapshotErrorWraps(t *testing.T) {
 	fx := storage.NewFakeExec()
 	// Snapshot LV exists so DeleteSnapshot proceeds past the
 	// missing-LV idempotency short-circuit and actually fires lvremove.
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-1_snap-1_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-1_snap-1_00000",
 		storage.FakeResponse{Stdout: []byte("pvc-1_snap-1_00000\n")})
-	fx.Expect("lvremove --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --force vg/pvc-1_snap-1_00000",
+	fx.Expect("lvremove --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --force vg/pvc-1_snap-1_00000",
 		storage.FakeResponse{Err: errLVMCmdFailed})
 
 	p := lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "thinpool"}, fx)
