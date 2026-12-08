@@ -146,8 +146,9 @@ func TestSharedReplicaGoesToTheAttacher(t *testing.T) {
 	}
 }
 
-// 8.1, D13: a replica being deleted keeps its finalizer while its node is
-// in attach.nodes or the device is open, and lets go once it is unmapped.
+// 8.1, D13, D36: a replica being deleted keeps its finalizer while its
+// node is in attach.nodes or the device is open, and, once unmapped and
+// reported, until the controller drained its release on that report.
 // The LV stays (D12).
 func TestSharedReplicaDeleteWaitsForTheRelease(t *testing.T) {
 	t.Parallel()
@@ -188,6 +189,16 @@ func TestSharedReplicaDeleteWaitsForTheRelease(t *testing.T) {
 
 	lv.Open = false
 	lvm.SetLV(&lv)
+	reconcileShared(t, r)
+
+	if err := r.Get(t.Context(), client.ObjectKey{Name: "pvc-s.node-a"}, &res); err != nil {
+		t.Fatalf("let go before the release drained: %v", err)
+	}
+
+	_ = r.Get(t.Context(), client.ObjectKey{Name: "pvc-s-00000"}, &vol)
+	vol.Spec.Attach = blockstoriov1alpha1.SharedVolumeAttach{Epoch: 3}
+	_ = r.Update(t.Context(), &vol)
+
 	reconcileShared(t, r)
 
 	if err := r.Get(t.Context(), client.ObjectKey{Name: "pvc-s.node-a"}, &res); !apierrors.IsNotFound(err) {

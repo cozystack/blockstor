@@ -137,9 +137,18 @@ func release(t *testing.T, e *env) {
 		t.Fatal(err)
 	}
 
+	// D36: the release is reported, and the replica stays until the
+	// controller drained it.
 	result, err := e.sync(t)
+	if got := sharedOf(e.replica(t, self)); err != nil || result.Released || got.ReleasedEpoch != 4 {
+		t.Fatalf("release: %+v %+v %v", result, got, err)
+	}
+
+	e.drain(t)
+
+	result, err = e.sync(t)
 	if err != nil || !result.Released {
-		t.Fatalf("release: %+v %v", result, err)
+		t.Fatalf("drained: %+v %v", result, err)
 	}
 }
 

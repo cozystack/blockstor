@@ -159,8 +159,8 @@ func TestSyncReleaseUnmapsTheChain(t *testing.T) {
 	_ = e.cli.Update(t.Context(), &vol)
 
 	result, err := e.sync(t)
-	if err != nil || !result.Released {
-		t.Fatalf("release: %+v %v", result, err)
+	if err != nil || result.Released {
+		t.Fatalf("release, still in releasing (D36): %+v %v", result, err)
 	}
 
 	top := commandIndex(e.lvm, "lvchange -an "+layer.LVName(topC))

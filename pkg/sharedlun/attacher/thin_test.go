@@ -448,9 +448,11 @@ func TestSyncThinReleases(t *testing.T) {
 
 	fake.dev.Open = false
 
+	// D36: released and reported, the replica stays until the
+	// controller drained the release on that report.
 	result, err = e.sync(t)
-	if err != nil || !result.Released {
-		t.Fatalf("release: %+v %v", result, err)
+	if err != nil || result.Released {
+		t.Fatalf("release, still in releasing: %+v %v", result, err)
 	}
 
 	if !fake.lvActiveAtClose || !called(e.lvm, "lvchange -an") {
@@ -464,6 +466,13 @@ func TestSyncThinReleases(t *testing.T) {
 	// The allocation outlives the release: the next writer needs it.
 	if got := sharedOf(e.replica(t, self)); got.AllocatedKib != 3<<20 {
 		t.Fatalf("allocation lost with the release: %+v", got)
+	}
+
+	e.drain(t)
+
+	result, err = e.sync(t)
+	if err != nil || !result.Released {
+		t.Fatalf("drained: %+v %v", result, err)
 	}
 }
 

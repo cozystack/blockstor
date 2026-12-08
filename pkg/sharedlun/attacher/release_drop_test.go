@@ -58,6 +58,19 @@ func releasing(t *testing.T, e *env) {
 	}
 }
 
+// drainedAndReleased: once the controller drained the reported release,
+// the replica counts as released (D36).
+func drainedAndReleased(t *testing.T, e *env) {
+	t.Helper()
+
+	e.drain(t)
+
+	result, err := e.sync(t)
+	if err != nil || !result.Released {
+		t.Fatalf("drained: %+v %v", result, err)
+	}
+}
+
 // Review r3 M2: a release cut short after the top went does not confirm
 // on the next pass while the chain is still mapped; that pass unmaps the
 // chain first.
@@ -89,9 +102,11 @@ func TestAnInterruptedReleaseUnmapsTheChainBeforeItConfirms(t *testing.T) {
 		t.Fatalf("the release was confirmed with the chain mapped: %+v %+v", result, sharedOf(e.replica(t, self)))
 	}
 
-	if got := sharedOf(e.replica(t, self)); !result.Released || got.ReleasedEpoch != 4 {
+	if got := sharedOf(e.replica(t, self)); got.ReleasedEpoch != 4 {
 		t.Fatalf("not released once the chain went: %+v %+v", result, got)
 	}
+
+	drainedAndReleased(t, e)
 }
 
 // Review r3 MINOR 1: a release does not confirm while a layer the volume
@@ -122,9 +137,11 @@ func TestAReleaseWaitsForALayerItDropped(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if got := sharedOf(e.replica(t, self)); !result.Released || got.ReleasedEpoch != 4 {
+	if got := sharedOf(e.replica(t, self)); got.ReleasedEpoch != 4 {
 		t.Fatalf("not released once the layer closed: %+v %+v", result, got)
 	}
+
+	drainedAndReleased(t, e)
 
 	if lv, _ := e.lvm.LV(layer.LVName(layerD)); lv.Active {
 		t.Fatalf("the dropped layer is still mapped: %v", e.lvm.Commands())
