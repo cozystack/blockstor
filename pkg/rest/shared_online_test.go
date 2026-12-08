@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -127,7 +128,7 @@ func TestSharedSnapshotOfSeveralRunningVolumes(t *testing.T) {
 
 // S24, review r1 MINOR 15: an entry of a batch refused FAIL_IN_USE
 // refuses the batch, so no sibling waits in a cut for a volume that
-// never stages: nothing of the batch is written.
+// never stages: the refusal comes before any write of the batch.
 func TestABatchWithARefusedSharedEntryWritesNothing(t *testing.T) {
 	st := seedQcow2Definition(t, runningOn("n1"))
 	addRunningVolume(t, st)
@@ -161,7 +162,9 @@ func TestABatchWithARefusedSharedEntryWritesNothing(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	base, stop := startServerWithStore(t, st)
+	creates := &atomic.Int32{}
+
+	base, stop := startServerWithStore(t, countingSnapshotsStore{InMemory: st, creates: creates})
 	defer stop()
 
 	code, body := sharedCall(t, http.MethodPost, base+"/v1/actions/snapshot/multi",
@@ -171,6 +174,10 @@ func TestABatchWithARefusedSharedEntryWritesNothing(t *testing.T) {
 	if code < http.StatusBadRequest || json.Unmarshal([]byte(body), &rcs) != nil || len(rcs) == 0 ||
 		rcs[0].RetCode&apiCallRcFailInUse != apiCallRcFailInUse || !strings.Contains(rcs[0].Message, "pvc-w/m1") {
 		t.Fatalf("batch: %d %s", code, body)
+	}
+
+	if n := creates.Load(); n != 0 {
+		t.Errorf("the refused batch wrote %d snapshots", n)
 	}
 
 	for _, rd := range []string{"pvc-q", "pvc-w"} {

@@ -228,32 +228,21 @@ func (s *Server) prepareMulti(ctx context.Context, entries []multiSnapshotCreate
 
 // createMulti writes the checked snapshots of a batch. A write refused
 // by the store, a snapshot created meanwhile under the same name or a
-// store error, or a shared entry its volumes refuse, deletes the
-// snapshots this batch already wrote, so the batch still leaves none.
+// store error, deletes the snapshots this batch already wrote, so the
+// batch still leaves none.
 func (s *Server) createMulti(ctx context.Context, entries []multiSnapshotCreateEntry, snaps []apiv1.Snapshot,
 ) ([]snapshotRef, []apiv1.APICallRc) {
 	created := make([]snapshotRef, 0, len(snaps))
 
 	for i := range snaps {
-		var refusal *apiv1.APICallRc
+		err := s.Store.Snapshots().Create(ctx, &snaps[i])
+		if err == nil {
+			created = append(created, snapshotRef{rd: snaps[i].ResourceName, name: snaps[i].Name})
 
-		if snaps[i].SharedSpaceID != "" {
-			refusal = s.sharedMultiRefusal(ctx, &entries[i], &snaps[i])
+			continue
 		}
 
-		if refusal == nil {
-			err := s.Store.Snapshots().Create(ctx, &snaps[i])
-			if err == nil {
-				created = append(created, snapshotRef{rd: snaps[i].ResourceName, name: snaps[i].Name})
-
-				continue
-			}
-
-			rc := multiSnapshotEntryErr(&entries[i], err)
-			refusal = &rc
-		}
-
-		return nil, append([]apiv1.APICallRc{*refusal}, s.undoMulti(ctx, created)...)
+		return nil, append([]apiv1.APICallRc{multiSnapshotEntryErr(&entries[i], err)}, s.undoMulti(ctx, created)...)
 	}
 
 	return created, nil
@@ -376,6 +365,13 @@ func (s *Server) prepareOneFromMulti(
 
 	if space != "" {
 		prepareSharedFromMulti(&snap, space, cut)
+
+		// A shared entry its volumes refuse refuses the batch here,
+		// before any write: a sibling written first would wait in the
+		// cut for a volume that never stages.
+		if rc := s.sharedMultiRefusal(ctx, entry, &snap); rc != nil {
+			return apiv1.Snapshot{}, rc
+		}
 	} else {
 		if rc, refused := s.multiSharedRefusal(ctx, entry); refused {
 			return apiv1.Snapshot{}, &rc
