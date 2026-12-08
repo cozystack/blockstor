@@ -598,7 +598,9 @@ func completeRecords(ctx context.Context, shared store.SharedStore, layers map[s
 		return nil
 	}
 
-	if first, ok := layers[recs[0].Layer]; !ok || !m.Holds(first.Spec.Merge, recs[0].Role) {
+	// Object names come from the store as written: the map is keyed by
+	// them, as heldLayers keys it.
+	if rec := recs[0]; layers[rec.Layer] == nil || !m.Holds(layers[rec.Layer].Spec.Merge, rec.Role) {
 		return nil
 	}
 
