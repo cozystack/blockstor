@@ -103,12 +103,12 @@ func TestAnOldMixedCaseReplicaIsSnapshottedUnderItsCRName(t *testing.T) {
 		}
 
 		if !slices.ContainsFunc(fx.CommandLines(), func(c string) bool {
-			return c == "lvcreate --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --snapshot --name pvc-mix_snap-1_00000 vg/pvc-mix_00000"
+			return c == "lvcreate --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --snapshot --name pvc-mix_snap-1_00000 vg/pvc-mix_00000"
 		}) {
 			t.Errorf("snapshot row %s: no lvcreate of pvc-mix_snap-1_00000 from vg/pvc-mix_00000; commands %v", snapSpelling, fx.CommandLines())
 		}
 
-		fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-mix_snap-1_00000",
+		fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-mix_snap-1_00000",
 			storage.FakeResponse{Stdout: []byte("pvc-mix_snap-1_00000\n")})
 
 		if err := cli.Delete(t.Context(), &got); err != nil {
@@ -172,7 +172,7 @@ func TestAnOldMixedCaseReplicaIsTornDownUnderItsCRName(t *testing.T) {
 			t.Fatalf("%s: runApply: %v", name, err)
 		}
 
-		fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-mix_00000",
+		fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-mix_00000",
 			storage.FakeResponse{Stdout: []byte("pvc-mix_00000\n")})
 
 		var live blockstoriov1alpha1.Resource

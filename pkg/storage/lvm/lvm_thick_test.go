@@ -43,7 +43,7 @@ func TestThickKind(t *testing.T) {
 // /dev symlinks.
 func TestThickCreateVolumeIssuesLvcreate(t *testing.T) {
 	fx := storage.NewFakeExec()
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg",
 		storage.FakeResponse{Stdout: []byte("")})
 
 	p := lvm.NewThick(lvm.ThickConfig{VolumeGroup: "vg"}, fx)
@@ -59,7 +59,7 @@ func TestThickCreateVolumeIssuesLvcreate(t *testing.T) {
 
 	// Bug 305: device filter + udev-less activation ride in ONE
 	// `--config` string (LVM rejects a repeated `--config`).
-	want := "lvcreate --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } activation { udev_sync=0 udev_rules=0 } --size 1048576k --name pvc-1_00000.bsnew -Wn -Zn vg"
+	want := "lvcreate --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } activation { udev_sync=0 udev_rules=0 } --size 1048576k --name pvc-1_00000.bsnew -Wn -Zn vg"
 	if !slices.Contains(fx.CommandLines(), want) {
 		t.Errorf("expected %q in calls; got %v", want, fx.CommandLines())
 	}
@@ -68,7 +68,7 @@ func TestThickCreateVolumeIssuesLvcreate(t *testing.T) {
 // TestThickCreateVolumeIdempotent: existing LV → no lvcreate.
 func TestThickCreateVolumeIdempotent(t *testing.T) {
 	fx := storage.NewFakeExec()
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg",
 		storage.FakeResponse{Stdout: []byte("pvc-1_00000\n")})
 
 	p := lvm.NewThick(lvm.ThickConfig{VolumeGroup: "vg"}, fx)
@@ -83,7 +83,7 @@ func TestThickCreateVolumeIdempotent(t *testing.T) {
 	}
 
 	for _, line := range fx.CommandLines() {
-		if line == "lvcreate" || (len(line) > 9 && line[:9] == "lvcreate --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } ") {
+		if line == "lvcreate" || (len(line) > 9 && line[:9] == "lvcreate --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } ") {
 			t.Errorf("idempotent CreateVolume issued lvcreate: %s", line)
 		}
 	}
@@ -105,7 +105,7 @@ func TestThickResizeVolumeIssuesLvextend(t *testing.T) {
 
 	// Bug 305: single `--config` carrying both the device filter and
 	// the udev-less activation section.
-	want := "lvextend --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } activation { udev_sync=0 udev_rules=0 } --size 2097152k vg/pvc-1_00000"
+	want := "lvextend --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } activation { udev_sync=0 udev_rules=0 } --size 2097152k vg/pvc-1_00000"
 	if !slices.Contains(fx.CommandLines(), want) {
 		t.Errorf("expected %q; got %v", want, fx.CommandLines())
 	}
@@ -114,7 +114,7 @@ func TestThickResizeVolumeIssuesLvextend(t *testing.T) {
 // TestThickDeleteVolume: lvremove --force.
 func TestThickDeleteVolume(t *testing.T) {
 	fx := storage.NewFakeExec()
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-1_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-1_00000",
 		storage.FakeResponse{Stdout: []byte("pvc-1_00000\n")})
 
 	p := lvm.NewThick(lvm.ThickConfig{VolumeGroup: "vg"}, fx)
@@ -127,7 +127,7 @@ func TestThickDeleteVolume(t *testing.T) {
 		t.Fatalf("DeleteVolume: %v", err)
 	}
 
-	want := "lvremove --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --force vg/pvc-1_00000"
+	want := "lvremove --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --force vg/pvc-1_00000"
 	if !slices.Contains(fx.CommandLines(), want) {
 		t.Errorf("expected %q in calls; got %v", want, fx.CommandLines())
 	}
@@ -138,7 +138,7 @@ func TestThickDeleteVolume(t *testing.T) {
 // the thin pool snapshot store).
 func TestThickPoolStatusParsesVgs(t *testing.T) {
 	fx := storage.NewFakeExec()
-	fx.Expect("vgs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o vg_size,vg_free --units k --nosuffix vg",
+	fx.Expect("vgs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o vg_size,vg_free --units k --nosuffix vg",
 		storage.FakeResponse{Stdout: []byte("104857600.00|78643200.00\n")})
 
 	p := lvm.NewThick(lvm.ThickConfig{VolumeGroup: "vg"}, fx)
@@ -176,7 +176,7 @@ func TestThickCreateSnapshot(t *testing.T) {
 		t.Fatalf("CreateSnapshot: %v", err)
 	}
 
-	want := "lvcreate --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --snapshot --extents 25%ORIGIN --name pvc-1_snap-1_00000 vg/pvc-1_00000"
+	want := "lvcreate --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --snapshot --extents 25%ORIGIN --name pvc-1_snap-1_00000 vg/pvc-1_00000"
 	if !slices.Contains(fx.CommandLines(), want) {
 		t.Errorf("expected %q in calls; got %v", want, fx.CommandLines())
 	}
@@ -189,7 +189,7 @@ func TestThickDeleteSnapshot(t *testing.T) {
 	fx := storage.NewFakeExec()
 	// Bug 212 added an `lvExists` pre-check — stub it so the snapshot
 	// LV is reported as present, then assert lvremove fires.
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-1_snap-1_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-1_snap-1_00000",
 		storage.FakeResponse{Stdout: []byte("pvc-1_snap-1_00000\n")})
 
 	p := lvm.NewThick(lvm.ThickConfig{VolumeGroup: "vg"}, fx)
@@ -202,7 +202,7 @@ func TestThickDeleteSnapshot(t *testing.T) {
 		t.Fatalf("DeleteSnapshot: %v", err)
 	}
 
-	want := "lvremove --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --force vg/pvc-1_snap-1_00000"
+	want := "lvremove --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --force vg/pvc-1_snap-1_00000"
 	if !slices.Contains(fx.CommandLines(), want) {
 		t.Errorf("expected %q in calls; got %v", want, fx.CommandLines())
 	}
@@ -214,7 +214,7 @@ func TestThickDeleteSnapshot(t *testing.T) {
 // exists at provisioned size.
 func TestThickVolumeStatusViaLVS(t *testing.T) {
 	fx := storage.NewFakeExec()
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-1_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-1_00000",
 		storage.FakeResponse{Stdout: []byte("/dev/vg/pvc-1_00000|1024.00\n")})
 
 	thick := lvm.NewThick(lvm.ThickConfig{VolumeGroup: "vg"}, fx)
@@ -248,7 +248,7 @@ func TestThickVolumeStatusViaLVS(t *testing.T) {
 func TestThickDeleteVolumeMissingIsNoop(t *testing.T) {
 	fx := storage.NewFakeExec()
 	// lvExists path: lvs returns empty (no such LV).
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-1_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-1_00000",
 		storage.FakeResponse{Stdout: []byte("")})
 
 	p := lvm.NewThick(lvm.ThickConfig{VolumeGroup: "vg"}, fx)
@@ -262,8 +262,8 @@ func TestThickDeleteVolumeMissingIsNoop(t *testing.T) {
 	}
 
 	for _, cmd := range fx.CommandLines() {
-		if cmd == "lvremove --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --force vg/pvc-1_00000" {
-			t.Errorf("lvremove --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } ran despite missing LV: %v", fx.CommandLines())
+		if cmd == "lvremove --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --force vg/pvc-1_00000" {
+			t.Errorf("lvremove --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } ran despite missing LV: %v", fx.CommandLines())
 		}
 	}
 }
@@ -274,7 +274,7 @@ func TestThickDeleteVolumeMissingIsNoop(t *testing.T) {
 // placer's roll-up).
 func TestThickPoolStatusMissingVG(t *testing.T) {
 	fx := storage.NewFakeExec()
-	fx.Expect("vgs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o vg_size,vg_free --units k --nosuffix ghost-vg",
+	fx.Expect("vgs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o vg_size,vg_free --units k --nosuffix ghost-vg",
 		storage.FakeResponse{Stdout: []byte("")})
 
 	p := lvm.NewThick(lvm.ThickConfig{VolumeGroup: "ghost-vg"}, fx)
@@ -290,11 +290,11 @@ func TestThickPoolStatusMissingVG(t *testing.T) {
 }
 
 // TestThickCreateSnapshotErrorWraps: lvcreate --snapshot failure
-// must surface with the "lvcreate --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --snapshot" wrap keyword for
+// must surface with the "lvcreate --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --snapshot" wrap keyword for
 // operator grep.
 func TestThickCreateSnapshotErrorWraps(t *testing.T) {
 	fx := storage.NewFakeExec()
-	fx.Expect("lvcreate --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --snapshot --extents 25%ORIGIN --name pvc-1_snap-1_00000 vg/pvc-1_00000",
+	fx.Expect("lvcreate --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --snapshot --extents 25%ORIGIN --name pvc-1_snap-1_00000 vg/pvc-1_00000",
 		storage.FakeResponse{Err: errLVMCmdFailed})
 
 	p := lvm.NewThick(lvm.ThickConfig{VolumeGroup: "vg"}, fx)
@@ -313,15 +313,15 @@ func TestThickCreateSnapshotErrorWraps(t *testing.T) {
 }
 
 // TestThickDeleteSnapshotErrorWraps: lvremove on a snapshot LV must
-// surface with the "lvremove --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } -f" wrap keyword.
+// surface with the "lvremove --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } -f" wrap keyword.
 func TestThickDeleteSnapshotErrorWraps(t *testing.T) {
 	fx := storage.NewFakeExec()
 	// Bug 212: pre-check must report the snapshot LV as present so we
 	// reach lvremove. The fail-then-wrap contract applies only to
 	// non-not-found errors.
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-1_snap-1_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-1_snap-1_00000",
 		storage.FakeResponse{Stdout: []byte("pvc-1_snap-1_00000\n")})
-	fx.Expect("lvremove --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --force vg/pvc-1_snap-1_00000",
+	fx.Expect("lvremove --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --force vg/pvc-1_snap-1_00000",
 		storage.FakeResponse{Err: errLVMCmdFailed})
 
 	p := lvm.NewThick(lvm.ThickConfig{VolumeGroup: "vg"}, fx)
@@ -347,7 +347,7 @@ var errLVMCmdFailed = errors.New("lvm: command failed")
 // error rather than crash or report zero.
 func TestThickVolumeStatusGarbageFromLVS(t *testing.T) {
 	fx := storage.NewFakeExec()
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-1_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-1_00000",
 		storage.FakeResponse{Stdout: []byte("/dev/vg/pvc-1_00000|not-a-number\n")})
 
 	thick := lvm.NewThick(lvm.ThickConfig{VolumeGroup: "vg"}, fx)
@@ -367,7 +367,7 @@ func TestThickVolumeStatusGarbageFromLVS(t *testing.T) {
 // out rather than silently misparse.
 func TestThickVolumeStatusUnexpectedColumnsFromLVS(t *testing.T) {
 	fx := storage.NewFakeExec()
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-1_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-1_00000",
 		storage.FakeResponse{Stdout: []byte("only-one-column-no-pipe\n")})
 
 	thick := lvm.NewThick(lvm.ThickConfig{VolumeGroup: "vg"}, fx)

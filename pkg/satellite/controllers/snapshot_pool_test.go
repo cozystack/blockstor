@@ -248,7 +248,7 @@ func TestSnapshotTakeRecordsItsPoolWithReady(t *testing.T) {
 		Build()
 
 	fx := storage.NewFakeExec()
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-1_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-1_00000",
 		storage.FakeResponse{Stdout: []byte("")})
 
 	reconciler := &controllers.SnapshotReconciler{

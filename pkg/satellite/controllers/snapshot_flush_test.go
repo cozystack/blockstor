@@ -115,14 +115,14 @@ func TestSnapshotReconcileFlushesBackingDeviceBeforeCreate(t *testing.T) {
 	// shape that volumeStatusViaLVS uses. Stub a real LV row so
 	// VolumeStatus returns a non-empty DevicePath and the flush
 	// branch fires.
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-1_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-1_00000",
 		storage.FakeResponse{Stdout: []byte("/dev/vg/pvc-1_00000|1048576\n")})
 	// Apply-seed lvs (lv_name-only shape) lands during
 	// seedThinResource. Stub empty so CreateVolume fires there.
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-1_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-1_00000",
 		storage.FakeResponse{Stdout: []byte("")})
 	// Provider.CreateSnapshot path.
-	fx.Expect("lvcreate --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --snapshot --name pvc-1_snap-1_00000 vg/pvc-1_00000",
+	fx.Expect("lvcreate --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --snapshot --name pvc-1_snap-1_00000 vg/pvc-1_00000",
 		storage.FakeResponse{Stdout: []byte("")})
 
 	rec := seedThinResourceWithExec(t, fx, "pvc-1", "thin1")
@@ -154,7 +154,7 @@ func TestSnapshotReconcileFlushesBackingDeviceBeforeCreate(t *testing.T) {
 
 	// And the lvcreate snapshot MUST still fire (flush is in
 	// front of CreateSnapshot, not in lieu of).
-	wantCreate := "lvcreate --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --snapshot --name pvc-1_snap-1_00000 vg/pvc-1_00000"
+	wantCreate := "lvcreate --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --snapshot --name pvc-1_snap-1_00000 vg/pvc-1_00000"
 	if !slices.Contains(cmds, wantCreate) {
 		t.Errorf("missing %q in calls: %v", wantCreate, cmds)
 	}

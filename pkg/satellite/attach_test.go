@@ -65,8 +65,8 @@ func TestAttachLVMThickIssuesPvAndVgCreate(t *testing.T) {
 
 	// Must contain pvcreate followed by vgcreate, both with the
 	// LVM filter (lvm.Args) prepended.
-	wantPv := "pvcreate --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --force --yes /dev/disk/by-id/wwn-X"
-	wantVg := "vgcreate --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --force --yes vg-thick /dev/disk/by-id/wwn-X"
+	wantPv := "pvcreate --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --force --yes /dev/disk/by-id/wwn-X"
+	wantVg := "vgcreate --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --force --yes vg-thick /dev/disk/by-id/wwn-X"
 
 	if !slices.Contains(calls, wantPv) {
 		t.Errorf("missing pvcreate in calls: %v", calls)
@@ -105,7 +105,7 @@ func TestAttachLVMThinIssuesThinpoolLvcreate(t *testing.T) {
 		t.Errorf("ThinPool prop: got %+v", res.Props)
 	}
 
-	want := "lvcreate --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --type thin-pool --extents 100%FREE --name thinpool0 vg-thin"
+	want := "lvcreate --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --type thin-pool --extents 100%FREE --name thinpool0 vg-thin"
 	if !slices.Contains(fx.CommandLines(), want) {
 		t.Errorf("missing thinpool lvcreate; calls=%v", fx.CommandLines())
 	}
@@ -410,7 +410,7 @@ func TestAttachExtendsExistingVG(t *testing.T) {
 
 	fx := storage.NewFakeExec()
 	// vgs probe → pool exists.
-	probe := "vgs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o vg_name vg"
+	probe := "vgs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o vg_name vg"
 	fx.Expect(probe, storage.FakeResponse{Stdout: []byte("  vg\n")})
 
 	dev := &apiv1.PhysicalDevice{
@@ -435,8 +435,8 @@ func TestAttachExtendsExistingVG(t *testing.T) {
 		}
 	}
 
-	wantPv := "pvcreate --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --force --yes /dev/sdb"
-	wantExtend := "vgextend --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --force --yes vg /dev/sdb"
+	wantPv := "pvcreate --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --force --yes /dev/sdb"
+	wantExtend := "vgextend --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --force --yes vg /dev/sdb"
 
 	if !slices.Contains(calls, wantPv) {
 		t.Errorf("Bug 337: missing pvcreate in calls: %v", calls)
@@ -455,7 +455,7 @@ func TestAttachExtendsExistingVGThin(t *testing.T) {
 	t.Parallel()
 
 	fx := storage.NewFakeExec()
-	probe := "vgs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o vg_name vg"
+	probe := "vgs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o vg_name vg"
 	fx.Expect(probe, storage.FakeResponse{Stdout: []byte("  vg\n")})
 
 	dev := &apiv1.PhysicalDevice{
@@ -485,7 +485,7 @@ func TestAttachExtendsExistingVGThin(t *testing.T) {
 		}
 	}
 
-	wantExtend := "vgextend --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --force --yes vg /dev/sdb"
+	wantExtend := "vgextend --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --force --yes vg /dev/sdb"
 	if !slices.Contains(calls, wantExtend) {
 		t.Errorf("Bug 337: missing vgextend in calls: %v", calls)
 	}
@@ -688,9 +688,9 @@ func TestAttachPVMemberDeviceIsIdempotent(t *testing.T) {
 	t.Parallel()
 
 	fx := storage.NewFakeExec()
-	probe := "vgs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o vg_name vg"
+	probe := "vgs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o vg_name vg"
 	fx.Expect(probe, storage.FakeResponse{Stdout: []byte("  vg\n")})
-	pvsProbe := "pvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o pv_name,vg_name"
+	pvsProbe := "pvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --devices /dev/sda --noheadings -o pv_name,vg_name"
 	fx.Expect(pvsProbe, storage.FakeResponse{Stdout: []byte("  /dev/sda vg\n")})
 
 	dev := &apiv1.PhysicalDevice{

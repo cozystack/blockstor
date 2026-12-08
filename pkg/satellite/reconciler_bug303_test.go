@@ -58,9 +58,9 @@ func TestBug319CreateMDBeforeAdjustOnDisklessToDiskfulFlip(t *testing.T) {
 	fx := storage.NewFakeExec()
 
 	// Pre-stage the lvs probes the storage provider runs.
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-bug303_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-bug303_00000",
 		storage.FakeResponse{Stdout: []byte("")})
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-bug303_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-bug303_00000",
 		storage.FakeResponse{Stdout: []byte("/dev/vg/pvc-bug303_00000|1048576\n")})
 
 	// Kernel state probes: `drbdsetup status` returns a multi-line
@@ -236,9 +236,9 @@ func TestBug303NoAttachWhenKernelAlreadyDiskful(t *testing.T) {
 	dir := t.TempDir()
 	fx := storage.NewFakeExec()
 
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-bug303-up_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-bug303-up_00000",
 		storage.FakeResponse{Stdout: []byte("pvc-bug303-up_00000\n")})
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-bug303-up_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-bug303-up_00000",
 		storage.FakeResponse{Stdout: []byte("/dev/vg/pvc-bug303-up_00000|1048576\n")})
 
 	// Kernel state: already diskful UpToDate — the post-conversion
@@ -319,9 +319,9 @@ func TestApplyDRBDRunsCreateMdOnDisklessToDiskfulFlip(t *testing.T) {
 	dir := t.TempDir()
 	fx := storage.NewFakeExec()
 
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-bug319_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-bug319_00000",
 		storage.FakeResponse{Stdout: []byte("")})
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-bug319_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-bug319_00000",
 		storage.FakeResponse{Stdout: []byte("/dev/vg/pvc-bug319_00000|1048576\n")})
 
 	// Kernel reports intentional-Diskless — the shape after the

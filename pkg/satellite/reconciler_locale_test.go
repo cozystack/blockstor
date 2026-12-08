@@ -58,11 +58,11 @@ func TestApplyLUKSOpenAlreadyExistsNonEnglishLocale(t *testing.T) {
 	fx := storage.NewFakeExec()
 
 	fx.Expect(
-		"lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } "+
+		"lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } "+
 			"--noheadings -o lv_name vg/pvc-luks-de_00000",
 		storage.FakeResponse{Stdout: []byte("pvc-luks-de_00000\n")})
 	fx.Expect(
-		"lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } "+
+		"lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } "+
 			"--noheadings --separator | -o lv_path,lv_size --units k --nosuffix "+
 			"vg/pvc-luks-de_00000",
 		storage.FakeResponse{Stdout: []byte("/dev/vg/pvc-luks-de_00000|1048576\n")})

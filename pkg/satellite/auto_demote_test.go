@@ -49,7 +49,7 @@ func demoteFixture(t *testing.T) (*satellite.Reconciler, *storage.FakeExec, []*i
 
 	dir := t.TempDir()
 	fx := storage.NewFakeExec()
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-demote_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-demote_00000",
 		storage.FakeResponse{Stdout: []byte("")})
 	expectBlankMkfsTarget(fx, "/dev/drbd1000")
 
@@ -86,9 +86,9 @@ func steadyApply(t *testing.T, rec *satellite.Reconciler, fx *storage.FakeExec, 
 	t.Helper()
 
 	fx.Reset()
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-demote_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-demote_00000",
 		storage.FakeResponse{Stdout: []byte("pvc-demote_00000\n")})
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-demote_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-demote_00000",
 		storage.FakeResponse{Stdout: []byte("/dev/vg/pvc-demote_00000|1048576\n")})
 
 	results, err := rec.Apply(t.Context(), dr)
