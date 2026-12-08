@@ -5,6 +5,7 @@ package supervisor_test
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/cozystack/blockstor/pkg/qsd/qmp"
 )
@@ -41,6 +42,12 @@ func (q *fakeQMP) BlockCommit(_ context.Context, job *qmp.CommitJob) error {
 
 	if q.job != nil || q.nodes[job.TopNode] == nil || q.nodes[job.TopNode].backing != job.BaseNode {
 		return errFake
+	}
+
+	// QEMU reopens the base's qcow2 node read-write by itself, but not
+	// a protocol node added on its own (Z2).
+	if base := q.nodes[job.BaseNode]; base == nil || q.nodes[base.file].ro {
+		return fmt.Errorf("block node is read-only: %w", errFake)
 	}
 
 	q.job = &fakeJob{kind: "commit", device: job.Device, top: job.TopNode, base: job.BaseNode, status: qmp.JobRunning}
@@ -177,12 +184,93 @@ func (q *fakeQMP) completeJob(failure string) {
 	case "stream":
 		q.nodes[j.device].backing = j.base
 	case "commit":
+		// The header of the image above the top is rewritten at the
+		// end; one opened read-only fails the job after the copy.
+		for _, n := range q.nodes {
+			if n.backing == j.top && (n.ro || q.nodes[n.file].ro) {
+				j.err = "Block node is read-only"
+
+				return
+			}
+		}
+
 		for _, n := range q.nodes {
 			if n.backing == j.top {
 				n.backing = j.base
 			}
 		}
 	}
+}
+
+// BlockdevReopen models QEMU's: every node named exists with the driver,
+// the file and the backing it has, each given in full; the reopen of all
+// of them changes their read-only flag, or nothing when one is refused.
+func (q *fakeQMP) BlockdevReopen(_ context.Context, options []map[string]any) error {
+	q.w.mu.Lock()
+	defer q.w.mu.Unlock()
+
+	q.w.reopens = append(q.w.reopens, options)
+
+	names := make([]string, 0, len(options))
+	for _, opt := range options {
+		name, _ := opt["node-name"].(string)
+		ro, _ := opt["read-only"].(bool)
+		names = append(names, fmt.Sprintf("%s:ro=%t", name, ro))
+	}
+
+	q.w.log("blockdev-reopen " + strings.Join(names, " "))
+
+	set := map[*fakeNode]bool{}
+
+	for _, opt := range options {
+		node, ro, err := q.reopened(opt)
+		if err != nil {
+			return err
+		}
+
+		if (!ro && q.w.refuseWritable) || (ro && q.w.refuseReadOnly) {
+			return fmt.Errorf("could not reopen %v: %w", opt["node-name"], errFake)
+		}
+
+		set[node] = ro
+	}
+
+	for node, ro := range set {
+		node.ro = ro
+	}
+
+	return nil
+}
+
+// reopened checks the options of one node of a reopen against the node.
+func (q *fakeQMP) reopened(opt map[string]any) (*fakeNode, bool, error) {
+	name, _ := opt["node-name"].(string)
+	driver, _ := opt["driver"].(string)
+	ro, _ := opt["read-only"].(bool)
+
+	node := q.nodes[name]
+	if node == nil || node.driver != driver {
+		return nil, false, fmt.Errorf("no node %s of driver %s: %w", name, driver, errFake)
+	}
+
+	if driver != "qcow2" {
+		if opt["filename"] != node.file {
+			return nil, false, fmt.Errorf("cannot change the filename of %s: %w", name, errFake)
+		}
+
+		return node, ro, nil
+	}
+
+	backing, given := opt["backing"]
+	if !given {
+		return nil, false, fmt.Errorf("backing is missing for %s: %w", name, errFake)
+	}
+
+	if want, _ := backing.(string); opt["file"] != node.file || want != node.backing {
+		return nil, false, fmt.Errorf("the children of %s differ: %w", name, errFake)
+	}
+
+	return node, ro, nil
 }
 
 // stopJob is QEMU's on-error stop: the job pauses at an I/O error.

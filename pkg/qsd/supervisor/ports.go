@@ -56,6 +56,7 @@ type QMP interface {
 	BlockdevAdd(ctx context.Context, opts any) error
 	BlockdevSnapshot(ctx context.Context, node, overlay string) error
 	BlockdevDel(ctx context.Context, node string) error
+	BlockdevReopen(ctx context.Context, options []map[string]any) error
 	QueryBlockExports(ctx context.Context) ([]qmp.BlockExportInfo, error)
 	QueryNamedBlockNodes(ctx context.Context) ([]qmp.BlockNode, error)
 }

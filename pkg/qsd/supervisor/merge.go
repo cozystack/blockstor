@@ -92,6 +92,10 @@ type mergeRun struct {
 	// stoppedAt is the size of the job's target LV when QEMU stopped the
 	// job at an I/O error; the job is resumed once the LV grew.
 	stoppedAt int64
+	// writable are the frozen layers the merge reopened read-write in
+	// the daemon, by id: a commit's base and the frozen layer above its
+	// top. They are reopened read-only once the job ends.
+	writable []string
 }
 
 // fail records that the merge failed, and why.
@@ -245,10 +249,7 @@ func (v *volume) startMerge(ctx context.Context, running *liveGraph, want *Merge
 	case want.Kind == MergeCommit && (i+1 >= len(running.spec.Backing) || running.spec.Backing[i+1].ID != want.Into):
 		err = errors.Wrapf(errNoMerge, "%s is not the layer right above %s", want.Into, want.Layer)
 	case want.Kind == MergeCommit:
-		err = monitor.BlockCommit(ctx, &qmp.CommitJob{
-			JobID: mergeJob, Device: running.format, TopNode: running.layers[i+1].format,
-			BaseNode: running.layers[i].format, OnError: qmp.OnErrorStop, AutoDismiss: false,
-		})
+		err = v.startCommit(ctx, running, i)
 	default:
 		err = errors.Wrapf(errNoMerge, "kind %q", want.Kind)
 	}
@@ -256,12 +257,129 @@ func (v *volume) startMerge(ctx context.Context, running *liveGraph, want *Merge
 	if err != nil {
 		run.fail(err.Error())
 
-		return errors.Wrapf(err, "qsd: start the merge of %s", v.rec.Spec.Name)
+		return errors.Wrapf(errors.Join(err, v.sealMerge(ctx, running)), "qsd: start the merge of %s", v.rec.Spec.Name)
 	}
 
 	v.sup.logChange("started a merge", "volume", v.rec.Spec.Name, "kind", want.Kind, "layer", want.Layer)
 
 	return nil
+}
+
+// startCommit starts the intermediate commit of the layer right above
+// the layer at index i of the running graph into it (8.2). The daemon
+// opened both frozen layers the commit writes read-only, protocol node
+// and qcow2 node: its base H, and the frozen layer O above the
+// committed one, whose header the commit rewrites at its end. QEMU
+// reopens the base read-write by itself only through the children that
+// inherit its options, and a protocol node added on its own is not one,
+// so the commit would fail with "Block node is read-only" (Z2). Both
+// layers are reopened read-write first, with the options they were
+// opened with, once the coordinator made their LVs writable and this
+// node refreshed its mappings (S5); a reopen of a mapping that is still
+// read-only fails, and the merge is started again later. A top over the
+// committed layer is writable already. The layers are reopened
+// read-only when the job ends (sealMerge).
+func (v *volume) startCommit(ctx context.Context, running *liveGraph, i int) error {
+	written := []string{running.spec.Backing[i].ID}
+	if i+2 < len(running.spec.Backing) {
+		written = append(written, running.spec.Backing[i+2].ID)
+	}
+
+	// Recorded before the reopen: one whose answer was lost may have
+	// taken, and a reopen read-only of a layer that is still read-only
+	// changes nothing.
+	v.merge.writable = written
+
+	err := reopenLayers(ctx, running, written, false)
+	if err != nil {
+		return errors.Wrap(err, "qsd: reopen the commit's layers read-write")
+	}
+
+	return errors.WithStack(running.handle.QMP().BlockCommit(ctx, &qmp.CommitJob{
+		JobID: mergeJob, Device: running.format, TopNode: running.layers[i+1].format,
+		BaseNode: running.layers[i].format, OnError: qmp.OnErrorStop, AutoDismiss: false,
+	}))
+}
+
+// reopenLayers reopens the nodes of the running graph's layers ids
+// read-only or read-write, in one blockdev-reopen, with the options the
+// daemon opened them with; a layer the graph no longer has is left out.
+func reopenLayers(ctx context.Context, running *liveGraph, ids []string, readOnly bool) error {
+	var options []map[string]any
+
+	for _, id := range ids {
+		if i := layerIndex(&running.spec, id); i >= 0 {
+			options = append(options, layerOptions(running, i, readOnly)...)
+		}
+	}
+
+	if len(options) == 0 {
+		return nil
+	}
+
+	return errors.WithStack(running.handle.QMP().BlockdevReopen(ctx, options))
+}
+
+// layerOptions are the complete options of the nodes of the layer at
+// index i of the running graph, read-only as readOnly says, over the
+// layer under it as it runs now. A layer the daemon was started over
+// has the nodes of daemon.LayerNodes; one a switch froze keeps the
+// names and the options of the top it was (S4).
+func layerOptions(running *liveGraph, i int, readOnly bool) []map[string]any {
+	frozen, pair := running.spec.Backing[i], running.layers[i]
+
+	var backing any
+	if i > 0 {
+		backing = running.layers[i-1].format
+	}
+
+	if pair.protocol == daemon.LayerProtocol(frozen.ID) && pair.format == daemon.LayerFormat(frozen.ID) {
+		return daemon.LayerNodes(&running.spec, frozen, backing, readOnly)
+	}
+
+	return daemon.FrozenTopNodes(&running.spec, frozen.Image, pair.protocol, pair.format, backing, readOnly)
+}
+
+// closeWritable reopens read-only the layers the merge reopened
+// read-write, as the running graph has them now.
+func (v *volume) closeWritable(ctx context.Context, running *liveGraph) error {
+	run := v.merge
+	if run == nil || len(run.writable) == 0 {
+		return nil
+	}
+
+	err := reopenLayers(ctx, running, run.writable, true)
+	if err != nil {
+		return errors.Wrapf(err, "qsd: reopen the layers of the merge of %s read-only", v.rec.Spec.Name)
+	}
+
+	run.writable = nil
+
+	return nil
+}
+
+// sealMerge reopens read-only the layers a merge that ended reopened
+// read-write. A daemon that cannot is quit: no frozen layer stays
+// writable in it (rule 1), and the daemon the converge starts on the
+// record opens every frozen layer read-only and reads the same (rule 3).
+func (v *volume) sealMerge(ctx context.Context, running *liveGraph) error {
+	err := v.closeWritable(ctx, running)
+	if err != nil {
+		v.reviveOnRecord(ctx, "the merge's layers do not reopen read-only", err)
+	}
+
+	return err
+}
+
+// reviveOnRecord quits the daemon, whose graph is not known any more;
+// the converge starts one on the record.
+func (v *volume) reviveOnRecord(ctx context.Context, why string, err error) {
+	v.sup.logInfo(why+"; restarting the daemon on the record", "volume", v.rec.Spec.Name, "err", err)
+	v.stopWatcher()
+
+	if v.quitOrKill(ctx) {
+		v.exitedUnserved = true
+	}
 }
 
 // followMerge reads the running job back and acts on its state.
@@ -278,7 +396,7 @@ func (v *volume) followMerge(ctx context.Context, running *liveGraph, want *Merg
 	if i < 0 {
 		run.fail("the job is gone")
 
-		return nil
+		return v.sealMerge(ctx, running)
 	}
 
 	job := jobs[i]
@@ -370,15 +488,17 @@ func (v *volume) concludeMerge(ctx context.Context, running *liveGraph, job *qmp
 	// A job asked to cancel may have completed before the cancel took:
 	// QEMU reports a cancelled job with an error, so a job that
 	// concluded without one changed the graph, whatever was asked.
+	// A job that ended without a change leaves the graph as it was, and
+	// a commit's layers are reopened read-only over it.
 	switch {
 	case job.Error != "":
 		run.fail(job.Error)
 
-		return nil
+		return v.sealMerge(ctx, running)
 	case job.Offset < job.Len:
 		run.fail("cancelled")
 
-		return nil
+		return v.sealMerge(ctx, running)
 	}
 
 	gone := layerIndex(&running.spec, run.status.Layer)
@@ -389,7 +509,7 @@ func (v *volume) concludeMerge(ctx context.Context, running *liveGraph, job *qmp
 	if gone < 0 {
 		run.fail("the merged layer is not in the running graph")
 
-		return nil
+		return v.sealMerge(ctx, running)
 	}
 
 	dropped := running.layers[gone]
@@ -397,7 +517,14 @@ func (v *volume) concludeMerge(ctx context.Context, running *liveGraph, job *qmp
 	running.layers = slices.Delete(slices.Clone(running.layers), gone, gone+1)
 	running.verified = false
 
-	err = errors.Join(monitor.BlockdevDel(ctx, dropped.format), monitor.BlockdevDel(ctx, dropped.protocol))
+	// A completed commit left the layer above over its base: the two are
+	// reopened read-only in that graph, before it is read back, which
+	// checks every layer read-only.
+	err = v.closeWritable(ctx, running)
+	if err == nil {
+		err = errors.Join(monitor.BlockdevDel(ctx, dropped.format), monitor.BlockdevDel(ctx, dropped.protocol))
+	}
+
 	if err == nil {
 		err = v.verifyGraph(ctx, running)
 	}
@@ -405,13 +532,7 @@ func (v *volume) concludeMerge(ctx context.Context, running *liveGraph, job *qmp
 	if err != nil {
 		// What the daemon runs is not known: a revive opens the record,
 		// which reads the same (rule 3), and the job starts again.
-		v.sup.logInfo("the merged graph does not read back; restarting the daemon on the record",
-			"volume", v.rec.Spec.Name, "err", err)
-		v.stopWatcher()
-
-		if v.quitOrKill(ctx) {
-			v.exitedUnserved = true
-		}
+		v.reviveOnRecord(ctx, "the merged graph does not read back", err)
 
 		return errors.Wrapf(err, "qsd: the merge of %s", v.rec.Spec.Name)
 	}

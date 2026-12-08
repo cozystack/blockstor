@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -196,6 +197,140 @@ func TestQEMUAStreamIsDismissedBeforeTheGraphIsRead(t *testing.T) {
 	vol.rec.Spec.Backing = vol.rec.Spec.Backing[:1]
 	if !sameGraph(&running.spec, &vol.rec.Spec.Spec) {
 		t.Fatalf("running %+v, record %+v", running.spec, vol.rec.Spec.Spec)
+	}
+}
+
+// qemuIO runs qemu-io on a qcow2 image alone, sharing it with the
+// daemon that has it open.
+func (s *qemuStand) qemuIO(path, command string, readOnly bool) {
+	s.t.Helper()
+
+	io, err := exec.LookPath("qemu-io")
+	if err != nil {
+		s.t.Skip("no qemu-io on PATH")
+	}
+
+	args := []string{"-f", "qcow2", "-c", command, path}
+	if readOnly {
+		args = append([]string{"-r", "-U"}, args...)
+	}
+
+	out, err := exec.CommandContext(s.t.Context(), io, args...).CombinedOutput()
+	if err != nil || strings.Contains(string(out), "Pattern verification failed") {
+		s.t.Fatalf("qemu-io %s %q: %v: %s", path, command, err, out)
+	}
+}
+
+// Z2, 8.2 against a real daemon: an intermediate commit on the graph as
+// the product opens it, every frozen layer read-only down to its
+// protocol node. QEMU's own reopen of the base does not reach the base's
+// protocol node, and the commit would fail at its start with "Block node
+// is read-only"; driveMerge reopens the base, and the frozen layer
+// above the committed one when there is one, read-write first. The
+// commit completes, the base alone holds what the committed layer had,
+// and every layer left is read-only again, protocol node included.
+func TestQEMUAnIntermediateCommitOnTheProductGraph(t *testing.T) {
+	const mib = 1 << 20
+
+	for _, tc := range []struct {
+		name string
+		// above: a frozen layer between the committed one and the top.
+		above bool
+		// switched: the daemon was started on the bottom layer and froze
+		// every other by a switch, so the layers keep a top's nodes.
+		switched bool
+	}{
+		{"top above", false, false},
+		{"frozen layer above", true, false},
+		{"layers a switch froze", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newQEMUStand(t)
+			layers := []daemon.Layer{{ID: "0000000a", Image: s.image("a")}, {ID: "0000000b", Image: s.image("b")}}
+
+			if tc.above {
+				layers = append(layers, daemon.Layer{ID: "0000000c", Image: s.image("c")})
+				s.qemuIO(layers[2].Image, "write -P 0x44 3M 1M", false)
+			}
+
+			s.qemuIO(layers[0].Image, "write -P 0x11 0 1M", false)
+			s.qemuIO(layers[1].Image, "write -P 0x22 1M 1M", false)
+
+			spec := daemon.Spec{
+				Name: "bsq-v", Image: s.image("t"), Size: 4 * mib, Driver: daemon.DriverFile, AIO: daemon.AIOThreads,
+				Backing: layers,
+			}
+
+			var vol *volume
+
+			if !tc.switched {
+				vol = s.start(&spec)
+			} else {
+				first := spec
+				first.Image, first.Backing = layers[0].Image, nil
+				vol = s.start(&first)
+
+				for i := 1; i <= len(layers); i++ {
+					vol.rec.Spec.Image, vol.rec.Spec.Backing = spec.Image, slices.Clone(layers[:i])
+					if i < len(layers) {
+						vol.rec.Spec.Image = layers[i].Image
+					}
+
+					if err := vol.switchTop(t.Context(), vol.live()); err != nil {
+						t.Fatalf("switch %d: %v", i, err)
+					}
+
+					if err := vol.verifyGraph(t.Context(), vol.live()); err != nil {
+						t.Fatalf("switch %d: %v", i, err)
+					}
+				}
+			}
+
+			vol.rec.Spec.Merge = &MergeSpec{Kind: MergeCommit, Layer: "0000000a", Into: "0000000b"}
+
+			for deadline := time.Now().Add(10 * time.Second); vol.mergeStatus() == nil || vol.mergeStatus().State != MergeDone; {
+				if err := vol.driveMerge(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+
+				if st := vol.mergeStatus(); st != nil && st.State == MergeFailed {
+					t.Fatalf("the commit failed: %s", st.Error)
+				}
+
+				if time.Now().After(deadline) {
+					t.Fatalf("the commit did not complete: %+v", vol.mergeStatus())
+				}
+
+				time.Sleep(20 * time.Millisecond)
+			}
+
+			nodes, err := vol.live().handle.QMP().QueryNamedBlockNodes(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			ro := map[string]bool{}
+			for _, n := range nodes {
+				ro[n.NodeName] = n.ReadOnly
+			}
+
+			if _, ok := ro[daemon.LayerFormat("0000000b")]; ok {
+				t.Fatal("the committed layer's nodes are still open")
+			}
+
+			if len(vol.live().layers) != len(layers)-1 {
+				t.Fatalf("running layers %+v", vol.live().layers)
+			}
+
+			for _, pair := range vol.live().layers {
+				if !ro[pair.protocol] || !ro[pair.format] {
+					t.Fatalf("the layer of %s is writable after the commit: %v", pair.format, ro)
+				}
+			}
+
+			s.qemuIO(layers[0].Image, "read -P 0x11 0 1M", true)
+			s.qemuIO(layers[0].Image, "read -P 0x22 1M 1M", true)
+		})
 	}
 }
 

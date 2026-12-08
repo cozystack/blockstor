@@ -105,6 +105,8 @@ func (*monitor) QueryNamedBlockNodes(context.Context) ([]qmp.BlockNode, error) {
 
 func (*monitor) BlockdevDel(context.Context, string) error { return nil }
 
+func (*monitor) BlockdevReopen(context.Context, []map[string]any) error { return nil }
+
 func (*monitor) BlockStream(context.Context, *qmp.StreamJob) error { return nil }
 
 func (*monitor) BlockCommit(context.Context, *qmp.CommitJob) error { return nil }

@@ -87,6 +87,12 @@ type world struct {
 	quitFail daemon.Kind
 	// refuseJobs makes a block job fail to start.
 	refuseJobs bool
+	// refuseWritable fails a blockdev-reopen to read-write, as QEMU
+	// does on a mapping still read-only; refuseReadOnly one back to
+	// read-only.
+	refuseWritable, refuseReadOnly bool
+	// reopens are the options of every blockdev-reopen, in order.
+	reopens [][]map[string]any
 	// cancel is how a block job takes a cancel: "" concludes it at
 	// once, cancelAborting leaves it aborting until the test concludes
 	// it, cancelTooLate finds it completed and refuses.
