@@ -143,7 +143,62 @@ func HeldMerge(volume string, layers []crdv1alpha1.SharedLayer) (*Merge, bool) {
 		}
 	}
 
+	if m.Kind == crdv1alpha1.SharedVolumeMergeCommit {
+		completeCommit(m, layers)
+	}
+
 	return m, true
+}
+
+// completeCommit names the layers of a commit whose records the list
+// does not all show: the records are taken one layer at a time, base,
+// top, above, and released in the same order, and a cache shows a
+// prefix of those writes. A top's backing is the base, and the layer
+// backed by the top is the layer above until the result is recorded.
+// The top and the layer above are named from the base only while the
+// base's record stands, when nothing has rebacked the layer above yet:
+// past the result, the layer above is backed by the base, and a top
+// named from it would be the wrong layer.
+func completeCommit(m *Merge, layers []crdv1alpha1.SharedLayer) {
+	if m.Layer == "" && m.Into != "" {
+		if i := slices.IndexFunc(layers, func(l crdv1alpha1.SharedLayer) bool { return l.Name == m.Into }); i >= 0 {
+			m.Layer = layers[i].Spec.Backing
+		}
+
+		return
+	}
+
+	if m.Layer == "" {
+		return
+	}
+
+	if m.Into == "" {
+		m.Into = backedBy(layers, m.Layer)
+	}
+
+	if m.Above == "" && m.Into != "" {
+		m.Above = backedBy(layers, m.Into)
+	}
+}
+
+// backedBy is the one layer backed by name; empty when none is, or more
+// than one.
+func backedBy(layers []crdv1alpha1.SharedLayer, name string) string {
+	found := ""
+
+	for i := range layers {
+		if layers[i].Spec.Backing != name {
+			continue
+		}
+
+		if found != "" {
+			return ""
+		}
+
+		found = layers[i].Name
+	}
+
+	return found
 }
 
 // StepMerge moves the flow of a merge whose records were taken by one
@@ -228,6 +283,18 @@ func startMerge(ctx context.Context, shared store.SharedStore, vol *crdv1alpha1.
 	}
 
 	if !rechecked(layers, m) {
+		err := completeRecords(ctx, shared, layers, m)
+		if errors.Is(err, ErrMergeWaits) {
+			state, cerr := closeRecords(ctx, shared, m, nil)
+			state.Waits = err
+
+			return state, cerr
+		}
+
+		if err != nil {
+			return MergeState{}, err
+		}
+
 		waits := Recheck(ctx, shared, m, now)
 		if errors.Is(waits, ErrMergeWaits) {
 			state, err := closeRecords(ctx, shared, m, layers)
@@ -517,9 +584,44 @@ func heldLayers(ctx context.Context, shared store.SharedStore, m *Merge) (map[st
 	return out, nil
 }
 
-// closing: the base's growth was asked closed, so the records only go.
-// A stream holds no base.
+// completeRecords takes the records of a merge whose first record, the
+// base's or the streamed layer's, stands and whose others do not all
+// stand yet: the scheduler takes them one layer at a time and may have
+// stopped between two, and a pass that saw only the first must not take
+// the merge for a failed one (S25). A merge whose first record is gone
+// is in its release, and nothing is taken again for it.
+func completeRecords(ctx context.Context, shared store.SharedStore, layers map[string]*crdv1alpha1.SharedLayer,
+	m *Merge,
+) error {
+	recs := m.Records()
+	if len(recs) == 0 {
+		return nil
+	}
+
+	if first, ok := layers[recs[0].Layer]; !ok || !m.Holds(first.Spec.Merge, recs[0].Role) {
+		return nil
+	}
+
+	all := !slices.ContainsFunc(recs, func(rec Record) bool {
+		item, ok := layers[rec.Layer]
+
+		return !ok || !m.Holds(item.Spec.Merge, rec.Role)
+	})
+	if all {
+		return nil
+	}
+
+	return TakeRecords(ctx, shared, m)
+}
+
+// closing: the base's growth was asked closed, or the merge rebuilt from
+// the tail of a release does not name its layers, so the records only
+// go. A stream holds no base.
 func closing(layers map[string]*crdv1alpha1.SharedLayer, m *Merge) bool {
+	if !m.Complete() {
+		return true
+	}
+
 	base, ok := layers[m.Layer]
 
 	return ok && m.Holds(base.Spec.Merge, crdv1alpha1.SharedLayerMergeRoleBase) && base.Spec.Merge.CloseGrowth

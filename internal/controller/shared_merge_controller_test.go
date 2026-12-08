@@ -337,3 +337,80 @@ func estimateReport(t *testing.T, cli client.Client, epoch, kib int64) {
 		t.Fatal(err)
 	}
 }
+
+// mergeAbove is the frozen layer above C in mergeDeepWorld.
+const mergeAbove = "0000000d"
+
+// mergeDeepWorld is mergeWorld with a frozen D over C in the volume's
+// chain: the commit of C into B is an intermediate one, with D as O.
+func mergeDeepWorld(t *testing.T) (client.Client, *layer.Merge) {
+	t.Helper()
+
+	cli, merge := mergeWorld(t)
+
+	above := readyLayer(mergeAbove, blockstoriov1alpha1.SharedLayerPhaseReady)
+	above.Spec.Backing = merge.Into
+
+	if err := cli.Create(t.Context(), above); err != nil {
+		t.Fatal(err)
+	}
+
+	vol := takeVolume(t, cli)
+	vol.Spec.Chain = append(vol.Spec.Chain, blockstoriov1alpha1.SharedChainEntry{
+		Layer: above.Name, ID: mergeAbove, LVName: layer.LVName(mergeAbove),
+	})
+
+	if err := cli.Update(t.Context(), &vol); err != nil {
+		t.Fatal(err)
+	}
+
+	merge.Above = above.Name
+
+	return cli, merge
+}
+
+// S25 over the controller, stand run Z5: a pass that finds only the
+// base's record of an intermediate commit, the scheduler not having
+// written the others yet, takes them, re-checks, and writes the volume's
+// spec.merge with B as the layer and C as into, rather than clearing a
+// merge it took for a failed one.
+func TestSharedMergeCompletesTheRecordsOfACommit(t *testing.T) {
+	t.Parallel()
+
+	cli, merge := mergeDeepWorld(t)
+	writerReports(t, cli, 3, takeTop)
+
+	base := mergeLayer(t, cli, mergeBase)
+	base.Spec.Merge = &blockstoriov1alpha1.SharedLayerMerge{
+		Volume: merge.Volume, Node: merge.Node, Epoch: merge.Epoch, Role: blockstoriov1alpha1.SharedLayerMergeRoleBase,
+	}
+
+	if err := cli.Update(t.Context(), &base); err != nil {
+		t.Fatal(err)
+	}
+
+	reconcileMerge(t, cli)
+
+	for _, rec := range merge.Records() {
+		got := mergeLayer(t, cli, rec.Layer[len(rec.Layer)-8:]).Spec.Merge
+		if !merge.Holds(got, rec.Role) || !got.Rechecked {
+			t.Fatalf("the record on %s: %+v", rec.Layer, got)
+		}
+	}
+
+	for _, id := range []string{mergeBase, mergeAbove} {
+		mergeLayerStatus(t, cli, id, func(s *blockstoriov1alpha1.SharedLayerStatus) {
+			s.Permission = blockstoriov1alpha1.SharedLayerPermissionReadWrite
+			s.PhysicalSizeKib = 8192
+		})
+	}
+
+	estimateReport(t, cli, 3, 8192)
+	reconcileMerge(t, cli)
+
+	vol := takeVolume(t, cli)
+	if vol.Spec.Merge == nil || vol.Spec.Merge.Kind != blockstoriov1alpha1.SharedVolumeMergeCommit ||
+		vol.Spec.Merge.Layer != mergeBase || vol.Spec.Merge.Into != mergeTop || vol.Spec.Attach.Epoch != 4 {
+		t.Fatalf("volume %+v", vol.Spec)
+	}
+}

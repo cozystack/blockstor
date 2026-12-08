@@ -61,22 +61,30 @@ type Record struct {
 	Role  crdv1alpha1.SharedLayerMergeRole
 }
 
-// Records are the layers the merge touches and their roles (S25).
+// Records are the layers the merge touches and their roles (S25), in the
+// order they are taken and released: the base, or the streamed layer,
+// first. A role whose layer a merge rebuilt from its records could not
+// name is left out, so that nothing is ever read or written under an
+// empty name.
 func (m *Merge) Records() []Record {
-	if m.Kind == crdv1alpha1.SharedVolumeMergeStream {
-		return []Record{{Layer: m.Layer, Role: crdv1alpha1.SharedLayerMergeRoleStreamed}}
-	}
-
 	out := []Record{
 		{Layer: m.Layer, Role: crdv1alpha1.SharedLayerMergeRoleBase},
 		{Layer: m.Into, Role: crdv1alpha1.SharedLayerMergeRoleTop},
+		{Layer: m.Above, Role: crdv1alpha1.SharedLayerMergeRoleAbove},
 	}
 
-	if m.Above != "" {
-		out = append(out, Record{Layer: m.Above, Role: crdv1alpha1.SharedLayerMergeRoleAbove})
+	if m.Kind == crdv1alpha1.SharedVolumeMergeStream {
+		out = []Record{{Layer: m.Layer, Role: crdv1alpha1.SharedLayerMergeRoleStreamed}}
 	}
 
-	return out
+	return slices.DeleteFunc(out, func(r Record) bool { return r.Layer == "" })
+}
+
+// Complete reports whether the merge names every layer it needs: H, and
+// C for a commit. A commit rebuilt from the tail of its records' release
+// may name neither; it is only cleared.
+func (m *Merge) Complete() bool {
+	return m.Layer != "" && (m.Kind == crdv1alpha1.SharedVolumeMergeStream || m.Into != "")
 }
 
 // Holds reports whether rec is the merge's record in role.
@@ -91,12 +99,23 @@ func (m *Merge) record(role crdv1alpha1.SharedLayerMergeRole) *crdv1alpha1.Share
 // TakeRecords writes the merge's record on every layer it touches, each
 // by compare-and-swap on an empty field (S25). A layer that carries
 // another record, or is gone, makes it undo what it wrote and return
-// ErrMergeWaits. Taking records the merge already holds changes nothing.
+// ErrMergeWaits. Taking records the merge already holds changes nothing,
+// and the undo leaves them: the controller completes the records of a
+// merge the scheduler is still taking, and neither undoes what the other
+// wrote.
 func TakeRecords(ctx context.Context, shared store.SharedStore, m *Merge) error {
+	if !m.Complete() {
+		return fmt.Errorf("%w: the merge of %s does not name its layers", ErrMergeWaits, m.Volume)
+	}
+
 	var taken []Record
 
 	for _, want := range m.Records() {
+		wrote := false
+
 		_, err := shared.SharedLayers().Update(ctx, want.Layer, func(item *crdv1alpha1.SharedLayer) (bool, error) {
+			wrote = false
+
 			switch {
 			case m.Holds(item.Spec.Merge, want.Role):
 				return false, nil
@@ -108,6 +127,7 @@ func TakeRecords(ctx context.Context, shared store.SharedStore, m *Merge) error 
 			}
 
 			item.Spec.Merge = m.record(want.Role)
+			wrote = true
 
 			return true, nil
 		})
@@ -119,7 +139,9 @@ func TakeRecords(ctx context.Context, shared store.SharedStore, m *Merge) error 
 			return errors.Join(err, release(ctx, shared, m, taken))
 		}
 
-		taken = append(taken, want)
+		if wrote {
+			taken = append(taken, want)
+		}
 	}
 
 	return nil
@@ -158,6 +180,10 @@ func release(ctx context.Context, shared store.SharedStore, m *Merge, records []
 // precondition of 8.2 again (S25); a failed one is ErrMergeWaits with
 // the reason. The plan came from the cache: only this read decides.
 func Recheck(ctx context.Context, shared store.SharedStore, m *Merge, now time.Time) error {
+	if !m.Complete() {
+		return fmt.Errorf("%w: the merge of %s does not name its layers", ErrMergeWaits, m.Volume)
+	}
+
 	vols, layers, snaps, err := readDirect(ctx, shared)
 	if err != nil {
 		return err
