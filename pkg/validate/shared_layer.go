@@ -75,6 +75,11 @@ func SharedLayerChange(old, next *v1alpha1.SharedLayerSpec) error {
 		return fmt.Errorf("%w: origin is immutable", ErrSharedLayer)
 	}
 
+	err := backingChange(old, next)
+	if err != nil {
+		return err
+	}
+
 	if old.RemoveConfirmed && !next.RemoveConfirmed {
 		return fmt.Errorf("%w: removeConfirmed cannot be cleared", ErrSharedLayer)
 	}
@@ -88,6 +93,26 @@ func SharedLayerChange(old, next *v1alpha1.SharedLayerSpec) error {
 	}
 
 	return mergeRecordChange(old.Merge, next.Merge)
+}
+
+// backingChange: a layer's backing is never cleared, and changes only
+// under the merge record that names the layer above a commit's top: the
+// result of that commit moves it from C to H (8.2). A layer with no
+// backing may be given one, the record's repair after stand run Z5.
+func backingChange(old, next *v1alpha1.SharedLayerSpec) error {
+	if old.Backing == "" || next.Backing == old.Backing {
+		return nil
+	}
+
+	if next.Backing == "" {
+		return fmt.Errorf("%w: backing cannot be cleared", ErrSharedLayer)
+	}
+
+	if old.Merge == nil || old.Merge.Role != v1alpha1.SharedLayerMergeRoleAbove {
+		return fmt.Errorf("%w: backing changes only under the merge record of the layer above", ErrSharedLayer)
+	}
+
+	return nil
 }
 
 // mergeRecordChange: a record is taken without rechecked and

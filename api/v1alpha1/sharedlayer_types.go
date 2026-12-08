@@ -137,6 +137,8 @@ type SharedLayerMergeHold struct {
 // +kubebuilder:validation:XValidation:rule="!has(self.merge) || !has(oldSelf.merge) || (self.merge.volume == oldSelf.merge.volume && self.merge.node == oldSelf.merge.node && self.merge.epoch == oldSelf.merge.epoch && self.merge.role == oldSelf.merge.role)",message="a merge record is replaced only after it was cleared"
 // +kubebuilder:validation:XValidation:rule="(oldSelf.hasValue() && has(oldSelf.value().merge)) || !has(self.merge) || ((!has(self.merge.rechecked) || !self.merge.rechecked) && (!has(self.merge.closeGrowth) || !self.merge.closeGrowth))",message="a merge record is taken without rechecked and closeGrowth",optionalOldSelf=true
 // +kubebuilder:validation:XValidation:rule="has(self.origin) == has(oldSelf.origin) && (!has(self.origin) || self.origin == oldSelf.origin)",message="origin is immutable"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.backing) || oldSelf.backing.size() == 0 || (has(self.backing) && self.backing.size() > 0)",message="backing cannot be cleared"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.backing) || oldSelf.backing.size() == 0 || !has(self.backing) || self.backing == oldSelf.backing || (has(oldSelf.merge) && oldSelf.merge.role == \"above\")",message="backing changes only under the merge record of the layer above"
 type SharedLayerSpec struct {
 	// sharedSpaceID names the SharedSpace the LV lives in.
 	// +kubebuilder:validation:MinLength=1

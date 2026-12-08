@@ -260,6 +260,13 @@ spec:
             - message: origin is immutable
               rule: has(self.origin) == has(oldSelf.origin) && (!has(self.origin)
                 || self.origin == oldSelf.origin)
+            - message: backing cannot be cleared
+              rule: '!has(oldSelf.backing) || oldSelf.backing.size() == 0 || (has(self.backing)
+                && self.backing.size() > 0)'
+            - message: backing changes only under the merge record of the layer above
+              rule: '!has(oldSelf.backing) || oldSelf.backing.size() == 0 || !has(self.backing)
+                || self.backing == oldSelf.backing || (has(oldSelf.merge) && oldSelf.merge.role
+                == "above")'
           status:
             description: status defines the observed state of SharedLayer
             properties:

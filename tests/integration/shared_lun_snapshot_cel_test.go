@@ -397,6 +397,41 @@ func TestSharedLayerCEL(t *testing.T) {
 	frozenFrom.Spec.Origin = nil
 	expectRefusal(t, env.Client.Update(ctx, frozenFrom), "origin is immutable")
 
+	// Stand run Z5: a backing is never cleared, and moves only under the
+	// record of the layer above a commit's top.
+	above := newSharedLayer(lD)
+	above.Spec.Backing = "san-a." + lC
+
+	if err := env.Client.Create(ctx, above); err != nil {
+		t.Fatal(err)
+	}
+
+	above.Spec.Backing = ""
+	expectRefusal(t, env.Client.Update(ctx, above), "backing cannot be cleared")
+
+	if err := env.Client.Get(ctx, client.ObjectKey{Name: above.Name}, above); err != nil {
+		t.Fatal(err)
+	}
+
+	above.Spec.Backing = "san-a." + lA
+	expectRefusal(t, env.Client.Update(ctx, above), "backing changes only under the merge record of the layer above")
+
+	if err := env.Client.Get(ctx, client.ObjectKey{Name: above.Name}, above); err != nil {
+		t.Fatal(err)
+	}
+
+	above.Spec.Merge = &blockstoriov1alpha1.SharedLayerMerge{
+		Volume: "vm-a-0001", Node: "n1", Epoch: 3, Role: blockstoriov1alpha1.SharedLayerMergeRoleAbove,
+	}
+	if err := env.Client.Update(ctx, above); err != nil {
+		t.Fatalf("the above record: %v", err)
+	}
+
+	above.Spec.Backing = "san-a." + lA
+	if err := env.Client.Update(ctx, above); err != nil {
+		t.Fatalf("the result's reback: %v", err)
+	}
+
 	// S25: a merge record is taken only when the field is empty.
 	other := newSharedLayer(lB)
 	if err := env.Client.Create(ctx, other); err != nil {

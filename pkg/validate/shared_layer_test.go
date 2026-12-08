@@ -72,6 +72,37 @@ func TestSharedLayerChange(t *testing.T) {
 		{name: "unmark", old: removing, next: base},
 		{name: "confirm", old: removing, next: confirmed},
 		{name: "backing", old: base, next: layerSpec(func(s *v1alpha1.SharedLayerSpec) { s.Backing = "san-a.0000000b" })},
+		{
+			name: "backing-cleared", old: layerSpec(func(s *v1alpha1.SharedLayerSpec) { s.Backing = "san-a.0000000b" }),
+			next: base, msg: "backing cannot be cleared",
+		},
+		{
+			name: "backing-moved-without-a-record", old: layerSpec(func(s *v1alpha1.SharedLayerSpec) { s.Backing = "san-a.0000000b" }),
+			next: layerSpec(func(s *v1alpha1.SharedLayerSpec) { s.Backing = "san-a.0000000a" }), msg: "under the merge record",
+		},
+		{
+			name: "backing-moved-under-a-top-record",
+			old: layerSpec(func(s *v1alpha1.SharedLayerSpec) {
+				s.Backing, s.Merge = "san-a.0000000b", mergeRecord("vm-a")
+				s.Merge.Role = v1alpha1.SharedLayerMergeRoleTop
+			}),
+			next: layerSpec(func(s *v1alpha1.SharedLayerSpec) {
+				s.Backing, s.Merge = "san-a.0000000a", mergeRecord("vm-a")
+				s.Merge.Role = v1alpha1.SharedLayerMergeRoleTop
+			}),
+			msg: "under the merge record",
+		},
+		{
+			name: "backing-moved-under-the-above-record",
+			old: layerSpec(func(s *v1alpha1.SharedLayerSpec) {
+				s.Backing, s.Merge = "san-a.0000000b", mergeRecord("vm-a")
+				s.Merge.Role = v1alpha1.SharedLayerMergeRoleAbove
+			}),
+			next: layerSpec(func(s *v1alpha1.SharedLayerSpec) {
+				s.Backing, s.Merge = "san-a.0000000a", mergeRecord("vm-a")
+				s.Merge.Role = v1alpha1.SharedLayerMergeRoleAbove
+			}),
+		},
 		{name: "record", old: base, next: merged},
 		{name: "clear-record", old: merged, next: base},
 		{name: "lv-name", old: base, next: layerSpec(func(s *v1alpha1.SharedLayerSpec) { s.LVName = "x" }), msg: "immutable"},
