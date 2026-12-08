@@ -28,6 +28,7 @@ import (
 	"sync"
 
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/validate"
 )
 
@@ -64,6 +65,14 @@ type SnapshotLayerStore interface {
 	List(ctx context.Context) ([]SnapshotLayerRef, error)
 	// ListDirect lists them from the API server (S22).
 	ListDirect(ctx context.Context) ([]SnapshotLayerRef, error)
+	// Unresolved lists the snapshots taken (SUCCESSFUL) that name no
+	// layer, with an empty Layer. A taken snapshot of a shared qcow2
+	// volume always names its layer; one that does not is read through a
+	// Snapshot schema without sharedLayers (stand run Z5, a chart's older
+	// CRD applied over the current one), and what it names is unknown.
+	Unresolved(ctx context.Context) ([]SnapshotLayerRef, error)
+	// UnresolvedDirect lists them from the API server.
+	UnresolvedDirect(ctx context.Context) ([]SnapshotLayerRef, error)
 	// Set writes the layers a Snapshot names. ErrNotFound when the
 	// snapshot is gone.
 	Set(ctx context.Context, definition, snapshot string, layers []crdv1alpha1.SnapshotSharedLayer) error
@@ -234,6 +243,22 @@ func (s *inMemorySnapshotLayers) ListDirect(context.Context) ([]SnapshotLayerRef
 	return sortedRefs(s.snaps.sharedLayers), nil
 }
 
+// Unresolved implements SnapshotLayerStore; the refs lag as List's do.
+func (s *inMemorySnapshotLayers) Unresolved(context.Context) ([]SnapshotLayerRef, error) {
+	s.snaps.mu.RLock()
+	defer s.snaps.mu.RUnlock()
+
+	return s.unresolved(cached(s.snaps.sharedLayers, s.snaps.lagSharedLayers)), nil
+}
+
+// UnresolvedDirect implements SnapshotLayerStore.
+func (s *inMemorySnapshotLayers) UnresolvedDirect(context.Context) ([]SnapshotLayerRef, error) {
+	s.snaps.mu.RLock()
+	defer s.snaps.mu.RUnlock()
+
+	return s.unresolved(s.snaps.sharedLayers), nil
+}
+
 // sortedRefs flattens refs in a stable order.
 func sortedRefs(refs map[snapKey][]SnapshotLayerRef) []SnapshotLayerRef {
 	var out []SnapshotLayerRef
@@ -270,6 +295,25 @@ func (s *inMemorySnapshotLayers) Set(
 	s.snaps.sharedLayers[key] = refs
 
 	return nil
+}
+
+func (s *inMemorySnapshotLayers) unresolved(refs map[snapKey][]SnapshotLayerRef) []SnapshotLayerRef {
+	var out []SnapshotLayerRef
+
+	for key := range s.snaps.m {
+		snap := s.snaps.m[key]
+		if len(refs[key]) > 0 || !slices.Contains(snap.Flags, apiv1.SnapshotFlagSuccessful) {
+			continue
+		}
+
+		out = append(out, SnapshotLayerRef{Definition: snap.ResourceName, Snapshot: snap.Name})
+	}
+
+	slices.SortFunc(out, func(a, b SnapshotLayerRef) int {
+		return strings.Compare(a.Definition+"/"+a.Snapshot, b.Definition+"/"+b.Snapshot)
+	})
+
+	return out
 }
 
 // SharedLayers implements SharedStore.

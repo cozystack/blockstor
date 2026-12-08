@@ -180,6 +180,14 @@ func (s *snapshotLayers) ListDirect(ctx context.Context) ([]store.SnapshotLayerR
 	return s.list(ctx, direct(s.c, s.apiReader))
 }
 
+func (s *snapshotLayers) Unresolved(ctx context.Context) ([]store.SnapshotLayerRef, error) {
+	return s.unresolved(ctx, s.c)
+}
+
+func (s *snapshotLayers) UnresolvedDirect(ctx context.Context) ([]store.SnapshotLayerRef, error) {
+	return s.unresolved(ctx, direct(s.c, s.apiReader))
+}
+
 func (s *snapshotLayers) Set(
 	ctx context.Context, definition, snapshot string, layers []crdv1alpha1.SnapshotSharedLayer,
 ) error {
@@ -202,6 +210,30 @@ func (s *snapshotLayers) Set(
 	}
 
 	return nil
+}
+
+// unresolved lists the snapshots taken that name no layer, by definition
+// and snapshot, with an empty Layer.
+func (s *snapshotLayers) unresolved(ctx context.Context, reader ctrlclient.Reader) ([]store.SnapshotLayerRef, error) {
+	var list crdv1alpha1.SnapshotList
+
+	err := reader.List(ctx, &list)
+	if err != nil {
+		return nil, errors.Wrap(err, "list snapshots")
+	}
+
+	var out []store.SnapshotLayerRef
+
+	for i := range list.Items {
+		snap := &list.Items[i]
+		if len(snap.Spec.SharedLayers) > 0 || !slices.Contains(snap.Status.Flags, crdv1alpha1.SnapshotStatusFlagSuccessful) {
+			continue
+		}
+
+		out = append(out, store.SnapshotLayerRef{Definition: snap.Spec.ResourceDefinitionName, Snapshot: snap.Spec.SnapshotName})
+	}
+
+	return out, nil
 }
 
 func (s *sharedLayers) get(ctx context.Context, reader ctrlclient.Reader, name string) (crdv1alpha1.SharedLayer, error) {
