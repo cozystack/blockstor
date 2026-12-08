@@ -292,8 +292,14 @@ func (v *volume) startCommit(ctx context.Context, running *liveGraph, i int) err
 
 	err := reopenLayers(ctx, running, written, false)
 	if err != nil {
+		v.sup.logInfo("the commit's layers were not reopened read-write", "volume", v.rec.Spec.Name,
+			"layers", written, "nodes", reopenedNodes(running, written), "err", err)
+
 		return errors.Wrap(err, "qsd: reopen the commit's layers read-write")
 	}
+
+	v.sup.logInfo("reopened the commit's layers read-write", "volume", v.rec.Spec.Name, "layers", written,
+		"nodes", reopenedNodes(running, written))
 
 	return errors.WithStack(running.handle.QMP().BlockCommit(ctx, &qmp.CommitJob{
 		JobID: mergeJob, Device: running.format, TopNode: running.layers[i+1].format,
@@ -318,6 +324,20 @@ func reopenLayers(ctx context.Context, running *liveGraph, ids []string, readOnl
 	}
 
 	return errors.WithStack(running.handle.QMP().BlockdevReopen(ctx, options))
+}
+
+// reopenedNodes are the format nodes of the running graph's layers ids
+// that a reopen touches, for the log.
+func reopenedNodes(running *liveGraph, ids []string) []string {
+	var out []string
+
+	for _, id := range ids {
+		if i := layerIndex(&running.spec, id); i >= 0 {
+			out = append(out, running.layers[i].format)
+		}
+	}
+
+	return out
 }
 
 // layerOptions are the complete options of the nodes of the layer at
@@ -348,10 +368,18 @@ func (v *volume) closeWritable(ctx context.Context, running *liveGraph) error {
 		return nil
 	}
 
+	nodes := reopenedNodes(running, run.writable)
+
 	err := reopenLayers(ctx, running, run.writable, true)
 	if err != nil {
+		v.sup.logInfo("the merge's layers were not reopened read-only", "volume", v.rec.Spec.Name,
+			"layers", run.writable, "nodes", nodes, "err", err)
+
 		return errors.Wrapf(err, "qsd: reopen the layers of the merge of %s read-only", v.rec.Spec.Name)
 	}
+
+	v.sup.logInfo("reopened the merge's layers read-only", "volume", v.rec.Spec.Name, "layers", run.writable,
+		"nodes", nodes)
 
 	run.writable = nil
 

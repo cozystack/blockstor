@@ -27,6 +27,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	blockstoriov1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	"github.com/cozystack/blockstor/pkg/sharedlun/layer"
@@ -74,6 +75,9 @@ func (r *SharedLayerReconciler) scheduleMerge(ctx context.Context, item *blockst
 	case merge == nil:
 		return ctrl.Result{}, r.noMerge(ctx, item)
 	}
+
+	logf.FromContext(ctx).Info("the merge is planned", "volume", merge.Volume, "kind", merge.Kind, "layer", merge.Layer,
+		"into", merge.Into, "above", merge.Above, "epoch", merge.Epoch)
 
 	return ctrl.Result{}, r.mergeWaiting(ctx, item, metav1.ConditionFalse, mergeReasonScheduled,
 		fmt.Sprintf("a %s by the writer of %s", merge.Kind, merge.Volume))

@@ -110,6 +110,11 @@ func (r *SharedMergeReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		logf.FromContext(ctx).Info("the merge waits", "volume", req.Name, "layer", merge.Layer, "reason", state.Waits.Error())
 	}
 
+	if state.Step == layer.MergeStarted || state.Step == layer.MergeRecorded {
+		logf.FromContext(ctx).Info("the merge moved", "step", state.Step, "volume", req.Name, "kind", merge.Kind,
+			"layer", merge.Layer, "into", merge.Into, "above", merge.Above, "epoch", merge.Epoch)
+	}
+
 	if state.Step == layer.MergeCleared {
 		return ctrl.Result{RequeueAfter: sharedMergeNext}, nil
 	}
