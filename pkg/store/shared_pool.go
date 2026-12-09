@@ -22,6 +22,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/go-logr/logr"
@@ -46,6 +48,11 @@ var (
 	ErrSharedVGInvalid = errors.New("a shared pool names a volume group, without a thin pool")
 	// ErrNoSharedStore: the store does not keep shared objects.
 	ErrNoSharedStore = errors.New("this store does not keep shared spaces")
+	// ErrSharedSpaceRemoving: the space is being removed, its last pool
+	// gone (docs/shared-lun.md D61); a pool is created again once it is
+	// gone, and adopts the volume group anew.
+	ErrSharedSpaceRemoving = errors.New("the shared space is being removed; create the pool again once it is gone, " +
+		"which adopts the volume group anew")
 )
 
 // propLvmVG is where a pool's volume group is named.
@@ -90,6 +97,17 @@ func RegisterSharedPool(ctx context.Context, st Store, node *apiv1.Node, pool *a
 		return err //nolint:wrapcheck // the caller maps the store's errors
 	}
 
+	// D61: the controller removes a space whose last pool is gone, and
+	// starts its teardown only after a direct read past its delete finds
+	// no pool. A pool created after that read sees the delete here and is
+	// taken back; one created before it holds the teardown off.
+	err = refuseRemoving(ctx, shared, pool.SharedSpaceID)
+	if err != nil {
+		rollback := st.StoragePools().Delete(ctx, pool.NodeName, pool.StoragePoolName)
+
+		return errors.Join(err, rollback)
+	}
+
 	err = markSharedNode(ctx, st, node.Name, pool.SharedSpaceID)
 	if err != nil {
 		rollback := st.StoragePools().Delete(ctx, pool.NodeName, pool.StoragePoolName)
@@ -105,6 +123,10 @@ func RegisterSharedPool(ctx context.Context, st Store, node *apiv1.Node, pool *a
 func ensureSharedSpace(ctx context.Context, shared SharedStore, node, spaceID, vgName string, beforeAdopt func() error) error {
 	space, err := shared.SharedSpaces().Get(ctx, spaceID)
 	if err == nil {
+		if !space.DeletionTimestamp.IsZero() {
+			return fmt.Errorf("%w: %s", ErrSharedSpaceRemoving, spaceID)
+		}
+
 		if space.Spec.VGName != vgName {
 			return fmt.Errorf("%w: %s holds %s, the pool names %s", ErrSharedVGName, spaceID, space.Spec.VGName, vgName)
 		}
@@ -114,6 +136,11 @@ func ensureSharedSpace(ctx context.Context, shared SharedStore, node, spaceID, v
 
 	if !errors.Is(err, ErrNotFound) {
 		return fmt.Errorf("get shared space %s: %w", spaceID, err)
+	}
+
+	err = refuseRemovingVG(ctx, shared, vgName)
+	if err != nil {
+		return err
 	}
 
 	if beforeAdopt != nil {
@@ -136,6 +163,91 @@ func ensureSharedSpace(ctx context.Context, shared SharedStore, node, spaceID, v
 
 	if err != nil {
 		return fmt.Errorf("create shared space %s for adoption: %w", spaceID, err)
+	}
+
+	return nil
+}
+
+// SharedVolumesOfLastPool lists the volumes of the shared space of node's
+// pool when that pool is the space's last live one (D61). Its `sp d`
+// would end the space while an LV is still on the LUN, and only a
+// coordinator, which needs a pool, removes an LV: the delete is refused
+// as for a pool whose volumes are still there. Nil for any other pool.
+func SharedVolumesOfLastPool(ctx context.Context, st Store, node, poolName string) ([]string, error) {
+	shared, ok := st.(SharedStore)
+	if !ok {
+		return nil, nil
+	}
+
+	pools, err := st.StoragePools().List(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list storage pools: %w", err)
+	}
+
+	i := slices.IndexFunc(pools, func(p apiv1.StoragePool) bool {
+		return naming.Same(p.NodeName, node) && naming.Same(p.StoragePoolName, poolName)
+	})
+	if i < 0 || !apiv1.IsSharedPoolKind(pools[i].ProviderKind) || pools[i].SharedSpaceID == "" {
+		return nil, nil
+	}
+
+	spaceID := pools[i].SharedSpaceID
+
+	for j := range pools {
+		if j != i && pools[j].SharedSpaceID == spaceID && apiv1.IsSharedPoolKind(pools[j].ProviderKind) && !pools[j].Deleting {
+			return nil, nil
+		}
+	}
+
+	vols, err := shared.SharedVolumes().List(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list shared volumes: %w", err)
+	}
+
+	var out []string
+
+	for j := range vols {
+		if vols[j].Spec.SharedSpaceID == spaceID {
+			out = append(out, vols[j].Spec.ResourceDefinition+"/"+strconv.Itoa(int(vols[j].Spec.VolumeNumber)))
+		}
+	}
+
+	return out, nil
+}
+
+// refuseRemoving refuses a pool of a space being removed, on a read past
+// the cache.
+func refuseRemoving(ctx context.Context, shared SharedStore, spaceID string) error {
+	space, err := shared.SharedSpaces().GetDirect(ctx, spaceID)
+	if errors.Is(err, ErrNotFound) {
+		return fmt.Errorf("%w: %s", ErrSharedSpaceRemoving, spaceID)
+	}
+
+	if err != nil {
+		return fmt.Errorf("read shared space %s: %w", spaceID, err)
+	}
+
+	if !space.DeletionTimestamp.IsZero() {
+		return fmt.Errorf("%w: %s", ErrSharedSpaceRemoving, spaceID)
+	}
+
+	return nil
+}
+
+// refuseRemovingVG refuses a new space on the volume group of a space
+// that is still being removed: the removal unregisters its members' keys,
+// which are per node and not per space, so it would take the new space's
+// registrations with it.
+func refuseRemovingVG(ctx context.Context, shared SharedStore, vgName string) error {
+	spaces, err := shared.SharedSpaces().List(ctx)
+	if err != nil {
+		return fmt.Errorf("list shared spaces: %w", err)
+	}
+
+	for i := range spaces {
+		if spaces[i].Spec.VGName == vgName && !spaces[i].DeletionTimestamp.IsZero() {
+			return fmt.Errorf("%w: %s, which has volume group %s", ErrSharedSpaceRemoving, spaces[i].Name, vgName)
+		}
 	}
 
 	return nil

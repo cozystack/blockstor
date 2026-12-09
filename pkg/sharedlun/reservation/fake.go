@@ -425,6 +425,26 @@ func (d *fakeDevice) Reserve(key uint64) error {
 	return nil
 }
 
+// Release gives up the type 7 reservation: every registrant holds it, so
+// any registered port releases it for all (SPC-4 5.13.11.2.3; LIO's
+// all-registrants holder test). With no reservation it changes nothing.
+func (d *fakeDevice) Release(key uint64) error {
+	port, err := d.begin("release", key)
+	defer d.t.mu.Unlock()
+
+	if err != nil {
+		return err
+	}
+
+	if !d.holds(port, key) {
+		return ErrConflict
+	}
+
+	d.t.reserved, d.t.holder = false, ""
+
+	return nil
+}
+
 func (d *fakeDevice) PreemptAbort(key, victim uint64) error {
 	port, err := d.begin("preempt-abort", key, victim)
 	defer d.t.mu.Unlock()

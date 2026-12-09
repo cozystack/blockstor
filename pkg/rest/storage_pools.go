@@ -285,6 +285,18 @@ func (s *Server) refuseSPDeleteIfReferenced(w http.ResponseWriter, r *http.Reque
 		return true
 	}
 
+	// docs/shared-lun.md D61: the last pool of a shared space ends the
+	// space; a volume still on its LUN would be left with no coordinator
+	// to remove its LV.
+	sharedRefs, err := store.SharedVolumesOfLastPool(r.Context(), s.Store, node, pool)
+	if err != nil {
+		writeStoreError(w, err)
+
+		return true
+	}
+
+	refs = append(refs, sharedRefs...)
+
 	if len(refs) == 0 && len(snapRefs) == 0 {
 		return false
 	}

@@ -180,6 +180,16 @@ func refusePoolDeleteIfReferenced(ctx context.Context, run *runContext, node, po
 		return fmt.Errorf("list replicas on %s: %w", node, err)
 	}
 
+	// docs/shared-lun.md D61: the last pool of a shared space ends the
+	// space; a volume still on its LUN would be left with no coordinator
+	// to remove its LV.
+	shared, err := store.SharedVolumesOfLastPool(ctx, run.Store, node, pool)
+	if err != nil {
+		return fmt.Errorf("list the shared volumes of %s: %w", pool, err)
+	}
+
+	replicas = append(replicas, shared...)
+
 	if len(replicas) > 0 {
 		return fmt.Errorf("%w: volumes [%s] still use %s on %s; delete them or pass --force",
 			errPoolStillReferenced, strings.Join(replicas, ", "), pool, node)

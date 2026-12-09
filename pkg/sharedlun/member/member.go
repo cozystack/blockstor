@@ -301,6 +301,12 @@ type Runner struct {
 
 	mu      sync.Mutex
 	running map[string]context.CancelFunc
+	// terms are closed when the candidate of a space returned: its term
+	// stepped down and its Lease was released (D61 waits for it).
+	terms map[string]chan struct{}
+	// janitorRan is when the janitor last looked for the metadata copies
+	// of removed spaces.
+	janitorRan time.Time
 	// stepping are the spaces whose pass runs; stopped is set once Start
 	// waits for the candidates, after which none is started.
 	stepping map[string]bool
@@ -431,31 +437,66 @@ func (r *Runner) sync(ctx context.Context) {
 		}
 	}
 
+	removing, err := r.removing(ctx)
+	if err != nil {
+		r.Log.Info("list the shared spaces being removed", "err", err)
+	}
+
 	var passes sync.WaitGroup
 
 	for spaceID := range spaces {
-		if r.stepping[spaceID] {
-			r.Log.Info("the previous pass of this space has not returned; skipped", "space", spaceID)
-
+		if removing[spaceID] {
+			// A pool row this node still lists of a space whose
+			// teardown started: the controller saw none on a direct
+			// read, so the row is a cache that trails its delete.
 			continue
 		}
 
-		r.stepping[spaceID] = true
+		r.startPass(ctx, &passes, spaceID, r.step)
+	}
 
-		passes.Go(func() {
-			defer func() {
-				r.mu.Lock()
-				delete(r.stepping, spaceID)
-				r.mu.Unlock()
-			}()
-
-			r.step(ctx, spaceID)
-		})
+	for spaceID := range removing {
+		r.startPass(ctx, &passes, spaceID, r.teardown)
 	}
 
 	r.mu.Unlock()
 
 	r.waitPasses(ctx, &passes)
+
+	keep := map[string]bool{}
+	for spaceID := range spaces {
+		keep[spaceID] = true
+	}
+
+	for spaceID := range removing {
+		keep[spaceID] = true
+	}
+
+	r.janitor(ctx, keep)
+}
+
+// startPass runs pass for spaceID on its own unless the previous pass of
+// the space has not returned; r.mu is held.
+func (r *Runner) startPass(ctx context.Context, passes *sync.WaitGroup, spaceID string,
+	pass func(context.Context, string),
+) {
+	if r.stepping[spaceID] {
+		r.Log.Info("the previous pass of this space has not returned; skipped", "space", spaceID)
+
+		return
+	}
+
+	r.stepping[spaceID] = true
+
+	passes.Go(func() {
+		defer func() {
+			r.mu.Lock()
+			delete(r.stepping, spaceID)
+			r.mu.Unlock()
+		}()
+
+		pass(ctx, spaceID)
+	})
 }
 
 // waitPasses waits for the round's passes, up to StepWait.
@@ -520,7 +561,16 @@ func (r *Runner) step(ctx context.Context, spaceID string) {
 	r.running[spaceID] = cancel
 	elector := &coordinator.Elector{Config: cfg, Namespace: r.Namespace, Leases: r.Leases}
 
+	if r.terms == nil {
+		r.terms = map[string]chan struct{}{}
+	}
+
+	done := make(chan struct{})
+	r.terms[spaceID] = done
+
 	r.candidates.Go(func() {
+		defer close(done)
+
 		err := elector.Run(termCtx)
 		if err != nil {
 			r.Log.Info("coordinator candidate stopped", "space", spaceID, "err", err)

@@ -27,6 +27,7 @@ rules:
   - resourcedefinitions
   - resourcegroups
   - resources
+  - sharedspaces
   - sharedvolumes
   - snapshots
   - storagepools
@@ -45,6 +46,7 @@ rules:
   - resourcedefinitions/finalizers
   - resourcegroups/finalizers
   - resources/finalizers
+  - sharedspaces/finalizers
   - sharedvolumes/finalizers
   - snapshots/finalizers
   - storagepools/finalizers
@@ -65,17 +67,6 @@ rules:
   - get
   - patch
   - update
-- apiGroups:
-  - blockstor.org
-  resources:
-  - sharedspaces
-  verbs:
-  - create
-  - get
-  - list
-  - patch
-  - update
-  - watch
 - apiGroups:
   - events.k8s.io
   resources:
