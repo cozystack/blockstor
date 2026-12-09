@@ -379,6 +379,7 @@ A volume has one row per node that has attached it at some point. Rows of nodes 
 - `spec.reservations: Disabled` on the SharedSpace switches reservations off, for a target whose implementation misbehaves. Fences already recorded stay in force.
 - Resize waits until every node with the volume attached has refreshed its mapping.
 - The LV is removed when the resource definition is deleted, on a truncate (linstor-csi's DeleteVolume), or when the last replica is deleted with `linstor resource delete`. Deleting one of several replicas, `node lost` and eviction never remove it.
+- Deleting the last pool of a space (`linstor storage-pool delete <node> san` on every node) ends the space, as in LINSTOR: the volume group on the LUN is left as it is, and blockstor removes only what it made for the space, that is each node's reservation key, the reservation, the coordinator Lease, the metadata copies under `/var/lib/blockstor/shared/<space>/` and the node property. The delete of the last pool is refused while a volume of the space is left. A node that is offline is waited for up to 10 minutes; what it keeps is then named in a Warning Event `TeardownLeftBehind` on the SharedSpace, and its copies are removed when it comes back. `kubectl delete sharedspace` of a space that still has pools is held until the last pool is gone. The same volume group can be registered again afterwards with `blockstor storage-pool create shared-lvm`, under the old space id or a new one.
 
 ## Cleanup
 
