@@ -238,13 +238,16 @@ func (v *volume) startMerge(ctx context.Context, running *liveGraph, want *Merge
 	case want.Kind == MergeStream && i != len(running.spec.Backing)-1:
 		err = errors.Wrapf(errNoMerge, "%s is not the last layer", want.Layer)
 	case want.Kind == MergeStream:
-		base := ""
+		// The base's device path is the backing link written into the
+		// top's header (S4); a stream of the whole chain clears it.
+		base, backingFile := "", ""
 		if i > 0 {
-			base = running.layers[i-1].format
+			base, backingFile = running.layers[i-1].format, running.spec.Backing[i-1].Image
 		}
 
 		err = monitor.BlockStream(ctx, &qmp.StreamJob{
-			JobID: mergeJob, Device: running.format, BaseNode: base, OnError: qmp.OnErrorStop, AutoDismiss: false,
+			JobID: mergeJob, Device: running.format, BaseNode: base, BackingFile: backingFile,
+			OnError: qmp.OnErrorStop, AutoDismiss: false,
 		})
 	case want.Kind == MergeCommit && (i+1 >= len(running.spec.Backing) || running.spec.Backing[i+1].ID != want.Into):
 		err = errors.Wrapf(errNoMerge, "%s is not the layer right above %s", want.Into, want.Layer)
@@ -278,7 +281,9 @@ func (v *volume) startMerge(ctx context.Context, running *liveGraph, want *Merge
 // node refreshed its mappings (S5); a reopen of a mapping that is still
 // read-only fails, and the merge is started again later. A top over the
 // committed layer is writable already. The layers are reopened
-// read-only when the job ends (sealMerge).
+// read-only when the job ends (sealMerge). The base's device path is
+// the backing link the commit writes into the header of the layer
+// above the committed one (S4).
 func (v *volume) startCommit(ctx context.Context, running *liveGraph, i int) error {
 	written := []string{running.spec.Backing[i].ID}
 	if i+2 < len(running.spec.Backing) {
@@ -303,7 +308,8 @@ func (v *volume) startCommit(ctx context.Context, running *liveGraph, i int) err
 
 	return errors.WithStack(running.handle.QMP().BlockCommit(ctx, &qmp.CommitJob{
 		JobID: mergeJob, Device: running.format, TopNode: running.layers[i+1].format,
-		BaseNode: running.layers[i].format, OnError: qmp.OnErrorStop, AutoDismiss: false,
+		BaseNode: running.layers[i].format, BackingFile: running.spec.Backing[i].Image,
+		OnError: qmp.OnErrorStop, AutoDismiss: false,
 	}))
 }
 

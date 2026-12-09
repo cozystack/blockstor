@@ -63,7 +63,11 @@ type StreamJob struct {
 	JobID    string `json:"job-id"`
 	Device   string `json:"device"`
 	BaseNode string `json:"base-node,omitempty"`
-	OnError  string `json:"on-error,omitempty"`
+	// BackingFile is the backing link written into device's header in
+	// place of the base's full description; it is given only with
+	// BaseNode, and a stream of the whole chain clears the link.
+	BackingFile string `json:"backing-file,omitempty"`
+	OnError     string `json:"on-error,omitempty"`
 	// AutoDismiss false keeps a concluded job, with its error, in
 	// query-block-jobs until block-job-dismiss.
 	AutoDismiss bool `json:"auto-dismiss"`
@@ -74,10 +78,13 @@ type StreamJob struct {
 // into BaseNode, which then replaces them in the graph of Device, a
 // root node.
 type CommitJob struct {
-	JobID       string `json:"job-id"`
-	Device      string `json:"device"`
-	TopNode     string `json:"top-node"`
-	BaseNode    string `json:"base-node"`
+	JobID    string `json:"job-id"`
+	Device   string `json:"device"`
+	TopNode  string `json:"top-node"`
+	BaseNode string `json:"base-node"`
+	// BackingFile is the backing link written into the header of
+	// TopNode's overlay in place of BaseNode's full description.
+	BackingFile string `json:"backing-file,omitempty"`
 	OnError     string `json:"on-error,omitempty"`
 	AutoDismiss bool   `json:"auto-dismiss"`
 }

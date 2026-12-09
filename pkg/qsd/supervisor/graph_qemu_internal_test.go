@@ -4,6 +4,7 @@ package supervisor
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -158,7 +159,9 @@ func TestQEMUAStreamIsDismissedBeforeTheGraphIsRead(t *testing.T) {
 	s := newQEMUStand(t)
 	spec := daemon.Spec{
 		Name: "bsq-v", Image: s.image("t"), Size: 4 << 20, Driver: daemon.DriverFile, AIO: daemon.AIOThreads,
-		Backing: []daemon.Layer{{ID: "0000000a", Image: s.image("a")}, {ID: "0000000b", Image: s.image("b")}},
+		Backing: []daemon.Layer{
+			{ID: "00000009", Image: s.image("z")}, {ID: "0000000a", Image: s.image("a")}, {ID: "0000000b", Image: s.image("b")},
+		},
 	}
 	vol := s.start(&spec)
 	vol.rec.Spec.Merge = &MergeSpec{Kind: MergeStream, Layer: "0000000b"}
@@ -180,7 +183,7 @@ func TestQEMUAStreamIsDismissedBeforeTheGraphIsRead(t *testing.T) {
 	}
 
 	running := vol.live()
-	if !running.verified || len(running.spec.Backing) != 1 || running.spec.Backing[0].ID != "0000000a" {
+	if !running.verified || len(running.spec.Backing) != 2 || running.spec.Backing[1].ID != "0000000a" {
 		t.Fatalf("running graph %+v", running.spec)
 	}
 
@@ -193,11 +196,38 @@ func TestQEMUAStreamIsDismissedBeforeTheGraphIsRead(t *testing.T) {
 		t.Fatal("the streamed layer's nodes are still open")
 	}
 
+	// The top's header links the base by its device path (S4), not by
+	// QEMU's description of the base's graph.
+	if got := s.backingLink(spec.Image); got != spec.Backing[1].Image {
+		t.Fatalf("the top's backing link is %q, want %q", got, spec.Backing[1].Image)
+	}
+
 	// The record catches up: the daemon serves it as it is.
-	vol.rec.Spec.Backing = vol.rec.Spec.Backing[:1]
+	vol.rec.Spec.Backing = vol.rec.Spec.Backing[:2]
 	if !sameGraph(&running.spec, &vol.rec.Spec.Spec) {
 		t.Fatalf("running %+v, record %+v", running.spec, vol.rec.Spec.Spec)
 	}
+}
+
+// backingLink is the backing link in the header of the qcow2 image on
+// path, read sharing it with the daemon that has it open.
+func (s *qemuStand) backingLink(path string) string {
+	s.t.Helper()
+
+	out, err := exec.CommandContext(s.t.Context(), s.img, "info", "-U", "--output=json", "-f", "qcow2", path).Output()
+	if err != nil {
+		s.t.Fatalf("qemu-img info %s: %v", path, err)
+	}
+
+	var info struct {
+		BackingFilename string `json:"backing-filename"` //nolint:tagliatelle // qemu-img spells its keys in kebab case.
+	}
+
+	if err := json.Unmarshal(out, &info); err != nil {
+		s.t.Fatalf("qemu-img info %s: %v: %s", path, err, out)
+	}
+
+	return info.BackingFilename
 }
 
 // qemuIO runs qemu-io on a qcow2 image alone, sharing it with the
@@ -239,10 +269,14 @@ func TestQEMUAnIntermediateCommitOnTheProductGraph(t *testing.T) {
 		// switched: the daemon was started on the bottom layer and froze
 		// every other by a switch, so the layers keep a top's nodes.
 		switched bool
+		// below: the base has a layer of its own under it, so QEMU's
+		// description of the base names a backing too.
+		below bool
 	}{
-		{"top above", false, false},
-		{"frozen layer above", true, false},
-		{"layers a switch froze", true, true},
+		{"top above", false, false, false},
+		{"frozen layer above", true, false, false},
+		{"layers a switch froze", true, true, false},
+		{"base over a layer", true, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := newQEMUStand(t)
@@ -255,6 +289,13 @@ func TestQEMUAnIntermediateCommitOnTheProductGraph(t *testing.T) {
 
 			s.qemuIO(layers[0].Image, "write -P 0x11 0 1M", false)
 			s.qemuIO(layers[1].Image, "write -P 0x22 1M 1M", false)
+
+			// base is the index of the commit's base, layer a.
+			base := 0
+			if tc.below {
+				layers = append([]daemon.Layer{{ID: "00000009", Image: s.image("z")}}, layers...)
+				base = 1
+			}
 
 			spec := daemon.Spec{
 				Name: "bsq-v", Image: s.image("t"), Size: 4 * mib, Driver: daemon.DriverFile, AIO: daemon.AIOThreads,
@@ -328,8 +369,19 @@ func TestQEMUAnIntermediateCommitOnTheProductGraph(t *testing.T) {
 				}
 			}
 
-			s.qemuIO(layers[0].Image, "read -P 0x11 0 1M", true)
-			s.qemuIO(layers[0].Image, "read -P 0x22 1M 1M", true)
+			s.qemuIO(layers[base].Image, "read -P 0x11 0 1M", true)
+			s.qemuIO(layers[base].Image, "read -P 0x22 1M 1M", true)
+
+			// The image above the committed layer links the base by its
+			// device path (S4), not by QEMU's description of its graph.
+			above := spec.Image
+			if tc.above {
+				above = layers[base+2].Image
+			}
+
+			if got := s.backingLink(above); got != layers[base].Image {
+				t.Fatalf("the backing link of %s is %q, want %q", above, got, layers[base].Image)
+			}
 		})
 	}
 }
