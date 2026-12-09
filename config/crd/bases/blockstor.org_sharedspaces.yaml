@@ -290,7 +290,7 @@ spec:
               conditions:
                 description: |-
                   conditions: Initialized, CoordinatorReady, MetadataConsistent,
-                  Reservations.
+                  Reservations, Teardown.
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.
@@ -584,6 +584,58 @@ spec:
                     - Enabled
                     - Unsupported
                     - Disabled
+                    type: string
+                type: object
+              teardown:
+                description: |-
+                  teardown is the removal of the space once its last pool is gone
+                  (D61).
+                properties:
+                  nodes:
+                    description: nodes are the members' reports.
+                    items:
+                      description: |-
+                        SharedSpaceTeardownNode is one member's report on the removal of its
+                        state for a space being removed (D61), written by its satellite.
+                      properties:
+                        done:
+                          description: |-
+                            done is set once the node removed its keys from the LUN, or found
+                            none it could remove, its metadata copies and its other state of
+                            the space.
+                          type: boolean
+                        leftBehind:
+                          description: |-
+                            leftBehind names what the node could not remove: keys of its
+                            prefix held by nexuses it no longer uses, or a reservation it
+                            could not release. Empty when nothing was left.
+                          maxLength: 1024
+                          type: string
+                        node:
+                          description: node is the member node.
+                          maxLength: 253
+                          minLength: 1
+                          type: string
+                        reason:
+                          description: |-
+                            reason says why the node is not done yet (a device that cannot be
+                            resolved, a command that failed); it tries again on its next pass.
+                          maxLength: 1024
+                          type: string
+                      required:
+                      - node
+                      type: object
+                    maxItems: 256
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - node
+                    x-kubernetes-list-type: map
+                  since:
+                    description: |-
+                      since is when the controller found the space being deleted with no
+                      pool and no volume left and asked its members to remove their
+                      state. Members act only once it is set.
+                    format: date-time
                     type: string
                 type: object
               totalCapacity:

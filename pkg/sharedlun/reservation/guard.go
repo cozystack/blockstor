@@ -269,6 +269,10 @@ func (p guardedPath) Reserve(key uint64) error {
 	return p.guard.run(p.name, func() error { return p.dev.Reserve(key) })
 }
 
+func (p guardedPath) Release(key uint64) error {
+	return p.guard.run(p.name, func() error { return p.dev.Release(key) })
+}
+
 func (p guardedPath) PreemptAbort(key, victim uint64) error {
 	return p.guard.run(p.name, func() error { return p.dev.PreemptAbort(key, victim) })
 }

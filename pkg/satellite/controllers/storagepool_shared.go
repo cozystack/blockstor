@@ -32,9 +32,11 @@ import (
 
 	blockstoriov1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
+	"github.com/cozystack/blockstor/pkg/qsd/permit"
 	"github.com/cozystack/blockstor/pkg/sharedlun/coordinator"
 	"github.com/cozystack/blockstor/pkg/sharedlun/member"
 	"github.com/cozystack/blockstor/pkg/sharedlun/reservation"
+	"github.com/cozystack/blockstor/pkg/sharedlun/thin"
 	"github.com/cozystack/blockstor/pkg/sharedlun/vg"
 )
 
@@ -203,8 +205,10 @@ func addSharedRunner(mgr manager.Manager, cfg *Config, swept *member.Swept) erro
 		runner.Images = pod
 	}
 
-	if path := thinPath(cfg); path != nil {
+	if pod := qsdClient(cfg); pod != nil {
+		path := &thin.Exporter{QSD: pod, Permits: permit.In(cfg.QSDStateDir)}
 		runner.Thin = path
+		runner.ThinState = path
 	}
 
 	err = mgr.Add(runner)

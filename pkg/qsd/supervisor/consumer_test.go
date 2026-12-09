@@ -144,6 +144,22 @@ func (r *rig) statusOf(n string) supervisor.Status {
 	return supervisor.Status{Name: "<gone>"}
 }
 
+// docs/shared-lun.md D61: a volume's status names its LV, by which the
+// satellite tells the volumes of a shared space being removed.
+func TestTheStatusNamesTheImage(t *testing.T) {
+	r := newRig(t)
+	r.reboot()
+	r.grant()
+
+	if _, err := r.sup.Put(context.Background(), &r.spec); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := r.statusOf(r.spec.Name); got.Image == "" || got.Image != r.spec.Image {
+		t.Fatalf("status image %q, want %q", got.Image, r.spec.Image)
+	}
+}
+
 // Q5: a device-mapper call that does not return holds neither the
 // volume's actor nor any other volume. It is given up after its bound
 // and shown in the status; the device takes no other changing call
