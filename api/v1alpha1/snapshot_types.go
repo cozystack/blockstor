@@ -27,7 +27,7 @@ import (
 // SnapshotSpec is the desired state of a LINSTOR Snapshot. The composite
 // key is (resource definition, snapshot name); metadata.name encodes that
 // as `<rd>.<snap>`.
-// +kubebuilder:validation:XValidation:rule="!has(oldSelf.luksKeys) || (has(self.luksKeys) && self.luksKeys == oldSelf.luksKeys)",message="luksKeys is set once, when the snapshot is created"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.luksKeys) || size(oldSelf.luksKeys) == 0 || (has(self.luksKeys) && self.luksKeys == oldSelf.luksKeys)",message="luksKeys is set once, when the snapshot is created"
 type SnapshotSpec struct {
 	// resourceDefinitionName is the parent ResourceDefinition.
 	// +required
