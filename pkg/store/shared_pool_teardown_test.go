@@ -21,6 +21,7 @@ package store_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"sync/atomic"
 	"testing"
@@ -41,15 +42,6 @@ type removingSpaces struct {
 	removed *atomic.Bool
 }
 
-func (s removingSpaces) mark(space crdv1alpha1.SharedSpace, err error) (crdv1alpha1.SharedSpace, error) {
-	if err == nil && s.removed.Load() {
-		now := metav1.NewTime(time.Now())
-		space.DeletionTimestamp = &now
-	}
-
-	return space, err
-}
-
 func (s removingSpaces) Get(ctx context.Context, id string) (crdv1alpha1.SharedSpace, error) {
 	return s.mark(s.SharedSpaceStore.Get(ctx, id))
 }
@@ -60,11 +52,24 @@ func (s removingSpaces) GetDirect(ctx context.Context, id string) (crdv1alpha1.S
 
 func (s removingSpaces) List(ctx context.Context) ([]crdv1alpha1.SharedSpace, error) {
 	list, err := s.SharedSpaceStore.List(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list: %w", err)
+	}
+
 	for i := range list {
 		list[i], _ = s.mark(list[i], nil)
 	}
 
-	return list, err
+	return list, nil
+}
+
+func (s removingSpaces) mark(space crdv1alpha1.SharedSpace, err error) (crdv1alpha1.SharedSpace, error) {
+	if err == nil && s.removed.Load() {
+		now := metav1.NewTime(time.Now())
+		space.DeletionTimestamp = &now
+	}
+
+	return space, err
 }
 
 // racingPools sets removed right after a pool is created: the controller
@@ -78,11 +83,15 @@ type racingPools struct {
 
 func (p racingPools) Create(ctx context.Context, pool *apiv1.StoragePool) error {
 	err := p.StoragePoolStore.Create(ctx, pool)
+	if err != nil {
+		return fmt.Errorf("create: %w", err)
+	}
+
 	if p.race {
 		p.removed.Store(true)
 	}
 
-	return err
+	return nil
 }
 
 type removingStore struct {
