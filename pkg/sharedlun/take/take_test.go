@@ -162,6 +162,32 @@ func TestTakeFreezesTheTop(t *testing.T) {
 	}
 }
 
+// A volume deleted under its take fails the take at once: the take can
+// never complete, and a batch it is in fails with it (S46).
+func TestTakeOfAVolumeGoneFails(t *testing.T) {
+	t.Parallel()
+
+	st := setup(t, nil)
+	vol := volume(t, st)
+
+	plan, err := take.NewPlan(&vol, ids())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := step(t, st, plan); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := st.SharedVolumes().Delete(t.Context(), vname); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := step(t, st, plan); !errors.Is(err, take.ErrFailed) {
+		t.Fatalf("the step of a volume gone: %v", err)
+	}
+}
+
 // S9: a pristine top over a chain is not frozen again; the snapshot
 // names the layer under it and nothing is written.
 func TestTakeOfAPristineTopNamesTheLayerBelow(t *testing.T) {

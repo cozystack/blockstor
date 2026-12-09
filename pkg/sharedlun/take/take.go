@@ -211,6 +211,16 @@ func Step(ctx context.Context, shared store.SharedStore, reports ReportsFunc, na
 	cut *Cut, now time.Time,
 ) (Result, error) {
 	vol, err := shared.SharedVolumes().Get(ctx, name)
+	if errors.Is(err, store.ErrNotFound) {
+		// The plan was made on a direct read: a volume a lagging cache
+		// lacks is read past it, and one gone there was deleted under the
+		// take, which can never complete.
+		vol, err = shared.SharedVolumes().GetDirect(ctx, name)
+		if errors.Is(err, store.ErrNotFound) {
+			return Result{}, fmt.Errorf("%w: shared volume %s is gone", ErrFailed, name)
+		}
+	}
+
 	if err != nil {
 		return Result{}, fmt.Errorf("read shared volume %s: %w", name, err)
 	}

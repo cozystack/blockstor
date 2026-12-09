@@ -174,3 +174,65 @@ func TestASharedBatchFailsTogether(t *testing.T) {
 		t.Fatalf("the layer of the failed snapshot is still held: %+v", item.Spec.MergeHold)
 	}
 }
+
+// S46: a snapshot of the batch deleted mid-take fails the others as a
+// failed one does, without waiting for the take's deadline: one being
+// deleted at once, one gone once the batch had the time to be written.
+func TestASharedBatchFailsWhenASnapshotOfItIsDeleted(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		// finalizer keeps the deleted snapshot, being deleted.
+		finalizer bool
+		// failsAt is when pvc-1 fails after pvc-2's delete.
+		failsAt time.Duration
+	}{
+		{"being deleted", true, time.Second},
+		{"gone", false, 11 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			cli := batchFixture(t)
+
+			batchReconcile(t, cli, "pvc-1", 0x1a, takeStart)
+			batchReconcile(t, cli, "pvc-2", 0x2a, takeStart)
+
+			gone := batchSnapshot(t, cli, "pvc-2")
+			if tc.finalizer {
+				gone.Finalizers = []string{"test"}
+				if err := cli.Update(t.Context(), &gone); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			if err := cli.Delete(t.Context(), &gone); err != nil {
+				t.Fatal(err)
+			}
+
+			batchCreated(t, cli, "pvc-1")
+
+			if !tc.finalizer {
+				// Within the time the batch has to be written, a missing
+				// snapshot may be one REST has not written yet.
+				batchReconcile(t, cli, "pvc-1", 0x1a, takeStart.Add(time.Second))
+
+				if snap := batchSnapshot(t, cli, "pvc-1"); failed(&snap) || successful(&snap) {
+					t.Fatalf("pvc-1 failed while its batch was being written: %+v", snap.Status.Flags)
+				}
+			}
+
+			batchReconcile(t, cli, "pvc-1", 0x1a, takeStart.Add(tc.failsAt))
+
+			snap := batchSnapshot(t, cli, "pvc-1")
+			if !failed(&snap) || successful(&snap) || len(snap.Spec.SharedLayers) != 0 {
+				t.Fatalf("pvc-1 after its sibling was deleted: %+v, %+v", snap.Spec.SharedLayers, snap.Status.Flags)
+			}
+
+			if item, _ := getLayer(t, cli, batchTops["pvc-1"]); item.Spec.MergeHold != nil {
+				t.Fatalf("the layer of the failed snapshot is still held: %+v", item.Spec.MergeHold)
+			}
+		})
+	}
+}

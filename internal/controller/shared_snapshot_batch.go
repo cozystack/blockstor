@@ -24,6 +24,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	blockstoriov1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	"github.com/cozystack/blockstor/pkg/sharedlun/take"
@@ -82,16 +83,50 @@ func (r *SharedSnapshotReconciler) batchFailed(ctx context.Context, snap *blocks
 		return err
 	}
 
-	return siblingFailed(snap, siblings, batch)
+	return siblingFailed(snap, siblings, batch, r.now())
 }
 
-func siblingFailed(snap *blockstoriov1alpha1.Snapshot, siblings []blockstoriov1alpha1.Snapshot, batch sharedBatch) error {
+// sharedBatchAssembly is how long after the newest snapshot of a batch
+// one missing from it counts as deleted. REST writes the snapshots of a
+// request one after the other in the request (S46), so a snapshot of the
+// batch may run before the last of them is written, or before the cache
+// shows it.
+const sharedBatchAssembly = 10 * time.Second
+
+// siblingFailed fails snap when another snapshot of its batch failed or
+// was deleted before the batch was SUCCESSFUL: the batch can no longer
+// be whole, so snap need not wait for the take's deadline. A shared
+// snapshot has no finalizer, so a deleted one is one missing from the
+// batch once every one of them has had the time to be written.
+func siblingFailed(snap *blockstoriov1alpha1.Snapshot, siblings []blockstoriov1alpha1.Snapshot, batch sharedBatch,
+	now time.Time,
+) error {
+	newest := snap.CreationTimestamp.Time
+
 	for i := range siblings {
 		other := &siblings[i]
-		if other.Name != snap.Name && slices.ContainsFunc(other.Status.Flags, isSnapshotFailureFlag) {
-			return fmt.Errorf("%w: the snapshot %s of the same request %s failed", take.ErrFailed,
-				other.Spec.SnapshotName+" of "+other.Spec.ResourceDefinitionName, batch.id)
+		if other.Name == snap.Name {
+			continue
 		}
+
+		name := other.Spec.SnapshotName + " of " + other.Spec.ResourceDefinitionName
+
+		switch {
+		case slices.ContainsFunc(other.Status.Flags, isSnapshotFailureFlag):
+			return fmt.Errorf("%w: the snapshot %s of the same request %s failed", take.ErrFailed, name, batch.id)
+		case !other.DeletionTimestamp.IsZero() &&
+			!slices.Contains(other.Status.Flags, blockstoriov1alpha1.SnapshotStatusFlagSuccessful):
+			return fmt.Errorf("%w: the snapshot %s of the same request %s is being deleted", take.ErrFailed, name, batch.id)
+		}
+
+		if other.CreationTimestamp.After(newest) {
+			newest = other.CreationTimestamp.Time
+		}
+	}
+
+	if len(siblings) < batch.size && now.After(newest.Add(sharedBatchAssembly)) {
+		return fmt.Errorf("%w: %d of the %d snapshots of the request %s are left: the others were deleted",
+			take.ErrFailed, len(siblings), batch.size, batch.id)
 	}
 
 	return nil
@@ -100,8 +135,7 @@ func siblingFailed(snap *blockstoriov1alpha1.Snapshot, siblings []blockstoriov1a
 // batchReady reports whether every snapshot of snap's batch names its
 // layers, so that snap may be marked SUCCESSFUL (S46); a snapshot not in
 // a batch is ready at once. A failed sibling fails snap, and so does a
-// batch that is not ready by the take's deadline: a sibling deleted
-// mid-take never names its layers.
+// batch that is not ready by the take's deadline.
 func (r *SharedSnapshotReconciler) batchReady(ctx context.Context, snap *blockstoriov1alpha1.Snapshot) (bool, error) {
 	batch, ok := sharedBatchOf(snap)
 	if !ok {
@@ -113,7 +147,7 @@ func (r *SharedSnapshotReconciler) batchReady(ctx context.Context, snap *blockst
 		return false, err
 	}
 
-	err = siblingFailed(snap, siblings, batch)
+	err = siblingFailed(snap, siblings, batch, r.now())
 	if err != nil {
 		return false, err
 	}
