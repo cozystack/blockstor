@@ -265,11 +265,12 @@ func DropLostLeftovers(ctx context.Context, st Store, node string) error {
 	return nil
 }
 
-// SharedVolumesOfLastPool lists the volumes of the shared space of node's
-// pool when that pool is the space's last live one (D61). Its `sp d`
-// would end the space while an LV is still on the LUN, and only a
-// coordinator, which needs a pool, removes an LV: the delete is refused
-// as for a pool whose volumes are still there. Nil for any other pool.
+// SharedVolumesOfLastPool lists the volumes and the frozen layers of the
+// shared space of node's pool when that pool is the space's last live
+// one (D61). Its `sp d` would end the space while an LV is still on the
+// LUN, and only a coordinator, which needs a pool, removes an LV: the
+// delete is refused as for a pool whose volumes are still there. Nil for
+// any other pool.
 func SharedVolumesOfLastPool(ctx context.Context, st Store, node, poolName string) ([]string, error) {
 	shared, ok := st.(SharedStore)
 	if !ok {
@@ -306,6 +307,19 @@ func SharedVolumesOfLastPool(ctx context.Context, st Store, node, poolName strin
 	for j := range vols {
 		if vols[j].Spec.SharedSpaceID == spaceID {
 			out = append(out, vols[j].Spec.ResourceDefinition+"/"+strconv.Itoa(int(vols[j].Spec.VolumeNumber)))
+		}
+	}
+
+	// A frozen layer of a snapshot is an LV of the space as well
+	// (docs/shared-lun-snapshots.md), removed only by a coordinator.
+	layers, err := shared.SharedLayers().List(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list shared layers: %w", err)
+	}
+
+	for j := range layers {
+		if layers[j].Spec.SharedSpaceID == spaceID {
+			out = append(out, "layer "+layers[j].Name)
 		}
 	}
 

@@ -246,3 +246,30 @@ func testSharedVolumesOfLastPool(t *testing.T, kind string, format crdv1alpha1.S
 		t.Fatalf("the last pool: want the volume, got %v %v", got, err)
 	}
 }
+
+// D61 with snapshots: a frozen layer of the space holds the last pool's
+// `sp d` as a volume does, even once every volume is gone.
+func TestSharedLayersHoldTheLastPool(t *testing.T) {
+	t.Parallel()
+
+	mem := store.NewInMemory()
+
+	err := mem.StoragePools().Create(t.Context(), &apiv1.StoragePool{
+		NodeName: "node-a", StoragePoolName: "san", ProviderKind: apiv1.StoragePoolKindSharedLVMQcow2, SharedSpaceID: "san-a",
+	})
+	if err == nil {
+		err = mem.SharedLayers().Create(t.Context(), &crdv1alpha1.SharedLayer{
+			ObjectMeta: metav1.ObjectMeta{Name: "san-a.0000000a"},
+			Spec:       crdv1alpha1.SharedLayerSpec{SharedSpaceID: "san-a", ID: "0000000a", LVName: "bsl_0000000a"},
+		})
+	}
+
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := store.SharedVolumesOfLastPool(t.Context(), mem, "node-a", "san")
+	if err != nil || !slices.Equal(got, []string{"layer san-a.0000000a"}) {
+		t.Fatalf("want the layer to hold the last pool, got %v %v", got, err)
+	}
+}

@@ -119,8 +119,9 @@ func (r *FenceReconciler) removeUnused(ctx context.Context, spaceID string) erro
 }
 
 // references lists what names the space, past the cache: its live pools
-// of a shared kind and its volumes, those being deleted included (their
-// LV is removed only by a coordinator, which needs a pool).
+// of a shared kind, its volumes and the frozen layers of its snapshots,
+// those being deleted included (their LV is removed only by a
+// coordinator, which needs a pool; the removal never removes one).
 func (r *FenceReconciler) references(ctx context.Context, spaceID string) ([]string, error) {
 	pools, err := r.poolNodes(ctx, r.direct(), spaceID)
 	if err != nil {
@@ -142,6 +143,21 @@ func (r *FenceReconciler) references(ctx context.Context, spaceID string) ([]str
 	for i := range vols.Items {
 		if vols.Items[i].Spec.SharedSpaceID == spaceID {
 			refs = append(refs, "volume "+vols.Items[i].Name)
+		}
+	}
+
+	// A frozen layer of a snapshot holds an LV of the space as a volume
+	// does (docs/shared-lun-snapshots.md); only a coordinator removes it.
+	var layers blockstoriov1alpha1.SharedLayerList
+
+	err = r.direct().List(ctx, &layers)
+	if err != nil {
+		return nil, fmt.Errorf("list shared layers: %w", err)
+	}
+
+	for i := range layers.Items {
+		if layers.Items[i].Spec.SharedSpaceID == spaceID {
+			refs = append(refs, "layer "+layers.Items[i].Name)
 		}
 	}
 
