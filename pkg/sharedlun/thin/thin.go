@@ -31,6 +31,7 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strings"
 	"time"
 
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
@@ -73,6 +74,7 @@ type QSD interface {
 type Permits interface {
 	Grant(name string) error
 	Revoke(name string) error
+	List() ([]string, error)
 }
 
 // Volume is one qcow2 volume on the node that has its image.
@@ -284,6 +286,82 @@ func (e *Exporter) Kill(ctx context.Context, rdName string, vn int32) (bool, err
 	}
 
 	return found && st.OpenCount > 0, nil
+}
+
+// ErrStillOpen: a consumer still has the device of a volume of a removed
+// space open; its image was taken away and the pod removes the rest once
+// the device is closed.
+var ErrStillOpen = errors.New("thin: the consumer's device is still open")
+
+// ClearSpace removes what this node's qsd pod keeps of a shared space
+// being removed (docs/shared-lun.md 4.6, D61), whose volume group is
+// vgName: every volume the pod has recorded on an LV of it loses its
+// permit and is stopped, which drops it from the recorded set and ends
+// its growth loop; a volume whose device a consumer still holds is
+// killed instead, so that no daemon keeps the image open, and reported.
+// A permit that names neither a volume of the pod nor one of live, the
+// daemon names of the cluster's volumes, is revoked: it is left from a
+// grant whose volume never reached the pod. live also keeps a recorded
+// volume of the space that a volume of the cluster still names.
+func (e *Exporter) ClearSpace(ctx context.Context, vgName string, live map[string]bool) error {
+	list, err := e.QSD.List(ctx)
+	if err != nil {
+		return fmt.Errorf("list the volumes of the qsd pod: %w", err)
+	}
+
+	lvDir := "/dev/" + vgName + "/"
+	recorded := make(map[string]bool, len(list))
+
+	var errs []error
+
+	for i := range list {
+		recorded[list[i].Name] = true
+
+		if !strings.HasPrefix(list[i].Image, lvDir) || live[list[i].Name] {
+			continue
+		}
+
+		errs = append(errs, e.clear(ctx, list[i].Name))
+	}
+
+	names, err := e.Permits.List()
+	if err != nil {
+		return errors.Join(append(errs, fmt.Errorf("list the permits: %w", err))...)
+	}
+
+	for _, name := range names {
+		if recorded[name] || live[name] {
+			continue
+		}
+
+		err = e.Permits.Revoke(name)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("revoke the permit of %s: %w", name, err))
+		}
+	}
+
+	return errors.Join(errs...)
+}
+
+// clear revokes the permit of the volume name and stops it; when the
+// stop fails, its consumer's device is open, and the daemon is killed.
+func (e *Exporter) clear(ctx context.Context, name string) error {
+	err := e.Permits.Revoke(name)
+	if err != nil {
+		return fmt.Errorf("revoke the permit of %s: %w", name, err)
+	}
+
+	stopErr := e.QSD.Stop(ctx, name)
+	if stopErr == nil {
+		return nil
+	}
+
+	err = e.QSD.Kill(ctx, name)
+	if err != nil {
+		return fmt.Errorf("stop %s: %w; kill it: %w", name, stopErr, err)
+	}
+
+	return fmt.Errorf("%w: %s: %w", ErrStillOpen, name, stopErr)
 }
 
 func (e *Exporter) status(ctx context.Context, rdName string, vn int32) (supervisor.Status, bool, error) {

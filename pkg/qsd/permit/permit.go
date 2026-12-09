@@ -124,6 +124,29 @@ func (d Dir) Held(name string) (bool, error) {
 	return false, errors.Wrapf(err, "permit: read %s", name)
 }
 
+// List names the permits held; a directory that does not exist holds
+// none.
+func (d Dir) List() ([]string, error) {
+	entries, err := os.ReadDir(string(d))
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+
+	if err != nil {
+		return nil, errors.Wrap(err, "permit: list")
+	}
+
+	names := make([]string, 0, len(entries))
+
+	for _, entry := range entries {
+		if entry.Type().IsRegular() {
+			names = append(names, entry.Name())
+		}
+	}
+
+	return names, nil
+}
+
 func (d Dir) path(name string) (string, error) {
 	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\x00") {
 		return "", errors.Wrapf(ErrBadName, "%q", name)

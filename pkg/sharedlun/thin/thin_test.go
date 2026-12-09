@@ -23,6 +23,7 @@ import (
 	"errors"
 	"net/http"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -34,7 +35,10 @@ import (
 	"github.com/cozystack/blockstor/pkg/sharedlun/thin"
 )
 
-var errDown = errors.New("the pod is down")
+var (
+	errDown  = errors.New("the pod is down")
+	errInUse = errors.New("the device is open")
+)
 
 // pod is a fake blockstor-qsd pod that records what it was asked and
 // whether the permit existed at that moment.
@@ -44,6 +48,8 @@ type pod struct {
 	specs  []supervisor.VolumeSpec
 	status map[string]supervisor.Status
 	fail   error
+	// inUse names the volumes whose stop fails: their device is open.
+	inUse map[string]bool
 }
 
 func (p *pod) Put(_ context.Context, spec *supervisor.VolumeSpec) (string, error) {
@@ -62,6 +68,11 @@ func (p *pod) Standby(_ context.Context, spec *supervisor.VolumeSpec) (string, e
 
 func (p *pod) Stop(_ context.Context, name string) error {
 	p.log = append(p.log, "stop"+p.held(name))
+
+	if p.inUse[name] {
+		return errInUse
+	}
+
 	delete(p.status, name)
 
 	return p.fail
@@ -354,5 +365,63 @@ func TestRefuseKeptArmed(t *testing.T) {
 
 	if err := exp.Refuse(t.Context(), "pvc-1", 0); err == nil || errors.Is(err, thin.ErrNotRefused) {
 		t.Fatalf("unavailable: %v", err)
+	}
+}
+
+// docs/shared-lun.md D61: the removal of a space clears what the pod
+// keeps of the space's volumes: each volume on an LV of its volume group
+// loses its permit before it is stopped, one whose device is open is
+// killed and reported, and a permit no volume names is revoked. Volumes
+// of another space, and a permit of a volume that exists, stay.
+func TestClearSpaceRemovesTheSpaceFromThePod(t *testing.T) {
+	t.Parallel()
+
+	exp, p := setup(t)
+	gone, open, other := thin.VDUSEName("pvc-1", 0), thin.VDUSEName("pvc-2", 0), thin.VDUSEName("pvc-3", 0)
+	stray, granted := thin.VDUSEName("pvc-4", 0), thin.VDUSEName("pvc-5", 0)
+
+	p.status[gone] = supervisor.Status{Name: gone, Kind: supervisor.KindImage, Image: "/dev/san_a/pvc-1_00000"}
+	p.status[open] = supervisor.Status{Name: open, Kind: supervisor.KindStandby, Image: "/dev/san_a/pvc-2_00000"}
+	p.status[other] = supervisor.Status{Name: other, Kind: supervisor.KindImage, Image: "/dev/san_ab/pvc-3_00000"}
+	p.inUse = map[string]bool{open: true}
+
+	for _, n := range []string{gone, open, other, stray, granted} {
+		if err := p.perms.Grant(n); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	err := exp.ClearSpace(t.Context(), "san_a", map[string]bool{granted: true})
+	if !errors.Is(err, thin.ErrStillOpen) {
+		t.Fatalf("an open device must be reported, got %v", err)
+	}
+
+	stops := 0
+
+	for _, l := range p.log {
+		switch {
+		case strings.HasPrefix(l, "stop") && l != "stop (no permit)":
+			t.Fatalf("a volume was stopped under its permit: %v", p.log)
+		case strings.HasPrefix(l, "stop"):
+			stops++
+		}
+	}
+
+	if stops != 2 || !slices.Contains(p.log, "kill (no permit)") {
+		t.Fatalf("want the two volumes of the space stopped and the open one killed, got %v", p.log)
+	}
+
+	for n, want := range map[string]bool{gone: false, open: false, stray: false, other: true, granted: true} {
+		if held, _ := p.perms.Held(n); held != want {
+			t.Fatalf("permit of %s held %v, want %v", n, held, want)
+		}
+	}
+
+	if _, ok := p.status[gone]; ok {
+		t.Fatal("the stopped volume must leave the pod's recorded set")
+	}
+
+	if _, ok := p.status[other]; !ok {
+		t.Fatal("a volume of another space must stay")
 	}
 }
