@@ -197,6 +197,60 @@ func TestTheLastPoolEndsTheSpace(t *testing.T) {
 	}
 }
 
+// D61 with `sp lost` (docs/storage-pool-lost.md 4.2): a lost space goes
+// only once no node reports devices of it, since the refusal of a new
+// space with its volume group name reads them from its object; an entry
+// of a node that no longer exists holds nothing.
+func TestALostSpaceWaitsForItsLeftovers(t *testing.T) {
+	t.Parallel()
+
+	w := newTeardownWorld(t, blockstoriov1alpha1.NodeConnectionStatusOnline)
+
+	space, _ := w.space(t)
+	space.Spec.Lost = &blockstoriov1alpha1.StorageLost{At: metav1.Now(), Pool: "n1/san"}
+
+	if err := w.cli.Update(t.Context(), &space); err != nil {
+		t.Fatal(err)
+	}
+
+	space, _ = w.space(t)
+	space.Status.LostLeftovers = []blockstoriov1alpha1.SharedSpaceLeftover{
+		{Node: "n1", Devices: []string{"LVM-vguuidlvuuid"}}, {Node: "gone", VDUSE: []string{"bsq-pvc-1_00000"}},
+	}
+
+	if err := w.cli.Status().Update(t.Context(), &space); err != nil {
+		t.Fatal(err)
+	}
+
+	reconcileSpace(t, w.r)
+	reconcileSpace(t, w.r)
+	w.report(t, "n1", "")
+	w.report(t, "n2", "")
+	reconcileSpace(t, w.r)
+
+	space, ok := w.space(t)
+	if !ok {
+		t.Fatal("a lost space must stay while a node reports devices of it")
+	}
+
+	cond := meta.FindStatusCondition(space.Status.Conditions, blockstoriov1alpha1.SharedSpaceConditionTeardown)
+	if cond == nil || !strings.Contains(cond.Message, "n1") || strings.Contains(cond.Message, "gone") {
+		t.Fatalf("want the condition to name n1 only, got %+v", cond)
+	}
+
+	space.Status.LostLeftovers = space.Status.LostLeftovers[1:]
+
+	if err := w.cli.Status().Update(t.Context(), &space); err != nil {
+		t.Fatal(err)
+	}
+
+	reconcileSpace(t, w.r)
+
+	if _, ok = w.space(t); ok || !w.leaseGone(t) {
+		t.Fatalf("want the lost space gone once no node has devices of it, space there %v", ok)
+	}
+}
+
 // D61: a space that a pool or a volume still names is not removed; a
 // deletion made by hand (kubectl delete) is held, and nothing is torn
 // down until nothing names it.

@@ -141,14 +141,22 @@ func (r *Runner) teardownSteps(ctx context.Context, space *crdv1alpha1.SharedSpa
 		return "", fmt.Errorf("release this node's coordinator state: %w", err)
 	}
 
-	err = r.clearThin(ctx, space)
-	if err != nil {
-		return "", err
-	}
+	// docs/storage-pool-lost.md 4.2: nothing goes to a lost space's LUN,
+	// no reservation command and no stop of a qcow2 daemon, which flushes
+	// its image; what the node still has of it is its leftovers, which
+	// the controller waits for.
+	var left string
 
-	left, err := r.unregisterAll(ctx, space, member)
-	if err != nil {
-		return "", err
+	if space.Spec.Lost == nil {
+		err = r.clearThin(ctx, space)
+		if err != nil {
+			return "", err
+		}
+
+		left, err = r.unregisterAll(ctx, space, member)
+		if err != nil {
+			return "", err
+		}
 	}
 
 	err = os.RemoveAll(r.recordDir(space.Name))
