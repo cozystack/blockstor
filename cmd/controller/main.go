@@ -306,7 +306,7 @@ func main() {
 		setupLog.Error(err, "Failed to register runnable", "runnable", "auto-snapshot")
 		os.Exit(1)
 	}
-	setupSharedVolumes(mgr, st)
+	setupSharedVolumes(mgr, st, controllerNamespace)
 	if err := (&controller.AutoEvictReconciler{
 		Client: mgr.GetClient(),
 	}).RegisterWithManager(mgr); err != nil {
@@ -375,8 +375,10 @@ func waitForCacheSync(ctx context.Context, mgr manager.Manager, ready *readyStat
 // the flag's help text and the runtime default never drift.
 // setupSharedVolumes registers the shared-LUN controllers
 // (docs/shared-lun.md 5.3, 9.2), or exits.
-func setupSharedVolumes(mgr ctrl.Manager, st store.Store) {
-	err := (&controller.SharedVolumeReconciler{Client: mgr.GetClient()}).SetupWithManager(mgr, st)
+func setupSharedVolumes(mgr ctrl.Manager, st store.Store, namespace string) {
+	err := (&controller.SharedVolumeReconciler{
+		Client: mgr.GetClient(), Namespace: namespace, Recorder: mgr.GetEventRecorder("blockstor-controller"),
+	}).SetupWithManager(mgr, st)
 	if err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "shared-volume")
 		os.Exit(1)

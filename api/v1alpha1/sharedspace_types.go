@@ -124,6 +124,17 @@ const (
 	// under spec.qcow2 (docs/shared-lun-qcow2.md 4.2, 4.3): no qcow2
 	// volume can be created in the space.
 	SharedSpaceConditionQcow2PolicyFits = "Qcow2PolicyFits"
+	// SharedSpaceConditionTeardown is set once the space is being
+	// removed (D61): False with reason Referenced while a pool or a
+	// volume still names it, Unknown with reason TearingDown while its
+	// members remove their state.
+	SharedSpaceConditionTeardown = "Teardown"
+
+	// SharedSpaceFinalizer holds a SharedSpace until its members removed
+	// what blockstor keeps for it: their reservation keys on the LUN,
+	// the coordinator's Lease, the metadata copies on the nodes and the
+	// node properties (D61). The controller adds it to every space.
+	SharedSpaceFinalizer = "blockstor.org/shared-space"
 )
 
 // SharedSpaceThick is the policy for thick volumes of a shared space.
@@ -393,6 +404,52 @@ type SharedSpaceNodeReservation struct {
 	PathCommandBoundSeconds int32 `json:"pathCommandBoundSeconds,omitempty"`
 }
 
+// SharedSpaceTeardownNode is one member's report on the removal of its
+// state for a space being removed (D61), written by its satellite.
+type SharedSpaceTeardownNode struct {
+	// node is the member node.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +required
+	Node string `json:"node"`
+
+	// done is set once the node removed its keys from the LUN, or found
+	// none it could remove, its metadata copies and its other state of
+	// the space.
+	// +optional
+	Done bool `json:"done,omitempty"`
+
+	// leftBehind names what the node could not remove: keys of its
+	// prefix held by nexuses it no longer uses, or a reservation it
+	// could not release. Empty when nothing was left.
+	// +kubebuilder:validation:MaxLength=1024
+	// +optional
+	LeftBehind string `json:"leftBehind,omitempty"`
+
+	// reason says why the node is not done yet (a device that cannot be
+	// resolved, a command that failed); it tries again on its next pass.
+	// +kubebuilder:validation:MaxLength=1024
+	// +optional
+	Reason string `json:"reason,omitempty"`
+}
+
+// SharedSpaceTeardown is the removal of a space whose last pool is gone
+// (D61).
+type SharedSpaceTeardown struct {
+	// since is when the controller found the space being deleted with no
+	// pool and no volume left and asked its members to remove their
+	// state. Members act only once it is set.
+	// +optional
+	Since *metav1.Time `json:"since,omitempty"`
+
+	// nodes are the members' reports.
+	// +kubebuilder:validation:MaxItems=256
+	// +listType=map
+	// +listMapKey=node
+	// +optional
+	Nodes []SharedSpaceTeardownNode `json:"nodes,omitempty"`
+}
+
 // SharedSpaceReservations is the state of the space's persistent
 // reservation (9.6).
 type SharedSpaceReservations struct {
@@ -537,9 +594,13 @@ type SharedSpaceStatus struct {
 	// +listMapKey=node
 	// +optional
 	LostLeftovers []SharedSpaceLeftover `json:"lostLeftovers,omitempty"`
+	// teardown is the removal of the space once its last pool is gone
+	// (D61).
+	// +optional
+	Teardown SharedSpaceTeardown `json:"teardown,omitzero"`
 
 	// conditions: Initialized, CoordinatorReady, MetadataConsistent,
-	// Reservations.
+	// Reservations, Teardown.
 	// +listType=map
 	// +listMapKey=type
 	// +optional

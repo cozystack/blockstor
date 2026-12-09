@@ -24,10 +24,12 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"time"
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/client-go/tools/events"
 	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -75,6 +77,14 @@ type FenceReconciler struct {
 	// review r2); the Client when nil.
 	Reader ctrl.Reader
 	Store  store.Store
+
+	// Namespace holds the coordinators' Leases, which the removal of a
+	// space deletes (D61); empty leaves them alone.
+	Namespace string
+	// Recorder records the Events of a removal; nil records none.
+	Recorder events.EventRecorder
+	// Now replaces time.Now in tests.
+	Now func() time.Time
 }
 
 func (r *FenceReconciler) direct() ctrl.Reader {
@@ -97,6 +107,19 @@ func (r *FenceReconciler) Reconcile(ctx context.Context, req reconcile.Request) 
 
 	if err != nil {
 		return reconcile.Result{}, err
+	}
+
+	var result reconcile.Result
+
+	if !space.DeletionTimestamp.IsZero() {
+		var held bool
+
+		// D61: a space deleted while a pool still names it is held, and
+		// its fences are still decided for the volumes its pools serve.
+		result, held, err = r.tearDown(ctx, &space)
+		if err != nil || !held {
+			return result, err
+		}
 	}
 
 	pools, err := r.poolNodes(ctx, r.Client, space.Name)
@@ -130,7 +153,29 @@ func (r *FenceReconciler) Reconcile(ctx context.Context, req reconcile.Request) 
 		}
 	}
 
-	return reconcile.Result{}, r.publish(ctx, &space, pools)
+	return result, r.settle(ctx, &space, pools)
+}
+
+// settle publishes the node property of D26, adds the finalizer of D61
+// and removes a space whose last pool is gone.
+func (r *FenceReconciler) settle(ctx context.Context, space *blockstoriov1alpha1.SharedSpace, pools []string) error {
+	err := r.publish(ctx, space, pools)
+	if err != nil || !space.DeletionTimestamp.IsZero() {
+		return err
+	}
+
+	// After the members: the finalizer is a patch of its own, so a
+	// decision written above on a fresh read is not refused as stale.
+	err = r.ensureFinalizer(ctx, space)
+	if err != nil {
+		return err
+	}
+
+	if len(pools) == 0 {
+		return r.removeUnused(ctx, space.Name)
+	}
+
+	return nil
 }
 
 // decide rewrites spec.members from the pools, the evidence and what the

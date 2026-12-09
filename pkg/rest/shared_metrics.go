@@ -20,11 +20,13 @@ package rest
 
 import (
 	"context"
+	"slices"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	"github.com/cozystack/blockstor/pkg/naming"
 	"github.com/cozystack/blockstor/pkg/store"
 )
 
@@ -46,6 +48,7 @@ type sharedSpaceCollector struct {
 	unwatched    *prometheus.Desc
 	checkFailing *prometheus.Desc
 	settling     *prometheus.Desc
+	teardown     *prometheus.Desc
 }
 
 func newSharedSpaceCollector(st store.SharedStore) *sharedSpaceCollector {
@@ -80,6 +83,12 @@ func newSharedSpaceCollector(st store.SharedStore) *sharedSpaceCollector {
 				"and the node's volumes are released (the target may still complete writes it accepted); 0 otherwise.",
 			[]string{labelSpace, labelNode}, nil,
 		),
+		teardown: prometheus.NewDesc(
+			"blockstor_shared_space_teardown_waiting",
+			"1 while the shared space is removed (its last pool gone) and the member has not reported its "+
+				"keys, metadata copies and state of the space removed; 0 once it has.",
+			[]string{labelSpace, labelNode}, nil,
+		),
 	}
 }
 
@@ -94,6 +103,8 @@ func (c *sharedSpaceCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- c.checkFailing
 
 	ch <- c.settling
+
+	ch <- c.teardown
 }
 
 // Collect implements prometheus.Collector.
@@ -138,6 +149,24 @@ func (c *sharedSpaceCollector) Collect(ch chan<- prometheus.Metric) {
 			ch <- prometheus.MustNewConstMetric(c.settling, prometheus.GaugeValue,
 				boolGauge(entry.Settling), spaces[i].Name, entry.Node)
 		}
+
+		c.collectTeardown(ch, &spaces[i])
+	}
+}
+
+// collectTeardown reports, for a space whose teardown started (D61),
+// which members have not reported their part done.
+func (c *sharedSpaceCollector) collectTeardown(ch chan<- prometheus.Metric, space *crdv1alpha1.SharedSpace) {
+	if space.Status.Teardown.Since == nil {
+		return
+	}
+
+	for _, m := range space.Spec.Members {
+		done := slices.ContainsFunc(space.Status.Teardown.Nodes, func(n crdv1alpha1.SharedSpaceTeardownNode) bool {
+			return naming.Same(n.Node, m.Node) && n.Done
+		})
+
+		ch <- prometheus.MustNewConstMetric(c.teardown, prometheus.GaugeValue, boolGauge(!done), space.Name, m.Node)
 	}
 }
 

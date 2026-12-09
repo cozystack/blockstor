@@ -76,3 +76,35 @@ func TestSharedSpaceMetrics(t *testing.T) {
 		}
 	}
 }
+
+// docs/shared-lun.md D61: while a space is removed, /metrics says which
+// members have not reported their part done.
+func TestSharedSpaceTeardownMetric(t *testing.T) {
+	st := seedThickDefinition(t)
+	since := metav1.Now()
+	space := &crdv1alpha1.SharedSpace{ObjectMeta: metav1.ObjectMeta{Name: "san-a"}}
+	space.Spec.Members = []crdv1alpha1.SharedSpaceMember{{Node: "n1", KeyEpoch: 1}, {Node: "n2", KeyEpoch: 1}}
+	space.Status.Teardown = crdv1alpha1.SharedSpaceTeardown{
+		Since: &since, Nodes: []crdv1alpha1.SharedSpaceTeardownNode{{Node: "n1", Done: true}},
+	}
+	must(t, st.SharedSpaces().Create(t.Context(), space))
+
+	base := startSharedServer(t, st)
+
+	resp := httpGet(t, base+"/metrics")
+	defer func() { _ = resp.Body.Close() }()
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /metrics: %d %v", resp.StatusCode, err)
+	}
+
+	for _, want := range []string{
+		`blockstor_shared_space_teardown_waiting{node="n1",space="san-a"} 0`,
+		`blockstor_shared_space_teardown_waiting{node="n2",space="san-a"} 1`,
+	} {
+		if !strings.Contains(string(body), want) {
+			t.Errorf("missing %s", want)
+		}
+	}
+}

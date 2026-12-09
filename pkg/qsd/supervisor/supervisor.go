@@ -753,6 +753,9 @@ type Status struct {
 	Name string `json:"name"`
 	// Kind is KindImage, KindStandby or KindTeardown.
 	Kind string `json:"kind"`
+	// Image is the volume's LV: the satellite tells by it which shared
+	// space a volume belongs to (docs/shared-lun.md D61).
+	Image string `json:"image,omitempty"`
 	// Standby is the state of a standby device.
 	Standby Standby `json:"standby,omitempty"`
 	// Waiting: requests wait on an armed device, which asks for the
@@ -2129,7 +2132,7 @@ func (v *volume) status(ctx context.Context) Status {
 	snap := v.snap
 	spec, rec, handle, disk, w := snap.rec.Spec, snap.rec, snap.handle, snap.disk, snap.watcher
 	st := Status{
-		Name: spec.Name, Standby: rec.Standby, Restarts: snap.restarts, Disk: disk,
+		Name: spec.Name, Image: spec.Image, Standby: rec.Standby, Restarts: snap.restarts, Disk: disk,
 		Blocked: v.blocked, StallKills: v.stallKills,
 	}
 
