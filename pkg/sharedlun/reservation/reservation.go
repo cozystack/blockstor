@@ -157,6 +157,12 @@ type Device interface {
 	Replace(newKey uint64) error
 	// Reserve takes the reservation of type 7 under key.
 	Reserve(key uint64) error
+	// Release gives up the reservation of type 7 under key. Under an
+	// all-registrants type every registrant holds the reservation, so
+	// any registered initiator releases it for all; with no reservation
+	// held it changes nothing. Only the removal of a space sends it
+	// (D61).
+	Release(key uint64) error
 	// PreemptAbort removes every registration of victim and aborts the
 	// commands they have queued at the target.
 	PreemptAbort(key, victim uint64) error

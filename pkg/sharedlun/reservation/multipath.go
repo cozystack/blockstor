@@ -185,6 +185,11 @@ func (m *multipath) Reserve(key uint64) error {
 	return m.first(true, false, func(path Path) error { return path.Reserve(key) })
 }
 
+// Release goes through the first path that holds key, as Reserve.
+func (m *multipath) Release(key uint64) error {
+	return m.first(true, false, func(path Path) error { return path.Release(key) })
+}
+
 func (m *multipath) PreemptAbort(key, victim uint64) error {
 	return m.first(true, true, func(path Path) error { return path.PreemptAbort(key, victim) })
 }

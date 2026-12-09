@@ -36,6 +36,7 @@ import (
 const (
 	iocPRRegister        = 0x401870C8 // _IOW('p', 200, struct pr_registration)
 	iocPRReserve         = 0x401070C9 // _IOW('p', 201, struct pr_reservation)
+	iocPRRelease         = 0x401070CA // _IOW('p', 202, struct pr_reservation)
 	iocPRPreemptAbort    = 0x401870CC // _IOW('p', 204, struct pr_preempt)
 	iocPRClear           = 0x401070CD // _IOW('p', 205, struct pr_clear)
 	iocPRReadKeys        = 0xC01070CE // _IOWR('p', 206, struct pr_read_keys)
@@ -185,6 +186,12 @@ func (d *blockDevice) Reserve(key uint64) error {
 	arg := reserveArg(key)
 
 	return d.ioctl(iocPRReserve, unsafe.Pointer(&arg))
+}
+
+func (d *blockDevice) Release(key uint64) error {
+	arg := reserveArg(key)
+
+	return d.ioctl(iocPRRelease, unsafe.Pointer(&arg))
 }
 
 func (d *blockDevice) PreemptAbort(key, victim uint64) error {
