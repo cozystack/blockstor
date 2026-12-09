@@ -76,6 +76,23 @@ func (q QemuImg) Create(ctx context.Context, path string, virtualBytes int64) er
 	return nil
 }
 
+// layerAlone is the json: filename that opens the qcow2 image on path
+// with no backing, whatever its header links; the protocol is the one
+// QEMU probes for path, host_device for a block device.
+func layerAlone(path string) string {
+	type file struct {
+		Filename string `json:"filename"`
+	}
+
+	options, _ := json.Marshal(struct {
+		Driver  string `json:"driver"`
+		Backing any    `json:"backing"`
+		File    file   `json:"file"`
+	}{Driver: "qcow2", Backing: nil, File: file{Filename: path}})
+
+	return "json:" + string(options)
+}
+
 // mapExtent is one extent of qemu-img map's JSON output.
 type mapExtent struct {
 	Length int64 `json:"length"`
@@ -90,9 +107,11 @@ type mapExtent struct {
 // itself allocates, data and zero clusters alike, as block-status reads
 // it through qemu-img map (docs/shared-lun-snapshots.md 8.2, before the
 // job). The image is read with -U: it is a frozen layer a daemon may
-// have open, and nothing writes it.
+// have open, and nothing writes it. It is opened alone, with no backing:
+// the backing link in its header is never read (S4), and the LVs it
+// names may be inactive on this node, moved or gone.
 func (q QemuImg) Allocation(ctx context.Context, path string) (int64, error) {
-	out, err := q.Exec.Run(ctx, "qemu-img", "map", "--output=json", "-U", "-f", "qcow2", path)
+	out, err := q.Exec.Run(ctx, "qemu-img", "map", "--output=json", "-U", layerAlone(path))
 	if err != nil {
 		return 0, fmt.Errorf("qemu-img map %s: %w", path, err)
 	}

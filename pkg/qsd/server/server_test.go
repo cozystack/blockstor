@@ -20,6 +20,7 @@ package server_test
 
 import (
 	"os"
+	osexec "os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -64,6 +65,53 @@ func TestHostProber(t *testing.T) {
 	}
 }
 
+// mapOf is the qemu-img map command Allocation runs for the image on
+// path: the image alone, with no backing.
+func mapOf(path string) string {
+	return `qemu-img map --output=json -U json:{"driver":"qcow2","backing":null,"file":{"filename":"` + path + `"}}`
+}
+
+// S4, 8.2 against a real qemu-img: the allocation of a layer is read
+// from the layer alone, so a backing link in its header that names an
+// image gone from this node, as after a VG move or an LV removal, does
+// not fail it, and the backing's clusters are not counted.
+func TestQemuImgAllocationIgnoresTheHeaderBacking(t *testing.T) {
+	t.Parallel()
+
+	img, err := osexec.LookPath("qemu-img")
+	if err != nil {
+		t.Skip("no qemu-img on PATH")
+	}
+
+	io, err := osexec.LookPath("qemu-io")
+	if err != nil {
+		t.Skip("no qemu-io on PATH")
+	}
+
+	dir := t.TempDir()
+	base, layer := filepath.Join(dir, "base"), filepath.Join(dir, "layer")
+
+	for _, args := range [][]string{
+		{img, "create", "-q", "-f", "qcow2", base, "4M"},
+		{img, "create", "-q", "-f", "qcow2", "-b", base, "-F", "qcow2", layer, "4M"},
+		{io, "-f", "qcow2", "-c", "write -P 1 0 64k", base},
+		{io, "-f", "qcow2", "-c", "write -P 2 1M 128k", layer},
+	} {
+		if out, err := osexec.CommandContext(t.Context(), args[0], args[1:]...).CombinedOutput(); err != nil {
+			t.Fatalf("%v: %v: %s", args, err, out)
+		}
+	}
+
+	if err := os.Rename(base, base+".moved"); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := server.QemuImg{Exec: storage.RealExec{}}.Allocation(t.Context(), layer)
+	if err != nil || got != 128<<10 {
+		t.Fatalf("allocation %d, %v", got, err)
+	}
+}
+
 // 8.2, before the job: the allocation of a frozen layer counts the
 // extents the image itself allocates, data and zero alike, and not
 // unallocated ones or a backing file's; a QEMU without "present" counts
@@ -72,7 +120,7 @@ func TestQemuImgAllocation(t *testing.T) {
 	t.Parallel()
 
 	exec := storage.NewFakeExec()
-	exec.Responses["qemu-img map --output=json -U -f qcow2 /dev/san_a/bsl_0000000b"] = storage.FakeResponse{
+	exec.Responses[mapOf("/dev/san_a/bsl_0000000b")] = storage.FakeResponse{
 		Stdout: []byte(`[
 {"start": 0, "length": 65536, "depth": 0, "present": true, "zero": false, "data": true, "offset": 327680},
 {"start": 65536, "length": 131072, "depth": 0, "present": true, "zero": true, "data": false},
@@ -80,7 +128,7 @@ func TestQemuImgAllocation(t *testing.T) {
 {"start": 458752, "length": 65536, "depth": 1, "present": true, "zero": false, "data": true}
 ]`),
 	}
-	exec.Responses["qemu-img map --output=json -U -f qcow2 /dev/san_a/old"] = storage.FakeResponse{
+	exec.Responses[mapOf("/dev/san_a/old")] = storage.FakeResponse{
 		Stdout: []byte(`[{"start": 0, "length": 65536, "depth": 0, "zero": false, "data": true},
 {"start": 65536, "length": 65536, "depth": 0, "zero": true, "data": false}]`),
 	}
@@ -97,7 +145,7 @@ func TestQemuImgAllocation(t *testing.T) {
 		t.Fatalf("allocation without present %d, %v", got, err)
 	}
 
-	exec.Responses["qemu-img map --output=json -U -f qcow2 /dev/san_a/bad"] = storage.FakeResponse{Stdout: []byte("not json")}
+	exec.Responses[mapOf("/dev/san_a/bad")] = storage.FakeResponse{Stdout: []byte("not json")}
 
 	if _, err := img.Allocation(t.Context(), "/dev/san_a/bad"); err == nil {
 		t.Fatal("a map that is not JSON was read")
