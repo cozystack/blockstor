@@ -27,6 +27,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/tools/events"
 	ctrlbuilder "sigs.k8s.io/controller-runtime/pkg/builder"
 	ctrl "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -44,7 +45,8 @@ import (
 // +kubebuilder:rbac:groups=blockstor.org,resources=sharedvolumes,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=blockstor.org,resources=sharedvolumes/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=blockstor.org,resources=sharedvolumes/finalizers,verbs=update
-// +kubebuilder:rbac:groups=blockstor.org,resources=sharedspaces,verbs=get;list;watch;update;patch
+// +kubebuilder:rbac:groups=blockstor.org,resources=sharedspaces,verbs=get;list;watch;update;patch;delete
+// +kubebuilder:rbac:groups=blockstor.org,resources=sharedspaces/finalizers,verbs=update
 // +kubebuilder:rbac:groups=blockstor.org,resources=sharedspaces/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=blockstor.org,resources=storagepools,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch
@@ -57,6 +59,11 @@ import (
 // removed, it drops the finalizer.
 type SharedVolumeReconciler struct {
 	ctrl.Client
+
+	// Namespace holds the coordinators' Leases (FenceReconciler).
+	Namespace string
+	// Recorder records the Events of a space's removal.
+	Recorder events.EventRecorder
 }
 
 // ReconcileResource creates or grows the SharedVolumes of the replica's
@@ -287,7 +294,9 @@ func (r *SharedVolumeReconciler) SetupWithManager(mgr ctrlmgr.Manager, st store.
 		Watches(&blockstoriov1alpha1.StoragePool{}, handler.EnqueueRequestsFromMapFunc(r.allSpaces)).
 		Watches(&blockstoriov1alpha1.SharedVolume{}, handler.EnqueueRequestsFromMapFunc(r.allSpaces)).
 		Named("shared-lun-fence").
-		Complete(&FenceReconciler{Client: r.Client, Reader: mgr.GetAPIReader(), Store: st})
+		Complete(&FenceReconciler{
+			Client: r.Client, Reader: mgr.GetAPIReader(), Store: st, Namespace: r.Namespace, Recorder: r.Recorder,
+		})
 	if err != nil {
 		return fmt.Errorf("set up shared-lun-fence: %w", err)
 	}
