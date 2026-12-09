@@ -197,11 +197,26 @@ func TestRegisterSharedPoolTakesBackAPoolThatRacedTheRemoval(t *testing.T) {
 func TestSharedVolumesOfLastPool(t *testing.T) {
 	t.Parallel()
 
+	t.Run("thick", func(t *testing.T) {
+		t.Parallel()
+		testSharedVolumesOfLastPool(t, apiv1.StoragePoolKindSharedLVM, crdv1alpha1.SharedVolumeFormatRaw)
+	})
+
+	// The qcow2 volumes of a qcow2 pool hold it as raw ones do.
+	t.Run("qcow2", func(t *testing.T) {
+		t.Parallel()
+		testSharedVolumesOfLastPool(t, apiv1.StoragePoolKindSharedLVMQcow2, crdv1alpha1.SharedVolumeFormatQcow2)
+	})
+}
+
+func testSharedVolumesOfLastPool(t *testing.T, kind string, format crdv1alpha1.SharedVolumeFormat) {
+	t.Helper()
+
 	mem := store.NewInMemory()
 
 	for _, node := range []string{"node-a", "node-b"} {
 		err := mem.StoragePools().Create(t.Context(), &apiv1.StoragePool{
-			NodeName: node, StoragePoolName: "san", ProviderKind: apiv1.StoragePoolKindSharedLVM, SharedSpaceID: "san-a",
+			NodeName: node, StoragePoolName: "san", ProviderKind: kind, SharedSpaceID: "san-a",
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -210,7 +225,7 @@ func TestSharedVolumesOfLastPool(t *testing.T) {
 
 	err := mem.SharedVolumes().Create(t.Context(), &crdv1alpha1.SharedVolume{
 		ObjectMeta: metav1.ObjectMeta{Name: "pvc-1-00000"},
-		Spec:       crdv1alpha1.SharedVolumeSpec{SharedSpaceID: "san-a", ResourceDefinition: "pvc-1"},
+		Spec:       crdv1alpha1.SharedVolumeSpec{SharedSpaceID: "san-a", ResourceDefinition: "pvc-1", Format: format},
 	})
 	if err != nil {
 		t.Fatal(err)
