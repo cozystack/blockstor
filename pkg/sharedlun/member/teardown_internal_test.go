@@ -19,6 +19,8 @@ limitations under the License.
 package member
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -32,6 +34,7 @@ import (
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	"github.com/cozystack/blockstor/pkg/sharedlun/coordinator"
 	"github.com/cozystack/blockstor/pkg/sharedlun/reservation"
+	"github.com/cozystack/blockstor/pkg/sharedlun/thin"
 )
 
 // teardownWorld is space san-a being removed (D61): deleted, its teardown
@@ -279,6 +282,67 @@ func TestTeardownWaitsForTheControllerAndRetries(t *testing.T) {
 
 	if removing, _ = w.runner.removing(t.Context()); len(removing) != 0 {
 		t.Fatalf("a node done is not asked again: %v", removing)
+	}
+}
+
+// errStillOpen is the qsd pod that cannot clear a volume of the space.
+var errStillOpen = errors.New("the consumer's device is still open")
+
+// fakeThinState is the node's qsd pod for the removal: it records what
+// it was asked to clear and answers err.
+type fakeThinState struct {
+	vgs  []string
+	live map[string]bool
+	err  error
+}
+
+func (f *fakeThinState) ClearSpace(_ context.Context, vgName string, live map[string]bool) error {
+	f.vgs = append(f.vgs, vgName)
+	f.live = live
+
+	return f.err
+}
+
+// D61 with qcow2 volumes: the node's part clears what its qsd pod keeps
+// of the space's volume group (permits, recorded daemons, their growth
+// loops), keeping the daemon names of volumes that exist; while the pod
+// cannot clear it, the node is not done and tries again.
+func TestTeardownClearsTheQsdPodsStateOfTheSpace(t *testing.T) {
+	t.Parallel()
+
+	w := newTeardownWorld(t, nil)
+	registerAll(t, w.target)
+
+	other := &crdv1alpha1.SharedVolume{
+		ObjectMeta: metav1.ObjectMeta{Name: "pvc-9-0"},
+		Spec: crdv1alpha1.SharedVolumeSpec{
+			SharedSpaceID: "san-b", ResourceDefinition: "pvc-9", VolumeNumber: 0,
+			Format: crdv1alpha1.SharedVolumeFormatQcow2,
+		},
+	}
+	if err := w.cli.Create(t.Context(), other); err != nil {
+		t.Fatal(err)
+	}
+
+	pod := &fakeThinState{err: errStillOpen}
+	w.runner.ThinState = pod
+
+	w.runner.teardown(t.Context(), "san-a")
+
+	if got := w.report(t); got.Done || !strings.Contains(got.Reason, "still open") || w.recordsGone(t) {
+		t.Fatalf("want not done while the pod keeps a volume of the space, got %+v", got)
+	}
+
+	pod.err = nil
+
+	w.runner.teardown(t.Context(), "san-a")
+
+	if got := w.report(t); !got.Done || got.Reason != "" {
+		t.Fatalf("want done once the pod is clear, got %+v", got)
+	}
+
+	if len(pod.vgs) != 2 || pod.vgs[0] != "san_a" || !pod.live[thin.VDUSEName("pvc-9", 0)] {
+		t.Fatalf("cleared %v keeping %v; want the space's volume group, keeping the volumes that exist", pod.vgs, pod.live)
 	}
 }
 

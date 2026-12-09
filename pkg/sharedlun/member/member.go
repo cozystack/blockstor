@@ -262,6 +262,9 @@ type Runner struct {
 	// LV is killed (8.4 of the qcow2 design); nil: no qsd pod runs here,
 	// so no daemon has an image open.
 	Thin ThinKiller
+	// ThinState clears what the node's qsd pod keeps of a space being
+	// removed (D61); nil: no qsd pod runs here.
+	ThinState ThinSpace
 	// Interval is how often the pools are looked at.
 	Interval time.Duration
 	// Reservations opens the LUN for the persistent reservation of
