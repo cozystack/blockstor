@@ -208,5 +208,35 @@ func TestSharedSnapshotOfALostSpaceGoes(t *testing.T) {
 
 	waitGone(t, cli, layerName, &blockstoriov1alpha1.SharedLayer{})
 	waitGone(t, cli, "san.worker-1", &blockstoriov1alpha1.StoragePool{})
+
+	// docs/shared-lun.md D61: with nothing naming it, the space's removal
+	// starts; this stack runs no satellite, so its members' reports are
+	// written here, as their satellites would.
+	reportTeardownDone(ctx, t, cli, lostSpaceID)
 	waitGone(t, cli, lostSpaceID, &blockstoriov1alpha1.SharedSpace{})
+}
+
+// reportTeardownDone waits for the removal of spaceID to start and writes
+// every member's part done, as the members' satellites do once they ran
+// it (docs/shared-lun.md 4.6).
+func reportTeardownDone(ctx context.Context, t *testing.T, cli client.Client, spaceID string) {
+	t.Helper()
+
+	var space blockstoriov1alpha1.SharedSpace
+
+	harness.Eventually(t, lostFlowTimeout, func() bool {
+		harness.MustGet(t, cli, spaceID, &space)
+
+		return space.Status.Teardown.Since != nil
+	}, "the removal of "+spaceID+" started")
+
+	err := k8sstore.New(cli).SharedSpaces().PatchStatus(ctx, spaceID, func(s *blockstoriov1alpha1.SharedSpaceStatus) {
+		s.Teardown.Nodes = nil
+		for _, m := range space.Spec.Members {
+			s.Teardown.Nodes = append(s.Teardown.Nodes, blockstoriov1alpha1.SharedSpaceTeardownNode{Node: m.Node, Done: true})
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 }
