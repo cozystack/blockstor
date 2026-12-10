@@ -29,6 +29,7 @@ import (
 	"time"
 
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	"github.com/cozystack/blockstor/pkg/naming"
 	"github.com/cozystack/blockstor/pkg/qsd/client"
 	"github.com/cozystack/blockstor/pkg/qsd/daemon"
 	"github.com/cozystack/blockstor/pkg/qsd/permit"
@@ -518,7 +519,7 @@ func TestClearSpaceRemovesTheSpaceFromThePod(t *testing.T) {
 		}
 	}
 
-	err := exp.ClearSpace(t.Context(), "san_a", map[string]bool{granted: true})
+	err := exp.ClearSpace(t.Context(), "san_a", map[string]bool{naming.Key(granted): true})
 	if !errors.Is(err, thin.ErrStillOpen) {
 		t.Fatalf("an open device must be reported, got %v", err)
 	}
