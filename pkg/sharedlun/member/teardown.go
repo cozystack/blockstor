@@ -186,7 +186,7 @@ func (r *Runner) clearThin(ctx context.Context, space *crdv1alpha1.SharedSpace) 
 
 	live := make(map[string]bool, len(vols.Items))
 	for i := range vols.Items {
-		live[thin.VDUSEName(vols.Items[i].Spec.ResourceDefinition, vols.Items[i].Spec.VolumeNumber)] = true
+		live[naming.Key(thin.VDUSEName(vols.Items[i].Spec.ResourceDefinition, vols.Items[i].Spec.VolumeNumber))] = true
 	}
 
 	err = r.ThinState.ClearSpace(ctx, space.Spec.VGName, live)

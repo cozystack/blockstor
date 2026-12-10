@@ -32,6 +32,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	"github.com/cozystack/blockstor/pkg/naming"
 	"github.com/cozystack/blockstor/pkg/sharedlun/coordinator"
 	"github.com/cozystack/blockstor/pkg/sharedlun/reservation"
 	"github.com/cozystack/blockstor/pkg/sharedlun/thin"
@@ -341,7 +342,7 @@ func TestTeardownClearsTheQsdPodsStateOfTheSpace(t *testing.T) {
 		t.Fatalf("want done once the pod is clear, got %+v", got)
 	}
 
-	if len(pod.vgs) != 2 || pod.vgs[0] != "san_a" || !pod.live[thin.VDUSEName("pvc-9", 0)] {
+	if len(pod.vgs) != 2 || pod.vgs[0] != "san_a" || !pod.live[naming.Key(thin.VDUSEName("pvc-9", 0))] {
 		t.Fatalf("cleared %v keeping %v; want the space's volume group, keeping the volumes that exist", pod.vgs, pod.live)
 	}
 }
