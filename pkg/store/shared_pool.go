@@ -297,6 +297,13 @@ func SharedVolumesOfLastPool(ctx context.Context, st Store, node, poolName strin
 		}
 	}
 
+	return spaceLVOwners(ctx, shared, spaceID)
+}
+
+// spaceLVOwners names what holds an LV of the space: its volumes, and the
+// frozen layers of its snapshots (docs/shared-lun-snapshots.md), which
+// only a coordinator removes as well.
+func spaceLVOwners(ctx context.Context, shared SharedStore, spaceID string) ([]string, error) {
 	vols, err := shared.SharedVolumes().List(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("list shared volumes: %w", err)
@@ -310,8 +317,6 @@ func SharedVolumesOfLastPool(ctx context.Context, st Store, node, poolName strin
 		}
 	}
 
-	// A frozen layer of a snapshot is an LV of the space as well
-	// (docs/shared-lun-snapshots.md), removed only by a coordinator.
 	layers, err := shared.SharedLayers().List(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("list shared layers: %w", err)
