@@ -88,38 +88,40 @@ func sharedActivate(ctx context.Context, run *runContext, rdName, node string, i
 	return true, nil
 }
 
-// refuseSharedSnapshot refuses a snapshot or clone of a definition in a
-// shared pool.
-func refuseSharedSnapshot(ctx context.Context, run *runContext, rdName string) error {
+// sharedSnapshotDoor refuses a snapshot or clone of a definition in a
+// raw shared pool, and reports whether rdName is in a qcow2 shared pool,
+// whose snapshots the REST door takes (sharedSnapshotQcow2).
+func sharedSnapshotDoor(ctx context.Context, run *runContext, rdName string) (bool, error) {
 	replicas, pools, err := sharedFacts(ctx, run, rdName)
 	if err != nil {
-		return err
+		return false, err
 	}
 
-	err = sharedSnapshotRefusal(replicas, pools)
+	qcow2, err := sharedSnapshotQcow2(replicas, pools)
 	if err != nil {
-		return fmt.Errorf("snapshot of %s refused: %w", rdName, err)
+		return false, fmt.Errorf("snapshot of %s refused: %w", rdName, err)
 	}
 
-	return nil
+	return qcow2, nil
 }
 
-// sharedSnapshotRefusal is the REST door's rule: a definition in a raw
-// shared pool has no snapshots or clones (S20), one in a qcow2 shared
-// pool takes them as external qcow2 snapshots and goes on to the
-// controller.
-func sharedSnapshotRefusal(replicas []apiv1.Resource, pools []apiv1.StoragePool) error {
+// sharedSnapshotQcow2 is the REST door's rule: a definition in a raw
+// shared pool has no snapshots or clones (S20); one in a qcow2 shared
+// pool, reported true, takes them as layers on the LUN, which only the
+// REST door writes and restores (docs/shared-lun-snapshots.md 13.1), so
+// the native verbs send it there (rest_shared.go).
+func sharedSnapshotQcow2(replicas []apiv1.Resource, pools []apiv1.StoragePool) (bool, error) {
 	pool, ok := validate.DefinitionSharedPool(replicas, pools)
 	if ok && pool.ProviderKind == apiv1.StoragePoolKindSharedLVMQcow2 {
-		return nil
+		return true, nil
 	}
 
 	err := validate.SharedSnapshot(replicas, pools)
 	if err != nil {
-		return fmt.Errorf("shared pool: %w", err)
+		return false, fmt.Errorf("shared pool: %w", err)
 	}
 
-	return nil
+	return false, nil
 }
 
 // definitionStack returns the layer stack a replica of rdName is asked

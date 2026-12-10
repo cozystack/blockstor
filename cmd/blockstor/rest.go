@@ -19,6 +19,7 @@ limitations under the License.
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -97,10 +98,19 @@ type httpCaller struct {
 	stop   func()
 }
 
-func (c *httpCaller) Do(ctx context.Context, method, path string) (int, []byte, error) {
-	req, err := http.NewRequestWithContext(ctx, method, c.base+path, http.NoBody)
+func (c *httpCaller) Do(ctx context.Context, method, path string, body []byte) (int, []byte, error) {
+	var payload io.Reader = http.NoBody
+	if body != nil {
+		payload = bytes.NewReader(body)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, method, c.base+path, payload)
 	if err != nil {
 		return 0, nil, fmt.Errorf("build request: %w", err)
+	}
+
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
 	}
 
 	if c.hint != "" {
@@ -114,12 +124,12 @@ func (c *httpCaller) Do(ctx context.Context, method, path string) (int, []byte, 
 
 	defer func() { _ = resp.Body.Close() }()
 
-	body, err := io.ReadAll(resp.Body)
+	answer, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return 0, nil, fmt.Errorf("read the answer: %w", err)
 	}
 
-	return resp.StatusCode, body, nil
+	return resp.StatusCode, answer, nil
 }
 
 func (c *httpCaller) Close() error {

@@ -20,6 +20,7 @@ package main
 
 import (
 	"bytes"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -119,7 +120,7 @@ func TestControllersCallTheNamedAPIServer(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	status, body, err := caller.Do(t.Context(), http.MethodDelete, "/v1/nodes/n1/storage-pools/lvm/lost")
+	status, body, err := caller.Do(t.Context(), http.MethodDelete, "/v1/nodes/n1/storage-pools/lvm/lost", nil)
 	if err != nil || status != http.StatusOK || string(body) != `[]` {
 		t.Fatalf("%d %q %v", status, body, err)
 	}
@@ -131,6 +132,31 @@ func TestControllersCallTheNamedAPIServer(t *testing.T) {
 	_, err = openREST(t.Context(), cli.RESTTarget{Controllers: srv.URL, CertFile: "c"})
 	if err == nil {
 		t.Fatal("a certificate without its key and CA was taken")
+	}
+}
+
+// A request with a body sends it as JSON: the snapshot verbs on a shared
+// qcow2 definition post theirs to the REST door.
+func TestRESTCallerSendsTheBody(t *testing.T) {
+	var got, contentType string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		got, contentType = string(body), r.Header.Get("Content-Type")
+		_, _ = w.Write([]byte(`[]`))
+	}))
+	t.Cleanup(srv.Close)
+
+	t.Setenv("LS_CONTROLLERS", "")
+
+	caller, err := openREST(t.Context(), cli.RESTTarget{Controllers: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, _, err = caller.Do(t.Context(), http.MethodPost, "/v1/resource-definitions/pvc-q/snapshots", []byte(`{"name":"s1"}`))
+	if err != nil || got != `{"name":"s1"}` || contentType != "application/json" {
+		t.Fatalf("sent %q as %q: %v", got, contentType, err)
 	}
 }
 

@@ -37,22 +37,29 @@ func TestSharedSnapshotRefusalFollowsThePoolKind(t *testing.T) {
 	cases := map[string]struct {
 		kind    string
 		refused bool
+		qcow2   bool
 	}{
-		"qcow2 shared pool": {apiv1.StoragePoolKindSharedLVMQcow2, false},
-		"raw shared pool":   {apiv1.StoragePoolKindSharedLVM, true},
+		"qcow2 shared pool": {apiv1.StoragePoolKindSharedLVMQcow2, false, true},
+		"raw shared pool":   {apiv1.StoragePoolKindSharedLVM, true, false},
+		"local pool":        {apiv1.StoragePoolKindLVMThin, false, false},
 	}
 
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			pools := []apiv1.StoragePool{{
-				StoragePoolName: "pool", NodeName: "n1", ProviderKind: tc.kind, SharedSpaceID: "space-a",
-			}}
+			pool := apiv1.StoragePool{StoragePoolName: "pool", NodeName: "n1", ProviderKind: tc.kind}
+			if tc.kind != apiv1.StoragePoolKindLVMThin {
+				pool.SharedSpaceID = "space-a"
+			}
 
-			err := sharedSnapshotRefusal(replicas, pools)
+			qcow2, err := sharedSnapshotQcow2(replicas, []apiv1.StoragePool{pool})
 			if got := errors.Is(err, validate.ErrSharedSnapshot); got != tc.refused {
 				t.Fatalf("refused = %v, want %v (err %v)", got, tc.refused, err)
+			}
+
+			if qcow2 != tc.qcow2 {
+				t.Fatalf("qcow2 = %v, want %v", qcow2, tc.qcow2)
 			}
 		})
 	}

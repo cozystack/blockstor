@@ -41,7 +41,7 @@ type fakeREST struct {
 	stdout, stder string
 }
 
-func (f *fakeREST) Do(_ context.Context, method, path string) (int, []byte, error) {
+func (f *fakeREST) Do(_ context.Context, method, path string, _ []byte) (int, []byte, error) {
 	f.method, f.path = method, path
 
 	return f.status, []byte(f.body), nil

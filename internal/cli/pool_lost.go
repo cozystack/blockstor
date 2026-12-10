@@ -32,12 +32,15 @@ import (
 	"github.com/cozystack/blockstor/internal/cli/command"
 )
 
-// RESTCaller sends one request to the REST apiserver. The few commands
-// that need a check only the apiserver can make use it; every other
-// command reads and writes the CRDs directly.
+// RESTCaller sends one request to the REST apiserver. The commands that
+// need a check only the apiserver can make use it, and so do the
+// snapshot verbs on a definition in a shared qcow2 pool, whose take and
+// restore live behind the REST door alone; every other command reads
+// and writes the CRDs directly.
 type RESTCaller interface {
-	// Do sends method on path and returns the status and the body.
-	Do(ctx context.Context, method, path string) (int, []byte, error)
+	// Do sends method on path with body, a JSON document or nil, and
+	// returns the status and the answer.
+	Do(ctx context.Context, method, path string, body []byte) (int, []byte, error)
 	// Close releases the connection, such as a port-forward.
 	Close() error
 }
@@ -105,21 +108,19 @@ func storagePoolLost(ctx context.Context, run *runContext) error {
 
 	path := "/v1/nodes/" + url.PathEscape(node) + "/storage-pools/" + url.PathEscape(pool) + "/lost"
 
-	status, body, err := caller.Do(ctx, http.MethodDelete, path)
+	status, body, err := caller.Do(ctx, http.MethodDelete, path, nil)
 	if err != nil {
 		return fmt.Errorf("storage-pool lost %s %s: %w", node, pool, err)
 	}
 
-	return writeAPICallRcs(run.Out, run.Flags.Machine, status, body)
+	return writeAPICallRcs(run.Out, run.Flags.Machine, status, body, errLostRefused)
 }
 
 // writeAPICallRcs prints the apiserver's answer: the list as it came with
 // -o json, else one block per entry. An error entry or an error status
-// fails the command.
-func writeAPICallRcs(out io.Writer, machine bool, status int, body []byte) error {
-	var answers []apiv1.APICallRc
-
-	decodeErr := json.Unmarshal(body, &answers)
+// fails the command with refused.
+func writeAPICallRcs(out io.Writer, machine bool, status int, body []byte, refused error) error {
+	answers, decodeErr := decodeAPICallRcs(body)
 
 	if machine {
 		_, err := out.Write(append(body, '\n'))
@@ -133,7 +134,7 @@ func writeAPICallRcs(out io.Writer, machine bool, status int, body []byte) error
 	}
 
 	if decodeErr != nil {
-		return fmt.Errorf("%w: HTTP %d: %s", errLostRefused, status, body)
+		return fmt.Errorf("%w: HTTP %d: %s", refused, status, body)
 	}
 
 	failed := status >= http.StatusBadRequest
@@ -143,10 +144,31 @@ func writeAPICallRcs(out io.Writer, machine bool, status int, body []byte) error
 	}
 
 	if failed {
-		return fmt.Errorf("%w: HTTP %d", errLostRefused, status)
+		return fmt.Errorf("%w: HTTP %d", refused, status)
 	}
 
 	return nil
+}
+
+// decodeAPICallRcs reads an answer: the ApiCallRc list most endpoints
+// send, or the object of a started clone, whose messages are the list.
+func decodeAPICallRcs(body []byte) ([]apiv1.APICallRc, error) {
+	var answers []apiv1.APICallRc
+
+	err := json.Unmarshal(body, &answers)
+	if err == nil {
+		return answers, nil
+	}
+
+	var started struct {
+		Messages *[]apiv1.APICallRc `json:"messages"`
+	}
+
+	if json.Unmarshal(body, &started) != nil || started.Messages == nil {
+		return nil, fmt.Errorf("decode the answer: %w", err)
+	}
+
+	return *started.Messages, nil
 }
 
 func writeAPICallRc(out io.Writer, answer *apiv1.APICallRc) {
