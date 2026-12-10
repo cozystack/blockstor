@@ -35,6 +35,7 @@ import (
 	"time"
 
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	"github.com/cozystack/blockstor/pkg/naming"
 	"github.com/cozystack/blockstor/pkg/qsd/client"
 	"github.com/cozystack/blockstor/pkg/qsd/daemon"
 	"github.com/cozystack/blockstor/pkg/qsd/hostdev"
@@ -338,9 +339,10 @@ var ErrStillOpen = errors.New("thin: the consumer's device is still open")
 // its growth loop; a volume whose device a consumer still holds is
 // killed instead, so that no daemon keeps the image open, and reported.
 // A permit that names neither a volume of the pod nor one of live, the
-// daemon names of the cluster's volumes, is revoked: it is left from a
-// grant whose volume never reached the pod. live also keeps a recorded
-// volume of the space that a volume of the cluster still names.
+// daemon names of the cluster's volumes keyed by naming.Key, is revoked:
+// it is left from a grant whose volume never reached the pod. live also
+// keeps a recorded volume of the space that a volume of the cluster
+// still names.
 func (e *Exporter) ClearSpace(ctx context.Context, vgName string, live map[string]bool) error {
 	list, err := e.QSD.List(ctx)
 	if err != nil {
@@ -353,9 +355,9 @@ func (e *Exporter) ClearSpace(ctx context.Context, vgName string, live map[strin
 	var errs []error
 
 	for i := range list {
-		recorded[list[i].Name] = true
+		recorded[naming.Key(list[i].Name)] = true
 
-		if !strings.HasPrefix(list[i].Image, lvDir) || live[list[i].Name] {
+		if !strings.HasPrefix(list[i].Image, lvDir) || live[naming.Key(list[i].Name)] {
 			continue
 		}
 
@@ -368,7 +370,7 @@ func (e *Exporter) ClearSpace(ctx context.Context, vgName string, live map[strin
 	}
 
 	for _, name := range names {
-		if recorded[name] || live[name] {
+		if recorded[naming.Key(name)] || live[naming.Key(name)] {
 			continue
 		}
 
