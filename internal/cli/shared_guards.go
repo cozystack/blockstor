@@ -96,9 +96,27 @@ func refuseSharedSnapshot(ctx context.Context, run *runContext, rdName string) e
 		return err
 	}
 
-	err = validate.SharedSnapshot(replicas, pools)
+	err = sharedSnapshotRefusal(replicas, pools)
 	if err != nil {
 		return fmt.Errorf("snapshot of %s refused: %w", rdName, err)
+	}
+
+	return nil
+}
+
+// sharedSnapshotRefusal is the REST door's rule: a definition in a raw
+// shared pool has no snapshots or clones (S20), one in a qcow2 shared
+// pool takes them as external qcow2 snapshots and goes on to the
+// controller.
+func sharedSnapshotRefusal(replicas []apiv1.Resource, pools []apiv1.StoragePool) error {
+	pool, ok := validate.DefinitionSharedPool(replicas, pools)
+	if ok && pool.ProviderKind == apiv1.StoragePoolKindSharedLVMQcow2 {
+		return nil
+	}
+
+	err := validate.SharedSnapshot(replicas, pools)
+	if err != nil {
+		return fmt.Errorf("shared pool: %w", err)
 	}
 
 	return nil
