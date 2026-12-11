@@ -128,6 +128,14 @@ func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 
 	defer closeQuietly(body)
 
+	streamSnapshot(w, body)
+
+	// volNum is reserved for per-volume backends; today's providers
+	// key snapshots off (rd, snap) alone.
+	_ = volNum
+}
+
+func streamSnapshot(w http.ResponseWriter, body io.Reader) {
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.WriteHeader(http.StatusOK)
 
@@ -139,13 +147,10 @@ func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 	// as an HTTP status. Abort the response so the receiver sees a
 	// broken stream, not a cleanly terminated chunked body that could
 	// be mistaken for a complete snapshot.
-	if _, err := io.Copy(w, body); err != nil {
+	_, err := io.Copy(w, body)
+	if err != nil {
 		panic(http.ErrAbortHandler)
 	}
-
-	// volNum is reserved for per-volume backends; today's providers
-	// key snapshots off (rd, snap) alone.
-	_ = volNum
 }
 
 // closeQuietly closes c, swallowing the error. Used after a copy
