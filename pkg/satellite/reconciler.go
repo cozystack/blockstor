@@ -1011,54 +1011,9 @@ func (r *Reconciler) DeleteResource(ctx context.Context, req *intent.DeleteResou
 //
 //nolint:unparam // DeleteResource's signature, error reserved for transport faults
 func (r *Reconciler) deleteResource(ctx context.Context, req *intent.DeleteResourceRequest) (*intent.DeleteResourceResponse, error) {
-	var downMsg string
-
-	if r.cfg.Adm != nil {
-		// Bug 358 Step 3: force-resume I/O before `drbdadm down`. A
-		// snapshot whose suspend-io was never matched by a resume-io
-		// (force-deleted Snapshot CRD, controller crash between Phase 1
-		// and Phase 3) leaves the device `suspended:user` with wedged
-		// D-state writers pinning it open. `drbdadm down` then fails
-		// "Device is held open" and the kernel slot leaks past CRD
-		// deletion (issue 288 minor-leak). resume-io is idempotent —
-		// the kernel folds it into a no-op on a non-suspended device —
-		// so this is safe to fire unconditionally. Best-effort: a
-		// "not configured" failure (resource unknown to the kernel)
-		// is the no-op case and must not abort teardown.
-		_ = r.cfg.Adm.ResumeIO(ctx, req.GetName())
-
-		// Try `drbdadm down` first — it's the canonical teardown
-		// path and exercises drbd-utils' full graceful sequence
-		// (Secondary → Detach → Disconnect → Down).
-		err := r.cfg.Adm.Down(ctx, req.GetName())
-		if err != nil {
-			// drbdadm fails with "not defined in your config (for
-			// this host)" / "no resources defined!" whenever the
-			// .res file in /etc/drbd.d is missing — which is the
-			// state we land in when DeleteResource ran once already
-			// (cleanup wiped the .res below) but the kernel slot
-			// somehow survived. Fall back to `drbdsetup down`
-			// (kernel-direct, no .res file needed) so the kernel
-			// slot doesn't leak past CRD deletion (issue 288: the
-			// leaked slot pins the resource's minor in the kernel,
-			// blocking any subsequent RD re-using that minor with
-			// "Device '<minor>' is configured!" on create-md).
-			//
-			// Best-effort either way: a "not configured" failure
-			// on both is fine (kernel didn't know the resource).
-			// Surface the original drbdadm error so operators can
-			// see whether the fallback fired.
-			downMsg = "drbdadm down: " + err.Error()
-
-			setupErr := r.cfg.Adm.SetupDown(ctx, req.GetName())
-			if setupErr != nil {
-				downMsg += "; drbdsetup down: " + setupErr.Error()
-
-				if resp := r.kernelSlotSurvivedResponse(ctx, req.GetName(), downMsg); resp != nil {
-					return resp, nil
-				}
-			}
-		}
+	downMsg, pending := r.downResourceForDelete(ctx, req.GetName())
+	if pending != nil {
+		return pending, nil
 	}
 
 	// Tear down LUKS mappers BEFORE DeleteVolume — once the underlying
@@ -1087,6 +1042,34 @@ func (r *Reconciler) deleteResource(ctx context.Context, req *intent.DeleteResou
 	r.clearUnresolvedPool(req.GetName())
 
 	return &intent.DeleteResourceResponse{Ok: true, Message: downMsg}, nil
+}
+
+func (r *Reconciler) downResourceForDelete(ctx context.Context, name string) (string, *intent.DeleteResourceResponse) {
+	if r.cfg.Adm == nil {
+		return "", nil
+	}
+
+	// A snapshot can leave I/O suspended and pin the device open (Bug 358).
+	// Resume is idempotent and a missing resource can proceed to teardown.
+	_ = r.cfg.Adm.ResumeIO(ctx, name)
+
+	err := r.cfg.Adm.Down(ctx, name)
+	if err == nil {
+		return "", nil
+	}
+
+	// If the .res file is missing, drbdsetup can still release the kernel
+	// slot directly. A leaked slot would pin the minor (issue 288).
+	message := "drbdadm down: " + err.Error()
+
+	setupErr := r.cfg.Adm.SetupDown(ctx, name)
+	if setupErr == nil {
+		return message, nil
+	}
+
+	message += "; drbdsetup down: " + setupErr.Error()
+
+	return message, r.kernelSlotSurvivedResponse(ctx, name, message)
 }
 
 // kernelSlotSurvivedResponse is the fail-closed guard after both teardown

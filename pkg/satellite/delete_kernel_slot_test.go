@@ -33,8 +33,9 @@ import (
 )
 
 var (
-	errDownHeldOpen  = errors.New("drbdadm: Device is held open")
-	errSetupDownFail = errors.New("drbdsetup: down failed")
+	errDownHeldOpen        = errors.New("drbdadm: Device is held open")
+	errSetupDownFail       = errors.New("drbdsetup: down failed")
+	errStatusNotConfigured = errors.New("exit status 10: No currently configured DRBD found")
 )
 
 // deleteSpyProvider counts DeleteVolume calls so a teardown regression can
@@ -237,7 +238,7 @@ func TestDeleteResourceProceedsWhenStatusExitsNotConfigured(t *testing.T) {
 	fx.Expect("drbdadm down pvc-leak", storage.FakeResponse{Err: errDownHeldOpen})
 	fx.Expect("drbdsetup down pvc-leak", storage.FakeResponse{Err: errSetupDownFail})
 	fx.Expect("drbdsetup status pvc-leak", storage.FakeResponse{
-		Err: errors.New("exit status 10: No currently configured DRBD found"),
+		Err: errStatusNotConfigured,
 	})
 
 	prov := &deleteSpyProvider{}
