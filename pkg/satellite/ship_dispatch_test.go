@@ -539,6 +539,41 @@ func TestCrossNodeCloneNoFetcherFallsBackToBlankCreate(t *testing.T) {
 	}
 }
 
+func TestIncompleteSnapshotReceiveWaitsForPeer(t *testing.T) {
+	t.Parallel()
+
+	prov := &fakeShipperProvider{kind: "LVM_THIN", restoreErr: storage.ErrSnapshotReceiveIncomplete}
+	fetcher := &fakeFetcher{err: storage.ErrNotFound}
+	rec := satellite.NewReconciler(satellite.ReconcilerConfig{
+		Providers: map[string]storage.Provider{"thin1": prov},
+	})
+	rec.SetCrossNodeFetcher(fetcher)
+	desired := []*intent.DesiredResource{{
+		Name: "pvc-clone-thin", NodeName: "n1",
+		Volumes: []*intent.DesiredVolume{{
+			SizeKib: 1024 * 1024, StoragePool: "thin1", SourceSnapshot: "pvc-src:snap-thin",
+		}},
+	}}
+
+	results, err := rec.Apply(t.Context(), desired)
+	if err != nil || len(results) != 1 || results[0].GetOk() {
+		t.Fatalf("apply without a peer = %v, %v; want a pending restore", results, err)
+	}
+	if len(prov.createCalls) != 0 || len(prov.recvCalls) != 0 || len(fetcher.calls) != 1 {
+		t.Fatalf("apply without a peer: create=%d, receive=%d, fetch=%d", len(prov.createCalls), len(prov.recvCalls), len(fetcher.calls))
+	}
+
+	fetcher.err = nil
+	fetcher.body = "snapshot data"
+	_, err = rec.Apply(t.Context(), desired)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(prov.recvCalls) != 1 || prov.recvCalls[0].Body != fetcher.body || len(prov.createCalls) != 0 {
+		t.Fatalf("retry should receive the snapshot without blank creation: receive=%v, create=%v", prov.recvCalls, prov.createCalls)
+	}
+}
+
 // TestCrossNodeCloneNonShipperFallsBackToBlankCreate covers the
 // "provider can't ship" case: local provider lacks SnapshotShipper
 // (legacy thick LVM, pre-Phase-11 file driver), fetcher is configured,

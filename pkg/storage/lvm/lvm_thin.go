@@ -252,10 +252,19 @@ func (t *Thin) DeleteSnapshot(ctx context.Context, snap storage.Snapshot) error 
 //
 //	lvcreate -s --setactivationskip n --activate y --name <tgt> <vg>/<src-snap>
 //
-// Idempotent: target LV present → resumed reconcile, no-op.
+// An existing LV is reusable unless it still carries a receive marker.
 func (t *Thin) RestoreVolumeFromSnapshot(ctx context.Context, target storage.Volume, src storage.Snapshot) error {
 	tgtName := volumeLVName(target)
 	if t.lvExists(ctx, tgtName) {
+		incomplete, err := lvHasRestoreIncompleteTag(ctx, t.exec, t.cfg.VolumeGroup, tgtName)
+		if err != nil {
+			return err
+		}
+
+		if incomplete {
+			return errors.Wrapf(storage.ErrSnapshotReceiveIncomplete, "thin LV %s/%s", t.cfg.VolumeGroup, tgtName)
+		}
+
 		return nil
 	}
 
@@ -363,7 +372,12 @@ func (t *Thin) RecvSnapshot(ctx context.Context, target storage.Volume, _ storag
 		// being absent. Present → previous run crashed mid-dd; re-run
 		// just the dd + deltag steps (lvcreate is skipped — the LV is
 		// already allocated, the dd will overwrite the bytes).
-		if !lvHasRestoreIncompleteTag(ctx, t.exec, t.cfg.VolumeGroup, tgtName) {
+		incomplete, err := lvHasRestoreIncompleteTag(ctx, t.exec, t.cfg.VolumeGroup, tgtName)
+		if err != nil {
+			return err
+		}
+
+		if !incomplete {
 			return nil
 		}
 
