@@ -709,7 +709,7 @@ func (s *Server) handleVDUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Pre-merge fetch needed only for the shrink-refusal precheck —
+	// Pre-merge fetch needed for the size checks —
 	// PatchVolumeDefinitionSpec performs the real fetch+merge+write
 	// loop. Doing the precheck against this snapshot is sound: shrink
 	// rejection is invariant under concurrent prop edits (only the
@@ -731,6 +731,10 @@ func (s *Server) handleVDUpdate(w http.ResponseWriter, r *http.Request) {
 
 	if refuseUnwhitelistedProps(w, propwhitelist.VolumeDefinition, patch.OverrideProps) ||
 		refuseUnwhitelistedProps(w, propwhitelist.VolumeDefinition, patch.Props) {
+		return
+	}
+
+	if s.rejectVDGrowCapacity(r.Context(), w, rd, &existing, patch.SizeKib) {
 		return
 	}
 
