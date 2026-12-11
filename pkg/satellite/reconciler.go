@@ -351,9 +351,9 @@ type Reconciler struct {
 	// A volume that genuinely received the clone (RestoreVolumeFromSnapshot
 	// or cross-node recv succeeded) is recorded as false, so the legitimate
 	// all-clone restore fast-path keeps its skip (every diskful replica is
-	// byte-identical to the snapshot). Process-memory only; on a restart
-	// applyStorage re-runs (and re-probes) before seedInitialGI in the same
-	// pass, repopulating the marker, so the gate stays correct.
+	// byte-identical to the snapshot). Process-memory only; a restart loses
+	// the marker, so resolveVolumeSeed additionally requires the positive
+	// restoreClonedHere proof before a restore-backed volume may day0-skip.
 	restoreBlankFallback map[string]bool
 
 	// growSteps records, per "<resource>/<volNumber>", the grow step
@@ -2711,17 +2711,6 @@ func (r *Reconciler) isRestoredFromSnapshot(rdName string, volNum int32) bool {
 	key := restoreSeedKey(rdName, volNum)
 
 	return r.restoreClonedHere[key] && !r.restoreBlankFallback[key]
-}
-
-// isRestoreBlankFallback reports whether the given (resource, volume) was
-// recorded as a blank-fallback restore on this node in the current process
-// lifetime. Defaults to false when no record exists (no restore in flight,
-// or a plain create) so non-restore volumes keep their normal seed path.
-func (r *Reconciler) isRestoreBlankFallback(rdName string, volNum int32) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	return r.restoreBlankFallback[restoreSeedKey(rdName, volNum)]
 }
 
 // restoreSeedKey builds the map key for the blank-fallback table.
@@ -7385,24 +7374,17 @@ func (r *Reconciler) resolveVolumeSeed(ctx context.Context, resourceName string,
 	skipAllowed := skipInitialSync != nil && *skipInitialSync
 
 	// Bug 397 (P0, DATA INTEGRITY): restore-aware skip gate. A
-	// snapshot-restore-backed volume (SourceSnapshot set) that fell back to
-	// a BLANK CreateVolume on THIS node — because the snapshot was not
-	// present locally and the cross-node fetch missed (or no fetcher /
-	// shipper is configured) — holds NONE of the snapshot's data. If it
-	// took the day0 skip-init-sync seed it would latch UpToDate while empty
-	// (its day0 clean bitmap matches the restored peer's day0 clean bitmap,
-	// so DRBD does NO resync) → silent data-integrity loss, an empty
-	// replica presenting as a good copy and promotable on failover.
-	//
-	// Refuse the skip for the blank-fallback replica: it then comes up
-	// Inconsistent and SyncTargets the real restored peer, recovering the
-	// snapshot's data over the wire. The LEGITIMATE all-clone restore
-	// fast-path is preserved: a replica that genuinely received the clone
-	// (RestoreVolumeFromSnapshot / cross-node recv succeeded) is recorded
-	// as NOT a blank fallback, so it keeps its skip — every diskful replica
-	// is byte-identical to the snapshot and a full resync is needless.
+	// snapshot-restore-backed volume may take the day0 skip only when this
+	// process has positive proof that it materialised the snapshot here. A
+	// blank fallback, or a restart that lost the in-memory clone record,
+	// holds none of the snapshot's data and must come up Inconsistent and
+	// SyncTarget the real restored peer instead of latching UpToDate empty.
+	// This gate is the guard itself: the controller still stamps
+	// !RD.Initialized and does not decide remote-source placement here.
+	// The legitimate all-clone fast path is preserved while the positive
+	// clone record stands.
 	if skipAllowed && vol.GetSourceSnapshot() != "" &&
-		r.isRestoreBlankFallback(resourceName, vol.GetVolumeNumber()) {
+		!r.isRestoredFromSnapshot(resourceName, vol.GetVolumeNumber()) {
 		skipAllowed = false
 	}
 

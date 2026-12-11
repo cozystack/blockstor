@@ -165,6 +165,12 @@ func TestResolveVolumeSeedBug397BlankFallbackRefusesSkip(t *testing.T) {
 			// Reproduce what materializeVolume records for this replica.
 			if tc.sourceSnap != "" {
 				rec.recordRestoreBlankFallback("pvc-rseed", 0, tc.blankFallback)
+				if !tc.blankFallback {
+					// A genuine local clone / cross-node receive into a volume
+					// that was not on disk before is the positive proof the
+					// restart-safe seed gate requires.
+					rec.recordRestoreClonedHere("pvc-rseed", 0, true)
+				}
 			}
 
 			vol := &intent.DesiredVolume{
@@ -227,7 +233,7 @@ func TestMaterializeVolumeBug397RecordsBlankFallback(t *testing.T) {
 					"requeue budget, got %d create calls", i+1, prov.createCalls)
 			}
 
-			if rec.isRestoreBlankFallback("pvc-bf", 0) {
+			if rec.isRestoreBlankFallback("pvc-bf") {
 				t.Fatalf("attempt %d: must NOT mark blank-fallback while requeueing", i+1)
 			}
 		}
@@ -241,7 +247,7 @@ func TestMaterializeVolumeBug397RecordsBlankFallback(t *testing.T) {
 			t.Fatalf("expected blank CreateVolume fallback after budget, got %d create calls", prov.createCalls)
 		}
 
-		if !rec.isRestoreBlankFallback("pvc-bf", 0) {
+		if !rec.isRestoreBlankFallback("pvc-bf") {
 			t.Errorf("blank-fallback marker must be set once the requeue budget is exhausted")
 		}
 	})
@@ -269,8 +275,78 @@ func TestMaterializeVolumeBug397RecordsBlankFallback(t *testing.T) {
 			t.Errorf("genuine clone must not fall back to CreateVolume, got %d", prov.createCalls)
 		}
 
-		if rec.isRestoreBlankFallback("pvc-clone", 0) {
+		if rec.isRestoreBlankFallback("pvc-clone") {
 			t.Errorf("genuine clone must NOT be marked blank-fallback (would break the fast-path skip)")
 		}
 	})
+}
+
+// TestRestoreRestartWinnerWithoutCloneProofRefusesSkip pins the dangerous
+// winner branch after a satellite restart: the process-local clone proof is
+// gone, the provider reports the existing blank volume as a resumed restore,
+// and the controller decision still says skip=true. The elected winner must
+// not mint a Consistent+UpToDate day0 seed for a volume that may hold none of
+// the snapshot's data.
+func TestRestoreRestartWinnerWithoutCloneProofRefusesSkip(t *testing.T) {
+	bptr := func(b bool) *bool { return &b }
+
+	fx := storage.NewFakeExec()
+	fx.Expect("drbdsetup status pvc-clone --json",
+		storage.FakeResponse{Stdout: []byte(`[{"node-id":0,"connections":[]}]`)})
+
+	prov := &restoreSeedFakeProvider{kind: ProviderKindZFSThin, absent: false}
+	vol := &intent.DesiredVolume{
+		VolumeNumber:   0,
+		SizeKib:        1024 * 1024,
+		StoragePool:    "zfsthin1",
+		SourceSnapshot: "pvc-src:snap-1",
+	}
+
+	restarted := NewReconciler(ReconcilerConfig{
+		Providers: map[string]storage.Provider{"zfsthin1": prov},
+		Adm:       drbd.NewAdm(fx),
+		NodeName:  "n3",
+	})
+	if err := restarted.materializeVolume(t.Context(), prov, "pvc-clone", vol, vol.GetSizeKib()); err != nil {
+		t.Fatalf("restarted materializeVolume: %v", err)
+	}
+
+	_, ok := restarted.resolveVolumeSeed(t.Context(), "pvc-clone", vol, false, true, bptr(true))
+	if ok {
+		t.Fatal("a restart without positive clone proof must refuse the winner day0 skip for a restore-backed volume")
+	}
+}
+
+// TestRestoreRestartWithoutCloneProofRefusesSkip is the satellite-side
+// backstop: even if a stale or raced controller decision says skip=true, a
+// restart that lost the positive "cloned here" record must not seed an
+// existing restore-backed volume as day0 UpToDate.
+func TestRestoreRestartWithoutCloneProofRefusesSkip(t *testing.T) {
+	bptr := func(b bool) *bool { return &b }
+
+	fx := storage.NewFakeExec()
+	fx.Expect("drbdsetup status pvc-clone --json",
+		storage.FakeResponse{Stdout: []byte(`[{"node-id":0,"connections":[]}]`)})
+
+	prov := &restoreSeedFakeProvider{kind: ProviderKindZFSThin, absent: false}
+	vol := &intent.DesiredVolume{
+		VolumeNumber:   0,
+		SizeKib:        1024 * 1024,
+		StoragePool:    "zfsthin1",
+		SourceSnapshot: "pvc-src:snap-1",
+	}
+
+	restarted := NewReconciler(ReconcilerConfig{
+		Providers: map[string]storage.Provider{"zfsthin1": prov},
+		Adm:       drbd.NewAdm(fx),
+		NodeName:  "n3",
+	})
+	if err := restarted.materializeVolume(t.Context(), prov, "pvc-clone", vol, vol.GetSizeKib()); err != nil {
+		t.Fatalf("restarted materializeVolume: %v", err)
+	}
+
+	_, ok := restarted.resolveVolumeSeed(t.Context(), "pvc-clone", vol, false, false, bptr(true))
+	if ok {
+		t.Fatal("a restart without positive clone proof must refuse the day0 skip for a restore-backed volume")
+	}
 }
