@@ -128,6 +128,14 @@ func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 
 	defer closeQuietly(body)
 
+	streamSnapshot(w, body)
+
+	// volNum is reserved for per-volume backends; today's providers
+	// key snapshots off (rd, snap) alone.
+	_ = volNum
+}
+
+func streamSnapshot(w http.ResponseWriter, body io.Reader) {
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.WriteHeader(http.StatusOK)
 
@@ -135,13 +143,14 @@ func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 	// receiver consumes via io.Copy on the response body — context
 	// cancellation on either side propagates through the underlying
 	// process (RealExec passes its context to exec.CommandContext).
-	// A late io.Copy error after headers are already on the wire
-	// can't be reported; the receiver detects a short read.
-	_, _ = io.Copy(w, body)
-
-	// volNum is reserved for per-volume backends; today's providers
-	// key snapshots off (rd, snap) alone.
-	_ = volNum
+	// Once headers are on the wire a late copy error cannot be reported
+	// as an HTTP status. Abort the response so the receiver sees a
+	// broken stream, not a cleanly terminated chunked body that could
+	// be mistaken for a complete snapshot.
+	_, err := io.Copy(w, body)
+	if err != nil {
+		panic(http.ErrAbortHandler)
+	}
 }
 
 // closeQuietly closes c, swallowing the error. Used after a copy
