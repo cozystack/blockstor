@@ -2796,17 +2796,6 @@ func (r *Reconciler) isRestoredFromSnapshot(rdName string, volNum int32) bool {
 	return r.restoreClonedHere[key] || r.hasCloneProofLocked(rdName, volNum)
 }
 
-// isRestoreBlankFallback reports whether the given (resource, volume) was
-// recorded as a blank-fallback restore on this node in the current process
-// lifetime. Defaults to false when no record exists (no restore in flight,
-// or a plain create) so non-restore volumes keep their normal seed path.
-func (r *Reconciler) isRestoreBlankFallback(rdName string, volNum int32) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	return r.restoreBlankFallback[restoreSeedKey(rdName, volNum)]
-}
-
 // restoreSeedKey builds the map key for the blank-fallback table.
 func restoreSeedKey(rdName string, volNum int32) string {
 	return rdName + "/" + strconv.Itoa(int(volNum))

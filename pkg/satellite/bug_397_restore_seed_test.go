@@ -238,7 +238,7 @@ func TestMaterializeVolumeBug397RecordsBlankFallback(t *testing.T) {
 					"requeue budget, got %d create calls", i+1, prov.createCalls)
 			}
 
-			if rec.isRestoreBlankFallback("pvc-bf", 0) {
+			if rec.isRestoreBlankFallback("pvc-bf") {
 				t.Fatalf("attempt %d: must NOT mark blank-fallback while requeueing", i+1)
 			}
 		}
@@ -252,7 +252,7 @@ func TestMaterializeVolumeBug397RecordsBlankFallback(t *testing.T) {
 			t.Fatalf("expected blank CreateVolume fallback after budget, got %d create calls", prov.createCalls)
 		}
 
-		if !rec.isRestoreBlankFallback("pvc-bf", 0) {
+		if !rec.isRestoreBlankFallback("pvc-bf") {
 			t.Errorf("blank-fallback marker must be set once the requeue budget is exhausted")
 		}
 	})
@@ -280,7 +280,7 @@ func TestMaterializeVolumeBug397RecordsBlankFallback(t *testing.T) {
 			t.Errorf("genuine clone must not fall back to CreateVolume, got %d", prov.createCalls)
 		}
 
-		if rec.isRestoreBlankFallback("pvc-clone", 0) {
+		if rec.isRestoreBlankFallback("pvc-clone") {
 			t.Errorf("genuine clone must NOT be marked blank-fallback (would break the fast-path skip)")
 		}
 	})
