@@ -38,6 +38,7 @@ type restoreSeedFakeProvider struct {
 	kind        string
 	restoreErr  error
 	createCalls int
+	deleteCalls int
 	// absent reports the volume as not on disk until a create or a
 	// successful restore puts it there. False (the default) reports every
 	// volume as on disk, as the tests written before the probe expect.
@@ -57,7 +58,11 @@ func (p *restoreSeedFakeProvider) CreateVolume(_ context.Context, _ storage.Volu
 	return nil
 }
 
-func (*restoreSeedFakeProvider) DeleteVolume(_ context.Context, _ storage.Volume) error { return nil }
+func (p *restoreSeedFakeProvider) DeleteVolume(_ context.Context, _ storage.Volume) error {
+	p.deleteCalls++
+
+	return nil
+}
 func (*restoreSeedFakeProvider) ResizeVolume(_ context.Context, _ storage.Volume) error { return nil }
 
 func (p *restoreSeedFakeProvider) VolumeStatus(_ context.Context, vol storage.Volume) (storage.VolumeStatus, error) {

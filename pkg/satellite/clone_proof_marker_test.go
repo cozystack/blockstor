@@ -189,6 +189,44 @@ func TestCloneProofPersistenceRetriesAfterWriteFailure(t *testing.T) {
 	}
 }
 
+func TestDisklessReclaimRetainsVolumeWhenCloneProofCannotBeRemoved(t *testing.T) {
+	provider := &restoreSeedFakeProvider{kind: ProviderKindZFSThin}
+	rec := NewReconciler(ReconcilerConfig{
+		StateDir:  t.TempDir(),
+		Providers: map[string]storage.Provider{"zfsthin1": provider},
+		NodeName:  "n1",
+	})
+	marker := rec.cloneProofPath("pvc-restored", 0)
+	if err := os.Mkdir(marker, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	obstruction := filepath.Join(marker, "entry")
+	if err := os.WriteFile(obstruction, nil, resFilePerm); err != nil {
+		t.Fatal(err)
+	}
+
+	desired := &intent.DesiredResource{
+		Name:    "pvc-restored",
+		Volumes: []*intent.DesiredVolume{restoredVolume()},
+	}
+	if err := rec.reclaimVolumesForDiskless(t.Context(), desired); err == nil {
+		t.Fatal("expected reclamation to fail when clone proof removal fails")
+	}
+	if provider.deleteCalls != 0 {
+		t.Fatal("backing volume was deleted with clone proof still present")
+	}
+
+	if err := os.Remove(obstruction); err != nil {
+		t.Fatal(err)
+	}
+	if err := rec.reclaimVolumesForDiskless(t.Context(), desired); err != nil {
+		t.Fatalf("reclaim after clearing the obstruction: %v", err)
+	}
+	if provider.deleteCalls != 1 {
+		t.Fatalf("backing volume deleted %d times, want 1", provider.deleteCalls)
+	}
+}
+
 // TestDeleteResourceClearsCloneProofBeforePoolCheck proves a delete that
 // cannot reach storage deletion yet still removes the durable clone proof,
 // so a later restore under the same name cannot inherit a false positive.

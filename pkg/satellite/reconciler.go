@@ -2180,7 +2180,13 @@ func (r *Reconciler) reclaimVolumesForDiskless(ctx context.Context, dr *intent.D
 				dr.GetName(), vol.GetVolumeNumber(), pool)
 		}
 
-		err := provider.DeleteVolume(ctx, storage.Volume{
+		// Invalidate the clone proof before reclaiming its backing volume.
+		err := r.forgetRestoreRecord(dr.GetName(), vol.GetVolumeNumber())
+		if err != nil {
+			return err
+		}
+
+		err = provider.DeleteVolume(ctx, storage.Volume{
 			ResourceName: dr.GetName(),
 			VolumeNumber: vol.GetVolumeNumber(),
 			PoolName:     pool,
@@ -2189,11 +2195,6 @@ func (r *Reconciler) reclaimVolumesForDiskless(ctx context.Context, dr *intent.D
 			return errors.Wrapf(err,
 				"reclaim volume %s/%d on diskless toggle",
 				dr.GetName(), vol.GetVolumeNumber())
-		}
-
-		err = r.forgetRestoreRecord(dr.GetName(), vol.GetVolumeNumber())
-		if err != nil {
-			return err
 		}
 	}
 
