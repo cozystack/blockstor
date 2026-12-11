@@ -2499,25 +2499,11 @@ func (r *Reconciler) materializeVolume(ctx context.Context, provider storage.Pro
 		SnapshotName: snapName,
 		PoolName:     vol.GetStoragePool(),
 	})
+	if err == nil {
+		return r.recordLocalRestore(rdName, vol.GetVolumeNumber(), !onDisk)
+	}
+
 	if !errors.Is(err, storage.ErrNotFound) {
-		if err == nil {
-			// Local clone succeeded: this replica holds the snapshot's
-			// data. Clear any stale blank-fallback marker so the
-			// legitimate all-clone restore fast-path keeps its skip, and
-			// reset the Bug 038 not-yet-materialised requeue budget.
-			blankErr := r.recordRestoreBlankFallback(rdName, vol.GetVolumeNumber(), false)
-			if blankErr != nil {
-				return blankErr
-			}
-
-			cloneErr := r.recordRestoreClonedHere(rdName, vol.GetVolumeNumber(), !onDisk)
-			if cloneErr != nil {
-				return cloneErr
-			}
-
-			r.clearRestoreSnapshotMissing(rdName, vol.GetVolumeNumber())
-		}
-
 		return err //nolint:wrapcheck // caller wraps
 	}
 
@@ -2559,9 +2545,25 @@ func (r *Reconciler) materializeVolume(ctx context.Context, provider storage.Pro
 		return provider.CreateVolume(ctx, target) //nolint:wrapcheck // caller wraps
 	}
 
-	err = r.crossNodeClone(ctx, provider, target, rdName, srcRD, snapName, vol.GetVolumeNumber(), onDisk)
+	return r.crossNodeClone(ctx, provider, target, rdName, srcRD, snapName, vol.GetVolumeNumber(), onDisk)
+}
 
-	return err
+// recordLocalRestore persists the clone result and resets the snapshot
+// requeue budget once a local restore has succeeded.
+func (r *Reconciler) recordLocalRestore(rdName string, volNum int32, cloned bool) error {
+	err := r.recordRestoreBlankFallback(rdName, volNum, false)
+	if err != nil {
+		return err
+	}
+
+	err = r.recordRestoreClonedHere(rdName, volNum, cloned)
+	if err != nil {
+		return err
+	}
+
+	r.clearRestoreSnapshotMissing(rdName, volNum)
+
+	return nil
 }
 
 // restoreTargetOnDisk reports whether the volume a restore is about to
