@@ -29,6 +29,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"maps"
+	"net"
 	"slices"
 	"strconv"
 	"strings"
@@ -1264,12 +1265,13 @@ func peerAddress(nodeName string, nodes []blockstoriov1alpha1.Node) string {
 		return drbdAddrAny
 	}
 
-	idx := strings.LastIndex(endpoint, ":")
-	if idx <= 0 {
-		return endpoint
+	host, _, err := net.SplitHostPort(endpoint)
+	if err == nil {
+		return host
 	}
 
-	return endpoint[:idx]
+	// NetInterface addresses are bare literals, including IPv6 without a port.
+	return strings.Trim(endpoint, "[]")
 }
 
 // DerivePort exposes derivePort to the controller's bootstrap-time
