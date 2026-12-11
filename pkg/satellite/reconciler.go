@@ -2596,16 +2596,19 @@ func (r *Reconciler) restoreTargetOnDisk(ctx context.Context, provider storage.P
 // retained positive record even though the volume is already on disk.
 func (r *Reconciler) recordRestoreClonedHere(rdName string, volNum int32, cloned bool) error {
 	r.mu.Lock()
+	defer r.mu.Unlock()
+
 	key := restoreSeedKey(rdName, volNum)
+	if r.restoreBlankFallback[key] {
+		return nil
+	}
+
 	if _, known := r.restoreClonedHere[key]; !known {
 		r.restoreClonedHere[key] = cloned
 	}
 
-	positive := r.restoreClonedHere[key]
-	r.mu.Unlock()
-
-	if positive {
-		return r.writeCloneProof(rdName, volNum)
+	if r.restoreClonedHere[key] {
+		return r.writeCloneProofLocked(rdName, volNum)
 	}
 
 	return nil
@@ -2633,6 +2636,13 @@ func (r *Reconciler) forgetResource(rdName string, volNums []int32) error {
 // that went with it.
 func (r *Reconciler) forgetRestoreRecord(rdName string, volNum int32) error {
 	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	err := r.removeCloneProofLocked(rdName, volNum)
+	if err != nil {
+		return err
+	}
+
 	key := restoreSeedKey(rdName, volNum)
 	delete(r.restoreBlankFallback, key)
 	delete(r.restoreClonedHere, key)
@@ -2640,9 +2650,8 @@ func (r *Reconciler) forgetRestoreRecord(rdName string, volNum int32) error {
 	delete(r.metadataSlots, growKey(rdName, volNum))
 	delete(r.luksHeaders, growKey(rdName, volNum))
 	delete(r.luksUnfitted, growKey(rdName, volNum))
-	r.mu.Unlock()
 
-	return r.removeCloneProof(rdName, volNum)
+	return nil
 }
 
 // bumpRestoreSnapshotMissing increments and returns the consecutive
@@ -2751,18 +2760,18 @@ func (r *Reconciler) crossNodeClone(
 // volume as a copy of the snapshot on a pass after the one that created it.
 func (r *Reconciler) recordRestoreBlankFallback(rdName string, volNum int32, blank bool) error {
 	r.mu.Lock()
+	defer r.mu.Unlock()
+
 	key := restoreSeedKey(rdName, volNum)
 	if !blank && r.restoreBlankFallback[key] {
-		r.mu.Unlock()
-
 		return nil
 	}
 
 	r.restoreBlankFallback[key] = blank
-	r.mu.Unlock()
-
 	if blank {
-		return r.removeCloneProof(rdName, volNum)
+		delete(r.restoreClonedHere, key)
+
+		return r.removeCloneProofLocked(rdName, volNum)
 	}
 
 	return nil
@@ -2776,16 +2785,14 @@ func (r *Reconciler) recordRestoreBlankFallback(rdName string, volNum int32, bla
 // was already there, or for a blank fallback.
 func (r *Reconciler) isRestoredFromSnapshot(rdName string, volNum int32) bool {
 	r.mu.Lock()
-	key := restoreSeedKey(rdName, volNum)
-	cloned := r.restoreClonedHere[key]
-	blank := r.restoreBlankFallback[key]
-	r.mu.Unlock()
+	defer r.mu.Unlock()
 
-	if blank {
+	key := restoreSeedKey(rdName, volNum)
+	if r.restoreBlankFallback[key] {
 		return false
 	}
 
-	return cloned || r.hasCloneProof(rdName, volNum)
+	return r.restoreClonedHere[key] || r.hasCloneProofLocked(rdName, volNum)
 }
 
 // isRestoreBlankFallback reports whether the given (resource, volume) was
@@ -2811,43 +2818,33 @@ func (r *Reconciler) cloneProofPath(rdName string, volNum int32) string {
 	return filepath.Join(r.cfg.StateDir, fmt.Sprintf("%s_%05d.cloned", rdName, volNum))
 }
 
-func (r *Reconciler) writeCloneProof(rdName string, volNum int32) error {
+// The marker and its in-memory record are updated together under r.mu.
+func (r *Reconciler) writeCloneProofLocked(rdName string, volNum int32) error {
 	if r.cfg.StateDir == "" {
 		return nil
 	}
 
-	// The blank check and the marker write must be atomic for this volume:
-	// a blank fallback recorded between the check and the write would
-	// otherwise leave a false positive proof behind.
-	r.mu.Lock()
-	blank := r.restoreBlankFallback[restoreSeedKey(rdName, volNum)]
-	if blank {
-		r.mu.Unlock()
+	path := r.cloneProofPath(rdName, volNum)
 
-		return nil
-	}
-
-	err := os.WriteFile(r.cloneProofPath(rdName, volNum), []byte("cloned\n"), resFilePerm)
-	r.mu.Unlock()
-
+	err := os.WriteFile(path, []byte("cloned\n"), resFilePerm)
 	if err != nil {
-		return errors.Wrapf(err, "write clone proof marker %s", r.cloneProofPath(rdName, volNum))
+		return errors.Wrapf(err, "write clone proof marker %s", path)
 	}
 
 	return nil
 }
 
-func (r *Reconciler) hasCloneProof(rdName string, volNum int32) bool {
+func (r *Reconciler) hasCloneProofLocked(rdName string, volNum int32) bool {
 	if r.cfg.StateDir == "" {
 		return false
 	}
 
-	_, err := os.Stat(r.cloneProofPath(rdName, volNum))
+	info, err := os.Stat(r.cloneProofPath(rdName, volNum))
 
-	return err == nil
+	return err == nil && info.Mode().IsRegular()
 }
 
-func (r *Reconciler) removeCloneProof(rdName string, volNum int32) error {
+func (r *Reconciler) removeCloneProofLocked(rdName string, volNum int32) error {
 	if r.cfg.StateDir == "" {
 		return nil
 	}

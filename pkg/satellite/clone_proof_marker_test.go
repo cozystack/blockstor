@@ -134,6 +134,61 @@ func TestForgetRestoreRecordRemovesCloneProof(t *testing.T) {
 	}
 }
 
+func TestDeleteVolumesClearsCloneProofWithoutStoragePool(t *testing.T) {
+	dir := t.TempDir()
+	cfg := ReconcilerConfig{StateDir: dir, NodeName: "n1"}
+	rec := NewReconciler(cfg)
+
+	for _, number := range []int32{0, 1} {
+		err := rec.recordRestoreClonedHere("pvc-clone", number, true)
+		if err != nil {
+			t.Fatalf("record clone proof for volume %d: %v", number, err)
+		}
+	}
+
+	err := rec.DeleteVolumes(t.Context(), &intent.DeleteVolumesRequest{
+		Name:    "pvc-clone",
+		Volumes: []intent.VolumeToDelete{{VolumeNumber: 0}},
+	})
+	if err != nil {
+		t.Fatalf("delete volume: %v", err)
+	}
+
+	restarted := NewReconciler(cfg)
+	if restarted.isRestoredFromSnapshot("pvc-clone", 0) {
+		t.Fatal("the deleted volume's clone proof survived a restart")
+	}
+	if !restarted.isRestoredFromSnapshot("pvc-clone", 1) {
+		t.Fatal("deleting volume 0 cleared the proof for volume 1")
+	}
+}
+
+func TestCloneProofPersistenceRetriesAfterWriteFailure(t *testing.T) {
+	stateDir := filepath.Join(t.TempDir(), "state")
+	cfg := ReconcilerConfig{StateDir: stateDir, NodeName: "n1"}
+	rec := NewReconciler(cfg)
+	provider := &restoreSeedFakeProvider{kind: ProviderKindZFSThin, absent: true}
+	vol := &intent.DesiredVolume{SourceSnapshot: "source:snapshot"}
+
+	err := rec.materializeVolume(t.Context(), provider, "pvc-clone", vol, vol.GetSizeKib())
+	if err == nil {
+		t.Fatal("materialization accepted a failed marker write")
+	}
+
+	err = os.Mkdir(stateDir, 0o700)
+	if err != nil {
+		t.Fatalf("create state directory: %v", err)
+	}
+
+	err = rec.materializeVolume(t.Context(), provider, "pvc-clone", vol, vol.GetSizeKib())
+	if err != nil {
+		t.Fatalf("retry materialization: %v", err)
+	}
+	if !NewReconciler(cfg).isRestoredFromSnapshot("pvc-clone", 0) {
+		t.Fatal("retry did not persist the genuine clone proof")
+	}
+}
+
 // TestDeleteResourceClearsCloneProofBeforePoolCheck proves a delete that
 // cannot reach storage deletion yet still removes the durable clone proof,
 // so a later restore under the same name cannot inherit a false positive.
