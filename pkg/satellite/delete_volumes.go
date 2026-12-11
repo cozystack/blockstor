@@ -52,6 +52,11 @@ func (r *Reconciler) DeleteVolumes(ctx context.Context, req *intent.DeleteVolume
 	}
 
 	for _, vol := range req.Volumes {
+		err = r.forgetRestoreRecord(req.Name, vol.VolumeNumber)
+		if err != nil {
+			return err
+		}
+
 		if r.cfg.Cryptsetup != nil {
 			// Best effort, as in DeleteResource: a mapper that was never
 			// opened is the common case, and one that is still open makes
