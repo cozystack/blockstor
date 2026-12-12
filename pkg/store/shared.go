@@ -26,6 +26,8 @@ import (
 	"slices"
 	"sync"
 
+	"k8s.io/apimachinery/pkg/api/equality"
+
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/naming"
@@ -48,6 +50,17 @@ type SharedSpaceStore interface {
 	Create(ctx context.Context, space *crdv1alpha1.SharedSpace) error
 	// PatchStatus applies mutate to the object's status.
 	PatchStatus(ctx context.Context, id string, mutate func(*crdv1alpha1.SharedSpaceStatus)) error
+	// MarkLost sets spec.lost (docs/storage-pool-lost.md 4.2). A space
+	// that is lost already keeps its record.
+	MarkLost(ctx context.Context, id string, lost *crdv1alpha1.StorageLost) error
+}
+
+// PoolProbes is implemented by the storage-pool stores that can ask a
+// pool's satellite for a fresh probe of its backing
+// (docs/storage-pool-lost.md 4.4).
+type PoolProbes interface {
+	// RequestPoolProbe sets the token of a probe request on the pool.
+	RequestPoolProbe(ctx context.Context, node, pool, token string) error
 }
 
 // SharedVolumeStore persists the SharedVolume objects (5.3).
@@ -59,6 +72,10 @@ type SharedVolumeStore interface {
 	// Delete asks for the volume's deletion; its LV goes once the
 	// coordinator has removed it. ErrNotFound when it is gone.
 	Delete(ctx context.Context, name string) error
+	// DeleteUnchanged is Delete while the volume is still the object seen,
+	// as a direct read returned it: ErrChanged when it was written since,
+	// ErrNotFound when it is gone.
+	DeleteUnchanged(ctx context.Context, seen *crdv1alpha1.SharedVolume) error
 	// PatchStatus applies mutate to the object's status.
 	PatchStatus(ctx context.Context, name string, mutate func(*crdv1alpha1.SharedVolumeStatus)) error
 	// UpdateAttach writes the attach value decide returns for a fresh
@@ -67,6 +84,87 @@ type SharedVolumeStore interface {
 	// CRD enforces in CEL. It returns the volume as written, or as read
 	// when nothing changed. An error from decide is returned as is.
 	UpdateAttach(ctx context.Context, name string, decide AttachDecision) (crdv1alpha1.SharedVolume, error)
+	// ListDirect lists the volumes from the API server, past any cache:
+	// for the reads of docs/shared-lun-snapshots.md S22.
+	ListDirect(ctx context.Context) ([]crdv1alpha1.SharedVolume, error)
+	// GetDirect reads the volume from the API server, past any cache.
+	GetDirect(ctx context.Context, name string) (crdv1alpha1.SharedVolume, error)
+	// UpdateChain writes the top, chain, merge and attach values decide
+	// returns for a fresh copy of the volume, as UpdateAttach does, checked
+	// against the rules of S3 and of 6.1 the CRD enforces in CEL.
+	UpdateChain(ctx context.Context, name string, decide ChainDecision) (crdv1alpha1.SharedVolume, error)
+}
+
+// ChainWrite is what UpdateChain writes: the fields under the attach
+// epoch, and the next top the controller asks for outside it (S31).
+type ChainWrite struct {
+	Top     *crdv1alpha1.SharedVolumeTop
+	Chain   []crdv1alpha1.SharedChainEntry
+	Merge   *crdv1alpha1.SharedVolumeMerge
+	Attach  crdv1alpha1.SharedVolumeAttach
+	NextTop *crdv1alpha1.SharedVolumeTop
+	Cut     *crdv1alpha1.SharedVolumeCut
+}
+
+// ChainDecision is a write to the fields under the attach epoch: the new
+// values and whether they differ from vol's.
+type ChainDecision func(vol *crdv1alpha1.SharedVolume) (ChainWrite, bool, error)
+
+// ChainOf returns the fields of vol that UpdateChain writes.
+func ChainOf(vol *crdv1alpha1.SharedVolume) ChainWrite {
+	return ChainWrite{
+		Top: vol.Spec.Top, Chain: vol.Spec.Chain, Merge: vol.Spec.Merge, Attach: vol.Spec.Attach, NextTop: vol.Spec.NextTop,
+		Cut: vol.Spec.Cut,
+	}
+}
+
+// CheckChainWrite is the in-process copy of the CEL rules on a write of
+// UpdateChain: the attach rules of 6.1 and the chain rules of S3. It
+// returns vol with next applied.
+func CheckChainWrite(vol *crdv1alpha1.SharedVolume, next *ChainWrite) (crdv1alpha1.SharedVolume, error) {
+	out := *vol.DeepCopy()
+	out.Spec.Top, out.Spec.Chain, out.Spec.Merge, out.Spec.Attach = next.Top, next.Chain, next.Merge, next.Attach
+	out.Spec.NextTop, out.Spec.Cut = next.NextTop, next.Cut
+
+	err := CheckAttachWrite(vol, &next.Attach)
+	if err != nil {
+		return out, err
+	}
+
+	err = validate.SharedVolumeChainChange(&vol.Spec, &out.Spec)
+	if err != nil {
+		return out, fmt.Errorf("%w: shared volume %s: %w", ErrSharedAttachRefused, vol.Name, err)
+	}
+
+	return out, nil
+}
+
+// ApplyAttach returns vol with the attach value next, checked against the
+// rules the CRD enforces. A write that grants a writer under a new epoch
+// also clears spec.top.pristine (docs/shared-lun-snapshots.md S9): no
+// daemon opens a top that a snapshot would skip as empty.
+func ApplyAttach(vol *crdv1alpha1.SharedVolume, next *crdv1alpha1.SharedVolumeAttach) (crdv1alpha1.SharedVolume, error) {
+	out := *vol.DeepCopy()
+	out.Spec.Attach = *next.DeepCopy()
+
+	err := CheckAttachWrite(vol, next)
+	if err != nil {
+		return out, err
+	}
+
+	top := vol.Spec.Top
+	if top == nil || !top.Pristine || next.WriterNode == "" || next.Epoch <= vol.Spec.Attach.Epoch {
+		return out, nil
+	}
+
+	out.Spec.Top.Pristine = false
+
+	err = validate.SharedVolumeChainChange(&vol.Spec, &out.Spec)
+	if err != nil {
+		return out, fmt.Errorf("%w: shared volume %s: %w", ErrSharedAttachRefused, vol.Name, err)
+	}
+
+	return out, nil
 }
 
 // AttachDecision is the write to SharedVolume.spec.attach a door makes:
@@ -93,6 +191,8 @@ func CheckAttachWrite(vol *crdv1alpha1.SharedVolume, next *crdv1alpha1.SharedVol
 type SharedStore interface {
 	SharedSpaces() SharedSpaceStore
 	SharedVolumes() SharedVolumeStore
+	SharedLayers() SharedLayerStore
+	SnapshotLayers() SnapshotLayerStore
 }
 
 // SharedVolumeName is the object name of a definition's volume:
@@ -131,6 +231,24 @@ func DeleteSharedVolumes(ctx context.Context, st Store, definition string, volum
 	}
 
 	return nil
+}
+
+// DefinitionSharedVolumes returns the shared volumes of definition; a
+// store without shared objects has none.
+func DefinitionSharedVolumes(ctx context.Context, st Store, definition string) ([]crdv1alpha1.SharedVolume, error) {
+	shared, ok := st.(SharedStore)
+	if !ok {
+		return nil, nil
+	}
+
+	vols, err := shared.SharedVolumes().List(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list shared volumes: %w", err)
+	}
+
+	return slices.DeleteFunc(vols, func(vol crdv1alpha1.SharedVolume) bool {
+		return !naming.Same(vol.Spec.ResourceDefinition, definition)
+	}), nil
 }
 
 // DeleteSharedVolumesWithLastReplica is the explicit delete of a replica
@@ -290,30 +408,30 @@ func fenceAttachment(ctx context.Context, vols SharedVolumeStore, vol *crdv1alph
 type inMemorySharedSpaces struct {
 	mu sync.Mutex
 	m  map[string]crdv1alpha1.SharedSpace
+	// lag is what Get and List answer while the reads lag (LagSharedReads).
+	lag map[string]crdv1alpha1.SharedSpace
 }
 
 func (s *inMemorySharedSpaces) Get(_ context.Context, spaceID string) (crdv1alpha1.SharedSpace, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	space, ok := s.m[spaceID]
-	if !ok {
-		return crdv1alpha1.SharedSpace{}, fmt.Errorf("shared space %q: %w", spaceID, ErrNotFound)
-	}
-
-	return *space.DeepCopy(), nil
+	return getCopy(cached(s.m, s.lag), spaceID, "shared space", (*crdv1alpha1.SharedSpace).DeepCopy)
 }
 
-// GetDirect implements SharedSpaceStore; the in-memory store has no cache.
-func (s *inMemorySharedSpaces) GetDirect(ctx context.Context, spaceID string) (crdv1alpha1.SharedSpace, error) {
-	return s.Get(ctx, spaceID)
+// GetDirect implements SharedSpaceStore: it reads the live object.
+func (s *inMemorySharedSpaces) GetDirect(_ context.Context, spaceID string) (crdv1alpha1.SharedSpace, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return getCopy(s.m, spaceID, "shared space", (*crdv1alpha1.SharedSpace).DeepCopy)
 }
 
 func (s *inMemorySharedSpaces) List(context.Context) ([]crdv1alpha1.SharedSpace, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	return sortedCopies(s.m, (*crdv1alpha1.SharedSpace).DeepCopy), nil
+	return sortedCopies(cached(s.m, s.lag), (*crdv1alpha1.SharedSpace).DeepCopy), nil
 }
 
 func (s *inMemorySharedSpaces) Create(_ context.Context, space *crdv1alpha1.SharedSpace) error {
@@ -325,6 +443,23 @@ func (s *inMemorySharedSpaces) Create(_ context.Context, space *crdv1alpha1.Shar
 	}
 
 	s.m[space.Name] = *space.DeepCopy()
+
+	return nil
+}
+
+func (s *inMemorySharedSpaces) MarkLost(_ context.Context, spaceID string, lost *crdv1alpha1.StorageLost) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	space, ok := s.m[spaceID]
+	if !ok {
+		return fmt.Errorf("%w: shared space %s", ErrNotFound, spaceID)
+	}
+
+	if space.Spec.Lost == nil {
+		space.Spec.Lost = lost.DeepCopy()
+		s.m[spaceID] = space
+	}
 
 	return nil
 }
@@ -347,25 +482,22 @@ func (s *inMemorySharedSpaces) PatchStatus(_ context.Context, spaceID string, mu
 type inMemorySharedVolumes struct {
 	mu sync.Mutex
 	m  map[string]crdv1alpha1.SharedVolume
+	// lag is what Get and List answer while the reads lag (LagSharedReads).
+	lag map[string]crdv1alpha1.SharedVolume
 }
 
 func (s *inMemorySharedVolumes) Get(_ context.Context, name string) (crdv1alpha1.SharedVolume, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	vol, ok := s.m[name]
-	if !ok {
-		return crdv1alpha1.SharedVolume{}, fmt.Errorf("shared volume %q: %w", name, ErrNotFound)
-	}
-
-	return *vol.DeepCopy(), nil
+	return getCopy(cached(s.m, s.lag), name, "shared volume", (*crdv1alpha1.SharedVolume).DeepCopy)
 }
 
 func (s *inMemorySharedVolumes) List(context.Context) ([]crdv1alpha1.SharedVolume, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	return sortedCopies(s.m, (*crdv1alpha1.SharedVolume).DeepCopy), nil
+	return sortedCopies(cached(s.m, s.lag), (*crdv1alpha1.SharedVolume).DeepCopy), nil
 }
 
 func (s *inMemorySharedVolumes) Create(_ context.Context, vol *crdv1alpha1.SharedVolume) error {
@@ -374,6 +506,12 @@ func (s *inMemorySharedVolumes) Create(_ context.Context, vol *crdv1alpha1.Share
 
 	if _, ok := s.m[vol.Name]; ok {
 		return fmt.Errorf("shared volume %q: %w", vol.Name, ErrAlreadyExists)
+	}
+
+	// The rules the CRD's CEL holds on a create (S3).
+	err := validate.SharedVolumeChain(&vol.Spec)
+	if err != nil {
+		return fmt.Errorf("shared volume %q: %w", vol.Name, err)
 	}
 
 	s.m[vol.Name] = *vol.DeepCopy()
@@ -392,6 +530,27 @@ func (s *inMemorySharedVolumes) Delete(_ context.Context, name string) error {
 	}
 
 	delete(s.m, name)
+
+	return nil
+}
+
+// DeleteUnchanged removes the volume while its spec, labels and UID are
+// still those of seen: the in-memory store keeps no resource version.
+func (s *inMemorySharedVolumes) DeleteUnchanged(_ context.Context, seen *crdv1alpha1.SharedVolume) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	vol, ok := s.m[seen.Name]
+	if !ok {
+		return fmt.Errorf("shared volume %q: %w", seen.Name, ErrNotFound)
+	}
+
+	if vol.UID != seen.UID || !equality.Semantic.DeepEqual(vol.Spec, seen.Spec) ||
+		!equality.Semantic.DeepEqual(vol.Labels, seen.Labels) {
+		return fmt.Errorf("shared volume %q: %w", seen.Name, ErrChanged)
+	}
+
+	delete(s.m, seen.Name)
 
 	return nil
 }
@@ -425,6 +584,52 @@ func (s *inMemorySharedVolumes) PatchStatus(_ context.Context, name string, muta
 }
 
 func (s *inMemorySharedVolumes) UpdateAttach(_ context.Context, name string, decide AttachDecision) (crdv1alpha1.SharedVolume, error) {
+	return s.update(name, func(vol *crdv1alpha1.SharedVolume) (crdv1alpha1.SharedVolume, bool, error) {
+		next, changed, err := decide(vol.DeepCopy())
+		if err != nil || !changed {
+			return *vol, false, err
+		}
+
+		written, err := ApplyAttach(vol, &next)
+
+		return written, true, err
+	})
+}
+
+// ListDirect implements SharedVolumeStore: it lists the live objects.
+func (s *inMemorySharedVolumes) ListDirect(context.Context) ([]crdv1alpha1.SharedVolume, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return sortedCopies(s.m, (*crdv1alpha1.SharedVolume).DeepCopy), nil
+}
+
+// GetDirect implements SharedVolumeStore: it reads the live object.
+func (s *inMemorySharedVolumes) GetDirect(_ context.Context, name string) (crdv1alpha1.SharedVolume, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return getCopy(s.m, name, "shared volume", (*crdv1alpha1.SharedVolume).DeepCopy)
+}
+
+func (s *inMemorySharedVolumes) UpdateChain(_ context.Context, name string, decide ChainDecision) (crdv1alpha1.SharedVolume, error) {
+	return s.update(name, func(vol *crdv1alpha1.SharedVolume) (crdv1alpha1.SharedVolume, bool, error) {
+		next, changed, err := decide(vol.DeepCopy())
+		if err != nil || !changed {
+			return *vol, false, err
+		}
+
+		written, err := CheckChainWrite(vol, &next)
+
+		return written, true, err
+	})
+}
+
+// update applies write to the stored copy of name under the lock: write
+// returns the volume to store and whether to store it.
+func (s *inMemorySharedVolumes) update(name string,
+	write func(*crdv1alpha1.SharedVolume) (crdv1alpha1.SharedVolume, bool, error),
+) (crdv1alpha1.SharedVolume, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -433,20 +638,14 @@ func (s *inMemorySharedVolumes) UpdateAttach(_ context.Context, name string, dec
 		return crdv1alpha1.SharedVolume{}, fmt.Errorf("shared volume %q: %w", name, ErrNotFound)
 	}
 
-	next, changed, err := decide(vol.DeepCopy())
+	written, changed, err := write(vol.DeepCopy())
 	if err != nil || !changed {
 		return *vol.DeepCopy(), err
 	}
 
-	err = CheckAttachWrite(&vol, &next)
-	if err != nil {
-		return *vol.DeepCopy(), err
-	}
+	s.m[name] = written
 
-	vol.Spec.Attach = next
-	s.m[name] = vol
-
-	return *vol.DeepCopy(), nil
+	return *written.DeepCopy(), nil
 }
 
 // SharedSpaces implements SharedStore.

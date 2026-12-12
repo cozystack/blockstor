@@ -21,6 +21,8 @@ package daemon
 import (
 	"encoding/json"
 	"path/filepath"
+	"reflect"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -53,6 +55,8 @@ const (
 	keyNodeName  = "node-name"
 	keyFile      = "file"
 	keyDiscard   = "discard"
+	keyBacking   = "backing"
+	keyReadOnly  = "read-only"
 	discardUnmap = "unmap"
 )
 
@@ -129,7 +133,41 @@ type Spec struct {
 	Queues int `json:"queues,omitempty"`
 	// QueueSize is the depth of each virtqueue; zero means 256.
 	QueueSize int `json:"queueSize,omitempty"`
+	// Backing is the image's frozen layers, bottom to top: each opened
+	// read-only with the one before it as its backing, and the last as
+	// the image's backing (docs/shared-lun-snapshots.md S4). Empty for
+	// an image with no chain. The image's own nodes keep NodeProtocol
+	// and NodeFormat; a layer's are named by its id.
+	Backing []Layer `json:"backing,omitempty"`
 }
+
+// Layer is one frozen layer under an image.
+type Layer struct {
+	// ID names the layer's nodes: proto-<id> and fmt-<id>.
+	ID string `json:"id"`
+	// Image is the layer LV's path.
+	Image string `json:"image"`
+}
+
+// Same reports whether two specs launch the same daemon.
+func (s *Spec) Same(other *Spec) bool {
+	mine, theirs := *s, *other
+	if len(mine.Backing) == 0 {
+		mine.Backing = nil
+	}
+
+	if len(theirs.Backing) == 0 {
+		theirs.Backing = nil
+	}
+
+	return reflect.DeepEqual(mine, theirs)
+}
+
+// LayerProtocol is the protocol node of a frozen layer.
+func LayerProtocol(id string) string { return NodeProtocol + "-" + id }
+
+// LayerFormat is the qcow2 node of a frozen layer.
+func LayerFormat(id string) string { return NodeFormat + "-" + id }
 
 // Drain is the drain daemon that may stand behind spec's device: the
 // same name and export geometry, and no image.
@@ -274,25 +312,105 @@ func (s *Spec) Args(layout Layout) ([]string, error) {
 	), nil
 }
 
-// imageGraph is the protocol and the qcow2 node of an image daemon.
+// imageGraph is the protocol and the qcow2 node of an image daemon,
+// over the read-only nodes of its frozen layers. Every backing is given
+// explicitly, so no node follows the backing link of its header.
 func imageGraph(full *Spec) []map[string]any {
+	nodes := make([]map[string]any, 0, 2*len(full.Backing)+2)
+
+	var backing any
+
+	for _, frozen := range full.Backing {
+		nodes = append(nodes, layerNodes(full, frozen, backing, true)...)
+		backing = LayerFormat(frozen.ID)
+	}
+
+	return append(nodes, topNodes(full, full.Image, NodeProtocol, NodeFormat, backing, false)...)
+}
+
+// LayerNodes are the protocol and the qcow2 node of a frozen layer of
+// spec's chain as an image daemon opens it, over the qcow2 node backing
+// (nil for none), read-only or read-write as readOnly says. They are
+// also the options of a blockdev-reopen of the layer: QEMU takes the
+// complete options of a node there, as at blockdev-add, and puts an
+// option it is not given back to its default, so a reopen is built from
+// the same options as the open (docs/shared-lun-snapshots.md 8.2).
+func LayerNodes(spec *Spec, frozen Layer, backing any, readOnly bool) []map[string]any {
+	full := spec.withDefaults()
+
+	return layerNodes(&full, frozen, backing, readOnly)
+}
+
+func layerNodes(full *Spec, frozen Layer, backing any, readOnly bool) []map[string]any {
 	return []map[string]any{
 		{
 			keyDriver:   full.Driver,
-			keyNodeName: NodeProtocol,
-			"filename":  full.Image,
+			keyNodeName: LayerProtocol(frozen.ID),
+			"filename":  frozen.Image,
+			keyReadOnly: readOnly,
+			"cache":     map[string]any{"direct": true, "no-flush": false},
+			"aio":       full.AIO,
+		},
+		{
+			keyDriver:   "qcow2",
+			keyNodeName: LayerFormat(frozen.ID),
+			keyFile:     LayerProtocol(frozen.ID),
+			keyReadOnly: readOnly,
+			keyBacking:  backing,
+		},
+	}
+}
+
+// TopNodes are the protocol and the qcow2 node of spec's image under
+// the names protocol and format, with no backing: the overlay a daemon
+// adds before blockdev-snapshot puts it over its running image
+// (docs/shared-lun-snapshots.md 5.2).
+func TopNodes(spec *Spec, protocol, format string) []map[string]any {
+	full := spec.withDefaults()
+
+	return topNodes(&full, full.Image, protocol, format, nil, false)
+}
+
+// FrozenTopNodes are the nodes of a layer that a switch froze in a
+// running daemon: the options of the top it was opened as, on image
+// under the names protocol and format, over the qcow2 node backing (nil
+// for none), read-only or read-write as readOnly says. They are the
+// options of a blockdev-reopen of such a layer, as LayerNodes are of a
+// layer the daemon was started over.
+func FrozenTopNodes(spec *Spec, image, protocol, format string, backing any, readOnly bool) []map[string]any {
+	full := spec.withDefaults()
+
+	return topNodes(&full, image, protocol, format, backing, readOnly)
+}
+
+func topNodes(full *Spec, image, protocol, format string, backing any, readOnly bool) []map[string]any {
+	nodes := []map[string]any{
+		{
+			keyDriver:   full.Driver,
+			keyNodeName: protocol,
+			"filename":  image,
 			"cache":     map[string]any{"direct": true, "no-flush": false},
 			"aio":       full.AIO,
 			keyDiscard:  discardUnmap,
 		},
 		{
 			keyDriver:   "qcow2",
-			keyNodeName: NodeFormat,
-			keyFile:     NodeProtocol,
-			"backing":   nil,
+			keyNodeName: format,
+			keyFile:     protocol,
+			keyBacking:  backing,
 			keyDiscard:  discardUnmap,
 		},
 	}
+
+	// A top is opened read-write by default; only a frozen one being
+	// reopened says otherwise.
+	if readOnly {
+		for _, node := range nodes {
+			node[keyReadOnly] = true
+		}
+	}
+
+	return nodes
 }
 
 // stalledLatency is the delay of every request to a drain daemon under
@@ -365,6 +483,8 @@ func (s *Spec) graphProblems() []string {
 		if !filepath.IsAbs(s.Image) {
 			out = append(out, "image must be an absolute path")
 		}
+
+		out = append(out, backingProblems(s.Backing)...)
 	case KindDrain:
 		if s.Size <= 0 {
 			out = append(out, "a drain daemon needs the virtual size")
@@ -379,6 +499,30 @@ func (s *Spec) graphProblems() []string {
 
 	return out
 }
+
+// backingProblems lists what is wrong with an image's frozen layers.
+func backingProblems(layers []Layer) []string {
+	var out []string
+
+	seen := map[string]bool{}
+
+	for _, frozen := range layers {
+		if !layerID.MatchString(frozen.ID) || seen[frozen.ID] {
+			out = append(out, "layer id "+strconv.Quote(frozen.ID))
+		}
+
+		seen[frozen.ID] = true
+
+		if !filepath.IsAbs(frozen.Image) {
+			out = append(out, "layer image must be an absolute path")
+		}
+	}
+
+	return out
+}
+
+// layerID is a layer's id: 8 hex digits.
+var layerID = regexp.MustCompile(`^[0-9a-f]{8}$`)
 
 // withDefaults fills the zero fields.
 func (s *Spec) withDefaults() Spec {

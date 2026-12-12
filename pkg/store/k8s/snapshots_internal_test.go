@@ -273,3 +273,22 @@ func TestCRDToWireSnapshotCarriesDeleteFailures(t *testing.T) {
 		t.Errorf("DeleteFailures: got %+v, want %+v", got, want)
 	}
 }
+
+// docs/shared-lun-snapshots.md S32: a shared snapshot is labelled with
+// its space and never enters the per-node suspend; the label and the
+// layers it names read back.
+func TestSharedSnapshotWire(t *testing.T) {
+	t.Parallel()
+
+	crd := wireToCRDSnapshot(&apiv1.Snapshot{ResourceName: "pvc-a", Name: "snap-1", SharedSpaceID: "san-a"})
+	if crd.Spec.SuspendIO || crd.Labels[crdv1alpha1.SnapshotLabelSharedSpace] != "san-a" {
+		t.Fatalf("shared snapshot: %+v / %v", crd.Spec, crd.Labels)
+	}
+
+	crd.Spec.SharedLayers = []crdv1alpha1.SnapshotSharedLayer{{VolumeNumber: 0, Layer: "san-a.0000000a"}}
+
+	out := crdToWireSnapshot(crd, nil)
+	if out.SharedSpaceID != "san-a" || len(out.SharedLayers) != 1 || out.SharedLayers[0].Layer != "san-a.0000000a" {
+		t.Fatalf("wire: %+v", out)
+	}
+}

@@ -20,13 +20,21 @@ package controller
 
 import (
 	"context"
+	"time"
 
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	blockstoriov1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
+	"github.com/cozystack/blockstor/pkg/sharedlun/layer"
 )
+
+// MergeTimedOut counts a timeout of m's wait for its base's extension
+// at now, as an earlier reconcile would have.
+func (r *SharedMergeReconciler) MergeTimedOut(m *layer.Merge, now time.Time) {
+	r.extension.TimedOut(m, now)
+}
 
 // EnqueueResourcesForRD exposes the internal RD-watch fan-out for
 // the *_test.go suite. Pure forward; the production wiring (in

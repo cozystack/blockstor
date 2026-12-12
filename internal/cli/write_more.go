@@ -880,9 +880,13 @@ func snapshotCreate(ctx context.Context, run *runContext) error {
 		Nodes:        run.Flags.Positionals[:count-2],
 	}
 
-	err := refuseSharedSnapshot(ctx, run, snap.ResourceName)
+	qcow2, err := sharedSnapshotDoor(ctx, run, snap.ResourceName)
 	if err != nil {
 		return err
+	}
+
+	if qcow2 {
+		return sharedSnapshotCreate(ctx, run, snap.ResourceName, snap.Name, snap.Nodes)
 	}
 
 	err = hydrateSnapshot(ctx, run, snap)

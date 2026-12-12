@@ -201,6 +201,39 @@ func TestSharedPoolRefusalsNativeDoor(t *testing.T) {
 	}
 }
 
+// S10, review r1 M11: a replica of a restored definition, whose shared
+// volume is in another space, is refused before anything is written.
+func TestSharedReplicaOfARestoredDefinitionNativeDoor(t *testing.T) {
+	t.Parallel()
+
+	app, _, errBuf := newApp(t, func(ctx context.Context, backend store.Store) {
+		seedSharedCluster(ctx, backend)
+		_ = backend.ResourceDefinitions().Create(ctx, &apiv1.ResourceDefinition{
+			Name: "pvc-r", LayerStack: []string{apiv1.LayerKindStorage},
+		})
+
+		shared, _ := backend.(store.SharedStore)
+		_ = shared.SharedVolumes().Create(ctx, &crdv1alpha1.SharedVolume{
+			ObjectMeta: metav1.ObjectMeta{Name: store.SharedVolumeName("pvc-r", 0)},
+			Spec: crdv1alpha1.SharedVolumeSpec{
+				SharedSpaceID: "san-b", ResourceDefinition: "pvc-r", Format: crdv1alpha1.SharedVolumeFormatRaw,
+			},
+		})
+	})
+
+	if got := app.Run(t.Context(), []string{"resource", "create", "n1", "pvc-r", "--storage-pool", "san"}); got == 0 {
+		t.Fatal("a replica in another space than its volume succeeded")
+	}
+
+	if !strings.Contains(errBuf.String(), "one shared space and kind") {
+		t.Fatalf("stderr %q", errBuf.String())
+	}
+
+	if flags := cliReplicaFlags(t, appStore(t, app), "pvc-r"); len(flags) != 0 {
+		t.Fatalf("replicas %v", flags)
+	}
+}
+
 // An autoplace into a shared pool places several replicas without DRBD,
 // all in the one space.
 func TestSharedAutoplaceNativeDoor(t *testing.T) {

@@ -72,6 +72,10 @@ type App struct {
 	// in a Secret — need it, so it may be nil and those commands then
 	// say why they cannot run rather than failing obscurely.
 	KubeFor func(ctx context.Context) (ctrlclient.Client, string, error)
+
+	// RESTFor reaches the REST apiserver, for the commands whose checks
+	// live there (restOnly). nil leaves them unable to run.
+	RESTFor func(ctx context.Context, target RESTTarget) (RESTCaller, error)
 }
 
 // handler runs one command.
@@ -89,6 +93,10 @@ type runContext struct {
 	// Kube is nil unless the invocation was wired with cluster
 	// access beyond the CRD surface.
 	Kube func(ctx context.Context) (ctrlclient.Client, string, error)
+
+	// REST is nil unless the invocation was wired with a way to reach
+	// the REST apiserver.
+	REST func(ctx context.Context) (RESTCaller, error)
 }
 
 // Run executes argv and returns the process exit code.
@@ -189,14 +197,28 @@ func (a *App) dispatch(ctx context.Context, cmd command.Command, run handler, fl
 	// `controller version` exit 10 on a host with no kubeconfig —
 	// which is exactly the sanity check a CI image runs on a freshly
 	// built binary, before any cluster exists.
-	if !localOnly[cmd.String()] {
+	if !localOnly[cmd.String()] && !restOnly[cmd.String()] {
 		backend, err = a.StoreFor(ctx)
 		if err != nil {
 			return a.fail(err)
 		}
 	}
 
-	a.noteIgnoredFlags(flags)
+	// --controllers names the apiserver a REST command calls; for every
+	// other command it is ignored, and said so. A command that goes to
+	// the REST door only for some definitions (the snapshot verbs on a
+	// qcow2 shared pool) says so afterwards, when it did not.
+	usedREST := false
+
+	if !restOnly[cmd.String()] && !mayUseREST[cmd.String()] {
+		a.noteIgnoredFlags(flags)
+	}
+
+	defer func() {
+		if mayUseREST[cmd.String()] && !usedREST {
+			a.noteIgnoredFlags(flags)
+		}
+	}()
 
 	err = run(ctx, &runContext{
 		Store: backend,
@@ -206,12 +228,42 @@ func (a *App) dispatch(ctx context.Context, cmd command.Command, run handler, fl
 		Flags: flags,
 		Color: color.New(color.EnabledFor(mode, a.tty())),
 		Kube:  a.KubeFor,
+		REST:  a.restFor(flags, &usedREST),
 	})
 	if err != nil {
 		return a.fail(err)
 	}
 
 	return exitOK
+}
+
+// restFor binds RESTFor to the invocation's flags and records in used
+// that the command reached for the REST door.
+func (a *App) restFor(flags *flagSet, used *bool) func(ctx context.Context) (RESTCaller, error) {
+	if a.RESTFor == nil {
+		return nil
+	}
+
+	target := restTargetOf(flags)
+
+	return func(ctx context.Context) (RESTCaller, error) {
+		*used = true
+
+		return a.RESTFor(ctx, target)
+	}
+}
+
+// mayUseREST names the commands that go to the REST door only for some
+// definitions: the snapshot verbs on a qcow2 shared pool.
+//
+//nolint:gochecknoglobals // a fixed, tiny set matched in one place
+var mayUseREST = map[string]bool{
+	"snapshot create":                      true,
+	"snapshot create-multiple":             true,
+	"snapshot resource restore":            true,
+	"snapshot resource-definition restore": true,
+	"snapshot volume-definition restore":   true,
+	"resource-definition clone":            true,
 }
 
 // localOnly names the commands that answer without a cluster, and so

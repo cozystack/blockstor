@@ -36,6 +36,7 @@ import (
 	"github.com/cozystack/blockstor/pkg/sharedlun/coordinator"
 	"github.com/cozystack/blockstor/pkg/sharedlun/reservation"
 	"github.com/cozystack/blockstor/pkg/sharedlun/thin"
+	"github.com/cozystack/blockstor/pkg/sharedlun/vg"
 )
 
 // teardownWorld is space san-a being removed (D61): deleted, its teardown
@@ -344,6 +345,40 @@ func TestTeardownClearsTheQsdPodsStateOfTheSpace(t *testing.T) {
 
 	if len(pod.vgs) != 2 || pod.vgs[0] != "san_a" || !pod.live[naming.Key(thin.VDUSEName("pvc-9", 0))] {
 		t.Fatalf("cleared %v keeping %v; want the space's volume group, keeping the volumes that exist", pod.vgs, pod.live)
+	}
+}
+
+// D61 with snapshots: a member's part in the removal runs no LVM command
+// that changes the volume group; an LV left on it, a frozen layer's
+// included, stays (the controller does not start the removal while a
+// SharedLayer names the space).
+func TestTeardownRemovesNoLV(t *testing.T) {
+	t.Parallel()
+
+	w := newTeardownWorld(t, nil)
+	registerAll(t, w.target)
+
+	lvm, ok := w.runner.LVM.(*vg.Fake)
+	if !ok {
+		t.Fatal("setup: the world's LVM is the fake")
+	}
+
+	lvm.SetLV(&vg.LVInfo{Name: "bsl_0000000a", SizeKib: 1 << 10})
+
+	w.runner.teardown(t.Context(), "san-a")
+
+	if got := w.report(t); !got.Done {
+		t.Fatalf("want done, got %+v", got)
+	}
+
+	for _, call := range lvm.Calls {
+		if !strings.HasPrefix(call, "lvs ") && !strings.HasPrefix(call, "vgs ") {
+			t.Fatalf("the removal ran %q on the volume group", call)
+		}
+	}
+
+	if _, ok := lvm.LV("bsl_0000000a"); !ok {
+		t.Fatal("the layer's LV must stay")
 	}
 }
 

@@ -169,6 +169,30 @@ type SnapshotSpec struct {
 	// keeps an aborted snapshot definition failed for good.
 	// +optional
 	AbortReason string `json:"abortReason,omitempty"`
+
+	// sharedLayers are, for a snapshot of volumes in a shared qcow2
+	// pool, the frozen layer each volume's snapshot names. Written by
+	// the controller when the snapshot is taken and when a merge
+	// repoints it (docs/shared-lun-snapshots.md 4.1).
+	// +kubebuilder:validation:MaxItems=128
+	// +listType=map
+	// +listMapKey=volumeNumber
+	// +optional
+	SharedLayers []SnapshotSharedLayer `json:"sharedLayers,omitempty"`
+}
+
+// SnapshotSharedLayer is the layer a snapshot names for one volume.
+type SnapshotSharedLayer struct {
+	// volumeNumber is the volume's number in the definition.
+	// +kubebuilder:validation:Minimum=0
+	// +required
+	VolumeNumber int32 `json:"volumeNumber"`
+
+	// layer is the SharedLayer's name.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=127
+	// +required
+	Layer string `json:"layer"`
 }
 
 // SnapshotLUKSKey is the wrapped password of one source replica's volume.
@@ -241,6 +265,30 @@ const AnnotationSnapshotAdoptedCreatedAt = "blockstor.org/adopted-created-at"
 // still serving the older CRD prunes it, but both keep metadata
 // annotations; the controller trusts either copy.
 const AnnotationSnapshotAbortReason = "blockstor.org/abort-reason"
+
+// SnapshotLabelSharedSpace marks a snapshot of a definition in a shared
+// qcow2 pool with its space (docs/shared-lun-snapshots.md S32). Such a
+// snapshot has no per-node copies: it names layers on the LUN, its nodes
+// are computed when it is read (S12), and the per-node orchestration of
+// the other pools leaves it alone (C15).
+const SnapshotLabelSharedSpace = "blockstor.org/shared-space"
+
+// SnapshotAnnotationSharedTakePrefix, followed by a volume number, keys
+// the plan of that volume's take, recorded before the take's first
+// write (S33).
+const SnapshotAnnotationSharedTakePrefix = "blockstor.org/shared-take-"
+
+// SnapshotAnnotationSharedCut is the cut of a snapshot whose volumes run
+// on one node, more than one of them (S24, S44): a SharedVolumeCut in
+// JSON without its deadline, the same on every snapshot of a batch.
+const SnapshotAnnotationSharedCut = "blockstor.org/shared-cut"
+
+// SnapshotAnnotationSharedBatch is the multi-snapshot request a shared
+// snapshot belongs to when the request has more than one shared entry:
+// "<id>:<size>", the same on every one of them (S46). A snapshot of the
+// batch is SUCCESSFUL only once every snapshot of the batch names its
+// layers, and fails with any of them.
+const SnapshotAnnotationSharedBatch = "blockstor.org/shared-batch"
 
 // SnapshotStatusFlagFailed is stamped on Status.Flags by the
 // satellite reconciler when CreateSnapshot returned a terminal

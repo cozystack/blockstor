@@ -213,8 +213,16 @@ func TestARemovalWaitsWhileReferenced(t *testing.T) {
 	qcow2Volume := volume.DeepCopy()
 	qcow2Volume.Spec.Format = blockstoriov1alpha1.SharedVolumeFormatQcow2
 
+	// A frozen layer of a snapshot holds an LV of the space as a volume
+	// does.
+	layer := &blockstoriov1alpha1.SharedLayer{
+		ObjectMeta: metav1.ObjectMeta{Name: "san-a.0000000a"},
+		Spec:       blockstoriov1alpha1.SharedLayerSpec{SharedSpaceID: "san-a", ID: "0000000a", LVName: "bsl_0000000a"},
+	}
+
 	for name, ref := range map[string]client.Object{
 		"pool": teardownPool("n1"), "volume": volume, "qcow2 pool": qcow2Pool, "qcow2 volume": qcow2Volume,
+		"layer": layer,
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

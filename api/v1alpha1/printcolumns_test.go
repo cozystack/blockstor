@@ -48,6 +48,7 @@ func TestCRDsCarryPrinterColumns(t *testing.T) {
 		"blockstor.org_resourcegroups.yaml":      {"Place-Count", "Storage-Pool", "Layers", "Age"},
 		"blockstor.org_sharedspaces.yaml":        {"VG", "Coordinator", "Reservations", "Persistent", "Free-KiB", "Total-KiB", "Age"},
 		"blockstor.org_sharedvolumes.yaml":       {"Space", "Definition", "Format", "Epoch", "Phase", "Age"},
+		"blockstor.org_sharedlayers.yaml":        {"Space", "LV", "Backing", "Phase", "Size", "Age"},
 	}
 
 	for file, wantCols := range want {

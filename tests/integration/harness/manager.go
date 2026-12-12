@@ -223,7 +223,7 @@ func wireReconcilers(mgr manager.Manager, store *storek8s.Store) error {
 		return err
 	}
 
-	err = wireStoragePoolReconciler(mgr)
+	err = wireStoragePoolReconciler(mgr, store)
 	if err != nil {
 		return err
 	}
@@ -258,6 +258,21 @@ func wireSharedReconcilers(mgr manager.Manager, store *storek8s.Store) error {
 		return fmt.Errorf("shared-attach: %w", err)
 	}
 
+	err = (&controller.SharedLayerReconciler{Client: mgr.GetClient(), Shared: store, Store: store}).SetupWithManager(mgr)
+	if err != nil {
+		return fmt.Errorf("shared-layer: %w", err)
+	}
+
+	err = (&controller.SharedMergeReconciler{Client: mgr.GetClient(), Shared: store, Store: store}).SetupWithManager(mgr)
+	if err != nil {
+		return fmt.Errorf("shared-merge: %w", err)
+	}
+
+	err = (&controller.SharedSpaceLostReconciler{Client: mgr.GetClient()}).SetupWithManager(mgr)
+	if err != nil {
+		return fmt.Errorf("shared-space-lost: %w", err)
+	}
+
 	return nil
 }
 
@@ -287,10 +302,11 @@ func wireNodeReconcilers(mgr manager.Manager, store *storek8s.Store) error {
 	return nil
 }
 
-func wireStoragePoolReconciler(mgr manager.Manager) error {
+func wireStoragePoolReconciler(mgr manager.Manager, store *storek8s.Store) error {
 	err := (&controller.StoragePoolReconciler{
 		Client: mgr.GetClient(),
 		Scheme: mgr.GetScheme(),
+		Store:  store,
 	}).SetupWithManager(mgr)
 	if err != nil {
 		return fmt.Errorf("storagepool: %w", err)
@@ -398,6 +414,7 @@ func mountREST(mgr manager.Manager, store *storek8s.Store) (string, error) {
 		Namespace:    restNamespace,
 		SecretReader: mgr.GetAPIReader(),
 		StateReader:  watches,
+		Events:       mgr.GetEventRecorder("blockstor-apiserver"),
 	})
 	if err != nil {
 		return "", fmt.Errorf("add REST: %w", err)

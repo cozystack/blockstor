@@ -36,6 +36,7 @@ import (
 	"github.com/cozystack/blockstor/pkg/drbd"
 	"github.com/cozystack/blockstor/pkg/naming"
 	"github.com/cozystack/blockstor/pkg/propwhitelist"
+	"github.com/cozystack/blockstor/pkg/sharedlun/take"
 	"github.com/cozystack/blockstor/pkg/store"
 	"github.com/cozystack/blockstor/pkg/validate"
 )
@@ -688,7 +689,13 @@ func (s *Server) cloneWithData(w http.ResponseWriter, r *http.Request, src *apiv
 		return
 	}
 
-	s.materializeClone(ctx, w, src, req, snap, resume)
+	if snap.SharedSpaceID == "" {
+		s.materializeClone(ctx, w, src, req, snap, resume)
+
+		return
+	}
+
+	s.materializeSharedClone(w, r, src, req, snap, resume)
 }
 
 // cloneResumeKeepsItsPointInTime refuses to resume an unfinished clone whose
@@ -794,6 +801,10 @@ func (s *Server) cloneSnapshotIsReusable(
 	// A snapshot recording no nodes places no replicas, so the clone
 	// would answer 201 over an empty shell, the Bug 114 shape the create
 	// branch refuses; a reused snapshot is held to the same check.
+	if existing.SharedSpaceID != "" {
+		return true // its nodes are the space's, computed when it is read (S12)
+	}
+
 	if len(existing.Nodes) == 0 {
 		writeCloneRefused(w, http.StatusConflict, src.Name, cloneName, &apiv1.APICallRc{
 			RetCode: apiCallRcError,
@@ -908,7 +919,7 @@ func liveCloneSnapshot(ctx context.Context, st store.Store, srcName, snapName st
 func (s *Server) materializeClone(
 	ctx context.Context, w http.ResponseWriter, src *apiv1.ResourceDefinition, req *rdCloneRequest,
 	snap *apiv1.Snapshot, resume bool,
-) {
+) bool {
 	restoreReq := &snapshotRestoreRequest{ToResource: req.Name}
 
 	// Clone path: eagerPlace=true. `rd clone` is a one-shot CSI
@@ -931,14 +942,25 @@ func (s *Server) materializeClone(
 			status, rc := storeErrorRc(err, kind)
 			writeCloneRefused(w, status, src.Name, req.Name, &rc)
 
-			return
+			return false
 		}
 
-		writeCloneRefused(w, http.StatusInternalServerError, src.Name, req.Name,
-			s.failedMaterialiseRefusal(ctx, "clone of resource definition '"+src.Name+"' failed: "+err.Error(),
-				"clone", req.Name, made.Placed, rollbackUnlessPlaced, nil, err))
+		answer := s.failedMaterialiseRefusal(ctx, "clone of resource definition '"+src.Name+"' failed: "+err.Error(),
+			"clone", req.Name, made.Placed, rollbackUnlessPlaced, nil, err)
 
-		return
+		// A shared clone whose reference did not stand (S22) is rolled
+		// back like any partial work, and answered FAIL_IN_USE for the
+		// caller to retry, as the restore door answers it.
+		status := http.StatusInternalServerError
+
+		if errors.Is(err, take.ErrRestoreRefused) {
+			answer.RetCode |= apiCallRcFailInUse
+			status = http.StatusConflict
+		}
+
+		writeCloneRefused(w, status, src.Name, req.Name, answer)
+
+		return false
 	}
 
 	// Named from here on as it is stored: a definition adopted through a
@@ -947,7 +969,7 @@ func (s *Server) materializeClone(
 
 	uncheckedRG, ok := s.cloneParentRGSurvived(ctx, w, src, req.Name, made)
 	if !ok {
-		return
+		return false
 	}
 
 	err = s.applyClonePropEdits(ctx, req)
@@ -958,10 +980,12 @@ func (s *Server) materializeClone(
 				"override_props/delete_props failed: " + scrubImplDetails(err.Error()),
 		})
 
-		return
+		return false
 	}
 
 	writeCloneStarted(w, src.Name, req.Name, cloneDoneMessage(resume, req.Name), uncheckedRG)
+
+	return true
 }
 
 // cloneDoneMessage names whether the clone completed a leftover, so a retry
@@ -1616,7 +1640,12 @@ func (s *Server) ensureCloneSnapshot(
 		return nil, false, false
 	}
 
-	if !s.cloneSnapshotPreconditionsHold(ctx, w, src, &snap, cloneName) {
+	space, ok := s.cloneSharedSnapshotTarget(w, r, src, &snap, cloneName)
+	if !ok {
+		return nil, false, false
+	}
+
+	if space == "" && !s.cloneSnapshotPreconditionsHold(ctx, w, src, &snap, cloneName) {
 		return nil, false, false
 	}
 

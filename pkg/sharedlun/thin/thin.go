@@ -56,8 +56,11 @@ func DMName(rdName string, vn int32) string { return devPrefix + vg.LVName(rdNam
 func DevicePath(rdName string, vn int32) string { return supervisor.MapperDir + DMName(rdName, vn) }
 
 // VDUSEName is the name of the volume's daemon, VDUSE device and permit.
+// It is the same for every spelling of the definition's name: a
+// Resource keeps the spelling its client sent, which need not be the
+// SharedVolume's (review r5 MINOR 5).
 func VDUSEName(rdName string, vn int32) string {
-	return daemon.VDUSEName(daemon.DefaultPrefix, vg.LVName(rdName, vn))
+	return daemon.VDUSEName(daemon.DefaultPrefix, vg.LVName(naming.Key(rdName), vn))
 }
 
 // QSD is the blockstor-qsd pod of this node (pkg/qsd/client).
@@ -68,6 +71,7 @@ type QSD interface {
 	Kill(ctx context.Context, name string) error
 	Refuse(ctx context.Context, name string) error
 	List(ctx context.Context) ([]supervisor.Status, error)
+	Allocation(ctx context.Context, path string) (int64, error)
 }
 
 // Permits are the permit files of the pod's state directory
@@ -91,6 +95,23 @@ type Volume struct {
 	// Allocated is the allocation last reported, in bytes: the seed of
 	// the growth loop after a reboot.
 	Allocated int64
+	// Backing is the image's frozen layers, bottom to top
+	// (docs/shared-lun-snapshots.md S3).
+	Backing []daemon.Layer
+	// DMUUID is the consumer device's dm UUID, naming the LV it serves
+	// (supervisor.ConsumerUUID).
+	DMUUID string
+	// Cut puts the switch to Image into a cut of a group snapshot
+	// (docs/shared-lun-snapshots.md S24); nil switches alone.
+	Cut *supervisor.CutSpec
+	// Merge is the merge the daemon runs (8.2); nil runs none.
+	Merge *supervisor.MergeSpec
+	// MergeAllocated is the allocation of a commit's base last
+	// reported, in bytes: the seed of its growth loop.
+	MergeAllocated int64
+	// Generations are the writeGeneration of the chain's frozen layers,
+	// by layer id (S25).
+	Generations map[string]int64
 }
 
 // Device is the state of a volume's consumer device on this node.
@@ -117,7 +138,8 @@ type Usage struct {
 	// Serving: the image daemon runs under the permit behind the
 	// consumer's device, which exists, and nothing blocks the volume or
 	// holds a call on its device. Only then does a write to the device
-	// reach the image.
+	// reach the image. Which image it reaches is Graph's to say: Serving
+	// does not confirm that the daemon runs the recorded graph.
 	Serving bool
 	// Waiting: requests wait on the standby device for the image (9.2).
 	Waiting bool
@@ -126,6 +148,18 @@ type Usage struct {
 	// Holder is what the holders of the consumer's device hold on it
 	// by QEMU's image locks (QN8); empty when the pod does not say.
 	Holder crdv1alpha1.ResourceSharedHolder
+	// Graph is the image daemon's graph against the record
+	// (docs/shared-lun-snapshots.md S23); nil when the pod does not say,
+	// as a pod older than online snapshots.
+	Graph *supervisor.Graph
+	// Cut is how the cut of the volume's switch stands (S24); nil when
+	// it has none, or the pod does not say.
+	Cut *supervisor.CutStatus
+	// Merge is the daemon's merge job (8.2); nil without one.
+	Merge *supervisor.MergeStatus
+	// Layers is the growth of the frozen layers the daemon writes: a
+	// commit's base.
+	Layers []supervisor.LayerGrowth
 }
 
 // Exporter drives this node's qcow2 volumes.
@@ -153,6 +187,18 @@ func (e *Exporter) Attach(ctx context.Context, vol *Volume) (string, error) {
 	return path, nil
 }
 
+// Allocation is how many bytes of a frozen layer's virtual range the
+// layer allocates, data and zero clusters alike, read by the pod
+// (docs/shared-lun-snapshots.md 8.2, before the job).
+func (e *Exporter) Allocation(ctx context.Context, image string) (int64, error) {
+	n, err := e.QSD.Allocation(ctx, image)
+	if err != nil {
+		return 0, fmt.Errorf("read the allocation of %s: %w", image, err)
+	}
+
+	return n, nil
+}
+
 // Standby gives the node the consumer's device without the image
 // (docs/shared-lun-qcow2.md 9.2): the permit goes first, then the pod
 // keeps or creates the device and closes the image if it had it open.
@@ -178,11 +224,16 @@ func spec(vol *Volume) *supervisor.VolumeSpec {
 	return &supervisor.VolumeSpec{
 		Spec: daemon.Spec{
 			Name: VDUSEName(vol.Definition, vol.Number), Image: vol.Image, Driver: daemon.DriverHostDevice,
-			Size: vol.VirtualBytes,
+			Size: vol.VirtualBytes, Backing: vol.Backing,
 		},
 		DMName:    DMName(vol.Definition, vol.Number),
+		DMUUID:    vol.DMUUID,
 		Policy:    vol.Policy,
 		Allocated: vol.Allocated,
+		Cut:       vol.Cut,
+		Merge:     vol.Merge,
+
+		MergeAllocated: vol.MergeAllocated, Generations: vol.Generations,
 	}
 }
 
@@ -207,6 +258,8 @@ func (e *Exporter) Observe(ctx context.Context, rdName string, vn int32) (Usage,
 	}
 
 	usage.Holder = crdv1alpha1.ResourceSharedHolder(st.Holder)
+	usage.Graph, usage.Cut = st.Graph, st.Cut
+	usage.Merge, usage.Layers = st.Merge, st.Layers
 
 	return usage, nil
 }
@@ -287,6 +340,70 @@ func (e *Exporter) Kill(ctx context.Context, rdName string, vn int32) (bool, err
 	}
 
 	return found && st.OpenCount > 0, nil
+}
+
+// Purge takes away a volume of a lost space (docs/storage-pool-lost.md
+// 4.2) as Kill does, and reports whether the pod still has its record.
+// The pod drops the record last, once the consumer's and the VDUSE
+// devices are gone, so no later pod revives the volume.
+func (e *Exporter) Purge(ctx context.Context, rdName string, vn int32) (bool, error) {
+	_, err := e.Kill(ctx, rdName, vn)
+	if err != nil {
+		return true, err
+	}
+
+	_, found, err := e.status(ctx, rdName, vn)
+	if err != nil {
+		return true, err
+	}
+
+	return found, nil
+}
+
+// Records is what the pod keeps records of.
+type Records struct {
+	// Volumes names the volumes: their daemons and VDUSE devices.
+	Volumes []string
+	// Layers is the images of the frozen layers the recorded graphs
+	// open (docs/shared-lun-snapshots.md C4, C5): what a revive opens,
+	// whether a daemon runs or not.
+	Layers map[string]bool
+	// ByVolume is Layers by the volume whose graph records them, keyed
+	// by naming.Key of its name in Volumes; Of reads it.
+	ByVolume map[string]map[string]bool
+}
+
+// Of is the images of the frozen layers the recorded graph of the
+// volume called name opens.
+func (r Records) Of(name string) map[string]bool {
+	return r.ByVolume[naming.Key(name)]
+}
+
+// Records reads what the pod keeps records of.
+func (e *Exporter) Records(ctx context.Context) (Records, error) {
+	list, err := e.QSD.List(ctx)
+	if err != nil {
+		return Records{}, fmt.Errorf("list the volumes of the qsd pod: %w", err)
+	}
+
+	out := Records{
+		Volumes: make([]string, 0, len(list)), Layers: map[string]bool{},
+		ByVolume: make(map[string]map[string]bool, len(list)),
+	}
+
+	for i := range list {
+		out.Volumes = append(out.Volumes, list[i].Name)
+		own := make(map[string]bool, len(list[i].Recorded))
+
+		for _, image := range list[i].Recorded {
+			out.Layers[image] = true
+			own[image] = true
+		}
+
+		out.ByVolume[naming.Key(list[i].Name)] = own
+	}
+
+	return out, nil
 }
 
 // ErrStillOpen: a consumer still has the device of a volume of a removed

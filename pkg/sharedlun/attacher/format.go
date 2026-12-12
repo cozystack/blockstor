@@ -31,6 +31,7 @@ import (
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	"github.com/cozystack/blockstor/pkg/effectiveprops"
 	"github.com/cozystack/blockstor/pkg/naming"
+	"github.com/cozystack/blockstor/pkg/sharedlun/take"
 	"github.com/cozystack/blockstor/pkg/sharedlun/thin"
 	"github.com/cozystack/blockstor/pkg/sharedlun/vg"
 	"github.com/cozystack/blockstor/pkg/store"
@@ -78,7 +79,9 @@ const (
 // One node formats, and only once:
 //
 //   - only a volume created empty: never one restored or cloned from a
-//     snapshot, whose definition carries the restore marker;
+//     snapshot, whose definition carries the restore marker until the
+//     restore is finished, and whose qcow2 SharedVolume carries the
+//     layer it was restored from for good (take.LabelRestoredFrom);
 //   - only the node that holds the volume alone, with nobody letting go,
 //     and while the device is not open. A second consumer is never the
 //     first holder and never formats;
@@ -88,7 +91,7 @@ const (
 //   - only when blkid reads the device as empty: a device that carries a
 //     filesystem is adopted, one the probe cannot read is refused and
 //     asked again on the next pass.
-func (a *Attacher) format(ctx context.Context, res *crdv1alpha1.Resource, sp space, vol *crdv1alpha1.SharedVolume,
+func (a *Attacher) format(ctx context.Context, res *crdv1alpha1.Resource, sp *space, vol *crdv1alpha1.SharedVolume,
 	logical vg.LVInfo, vn int32,
 ) error {
 	if logical.Open {
@@ -103,7 +106,9 @@ func (a *Attacher) format(ctx context.Context, res *crdv1alpha1.Resource, sp spa
 // device, the export of the image, and mkfs writes through the daemon
 // into the image, which grows under the growth loop like any write. So
 // it formats only on the writer, while the image daemon serves the device
-// under the permit (thin.Usage.Serving) and nobody has the device open.
+// under the permit (thin.Usage.Serving), runs the recorded graph, which
+// the pod confirmed (keepThin checks it first, formatThin again), and
+// nobody has the device open.
 //
 // As for a raw volume, the device is reported only once it carries its
 // filesystem: only a replica that has not reported the device Active
@@ -113,7 +118,7 @@ func (a *Attacher) formatThin(ctx context.Context, res *crdv1alpha1.Resource, vo
 	vn int32, device string, usage *thin.Usage,
 ) error {
 	if sharedOf(res, vn).State == crdv1alpha1.ResourceSharedStateActive || !usage.Serving || usage.Standby ||
-		!naming.Same(vol.Spec.Attach.WriterNode, a.Node) || !a.mayFormat(res, vol) {
+		!graphConfirmed(usage) || !naming.Same(vol.Spec.Attach.WriterNode, a.Node) || !a.mayFormat(res, vol) {
 		return nil
 	}
 
@@ -127,6 +132,20 @@ func (a *Attacher) formatThin(ctx context.Context, res *crdv1alpha1.Resource, vo
 	}
 
 	return a.formatDevice(ctx, res, vol, vn, device)
+}
+
+// graphConfirmed reports whether the pod confirmed that the daemon runs a
+// graph; a pod that does not say what runs is believed, as graphBehind
+// believes it.
+func graphConfirmed(usage *thin.Usage) bool {
+	return usage.Graph == nil || (usage.Graph.Top != "" && usage.Graph.Live)
+}
+
+// restoredVolume reports whether a restore or a clone created the
+// volume over a snapshot's layer. The label stays on the volume after
+// the definition's restore marker is taken off.
+func restoredVolume(vol *crdv1alpha1.SharedVolume) bool {
+	return vol.Labels[take.LabelRestoredFrom] != ""
 }
 
 // formatDevice is the part of format common to both formats: device is
@@ -146,7 +165,7 @@ func (a *Attacher) formatDevice(ctx context.Context, res *crdv1alpha1.Resource, 
 	props := fsProps[vn]
 	fsType := strings.TrimSpace(props[fsTypeProp])
 
-	if fsType == "" || !createdEmpty {
+	if fsType == "" || !createdEmpty || restoredVolume(vol) {
 		return nil
 	}
 
@@ -165,7 +184,11 @@ func (a *Attacher) formatDevice(ctx context.Context, res *crdv1alpha1.Resource, 
 
 		args := append(strings.Fields(props[fsMkfsParamsProp]), device)
 
-		_, err = a.Exec.Run(ctx, "mkfs."+fsType, args...)
+		mkfsCtx, cancel := detached(ctx, formatTimeout)
+		_, err = a.Exec.Run(mkfsCtx, "mkfs."+fsType, args...)
+
+		cancel()
+
 		if err != nil {
 			return fmt.Errorf("mkfs.%s %s: %w", fsType, device, err)
 		}

@@ -152,9 +152,13 @@ func resourceDefinitionClone(ctx context.Context, run *runContext) error {
 		}
 	}
 
-	err = refuseSharedSnapshot(ctx, run, srcName)
+	qcow2, err := sharedSnapshotDoor(ctx, run, srcName)
 	if err != nil {
 		return fmt.Errorf("clone of %s: %w", srcName, err)
+	}
+
+	if qcow2 {
+		return sharedClone(ctx, run, srcName, target)
 	}
 
 	err = checkClonePreconditions(ctx, run, &src, target)

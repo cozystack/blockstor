@@ -22,6 +22,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -32,6 +33,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmgr "sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -46,6 +48,9 @@ import (
 // +kubebuilder:rbac:groups=blockstor.org,resources=sharedvolumes,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=blockstor.org,resources=sharedvolumes/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=blockstor.org,resources=sharedvolumes/finalizers,verbs=update
+// +kubebuilder:rbac:groups=blockstor.org,resources=sharedlayers,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=blockstor.org,resources=sharedlayers/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=blockstor.org,resources=sharedlayers/finalizers,verbs=update
 // +kubebuilder:rbac:groups=blockstor.org,resources=sharedspaces,verbs=get;list;watch;update;patch;delete
 // +kubebuilder:rbac:groups=blockstor.org,resources=sharedspaces/finalizers,verbs=update
 // +kubebuilder:rbac:groups=blockstor.org,resources=sharedspaces/status,verbs=get;update;patch
@@ -60,6 +65,11 @@ import (
 // removed, it drops the finalizer.
 type SharedVolumeReconciler struct {
 	ctrl.Client
+
+	// Now is the clock; nil means time.Now.
+	Now func() time.Time
+
+	abandoned abandonedTops
 
 	// Namespace holds the coordinators' Leases (FenceReconciler).
 	Namespace string
@@ -130,6 +140,15 @@ func (r *SharedVolumeReconciler) poolOf(ctx context.Context, res *blockstoriov1a
 	return nil, nil //nolint:nilnil // the pool is gone
 }
 
+// poolFormat is the format of a shared volume in pool.
+func poolFormat(pool *blockstoriov1alpha1.StoragePool) blockstoriov1alpha1.SharedVolumeFormat {
+	if pool.Spec.ProviderKind == apiv1.StoragePoolKindSharedLVMQcow2 {
+		return blockstoriov1alpha1.SharedVolumeFormatQcow2
+	}
+
+	return blockstoriov1alpha1.SharedVolumeFormatRaw
+}
+
 // ensureVolume creates the volume's SharedVolume, or raises its size.
 func (r *SharedVolumeReconciler) ensureVolume(
 	ctx context.Context, rd *blockstoriov1alpha1.ResourceDefinition, rdName string,
@@ -149,6 +168,12 @@ func (r *SharedVolumeReconciler) ensureVolume(
 	}
 
 	if !vol.DeletionTimestamp.IsZero() || vol.Spec.VirtualSizeKib >= vd.SizeKib {
+		return nil
+	}
+
+	// A volume of another space or format is not this replica's: the
+	// replica guards refuse it (S10), and its sizes are not this pool's.
+	if vol.Spec.SharedSpaceID != pool.Spec.SharedSpaceID || vol.Spec.Format != poolFormat(pool) {
 		return nil
 	}
 
@@ -238,8 +263,9 @@ func (r *SharedVolumeReconciler) thinSizes(ctx context.Context, spaceID string, 
 	return initialKib, maxKib, nil
 }
 
-// ReconcileSharedVolume drops the finalizer of a deleted SharedVolume once
-// the coordinator reports its LV removed.
+// ReconcileSharedVolume sweeps a cut past its deadline, and drops the
+// finalizer of a deleted SharedVolume once the coordinator reports its
+// LV removed.
 func (r *SharedVolumeReconciler) ReconcileSharedVolume(ctx context.Context, req reconcile.Request) (reconcile.Result, error) {
 	var vol blockstoriov1alpha1.SharedVolume
 
@@ -248,12 +274,42 @@ func (r *SharedVolumeReconciler) ReconcileSharedVolume(ctx context.Context, req 
 		return reconcile.Result{}, ctrl.IgnoreNotFound(err)
 	}
 
+	cutDue, err := r.sweepCut(ctx, &vol)
+	if err != nil {
+		return reconcile.Result{}, err
+	}
+
+	nextDue, err := r.sweepNextTop(ctx, &vol)
+	if err != nil {
+		return reconcile.Result{}, err
+	}
+
+	if nextDue > 0 && (cutDue == 0 || nextDue < cutDue) {
+		cutDue = nextDue
+	}
+
+	err = r.reportDepth(ctx, &vol)
+	if err != nil {
+		return reconcile.Result{}, err
+	}
+
 	if vol.DeletionTimestamp.IsZero() || !slices.Contains(vol.Finalizers, blockstoriov1alpha1.SharedVolumeFinalizer) {
-		return reconcile.Result{}, nil
+		return reconcile.Result{RequeueAfter: cutDue}, nil
 	}
 
 	if !meta.IsStatusConditionTrue(vol.Status.Conditions, coordinator.SharedVolumeConditionRemoved) {
-		return reconcile.Result{}, nil
+		lost, released, err := r.lostRelease(ctx, &vol)
+
+		switch {
+		case err != nil:
+			return reconcile.Result{}, err
+		case !lost:
+			return reconcile.Result{}, nil
+		case !released:
+			return reconcile.Result{RequeueAfter: lostVolumeRecheck}, nil
+		}
+
+		logf.FromContext(ctx).Info("releasing a volume of a lost space without removing its LV", "volume", vol.Name)
 	}
 
 	controllerutil.RemoveFinalizer(&vol, blockstoriov1alpha1.SharedVolumeFinalizer)

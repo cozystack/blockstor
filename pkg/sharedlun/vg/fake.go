@@ -57,6 +57,10 @@ type Fake struct {
 	AutoActivation bool
 
 	lvs map[string]*LVInfo
+	// readOnly are the LVs with LVM permission r; readOnlyMapped the
+	// LVs this node mapped read-only.
+	readOnly       map[string]bool
+	readOnlyMapped map[string]bool
 
 	// Block, when set, makes the next metadata write wait for it to be
 	// closed, ignoring the context: a command stuck on a stalled path.
@@ -213,6 +217,7 @@ func (f *Fake) LVs(_ context.Context, vgName string, _ []string) ([]LVInfo, erro
 	for _, lv := range f.lvs {
 		cp := *lv
 		cp.Tags = slices.Clone(lv.Tags)
+		cp.ReadOnly = f.readOnly[lv.Name]
 		out = append(out, cp)
 	}
 
@@ -235,9 +240,55 @@ func (f *Fake) LVActivate(_ context.Context, _ string, _ []string, name string) 
 
 	if lv, ok := f.lvs[name]; ok && err == nil {
 		lv.Active, lv.Killed = true, false
+
+		f.mapReadOnly(name, f.readOnly[name])
 	}
 
 	return err
+}
+
+// LVActivateReadOnly implements LVM.
+func (f *Fake) LVActivateReadOnly(_ context.Context, _ string, _ []string, name string) error {
+	err := f.record("lvchange -ay --readonly " + name)
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if lv, ok := f.lvs[name]; ok && err == nil {
+		lv.Active, lv.Killed = true, false
+
+		f.mapReadOnly(name, true)
+	}
+
+	return err
+}
+
+// LVPermission implements LVM.
+func (f *Fake) LVPermission(_ context.Context, _ string, _ []string, name string, readOnly bool) error {
+	return f.write("lvchange --permission "+PermissionArg(readOnly)+" "+name, func() {
+		if f.readOnly == nil {
+			f.readOnly = map[string]bool{}
+		}
+
+		f.readOnly[name] = readOnly
+	})
+}
+
+// ReadOnly reports whether the LV has LVM permission r.
+func (f *Fake) ReadOnly(name string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return f.readOnly[name]
+}
+
+// MappedReadOnly reports whether this node's mapping of the LV is
+// read-only: activated through the read-only list, or with permission r.
+func (f *Fake) MappedReadOnly(name string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return f.readOnlyMapped[name]
 }
 
 // LVDeactivate implements LVM.
@@ -264,7 +315,18 @@ func (f *Fake) LVRefresh(_ context.Context, _ string, _ []string, name string) e
 		return fmt.Errorf("refresh %s: %w", name, ErrKilled)
 	}
 
-	return f.record("lvchange --refresh " + name)
+	err := f.record("lvchange --refresh " + name)
+
+	// A refresh is made without the read-only list: the mapping follows
+	// the LV's permission (docs/shared-lun-snapshots.md S5).
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if lv, ok := f.lvs[name]; ok && lv.Active && err == nil {
+		f.mapReadOnly(name, f.readOnly[name])
+	}
+
+	return err
 }
 
 // LVKill implements LVM. Like the real one it leaves an open LV active
@@ -337,6 +399,14 @@ func (f *Fake) LVRemove(_ context.Context, _ string, _ []string, name string) er
 // Wipe implements LVM.
 func (f *Fake) Wipe(_ context.Context, device string) error {
 	return f.record("wipefs " + device)
+}
+
+func (f *Fake) mapReadOnly(name string, readOnly bool) {
+	if f.readOnlyMapped == nil {
+		f.readOnlyMapped = map[string]bool{}
+	}
+
+	f.readOnlyMapped[name] = readOnly
 }
 
 func (f *Fake) record(call string) error {

@@ -55,6 +55,8 @@ var (
 type Info struct {
 	Suspended bool
 	OpenCount int
+	// UUID is the device's dm UUID, empty when it has none.
+	UUID string
 }
 
 // DM runs dmsetup.
@@ -188,15 +190,24 @@ func (d *DM) Table(ctx context.Context, name string) (string, error) {
 	return strings.TrimSpace(string(out)), nil
 }
 
-// Info returns whether name is suspended and how often it is open.
+// Info returns whether name is suspended, how often it is open, and its
+// dm UUID. dmsetup prints an empty UUID as nothing after the separator.
 func (d *DM) Info(ctx context.Context, name string) (Info, error) {
 	out, err := d.Exec.Run(ctx, dmsetup, "info", "-c", "--noheadings", "--separator", " ",
-		"-o", "suspended,open", name)
+		"-o", "suspended,open,uuid", name)
 	if err != nil {
 		return Info{}, notFound(err, "info", name)
 	}
 
+	const withUUID = 3 // suspended, open, uuid
+
 	fields := strings.Fields(string(out))
+
+	var uuid string
+	if len(fields) == withUUID {
+		uuid, fields = fields[withUUID-1], fields[:withUUID-1]
+	}
+
 	if len(fields) != 2 {
 		return Info{}, errors.Wrapf(ErrBadInfo, "%s: %q", name, out)
 	}
@@ -206,7 +217,18 @@ func (d *DM) Info(ctx context.Context, name string) (Info, error) {
 		return Info{}, errors.Wrapf(ErrBadInfo, "%s: %q", name, out)
 	}
 
-	return Info{Suspended: fields[0] == "Suspended", OpenCount: open}, nil
+	return Info{Suspended: fields[0] == "Suspended", OpenCount: open, UUID: uuid}, nil
+}
+
+// SetUUID gives name, a device without a dm UUID, the UUID uuid. The
+// kernel sets a UUID only once.
+func (d *DM) SetUUID(ctx context.Context, name, uuid string) error {
+	_, err := d.Exec.Run(ctx, dmsetup, "rename", name, noUdevSync, "--setuuid", uuid)
+	if err != nil {
+		return errors.Wrapf(err, "dm: set the uuid of %s", name)
+	}
+
+	return nil
 }
 
 // Resize reloads a dm-linear with a new length over the same disk and
@@ -254,6 +276,85 @@ func (d *DM) ReplaceWithError(ctx context.Context, name string) error {
 	_, err = d.Exec.Run(ctx, dmsetup, "resume", noUdevSync, "--noflush", noLockFS, name)
 	if err != nil {
 		return errors.Wrapf(err, "dm: resume %s with the error table", name)
+	}
+
+	return nil
+}
+
+// Device is one device-mapper device of the node.
+type Device struct {
+	Name      string
+	OpenCount int
+	// UUID is the device's dm UUID, empty when it has none.
+	UUID string
+}
+
+// noDevices is what dmsetup prints when the node has no device.
+const noDevices = "No devices found"
+
+// List returns every device-mapper device of the node with its open
+// count and dm UUID. It reads the kernel's list of devices and nothing
+// below them.
+func (d *DM) List(ctx context.Context) ([]Device, error) {
+	out, err := d.Exec.Run(ctx, dmsetup, "info", "-c", "--noheadings", "--separator", " ",
+		"-o", "name,open,uuid")
+	if err != nil {
+		return nil, errors.Wrap(err, "dm: list the devices")
+	}
+
+	var devices []Device
+
+	for line := range strings.Lines(string(out)) {
+		line = strings.TrimSpace(line)
+		if line == "" || line == noDevices {
+			continue
+		}
+
+		dev, ok := parseDevice(strings.Fields(line))
+		if !ok {
+			return nil, errors.Wrapf(ErrBadInfo, "%q", line)
+		}
+
+		devices = append(devices, dev)
+	}
+
+	return devices, nil
+}
+
+// parseDevice reads one line of List: the name, which may hold spaces,
+// the open count, and the UUID when there is one.
+func parseDevice(fields []string) (Device, bool) {
+	const minFields = 2 // name, open
+
+	if len(fields) < minFields {
+		return Device{}, false
+	}
+
+	last := len(fields) - 1
+
+	open, err := strconv.Atoi(fields[last])
+	if err == nil {
+		return Device{Name: strings.Join(fields[:last], " "), OpenCount: open}, true
+	}
+
+	if len(fields) == minFields {
+		return Device{}, false
+	}
+
+	open, err = strconv.Atoi(fields[last-1])
+	if err != nil {
+		return Device{}, false
+	}
+
+	return Device{Name: strings.Join(fields[:last-1], " "), OpenCount: open, UUID: fields[last]}, true
+}
+
+// WipeTable replaces the table of name with the error target, as the
+// orphan kill of an LV does (docs/shared-lun.md D23).
+func (d *DM) WipeTable(ctx context.Context, name string) error {
+	_, err := d.Exec.Run(ctx, dmsetup, "wipe_table", name)
+	if err != nil {
+		return errors.Wrapf(err, "dm: wipe the table of %s", name)
 	}
 
 	return nil

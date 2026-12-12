@@ -34,11 +34,13 @@ func (c *Client) QueryBlockExports(ctx context.Context) ([]BlockExportInfo, erro
 	return out, err
 }
 
-// QueryNamedBlockNodes lists the nodes of the block graph.
+// QueryNamedBlockNodes lists the nodes of the block graph. It asks for
+// the full entries: a flat one reports a backing depth of 0 whatever the
+// node's chain is.
 func (c *Client) QueryNamedBlockNodes(ctx context.Context) ([]BlockNode, error) {
 	var out []BlockNode
 
-	err := c.Execute(ctx, "query-named-block-nodes", map[string]any{"flat": true}, &out)
+	err := c.Execute(ctx, "query-named-block-nodes", nil, &out)
 
 	return out, err
 }
@@ -74,12 +76,28 @@ func (c *Client) BlockExportAdd(ctx context.Context, opts any) error {
 // BlockExportDel asks for the deletion of an export. Deletion completes
 // asynchronously, with BLOCK_EXPORT_DELETED.
 func (c *Client) BlockExportDel(ctx context.Context, id string, mode ExportMode) error {
-	return c.Execute(ctx, "block-export-del", map[string]any{"id": id, "mode": mode}, nil)
+	return c.Execute(ctx, "block-export-del", map[string]any{keyID: id, "mode": mode}, nil)
 }
 
 // BlockdevAdd adds a node; opts marshals to BlockdevOptions.
 func (c *Client) BlockdevAdd(ctx context.Context, opts any) error {
 	return c.Execute(ctx, "blockdev-add", opts, nil)
+}
+
+// BlockdevSnapshot puts overlay over node: every parent of node, the
+// export included, moves to overlay, whose backing becomes node, and
+// node is reopened read-only (docs/shared-lun-snapshots.md 5.2). QEMU
+// ignores a failure of that reopen, so the caller reads the graph back.
+func (c *Client) BlockdevSnapshot(ctx context.Context, node, overlay string) error {
+	return c.Execute(ctx, "blockdev-snapshot", map[string]any{"node": node, "overlay": overlay}, nil)
+}
+
+// BlockdevReopen reopens the nodes named in options, each with its
+// complete options as at blockdev-add: an option left out goes back to
+// its default, a qcow2 node's backing included. The reopen of all of
+// them is one transaction: when it fails, none changed.
+func (c *Client) BlockdevReopen(ctx context.Context, options []map[string]any) error {
+	return c.Execute(ctx, "blockdev-reopen", map[string]any{"options": options}, nil)
 }
 
 // BlockdevDel removes a node nothing uses any more.

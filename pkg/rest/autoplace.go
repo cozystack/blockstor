@@ -816,6 +816,10 @@ func writeAutoplaceShortfall(w http.ResponseWriter, filter *apiv1.AutoSelectFilt
 			"\nCapacity shortfall: required %d KiB, max free %d KiB\n",
 			capErr.RequiredKib, capErr.MaxFreeKib,
 		)
+
+		if reason := capErr.Qcow2Reason(); reason != "" {
+			details.WriteString("Because " + reason + ".\n")
+		}
 	}
 
 	cause := "Not enough nodes fulfilling the auto-place criteria for the requested placement"
@@ -2516,7 +2520,7 @@ func (s *Server) poolFits(ctx context.Context, rdName string, pool *apiv1.Storag
 	}
 
 	if pools[0].FreeCapacity < floor {
-		return &placer.CapacityShortfallError{RequiredKib: floor, MaxFreeKib: pools[0].FreeCapacity}
+		return &placer.CapacityShortfallError{RequiredKib: floor, MaxFreeKib: pools[0].FreeCapacity, VirtualKib: requiredKib}
 	}
 
 	ctrlProps, err := s.Store.ControllerProps().Get(ctx)

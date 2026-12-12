@@ -46,6 +46,7 @@ func sharedDoorStatus(err error) (int, bool) {
 		errors.Is(err, errAdoptUnknownVG):
 		return http.StatusBadRequest, true
 	case errors.Is(err, store.ErrSharedKindNotServed), errors.Is(err, store.ErrSharedVGName),
+		errors.Is(err, store.ErrSharedSpaceLost), errors.Is(err, store.ErrLostLeftovers),
 		errors.Is(err, store.ErrSharedSpaceRemoving):
 		return http.StatusConflict, true
 	case errors.Is(err, store.ErrNoSharedStore):

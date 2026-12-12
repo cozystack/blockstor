@@ -140,6 +140,8 @@ func (v *volume) giveUp(ctx context.Context) error {
 		return errors.WithStack(err)
 	}
 
+	v.sup.holds.forget(spec.DMName)
+
 	return errors.WithStack(v.dm().Resume(ctx, spec.DMName))
 }
 

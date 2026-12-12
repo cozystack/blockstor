@@ -82,6 +82,11 @@ func TestValidateRefuses(t *testing.T) {
 		{daemon.Spec{Name: "bsq-v", Image: "/dev/vg/lv", AIO: "posix"}, layout},
 		{daemon.Spec{Name: "bsq-v", Image: "/dev/vg/lv", Queues: 65}, layout},
 		{daemon.Spec{Name: "bsq-v", Image: "/dev/vg/lv", QueueSize: 100}, layout},
+		{daemon.Spec{Name: "bsq-v", Image: "/dev/vg/lv", Backing: []daemon.Layer{{ID: "xyz", Image: "/dev/vg/a"}}}, layout},
+		{daemon.Spec{Name: "bsq-v", Image: "/dev/vg/lv", Backing: []daemon.Layer{{ID: "0000000a", Image: "vg/a"}}}, layout},
+		{daemon.Spec{Name: "bsq-v", Image: "/dev/vg/lv", Backing: []daemon.Layer{
+			{ID: "0000000a", Image: "/dev/vg/a"}, {ID: "0000000a", Image: "/dev/vg/b"},
+		}}, layout},
 		{good, daemon.Layout{Root: "relative"}},
 		{good, daemon.Layout{Root: "/run/a,b"}},
 		{good, daemon.Layout{Root: "/" + strings.Repeat("x", 100)}},
@@ -257,5 +262,142 @@ func TestInflightBound(t *testing.T) {
 	spec := daemon.Spec{Name: "bsq-v", Image: "/x"}
 	if got := spec.InflightBound(1280 << 10); got != 4*256*(1280<<10) {
 		t.Fatalf("bound = %d", got)
+	}
+}
+
+// docs/shared-lun-snapshots.md S4: an image over a chain opens every
+// frozen layer read-only, each with the one below as its explicit
+// backing and the bottom with none, and the image's own nodes keep
+// their names with the top layer as their backing.
+func TestImageGraphWithAChain(t *testing.T) {
+	spec := daemon.Spec{Name: "bsq-v", Image: "/dev/vg/top", Backing: []daemon.Layer{
+		{ID: "0000000a", Image: "/dev/vg/a"}, {ID: "0000000b", Image: "/dev/vg/b"},
+	}}
+
+	args, err := spec.Args(daemon.Layout{Root: "/run/blockstor/qsd"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var nodes []map[string]any
+
+	for i := 0; i+1 < len(args); i += 2 {
+		if args[i] == "--blockdev" {
+			var node map[string]any
+
+			mustJSON(t, args[i+1], &node)
+			nodes = append(nodes, node)
+		}
+	}
+
+	if len(nodes) != 6 {
+		t.Fatalf("nodes = %v", nodes)
+	}
+
+	want := []struct {
+		name, file, filename string
+		backing              any
+		readOnly             bool
+	}{
+		{name: "proto-0000000a", filename: "/dev/vg/a", readOnly: true},
+		{name: "fmt-0000000a", file: "proto-0000000a", backing: nil, readOnly: true},
+		{name: "proto-0000000b", filename: "/dev/vg/b", readOnly: true},
+		{name: "fmt-0000000b", file: "proto-0000000b", backing: "fmt-0000000a", readOnly: true},
+		{name: daemon.NodeProtocol, filename: "/dev/vg/top"},
+		{name: daemon.NodeFormat, file: daemon.NodeProtocol, backing: "fmt-0000000b"},
+	}
+
+	for i, w := range want {
+		node := nodes[i]
+		ro, _ := node["read-only"].(bool)
+
+		if node["node-name"] != w.name || ro != w.readOnly {
+			t.Errorf("node %d = %v", i, node)
+		}
+
+		if w.filename != "" && node["filename"] != w.filename {
+			t.Errorf("node %d filename = %v", i, node["filename"])
+		}
+
+		if w.file != "" {
+			backing, present := node["backing"]
+			if node["file"] != w.file || !present || backing != w.backing {
+				t.Errorf("node %d = %v", i, node)
+			}
+		}
+	}
+
+	same := spec
+	same.Backing = append([]daemon.Layer(nil), spec.Backing...)
+
+	other := spec
+	other.Backing = spec.Backing[:1]
+
+	if !spec.Same(&same) || spec.Same(&other) || !(&daemon.Spec{Name: "x"}).Same(&daemon.Spec{Name: "x", Backing: []daemon.Layer{}}) ||
+		!(&daemon.Spec{Name: "x", Backing: []daemon.Layer{}}).Same(&daemon.Spec{Name: "x"}) {
+		t.Error("Same compares the chain")
+	}
+}
+
+// blockdev-reopen takes the complete options of a node and puts the
+// ones it is not given back to their defaults, so the reopen of a
+// frozen layer for a commit (docs/shared-lun-snapshots.md 8.2) must be
+// the open: LayerNodes read-only are the layer's --blockdev arguments,
+// read-write differ only in read-only, and FrozenTopNodes read-write are
+// the top's arguments, under the names a switch left it.
+func TestReopenOptionsAreTheOpenOptions(t *testing.T) {
+	spec := daemon.Spec{Name: "bsq-v", Image: "/dev/vg/top", Backing: []daemon.Layer{
+		{ID: "0000000a", Image: "/dev/vg/a"}, {ID: "0000000b", Image: "/dev/vg/b"},
+	}}
+
+	args, err := spec.Args(daemon.Layout{Root: "/run/blockstor/qsd"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var opened []string
+
+	for i := 0; i+1 < len(args); i += 2 {
+		if args[i] == "--blockdev" {
+			opened = append(opened, args[i+1])
+		}
+	}
+
+	encode := func(nodes []map[string]any) string {
+		out := make([]string, 0, len(nodes))
+
+		for _, node := range nodes {
+			raw, err := json.Marshal(node)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			out = append(out, string(raw))
+		}
+
+		return strings.Join(out, "\n")
+	}
+
+	layers := daemon.LayerNodes(&spec, spec.Backing[0], nil, true)
+	layers = append(layers, daemon.LayerNodes(&spec, spec.Backing[1], daemon.LayerFormat("0000000a"), true)...)
+
+	if got, want := encode(layers), strings.Join(opened[:4], "\n"); got != want {
+		t.Fatalf("reopen read-only:\n%s\nopen:\n%s", got, want)
+	}
+
+	got := encode(daemon.LayerNodes(&spec, spec.Backing[0], nil, false))
+	if want := strings.ReplaceAll(strings.Join(opened[:2], "\n"), `"read-only":true`, `"read-only":false`); got != want {
+		t.Fatalf("reopen read-write:\n%s\nwant:\n%s", got, want)
+	}
+
+	top := daemon.FrozenTopNodes(&spec, spec.Image, daemon.NodeProtocol, daemon.NodeFormat, daemon.LayerFormat("0000000b"), false)
+	if got, want := encode(top), strings.Join(opened[4:], "\n"); got != want {
+		t.Fatalf("a frozen top:\n%s\nopen:\n%s", got, want)
+	}
+
+	for _, node := range daemon.FrozenTopNodes(&spec, spec.Image, "proto-top1", "fmt-top1", nil, true) {
+		if node["read-only"] != true || node["discard"] != "unmap" {
+			t.Fatalf("a frozen top reopened read-only: %v", node)
+		}
 	}
 }

@@ -64,8 +64,11 @@ type world struct {
 	servedBy map[string]string
 	// onResume runs when a resume starts.
 	onResume func()
-	loops    map[string]int // device path -> loop devices on it
-	loopsErr error
+	// resumeFails is how many resumes of a device fail, as one that
+	// does not return within the timeout.
+	resumeFails map[string]int
+	loops       map[string]int // device path -> loop devices on it
+	loopsErr    error
 
 	// daemons
 	attached []daemon.Spec
@@ -82,6 +85,18 @@ type world struct {
 	// quitFail makes a quit of daemons of this kind fail, as one that
 	// does not stop within the timeout.
 	quitFail daemon.Kind
+	// refuseJobs makes a block job fail to start.
+	refuseJobs bool
+	// refuseWritable fails a blockdev-reopen to read-write, as QEMU
+	// does on a mapping still read-only; refuseReadOnly one back to
+	// read-only.
+	refuseWritable, refuseReadOnly bool
+	// reopens are the options of every blockdev-reopen, in order.
+	reopens [][]map[string]any
+	// cancel is how a block job takes a cancel: "" concludes it at
+	// once, cancelAborting leaves it aborting until the test concludes
+	// it, cancelTooLate finds it completed and refuses.
+	cancel string
 	// qmpGate holds every query of the write offsets until it closes.
 	qmpGate chan struct{}
 	// qmpGates holds the queries of one volume's daemons, as a frozen
@@ -93,6 +108,13 @@ type world struct {
 	// doubleOpen lists the volumes a daemon was started on while
 	// another daemon of the same volume still ran.
 	doubleOpen []string
+	// faults are the failures of a daemon's switch to a new top.
+	faults graphFaults
+	// switches are the switches of daemons to a new top, with the
+	// devices suspended at each.
+	switches []switchSeen
+	// switchGates hold the switch of a volume's daemon until they close.
+	switchGates map[string]chan struct{}
 
 	calls []string
 }
@@ -101,6 +123,7 @@ type fakeDM struct {
 	table     string
 	suspended bool
 	open      int
+	uuid      string
 }
 
 func newWorld() *world {
@@ -133,8 +156,9 @@ type fakeHandle struct {
 	kind   daemon.Kind
 	exited chan struct{}
 	once   sync.Once
-	events chan qmp.Event
-	qmp    *fakeQMP
+	// subs are the event subscriptions, under w.mu.
+	subs []chan qmp.Event
+	qmp  *fakeQMP
 	// exitErr is how the daemon ended: errKilled after a Kill, nil
 	// after its own quit.
 	exitErr error
@@ -153,12 +177,55 @@ func (h *fakeHandle) ExitErr() error {
 
 func (h *fakeHandle) QMP() supervisor.QMP { return h.qmp }
 
-func (h *fakeHandle) Subscribe() (<-chan qmp.Event, func()) { return h.events, func() {} }
+func (h *fakeHandle) Subscribe() (<-chan qmp.Event, func()) {
+	h.w.mu.Lock()
+	defer h.w.mu.Unlock()
+
+	events := make(chan qmp.Event, 16)
+
+	select {
+	case <-h.exited:
+		close(events)
+
+		return events, func() {}
+	default:
+	}
+
+	h.subs = append(h.subs, events)
+
+	return events, func() {
+		h.w.mu.Lock()
+		defer h.w.mu.Unlock()
+
+		if i := slices.Index(h.subs, events); i >= 0 {
+			h.subs = slices.Delete(h.subs, i, i+1)
+			close(events)
+		}
+	}
+}
+
+// emit sends an event to every subscription.
+func (h *fakeHandle) emit(ev qmp.Event) {
+	h.w.mu.Lock()
+	defer h.w.mu.Unlock()
+
+	for _, sub := range h.subs {
+		sub <- ev
+	}
+}
 
 func (h *fakeHandle) die() {
 	h.once.Do(func() {
 		close(h.exited)
-		close(h.events)
+
+		h.w.mu.Lock()
+		defer h.w.mu.Unlock()
+
+		for _, sub := range h.subs {
+			close(sub)
+		}
+
+		h.subs = nil
 	})
 }
 
@@ -187,9 +254,10 @@ func (w *world) Attach(_ context.Context, spec *daemon.Spec) (supervisor.Handle,
 	}
 
 	h := &fakeHandle{
-		w: w, name: spec.Name, kind: full.Kind, exited: make(chan struct{}), events: make(chan qmp.Event),
+		w: w, name: spec.Name, kind: full.Kind, exited: make(chan struct{}),
 		qmp: &fakeQMP{w: w, name: spec.Name, disk: w.disks[spec.Name]},
 	}
+	h.qmp.startGraph(&full)
 	w.handles = append(w.handles, h)
 
 	return h, w.disks[spec.Name], nil
@@ -289,6 +357,16 @@ type fakeQMP struct {
 	highest   int64
 	threshold []int64
 	resized   []int64
+	// thresholdNodes are the nodes the thresholds were armed on.
+	thresholdNodes []string
+	// nodes and export are the daemon's block graph.
+	nodes  map[string]*fakeNode
+	export string
+	// job is the daemon's block job, nil without one.
+	job *fakeJob
+	// layerHighest is the highest written offset of protocol nodes
+	// other than the top's.
+	layerHighest map[string]int64
 }
 
 func (q *fakeQMP) QueryNodeStats(ctx context.Context) ([]qmp.BlockStats, error) {
@@ -318,16 +396,30 @@ func (q *fakeQMP) QueryNodeStats(ctx context.Context) ([]qmp.BlockStats, error) 
 	var st qmp.BlockStats
 
 	st.NodeName = daemon.NodeProtocol
+	if q.export != "" {
+		st.NodeName = q.nodes[q.export].file
+	}
+
 	st.Stats.WrHighestOffset = q.highest
 
-	return []qmp.BlockStats{st}, nil
+	stats := []qmp.BlockStats{st}
+
+	for node, highest := range q.layerHighest {
+		var layer qmp.BlockStats
+
+		layer.NodeName, layer.Stats.WrHighestOffset = node, highest
+		stats = append(stats, layer)
+	}
+
+	return stats, nil
 }
 
-func (q *fakeQMP) SetWriteThreshold(_ context.Context, _ string, threshold int64) error {
+func (q *fakeQMP) SetWriteThreshold(_ context.Context, node string, threshold int64) error {
 	q.w.mu.Lock()
 	defer q.w.mu.Unlock()
 
 	q.threshold = append(q.threshold, threshold)
+	q.thresholdNodes = append(q.thresholdNodes, node)
 
 	return nil
 }
@@ -466,7 +558,17 @@ func (w *world) Info(_ context.Context, name string) (dm.Info, error) {
 		return dm.Info{}, dm.ErrNotFound
 	}
 
-	return dm.Info{Suspended: d.suspended, OpenCount: d.open}, nil
+	return dm.Info{Suspended: d.suspended, OpenCount: d.open, UUID: d.uuid}, nil
+}
+
+func (w *world) SetUUID(_ context.Context, name, uuid string) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	w.log("dm setuuid " + uuid)
+	w.dms[name].uuid = uuid
+
+	return nil
 }
 
 func (w *world) Table(_ context.Context, name string) (string, error) {
@@ -516,6 +618,13 @@ func (w *world) Resume(_ context.Context, name string) error {
 	w.awaitDaemon(name)
 	w.mu.Lock()
 	defer w.mu.Unlock()
+
+	if w.resumeFails[name] > 0 {
+		w.resumeFails[name]--
+		w.log("dm resume failed")
+
+		return errFake
+	}
 
 	w.log("dm resume")
 	w.dms[name].suspended = false

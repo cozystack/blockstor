@@ -27,7 +27,6 @@ import (
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/sharedlun/attach"
-	"github.com/cozystack/blockstor/pkg/sharedlun/coordinator"
 	"github.com/cozystack/blockstor/pkg/sharedlun/reservation"
 )
 
@@ -198,7 +197,7 @@ func dmCoordinatorCause(space *crdv1alpha1.SharedSpace) (string, bool) {
 // probe is retried with a reason, or has not run.
 func unprobedCause(space *crdv1alpha1.SharedSpace) string {
 	if c := meta.FindStatusCondition(space.Status.Conditions, crdv1alpha1.SharedSpaceConditionReservations); c != nil &&
-		c.Reason == coordinator.ReasonProbeRetrying && c.Message != "" {
+		c.Reason == crdv1alpha1.SharedSpaceReasonProbeRetrying && c.Message != "" {
 		return c.Message
 	}
 

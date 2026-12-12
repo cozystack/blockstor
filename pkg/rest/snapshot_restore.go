@@ -33,6 +33,7 @@ import (
 	"github.com/cozystack/blockstor/pkg/blocksize"
 	"github.com/cozystack/blockstor/pkg/drbd"
 	"github.com/cozystack/blockstor/pkg/naming"
+	"github.com/cozystack/blockstor/pkg/sharedlun/take"
 	"github.com/cozystack/blockstor/pkg/store"
 	"github.com/cozystack/blockstor/pkg/validate"
 )
@@ -114,13 +115,8 @@ func (s *Server) handleSnapshotRestoreVolumeDefinition(w http.ResponseWriter, r 
 		return
 	}
 
-	// Cache-retry (Bug 124 class): linstor-csi restores VDs right
-	// after the snapshot create POST; absorb informer-cache lag on
-	// the source-snapshot read instead of 404-ing the restore.
-	snap, err := getSnapshotWithCacheRetry(r.Context(), s.Store, srcRD, snapName)
-	if err != nil {
-		writeStoreError(w, err)
-
+	snap, ok := s.volumeRestoreSource(w, r, srcRD, snapName, req.ToResource)
+	if !ok {
 		return
 	}
 
@@ -164,7 +160,7 @@ func (s *Server) handleSnapshotRestoreVolumeDefinition(w http.ResponseWriter, r 
 
 	err = hydrateVolumesFromSnapshot(r.Context(), s, req.ToResource, &snap, false)
 	if err != nil {
-		writeStoreError(w, err)
+		writeVolumeRestoreFailed(w, req.ToResource, snapName, err)
 
 		return
 	}
@@ -296,6 +292,27 @@ func validateSnapshotRestoreRequest(w http.ResponseWriter, req *snapshotRestoreR
 	return true
 }
 
+// volumeRestoreSource reads the snapshot a volume-definition restore
+// hydrates from; false means an answer has been written. Cache-retry
+// (Bug 124 class): linstor-csi restores VDs right after the snapshot
+// create POST; informer-cache lag on the read is absorbed instead of
+// 404-ing the restore. A snapshot of a lost shared space is refused.
+func (s *Server) volumeRestoreSource(w http.ResponseWriter, r *http.Request, srcRD, snapName, target string,
+) (apiv1.Snapshot, bool) {
+	snap, err := getSnapshotWithCacheRetry(r.Context(), s.Store, srcRD, snapName)
+	if err != nil {
+		writeStoreError(w, err)
+
+		return snap, false
+	}
+
+	if s.refuseLostShared(w, r, snap.SharedSpaceID, srcRD, "snapshot restore of '"+snapName+"' into '"+target+"'") {
+		return snap, false
+	}
+
+	return snap, true
+}
+
 // handleSnapshotRestore creates a new ResourceDefinition from a
 // snapshot. The data clone (zfs send|recv / lvcreate -s of a snapshot
 // LV) is the satellite's job once it picks up the new RD via reconcile;
@@ -329,7 +346,8 @@ func (s *Server) handleSnapshotRestore(w http.ResponseWriter, r *http.Request) {
 	// absorb informer-cache lag on the source-snapshot read instead
 	// of 404-ing the restore.
 	snap, ok := s.restoreSnapshotOrReplay(r.Context(), w, srcRD, snapName, &req)
-	if !ok {
+	if !ok || s.refuseLostShared(w, r, snap.SharedSpaceID, srcRD,
+		"snapshot restore of '"+snapName+"' into '"+req.ToResource+"'") || !s.showSharedSnapshot(w, r, &snap) {
 		return
 	}
 
@@ -597,9 +615,21 @@ func (s *Server) writeRestoreMaterialiseFailed(
 		return
 	}
 
-	writeJSON(w, http.StatusInternalServerError, []apiv1.APICallRc{*s.failedMaterialiseRefusal(ctx,
+	answer := s.failedMaterialiseRefusal(ctx,
 		"snapshot restore of '"+snapName+"' into '"+rdName+"' failed: "+err.Error(),
-		"restore", rdName, made.Placed, scope, wanted, err)})
+		"restore", rdName, made.Placed, scope, wanted, err)
+
+	// A shared restore whose reference did not stand (S22) is rolled back
+	// like any partial work, and answered FAIL_IN_USE for linstor-csi to
+	// retry.
+	status := http.StatusInternalServerError
+
+	if errors.Is(err, take.ErrRestoreRefused) {
+		answer.RetCode |= apiCallRcFailInUse
+		status = http.StatusConflict
+	}
+
+	writeJSON(w, status, []apiv1.APICallRc{*answer})
 }
 
 // materialiseRefusalKind sorts a failed materialisation that is not this
@@ -2143,6 +2173,12 @@ func hydrateVolumesFromSnapshot(ctx context.Context, s *Server, rdName string, s
 				return patchErr
 			}
 		}
+	}
+
+	// A shared snapshot's volumes are restored before any replica is
+	// placed (docs/shared-lun-snapshots.md S10).
+	if snap.SharedSpaceID != "" {
+		return s.restoreSharedVolumes(ctx, rdName, snap)
 	}
 
 	return nil

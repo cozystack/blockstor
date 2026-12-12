@@ -79,16 +79,27 @@ func snapshotCreateMultiple(ctx context.Context, run *runContext) error {
 	// written. A group whose members are fewer than its declared
 	// GroupSize is one the controller waits on forever, since it opens
 	// the suspend-io barrier only once the whole group has landed.
+	shared := false
+
 	for _, pair := range pairs {
 		_, err = run.Store.ResourceDefinitions().Get(ctx, pair.resource)
 		if err != nil {
 			return fmt.Errorf("get resource definition %s: %w", pair.resource, err)
 		}
 
-		err = refuseSharedSnapshot(ctx, run, pair.resource)
-		if err != nil {
-			return err
+		qcow2, doorErr := sharedSnapshotDoor(ctx, run, pair.resource)
+		if doorErr != nil {
+			return doorErr
 		}
+
+		shared = shared || qcow2
+	}
+
+	// A batch with a shared qcow2 definition goes to the REST door whole:
+	// it cuts the shared entries apart from the others' suspend group, or
+	// refuses the mix, in one place.
+	if shared {
+		return sharedSnapshotCreateMultiple(ctx, run, pairs)
 	}
 
 	groupID := uuid.NewString()
@@ -304,13 +315,24 @@ func readRestoreArgs(run *runContext) (restoreArgs, error) {
 
 // snapshotRestoreResource implements `snapshot resource restore` and
 // its resource-definition spelling: a NEW definition is materialised
-// from the snapshot, its volumes hydrated, and replicas stamped.
+// from the snapshot, its volumes hydrated, and replicas stamped. A shared
+// snapshot is restored by the REST door (sharedRestoreSource).
 func snapshotRestoreResource(ctx context.Context, run *runContext) error {
 	args, err := readRestoreArgs(run)
 	if err != nil {
 		return err
 	}
 
+	shared, err := sharedRestoreSource(ctx, run, args)
+	if err != nil || shared {
+		return err
+	}
+
+	return restoreResource(ctx, run, args)
+}
+
+// restoreResource restores args from a snapshot that is not shared.
+func restoreResource(ctx context.Context, run *runContext, args restoreArgs) error {
 	// A definition already under the name is judged before anything about
 	// the source is read or planned: a finished restore is left alone even
 	// once the source or its snapshot is gone.
@@ -1014,6 +1036,10 @@ func snapshotRestoreVolumeDefinition(ctx context.Context, run *runContext) error
 	snap, err := run.Store.Snapshots().Get(ctx, args.fromResource, args.fromSnapshot)
 	if err != nil {
 		return fmt.Errorf("get snapshot %s of %s: %w", args.fromSnapshot, args.fromResource, err)
+	}
+
+	if snap.SharedSpaceID != "" {
+		return sharedRestoreVolumeDefinition(ctx, run, args)
 	}
 
 	// Read past the cache, for the marker below.

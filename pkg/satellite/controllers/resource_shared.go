@@ -26,13 +26,17 @@ import (
 	"time"
 
 	"github.com/cockroachdb/errors"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
+	"sigs.k8s.io/controller-runtime/pkg/metrics"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	"sigs.k8s.io/controller-runtime/pkg/source"
 
@@ -40,6 +44,7 @@ import (
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/naming"
 	qsdclient "github.com/cozystack/blockstor/pkg/qsd/client"
+	"github.com/cozystack/blockstor/pkg/qsd/dm"
 	"github.com/cozystack/blockstor/pkg/qsd/permit"
 	"github.com/cozystack/blockstor/pkg/qsd/server"
 	"github.com/cozystack/blockstor/pkg/sharedlun/attacher"
@@ -187,8 +192,19 @@ func sharedAttacher(cli client.Client, cfg *Config) *attacher.Attacher {
 
 	return &attacher.Attacher{
 		Node: cfg.NodeName, Client: cli, Reader: reader, LVM: cfg.SharedLVM, Devices: cfg.SharedDevices,
-		Exec: sharedExec(cfg), Thin: thinPath(cfg), Log: log.Log.WithName("shared-attach"),
+		Exec: sharedExec(cfg), Thin: thinPath(cfg), DM: sharedMapper(cfg), Guards: cfg.SharedGuards,
+		Log: log.Log.WithName("shared-attach"),
 	}
+}
+
+// sharedMapper is the node's device-mapper for the teardown of a lost
+// space; nil when the satellite has no runner.
+func sharedMapper(cfg *Config) attacher.Mapper {
+	if cfg.Exec == nil {
+		return nil
+	}
+
+	return &dm.DM{Exec: cfg.Exec}
 }
 
 // sharedExec is the runner the attacher formats with; nil, and no
@@ -205,21 +221,33 @@ func sharedExec(cfg *Config) attacher.Runner {
 // this node. A replica of a shared pool never goes through the DRBD and
 // local-storage apply chain: its mapping is the attacher's alone.
 func (r *ResourceReconciler) sharedPoolOf(ctx context.Context, res *blockstoriov1alpha1.Resource) (bool, error) {
-	if res.Spec.StoragePool == "" {
-		return false, nil
-	}
+	pool, found, err := r.poolOf(ctx, res)
 
+	return found && apiv1.IsSharedPoolKind(pool.Spec.ProviderKind), err
+}
+
+// poolOf is the replica's pool on this node; not found for a diskless
+// replica or a pool this node does not have.
+func (r *ResourceReconciler) poolOf(ctx context.Context, res *blockstoriov1alpha1.Resource) (*blockstoriov1alpha1.StoragePool, bool, error) {
 	var pools blockstoriov1alpha1.StoragePoolList
+
+	if res.Spec.StoragePool == "" {
+		return &blockstoriov1alpha1.StoragePool{}, false, nil
+	}
 
 	err := r.List(ctx, &pools)
 	if err != nil {
-		return false, errors.Wrap(err, "list storage pools")
+		return &blockstoriov1alpha1.StoragePool{}, false, errors.Wrap(err, "list storage pools")
 	}
 
-	return slices.ContainsFunc(pools.Items, func(p blockstoriov1alpha1.StoragePool) bool {
-		return naming.Same(p.Spec.NodeName, r.Config.NodeName) && naming.Same(p.Spec.PoolName, res.Spec.StoragePool) &&
-			apiv1.IsSharedPoolKind(p.Spec.ProviderKind)
-	}), nil
+	idx := slices.IndexFunc(pools.Items, func(p blockstoriov1alpha1.StoragePool) bool {
+		return naming.Same(p.Spec.NodeName, r.Config.NodeName) && naming.Same(p.Spec.PoolName, res.Spec.StoragePool)
+	})
+	if idx < 0 {
+		return &blockstoriov1alpha1.StoragePool{}, false, nil
+	}
+
+	return &pools.Items[idx], true, nil
 }
 
 // reconcileShared syncs a live replica of a shared pool and looks again
@@ -261,18 +289,33 @@ func (r *ResourceReconciler) deleteShared(ctx context.Context, res *blockstoriov
 		return ctrl.Result{RequeueAfter: attacher.Poll}, nil
 	}
 
-	if !slices.Contains(res.Finalizers, SatelliteResourceFinalizer) {
+	return r.releaseShared(ctx, res)
+}
+
+// deleteLostShared deletes a replica of a lost shared space: its
+// mappings are taken down without LVM, and the finalizer goes once
+// nothing of them is left (docs/storage-pool-lost.md 4.2).
+func (r *ResourceReconciler) deleteLostShared(ctx context.Context, res *blockstoriov1alpha1.Resource) (ctrl.Result, error) {
+	done, err := sharedAttacher(r.Client, &r.Config).TearDownLost(ctx, res)
+	if err != nil {
+		return ctrl.Result{}, errors.Wrapf(err, "tear down %s on a lost space", res.Name)
+	}
+
+	if !done {
+		return ctrl.Result{RequeueAfter: attacher.Poll}, nil
+	}
+
+	return r.releaseShared(ctx, res)
+}
+
+// releaseShared removes the satellite's finalizer of a replica of a
+// shared pool once nothing of it is mapped here.
+func (r *ResourceReconciler) releaseShared(ctx context.Context, res *blockstoriov1alpha1.Resource) (ctrl.Result, error) {
+	if !controllerutil.RemoveFinalizer(res, SatelliteResourceFinalizer) {
 		return ctrl.Result{}, nil
 	}
 
-	res.Finalizers = slices.DeleteFunc(res.Finalizers, func(f string) bool { return f == SatelliteResourceFinalizer })
-
-	err = r.Update(ctx, res)
-	if err != nil {
-		return ctrl.Result{}, errors.Wrap(err, "remove finalizer")
-	}
-
-	return ctrl.Result{}, nil
+	return ctrl.Result{}, errors.Wrap(r.Update(ctx, res), "remove finalizer")
 }
 
 // enqueueForSharedVolume maps a SharedVolume to this node's replica of
@@ -288,48 +331,78 @@ func (r *ResourceReconciler) enqueueForSharedVolume(_ context.Context, obj clien
 	}}
 }
 
+// sharedSweepUnswept counts, per space, the passes of the orphan sweep in
+// a row that did not sweep it, skipped or failed: one that keeps
+// growing is a node whose key waits on a sweep that never runs (D23).
+//
+//nolint:gochecknoglobals // Prometheus collectors are package-scoped by convention (pkg/rest/metrics.go).
+var sharedSweepUnswept = promauto.With(metrics.Registry).NewGaugeVec(prometheus.GaugeOpts{
+	Name: "blockstor_shared_sweep_unswept_passes",
+	Help: "Passes of the orphan sweep in a row that did not sweep the shared space, skipped or failed.",
+}, []string{"space"})
+
+// sharedSweeper is what a pass of the orphan sweep runs.
+type sharedSweeper interface {
+	ReportLostLeftovers(ctx context.Context) error
+	Sweep(ctx context.Context, spaceID string) error
+}
+
+// sweepShared is one pass of the orphan sweep over the shared spaces of
+// node's pools. Only a pass that ran marks its space swept: a skipped or
+// failed one leaves the space unmarked, and the node's key waits for a
+// pass that ran (D23).
+func sweepShared(ctx context.Context, c client.Reader, att sharedSweeper, node string, swept *member.Swept) {
+	logger := log.Log.WithName("shared-sweep")
+
+	var pools blockstoriov1alpha1.StoragePoolList
+
+	err := c.List(ctx, &pools)
+	if err != nil {
+		return
+	}
+
+	// docs/storage-pool-lost.md 4.2: what this node still has of a lost
+	// space, read from its own devices and records only.
+	err = att.ReportLostLeftovers(ctx)
+	if err != nil {
+		logger.Info("report the leftovers of lost spaces", "err", err.Error())
+	}
+
+	seen := map[string]bool{}
+
+	for i := range pools.Items {
+		pool := &pools.Items[i]
+		if !naming.Same(pool.Spec.NodeName, node) || !apiv1.IsSharedPoolKind(pool.Spec.ProviderKind) ||
+			pool.Spec.SharedSpaceID == "" || seen[pool.Spec.SharedSpaceID] {
+			continue
+		}
+
+		seen[pool.Spec.SharedSpaceID] = true
+
+		err = att.Sweep(ctx, pool.Spec.SharedSpaceID)
+		if err != nil {
+			logger.Info("sweep", "space", pool.Spec.SharedSpaceID, "err", err.Error())
+			sharedSweepUnswept.WithLabelValues(pool.Spec.SharedSpaceID).Inc()
+
+			continue
+		}
+
+		sharedSweepUnswept.WithLabelValues(pool.Spec.SharedSpaceID).Set(0)
+		swept.Mark(pool.Spec.SharedSpaceID)
+	}
+}
+
 // addSharedSweep registers the orphan sweep of D23. Runnables start once
 // the caches synced; every kill rests on a direct read on top of that.
 func addSharedSweep(mgr manager.Manager, cfg *Config, swept *member.Swept) error {
 	att := sharedAttacher(mgr.GetClient(), cfg)
-	logger := log.Log.WithName("shared-sweep")
-
-	sweep := func(ctx context.Context) {
-		var pools blockstoriov1alpha1.StoragePoolList
-
-		err := mgr.GetClient().List(ctx, &pools)
-		if err != nil {
-			return
-		}
-
-		seen := map[string]bool{}
-
-		for i := range pools.Items {
-			pool := &pools.Items[i]
-			if !naming.Same(pool.Spec.NodeName, cfg.NodeName) || !apiv1.IsSharedPoolKind(pool.Spec.ProviderKind) ||
-				pool.Spec.SharedSpaceID == "" || seen[pool.Spec.SharedSpaceID] {
-				continue
-			}
-
-			seen[pool.Spec.SharedSpaceID] = true
-
-			err = att.Sweep(ctx, pool.Spec.SharedSpaceID)
-			if err != nil {
-				logger.Info("sweep", "space", pool.Spec.SharedSpaceID, "err", err.Error())
-
-				continue
-			}
-
-			swept.Mark(pool.Spec.SharedSpaceID)
-		}
-	}
 
 	runnable := manager.RunnableFunc(func(ctx context.Context) error {
 		ticker := time.NewTicker(sharedSweepInterval)
 		defer ticker.Stop()
 
 		for {
-			sweep(ctx)
+			sweepShared(ctx, mgr.GetClient(), att, cfg.NodeName, swept)
 
 			select {
 			case <-ctx.Done():

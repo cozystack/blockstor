@@ -69,6 +69,19 @@ func writeSharedRefusal(w http.ResponseWriter, err, storeErr error) bool {
 	return true
 }
 
+// writePoolRefusal writes the refusal of a replica, or an autoplace,
+// that would put a definition's shared volumes into another space or
+// format (S10), as FAIL_INVLD_STOR_POOL_NAME, and returns false.
+func writePoolRefusal(w http.ResponseWriter, err error) bool {
+	writeJSON(w, http.StatusBadRequest, []apiv1.APICallRc{{
+		RetCode: apiCallRcError | apiCallRcFailInvldStorPoolName,
+		Message: err.Error(),
+		Cause:   "A restored definition's shared volumes live in one shared space and format; its replicas go only into pools of them.",
+	}})
+
+	return false
+}
+
 // refuseSharedToggleDisk refuses toggle-disk and migrate-disk on a
 // definition in a shared pool, or into a shared pool on node.
 func (s *Server) refuseSharedToggleDisk(w http.ResponseWriter, r *http.Request, rdName, node, pool string) bool {
@@ -128,6 +141,10 @@ func (s *Server) refuseSharedReplicaCreate(w http.ResponseWriter, r *http.Reques
 	}
 
 	err = validate.SharedReplicaCreate(res, pool, stack, replicas, pools)
+	if err == nil && !s.replicaFitsSharedVolumes(r.Context(), w, rdName, pool) {
+		return false
+	}
+
 	if err == nil && shared {
 		node, nodeErr := s.Store.Nodes().Get(r.Context(), res.NodeName)
 		if nodeErr != nil {
@@ -142,6 +159,25 @@ func (s *Server) refuseSharedReplicaCreate(w http.ResponseWriter, r *http.Reques
 	}
 
 	return writeSharedRefusal(w, err, nil)
+}
+
+// replicaFitsSharedVolumes refuses a replica in pool, nil when it names
+// none, of a definition whose shared volumes stand in another space or
+// format (S10); false when the refusal has been written.
+func (s *Server) replicaFitsSharedVolumes(ctx context.Context, w http.ResponseWriter, rdName string,
+	pool *apiv1.StoragePool,
+) bool {
+	vols, err := store.DefinitionSharedVolumes(ctx, s.Store, rdName)
+	if err != nil {
+		return writeSharedRefusal(w, nil, err)
+	}
+
+	err = validate.SharedVolumesInPool(pool, vols)
+	if err != nil {
+		return writePoolRefusal(w, err)
+	}
+
+	return true
 }
 
 // explicitLayerStack is the layer stack rd asks for, its own or its
@@ -193,8 +229,24 @@ func (s *Server) refuseSharedAutoplace(ctx context.Context, w http.ResponseWrite
 	}
 
 	shared, err := validate.AutoplaceShared(filter, pools)
-	if err != nil || !shared {
+	if err != nil {
 		return shared, writeSharedRefusal(w, err, nil)
+	}
+
+	// A restore's shared volumes stand before any replica (S10): no
+	// replica pins their space, so the filter must reach a pool of it.
+	vols, err := store.DefinitionSharedVolumes(ctx, s.Store, rd.Name)
+	if err != nil {
+		return shared, writeSharedRefusal(w, nil, err)
+	}
+
+	err = validate.AutoplaceIntoVolumes(filter, pools, vols)
+	if err != nil {
+		return shared, writePoolRefusal(w, err)
+	}
+
+	if !shared {
+		return false, true
 	}
 
 	stack := s.explicitLayerStack(ctx, rd)

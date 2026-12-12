@@ -38,10 +38,13 @@ const (
 	watchDir   = "watch"
 	holderDir  = "holders"
 	dirMode    = 0o700
-	fileMode   = 0o600
 	// maxDMName is the longest device-mapper name the kernel takes,
 	// without the terminating NUL.
 	maxDMName = 127
+	// ConsumerUUIDPrefix starts the dm UUID of a consumer's device. It
+	// matches nothing that reads dm UUIDs: LVM claims LVM-, the PV
+	// resolver reads mpath- and partN-mpath- (docs/shared-lun.md D8).
+	ConsumerUUIDPrefix = "BSQ-"
 	// minRequestKiB is the smallest request size limit: a page.
 	minRequestKiB = 4
 	kibShift      = 10
@@ -56,16 +59,45 @@ type VolumeSpec struct {
 
 	// DMName is the consumer's device, /dev/mapper/<DMName>.
 	DMName string `json:"dmName"`
+	// DMUUID is the consumer device's dm UUID, BSQ-<vguuid>-<lvuuid>
+	// (docs/storage-pool-lost.md 4.2): it names the LV the device
+	// serves. Empty from a satellite that predates it.
+	DMUUID string `json:"dmUuid,omitempty"`
 	// Policy is the growth policy, cap included.
 	Policy Policy `json:"policy"`
 	// Allocated is the volume's allocatedKib in bytes, as last reported:
 	// the watcher's seed after a reboot, and the base of the start rule
 	// for a device with requests waiting (7.4, 9.2).
 	Allocated int64 `json:"allocated,omitempty"`
+	// Cut puts the switch to this spec's top into a cut of a group
+	// snapshot (docs/shared-lun-snapshots.md S24); nil switches alone.
+	Cut *CutSpec `json:"cut,omitempty"`
+	// Merge is the merge the writer runs (docs/shared-lun-snapshots.md
+	// 8.2); nil runs none, and cancels one that runs.
+	Merge *MergeSpec `json:"merge,omitempty"`
+	// MergeAllocated is the allocation of a commit's base last reported,
+	// in bytes: the seed of the base's growth loop (8.2).
+	MergeAllocated int64 `json:"mergeAllocated,omitempty"`
+	// Generations are the writeGeneration of the chain's frozen layers,
+	// by layer id, as the satellite read them (S25): a daemon runs a
+	// commit into a base only when it opened the base at the generation
+	// the record names.
+	Generations map[string]int64 `json:"generations,omitempty"`
 }
 
 // DevicePath is the consumer's device.
 func (v *VolumeSpec) DevicePath() string { return MapperDir + v.DMName }
+
+// ConsumerUUID is the dm UUID of the consumer's device of the LV lvUUID
+// in the VG vgUUID, both without their dashes, as LVM writes them into
+// its own dm UUIDs. Empty when either is not known.
+func ConsumerUUID(vgUUID, lvUUID string) string {
+	if vgUUID == "" || lvUUID == "" {
+		return ""
+	}
+
+	return ConsumerUUIDPrefix + strings.ReplaceAll(vgUUID, "-", "") + "-" + strings.ReplaceAll(lvUUID, "-", "")
+}
 
 // Validate checks a spec the satellite sent. Only image volumes are
 // asked for; drain daemons are the supervisor's own.
@@ -84,11 +116,21 @@ func (v *VolumeSpec) Validate(layout daemon.Layout) error {
 		return errors.Wrap(daemon.ErrInvalidSpec, "no virtual size")
 	case v.DMName == "" || len(v.DMName) > maxDMName || strings.ContainsAny(v.DMName, "/\x00 \n"):
 		return errors.Wrapf(daemon.ErrInvalidSpec, "device-mapper name %q", v.DMName)
+	case v.DMUUID != "" && (!strings.HasPrefix(v.DMUUID, ConsumerUUIDPrefix) || len(v.DMUUID) > maxDMName ||
+		strings.ContainsAny(v.DMUUID, "/\x00 \n")):
+		return errors.Wrapf(daemon.ErrInvalidSpec, "device-mapper uuid %q", v.DMUUID)
 	}
 
 	err = v.Policy.Validate()
 	if err != nil {
 		return err
+	}
+
+	if v.Cut != nil {
+		err = v.Cut.validate(v.Name)
+		if err != nil {
+			return err
+		}
 	}
 
 	_, err = v.requestLimitKiB()
@@ -137,6 +179,34 @@ type Record struct {
 	// that restarts then finds a volume to tear down behind a drain
 	// daemon, not one to serve (5.3, 8.4).
 	Teardown bool `json:"teardown,omitempty"`
+	// Staged is a switch into a cut that waits for the cut, the record
+	// running meanwhile (docs/shared-lun-snapshots.md S24).
+	Staged *VolumeSpec `json:"staged,omitempty"`
+}
+
+// recorded is the images of the layers a revive opens under the image:
+// none for a standby or a teardown.
+func (r *Record) recorded() []string {
+	if r.Teardown || r.Standby != "" {
+		return nil
+	}
+
+	out := make([]string, 0, len(r.Spec.Backing))
+	for _, frozen := range r.Spec.Backing {
+		out = append(out, frozen.Image)
+	}
+
+	return out
+}
+
+// start is the image a revive starts the daemon on: the recorded top,
+// not a staged one; none for a standby or a teardown.
+func (r *Record) start() string {
+	if r.Teardown || r.Standby != "" {
+		return ""
+	}
+
+	return r.Spec.Image
 }
 
 // kind is the volume's kind as the status shows it.
@@ -306,12 +376,16 @@ func writeJSON(path string, value any) error {
 		return errors.Wrapf(err, "qsd: create %s", dir)
 	}
 
-	tmp := path + ".tmp"
-
-	file, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, fileMode)
+	// A file of its own per write: the put that stamps a watch state
+	// and the watcher's own save may write one path at once, and a
+	// shared temporary name would let one rename the other's away. The
+	// name does not end in .json, so Load never reads it.
+	file, err := os.CreateTemp(dir, filepath.Base(path)+".*.tmp")
 	if err != nil {
 		return errors.Wrapf(err, "qsd: write %s", path)
 	}
+
+	tmp := file.Name()
 
 	_, err = file.Write(raw)
 	if err == nil {

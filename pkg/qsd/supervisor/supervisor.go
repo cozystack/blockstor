@@ -29,6 +29,7 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -85,6 +86,11 @@ var (
 	ErrNotFound = errors.New("qsd: no such volume")
 	// ErrInUse: the consumer's device is open.
 	ErrInUse = errors.New("qsd: the device is in use")
+
+	// ErrForeignDevice: a consumer's device of the volume's name exists
+	// with the dm UUID of another LV, as one a lost space left behind.
+	// It is not taken over (docs/storage-pool-lost.md 4.2).
+	ErrForeignDevice = errors.New("qsd: the consumer's device of this name serves another LV")
 	// ErrNoPermit: the volume's permit does not exist, so no daemon is
 	// started on its image (Q18).
 	ErrNoPermit = errors.New("qsd: no permit to open the image")
@@ -205,6 +211,8 @@ type Supervisor struct {
 	DMTimeout time.Duration
 	// HandoverWait overrides DefaultHandoverWait.
 	HandoverWait time.Duration
+	// CutHold and CutPoll override DefaultCutHold and DefaultCutPoll.
+	CutHold, CutPoll time.Duration
 
 	// repeats holds back log lines that repeat unchanged.
 	repeats repeats
@@ -220,7 +228,11 @@ type Supervisor struct {
 
 	// handing are the handovers this supervisor asked for: one at a
 	// time, so that each volume pauses alone, and bounded.
-	handing  handovers
+	handing handovers
+	// cuts are the cuts of group snapshots (docs/shared-lun-snapshots.md
+	// S24); holds the suspend reasons of the consumers' devices.
+	cuts     cutBook
+	holds    deviceHolds
 	mu       sync.Mutex
 	retired  bool
 	ctx      context.Context //nolint:containedctx // the life of the volumes' actors
@@ -243,6 +255,11 @@ func (s *Supervisor) Start(ctx context.Context) error {
 	s.changed()
 
 	records, err := s.Store.Load()
+	if err != nil {
+		return err
+	}
+
+	err = s.loadCuts(records)
 	if err != nil {
 		return err
 	}
@@ -271,6 +288,8 @@ func (s *Supervisor) Start(ctx context.Context) error {
 	for i := range records {
 		s.spawn(&records[i]).post(request{op: opConverge})
 	}
+
+	s.startCuts(ctx)
 
 	return nil
 }
@@ -774,6 +793,23 @@ type Status struct {
 	// and since when.
 	Stuck string `json:"stuck,omitempty"`
 	Error string `json:"error,omitempty"`
+	// Graph is the image daemon's graph against the record; every
+	// status of this version carries it (docs/shared-lun-snapshots.md
+	// S23).
+	Graph *Graph `json:"graph,omitempty"`
+	// Recorded is the images of the frozen layers of the recorded
+	// graph, bottom to top: what a revive opens, so the node keeps them
+	// mapped (docs/shared-lun-snapshots.md C4, C5). Empty for a standby
+	// or a teardown, which no revive brings back on the image.
+	Recorded []string `json:"recorded,omitempty"`
+	// Cut is the cut of the volume's switch, staged or recorded
+	// (docs/shared-lun-snapshots.md S24); nil when it has none.
+	Cut *CutStatus `json:"cut,omitempty"`
+	// Merge is the merge job of the running image daemon (8.2).
+	Merge *MergeStatus `json:"merge,omitempty"`
+	// Layers is the growth of the frozen layers the daemon writes: the
+	// base of a commit (8.2).
+	Layers []LayerGrowth `json:"layers,omitempty"`
 }
 
 type op int
@@ -789,12 +825,16 @@ const (
 	opArm
 	opDisarm
 	opRefuse
+	opCutCommit
+	opCutEnded
 )
 
 type request struct {
 	op    op
 	spec  *VolumeSpec
 	reply chan result
+	// cut is the cut of opCutCommit and opCutEnded.
+	cut string
 }
 
 type result struct {
@@ -827,6 +867,14 @@ type volume struct {
 	// has started since; without the permit the device then gets a
 	// drain daemon (drainUnpermitted). drainedOnExit: it has one.
 	exitedUnserved, drainedOnExit bool
+	// graph is the graph of the running image daemon (live).
+	graph liveGraph
+	// merge is the merge job of the running image daemon.
+	merge *mergeRun
+	// jobs are the reasons the merge job is paused for, set by the
+	// watchers; base is the growth loop of a commit's base.
+	jobs jobHolds
+	base *baseWatch
 
 	// mu guards what the status reads from other goroutines: the
 	// snapshot the actor publishes after every step, and the note.
@@ -847,6 +895,9 @@ type snapshot struct {
 	disk     string
 	restarts int
 	watcher  *Watcher
+	graph    *Graph
+	merge    *MergeStatus
+	base     *baseWatch
 }
 
 // publish makes the actor's state visible to status.
@@ -858,6 +909,7 @@ func (v *volume) publish() {
 	v.snap = snapshot{
 		known: v.known, owned: v.owner != nil || v.sup.Owners == nil,
 		rec: v.rec, handle: v.handle, disk: v.disk, restarts: v.restarts, watcher: v.watcher,
+		graph: v.liveStatus(), merge: v.mergeStatus(), base: v.base,
 	}
 
 	if prev.known != v.snap.known || prev.rec.Standby != v.snap.rec.Standby || prev.rec.kind() != v.snap.rec.kind() ||
@@ -903,6 +955,7 @@ func (v *volume) call(ctx context.Context, req request) result {
 func (v *volume) run(ctx context.Context) func() {
 	defer v.disown()
 	defer v.stopWatcher()
+	defer v.stopBaseGrowth(context.WithoutCancel(ctx))
 	defer v.stopArming()
 
 	v.adopt()
@@ -975,6 +1028,10 @@ func (v *volume) handleRequest(ctx context.Context, req *request) result {
 		return result{err: v.disarm(ctx)}
 	case opRefuse:
 		return result{err: v.refuse(ctx)}
+	case opCutCommit:
+		return result{err: v.commitCut(ctx, req.cut)}
+	case opCutEnded:
+		return result{err: v.note(v.cutEnded(ctx, req.cut))}
 	}
 
 	return result{}
@@ -990,7 +1047,7 @@ func (v *volume) wantsRetry() bool {
 		return !v.ready
 	}
 
-	return v.rec.Teardown || v.handle == nil || !v.ready
+	return v.rec.Teardown || v.handle == nil || !v.ready || v.mergePending()
 }
 
 // put records the spec and brings the volume up, or resizes it.
@@ -1000,12 +1057,15 @@ func (v *volume) put(ctx context.Context, spec *VolumeSpec) result {
 		return result{err: v.note(err)}
 	}
 
-	if v.rec.Teardown {
-		return result{err: ErrTearingDown}
+	err = v.refusePut(spec)
+	if err != nil {
+		return result{err: err}
 	}
 
-	if v.known && spec.Size < v.rec.Spec.Size {
-		return result{err: errors.Wrapf(ErrShrink, "%d to %d", v.rec.Spec.Size, spec.Size)}
+	// A switch into a cut waits, staged, for the cut (S24).
+	staged, err := v.stageCut(ctx, spec)
+	if err != nil || staged {
+		return result{path: v.rec.Spec.DevicePath(), err: err}
 	}
 
 	next := Record{Spec: *spec}
@@ -1026,6 +1086,13 @@ func (v *volume) put(ctx context.Context, spec *VolumeSpec) result {
 		}
 	}
 
+	err = v.stampWatch(&next.Spec)
+	if err != nil {
+		return result{err: err}
+	}
+
+	// The graph is on disk before the daemon is asked to follow it, so
+	// that a revive never opens an older one (5.2, C11).
 	err = v.sup.Store.Put(&next)
 	if err != nil {
 		return result{err: err}
@@ -1050,16 +1117,36 @@ func (v *volume) put(ctx context.Context, spec *VolumeSpec) result {
 	return result{path: v.rec.Spec.DevicePath()}
 }
 
+// refusePut refuses a put on a volume being torn down, and a smaller
+// virtual size.
+func (v *volume) refusePut(spec *VolumeSpec) error {
+	if v.rec.Teardown {
+		return ErrTearingDown
+	}
+
+	if v.known && spec.Size < v.rec.Spec.Size {
+		return errors.Wrapf(ErrShrink, "%d to %d", v.rec.Spec.Size, spec.Size)
+	}
+
+	return nil
+}
+
 // sameServe reports whether two specs serve the volume alike. The
 // allocation is only the seed of a growth loop that starts, and the
 // satellite sends a new one with nearly every request: a loop that runs
 // keeps its own state, and restarting it for that would only lose the
 // observation under way.
-func sameServe(a, b *VolumeSpec) bool {
-	x, y := *a, *b
-	x.Allocated, y.Allocated = 0, 0
+func sameServe(one, other *VolumeSpec) bool {
+	left, right := *one, *other
+	left.Allocated, right.Allocated = 0, 0
+	left.MergeAllocated, right.MergeAllocated = 0, 0
+	left.Generations, right.Generations = nil, nil
+	left.Cut, right.Cut = nil, nil
+	left.Merge, right.Merge = nil, nil
+	same := one.Same(&other.Spec)
+	left.Spec, right.Spec = daemon.Spec{}, daemon.Spec{}
 
-	return x == y
+	return same && reflect.DeepEqual(left, right)
 }
 
 // converge brings the volume one step towards what was asked for and
@@ -1097,6 +1184,8 @@ func (v *volume) converge(ctx context.Context) error {
 		}
 	}
 
+	v.followRecord(ctx)
+
 	if v.handle == nil {
 		err = v.startImage(ctx)
 		if errors.Is(err, ErrNoPermit) && v.exitedUnserved {
@@ -1119,6 +1208,8 @@ func (v *volume) converge(ctx context.Context) error {
 		v.ready = true
 		v.startWatcher(ctx)
 	}
+
+	v.serveMerge(ctx)
 
 	return v.note(nil)
 }
@@ -1230,6 +1321,7 @@ func (v *volume) startImage(ctx context.Context) error {
 	}
 
 	v.handle, v.disk, v.ready, v.started = handle, disk, false, time.Now()
+	v.startedGraph()
 	v.sup.logInfo("daemon started", "volume", name, "kind", "image", "restarts", v.restarts)
 
 	return nil
@@ -1268,7 +1360,7 @@ func (v *volume) room() error {
 		return errors.WithStack(err)
 	}
 
-	st, err := v.sup.Store.Watch(spec.Name)
+	st, err := v.watchState()
 	if err != nil {
 		return err
 	}
@@ -1316,18 +1408,18 @@ func (v *volume) prepare(ctx context.Context) error {
 	}
 
 	if size < spec.Size {
-		err = v.handle.QMP().BlockResize(ctx, daemon.NodeFormat, spec.Size)
+		err = v.handle.QMP().BlockResize(ctx, v.topFormat(), spec.Size)
 		if err != nil {
 			return errors.Wrapf(err, "qsd: resize the image of %s", spec.Name)
 		}
 	}
 
-	st, err := v.sup.Store.Watch(spec.Name)
+	st, err := v.watchState()
 	if err != nil {
 		return err
 	}
 
-	err = v.mapConsumer(ctx, st.Suspended)
+	err = v.mapConsumer(ctx, st.Suspended || v.sup.holds.snapshotHeld(spec.DMName))
 	if err != nil {
 		return err
 	}
@@ -1400,13 +1492,23 @@ func (v *volume) placeConsumer(ctx context.Context) (string, string, error) {
 
 	table := dm.LinearTable(devnum, spec.Size)
 
-	_, err = v.dm().Info(ctx, spec.DMName)
+	info, err := v.dm().Info(ctx, spec.DMName)
 	if errors.Is(err, dm.ErrNotFound) {
-		return table, "", errors.WithStack(v.dm().Create(ctx, spec.DMName, table))
+		err = v.dm().Create(ctx, spec.DMName, table)
+		if err != nil {
+			return "", "", errors.WithStack(err)
+		}
+
+		return table, "", v.claimConsumer(ctx, "")
 	}
 
 	if err != nil {
 		return "", "", errors.WithStack(err)
+	}
+
+	err = v.claimConsumer(ctx, info.UUID)
+	if err != nil {
+		return "", "", err
 	}
 
 	current, err := v.dm().Table(ctx, spec.DMName)
@@ -1415,6 +1517,22 @@ func (v *volume) placeConsumer(ctx context.Context) (string, string, error) {
 	}
 
 	return table, current, nil
+}
+
+// claimConsumer makes the consumer's device carry the volume's dm UUID.
+// A device without one gets it; one whose UUID names another LV is
+// refused, so a name that collides is never a shared device.
+func (v *volume) claimConsumer(ctx context.Context, current string) error {
+	spec := &v.rec.Spec
+
+	switch {
+	case spec.DMUUID == "" || current == spec.DMUUID:
+		return nil
+	case current != "":
+		return errors.Wrapf(ErrForeignDevice, "%s has uuid %s, want %s", spec.DMName, current, spec.DMUUID)
+	}
+
+	return errors.WithStack(v.dm().SetUUID(ctx, spec.DMName, spec.DMUUID))
 }
 
 // served reports whether a daemon runs behind the disk and answers what
@@ -1439,8 +1557,14 @@ func running(handle Handle) bool {
 
 // syncSuspend makes the device's state the recorded one: a suspend
 // survives the daemon and the supervisor in the kernel, and a device
-// that was recorded as held stays held (5.4).
-func (v *volume) syncSuspend(ctx context.Context, held bool) error {
+// that was recorded as held for growth stays held (5.4), as does one a
+// cut holds (S24).
+func (v *volume) syncSuspend(ctx context.Context, growth bool) error {
+	return v.sup.holds.sync(v.rec.Spec.DMName, growth, func(held bool) error { return v.applySuspend(ctx, held) })
+}
+
+// applySuspend suspends or resumes the device to match held.
+func (v *volume) applySuspend(ctx context.Context, held bool) error {
 	info, err := v.dm().Info(ctx, v.rec.Spec.DMName)
 	if err != nil {
 		return errors.WithStack(err)
@@ -1464,7 +1588,7 @@ func (v *volume) startWatcher(ctx context.Context) {
 
 	spec := v.rec.Spec
 
-	st, err := v.sup.Store.Watch(spec.Name)
+	st, err := v.watchState()
 	if err != nil {
 		v.sup.logf("read the watch state", "volume", spec.Name, "err", err)
 	}
@@ -1472,6 +1596,7 @@ func (v *volume) startWatcher(ctx context.Context) {
 	w := &Watcher{
 		Policy:     spec.Policy,
 		Monitor:    v.handle.QMP(),
+		Node:       v.topProtocol(),
 		LVSize:     func() (int64, error) { return v.sup.Host.DeviceBytes(spec.Image) },
 		Suspend:    v.suspendFunc(spec.DMName, v.handle),
 		Save:       func(st WatchState) error { return v.sup.Store.SaveWatch(spec.Name, &st) },
@@ -1479,7 +1604,10 @@ func (v *volume) startWatcher(ctx context.Context) {
 		FastPoll:   v.sup.FastPoll,
 		QMPTimeout: v.sup.QMPTimeout,
 	}
-	w.Seed(st, spec.Allocated)
+	w.Seed(&st, spec.Allocated)
+
+	// A device a former supervisor held for growth holds the job too.
+	v.jobs.set(jobHoldDevice, st.Suspended && (st.Image == "" || st.Image == spec.Image))
 
 	wctx, cancel := context.WithCancel(ctx)
 	events, unsubscribe := v.handle.Subscribe()
@@ -1508,15 +1636,26 @@ func (v *volume) startWatcher(ctx context.Context) {
 // instead of waiting for ever (Q5).
 func (v *volume) suspendFunc(dmName string, handle Handle) func(context.Context, bool) error {
 	return func(ctx context.Context, hold bool) error {
-		if hold {
-			if !running(handle) {
-				return errors.Wrapf(ErrUnserved, "%s: no hold", dmName)
-			}
-
-			return errors.WithStack(v.sup.servedBy(handle).Suspend(ctx, dmName))
+		if hold && !running(handle) {
+			return errors.Wrapf(ErrUnserved, "%s: no hold", dmName)
 		}
 
-		return errors.WithStack(v.sup.servedBy(handle).Resume(ctx, dmName))
+		// A merge job is not held by the device, which sits above the
+		// daemon: it is paused while the device is held for growth and
+		// resumed with it (docs/shared-lun-snapshots.md 8.2).
+		if hold {
+			v.holdJob(ctx, handle, jobHoldDevice, true)
+		}
+
+		err := v.sup.holds.set(ctx, v.sup.servedBy(handle), dmName, holdGrowth, hold)
+
+		// The watcher retries a hold that failed; the job follows the
+		// device's state, not the attempt.
+		if hold != (err == nil) {
+			v.holdJob(ctx, handle, jobHoldDevice, false)
+		}
+
+		return err
 	}
 }
 
@@ -1617,6 +1756,8 @@ func (v *volume) stop(ctx context.Context) error {
 				return errors.WithStack(err)
 			}
 		}
+
+		v.sup.holds.forget(spec.DMName)
 
 		err = v.dm().Remove(ctx, spec.DMName)
 		if err != nil {
@@ -2000,7 +2141,8 @@ func (v *volume) status(ctx context.Context) Status {
 	}
 	v.mu.Unlock()
 
-	st.Kind = rec.kind()
+	st.Kind, st.Graph, st.Cut, st.Merge = rec.kind(), orNoGraph(snap.graph), v.sup.cutOfRecord(&rec), snap.merge
+	st.Layers, st.Recorded = snap.base.growth(), rec.recorded()
 
 	if handle != nil {
 		select {
@@ -2017,6 +2159,9 @@ func (v *volume) status(ctx context.Context) Status {
 		watch = w.State()
 	} else {
 		watch, _ = v.sup.Store.Watch(spec.Name)
+		if watch.Image != "" && watch.Image != spec.Image {
+			watch = WatchState{}
+		}
 	}
 
 	st.LVSize, st.Highest, st.Requested, st.Suspended = watch.LVSize, watch.Highest, watch.Requested,
