@@ -22,6 +22,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -1948,5 +1949,172 @@ func TestOnlyARegisteredNodeStands(t *testing.T) {
 
 	if e.eligible(t.Context()) {
 		t.Fatal("a node without its key must not stand")
+	}
+}
+
+// docs/storage-pool-lost.md 4.2: before any member registered, the
+// coordinator records once the highest epoch of each blockstor-marked key
+// a re-initialised LU still carries; a key that is not blockstor's is not
+// counted.
+func TestTheKeysOfTheLUAreScannedOnce(t *testing.T) {
+	t.Parallel()
+
+	w := newPRWorld(t, nil)
+
+	for path, key := range map[string]uint64{
+		"old-1": reservation.Key(peer, 5), "old-2": reservation.Key(peer, 3), "old-3": 0x1234,
+	} {
+		dev, _ := w.target.Opener(path).Open("")
+
+		if err := dev.Register(0, key); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	mustPass(t, w)
+
+	scan := getSpace(t, w.cli).Status.Reservations.KeyScan
+	want := map[string]int64{reservation.FormatPrefix(peer): 5}
+
+	if !scan.Done || !maps.Equal(scan.MaxEpochByPrefix, want) {
+		t.Fatalf("scan %+v, want done with %v", scan, want)
+	}
+
+	dev, _ := w.target.Opener("old-4").Open("")
+	if err := dev.Register(0, reservation.Key(self, 9)); err != nil {
+		t.Fatal(err)
+	}
+
+	mustPass(t, w)
+
+	if scan := getSpace(t, w.cli).Status.Reservations.KeyScan; !maps.Equal(scan.MaxEpochByPrefix, want) {
+		t.Fatalf("the scan was taken again: %+v", scan)
+	}
+}
+
+// A space with a member registered before the scan existed is recorded
+// scanned with nothing found: its keys are its own.
+func TestARegisteredSpaceIsScannedEmpty(t *testing.T) {
+	t.Parallel()
+
+	w := newPRWorld(t, func(s *crdv1alpha1.SharedSpace) {
+		s.Status.Reservations = crdv1alpha1.SharedSpaceReservations{
+			State: crdv1alpha1.SharedSpaceReservationsEnabling,
+			Nodes: []crdv1alpha1.SharedSpaceNodeReservation{
+				{Node: peer, State: crdv1alpha1.SharedSpaceNodeRegistered, KeyEpoch: 1},
+			},
+		}
+	})
+
+	dev, _ := w.target.Opener(peer).Open("")
+	if err := dev.Register(0, reservation.Key(peer, 1)); err != nil {
+		t.Fatal(err)
+	}
+
+	mustPass(t, w)
+
+	if scan := getSpace(t, w.cli).Status.Reservations.KeyScan; !scan.Done || len(scan.MaxEpochByPrefix) != 0 {
+		t.Fatalf("scan %+v, want done with nothing", scan)
+	}
+}
+
+// keysDevice answers ReadKeys with keys in the order given, as a target
+// may list them.
+type keysDevice struct {
+	reservation.Device
+
+	keys []uint64
+}
+
+func (d keysDevice) ReadKeys() ([]uint64, error) { return d.keys, nil }
+
+// The highest epoch of a prefix is kept whatever the order the target
+// lists the keys in.
+func TestTheScanKeepsTheHighestEpoch(t *testing.T) {
+	t.Parallel()
+
+	w := newPRWorld(t, nil)
+	space := getSpace(t, w.cli)
+
+	w.coord.scanKeys(t.Context(), keysDevice{keys: []uint64{reservation.Key(peer, 5), reservation.Key(peer, 3)}}, &space)
+
+	got := getSpace(t, w.cli).Status.Reservations.KeyScan.MaxEpochByPrefix[reservation.FormatPrefix(peer)]
+	if got != 5 {
+		t.Fatalf("epoch %d, want 5", got)
+	}
+}
+
+// A scan recorded is not read again: the LU's keys are then the space's
+// own.
+func TestARecordedScanReadsNothing(t *testing.T) {
+	t.Parallel()
+
+	w := newPRWorld(t, func(s *crdv1alpha1.SharedSpace) {
+		s.Status.Reservations.KeyScan = crdv1alpha1.SharedSpaceKeyScan{Done: true}
+	})
+	space := getSpace(t, w.cli)
+	dev := &countingDevice{}
+
+	w.coord.scanKeys(t.Context(), dev, &space)
+
+	if dev.reads != 0 {
+		t.Fatalf("a recorded scan read the keys %d times", dev.reads)
+	}
+}
+
+type countingDevice struct {
+	reservation.Device
+
+	reads int
+}
+
+func (d *countingDevice) ReadKeys() ([]uint64, error) {
+	d.reads++
+
+	return nil, nil
+}
+
+// A key at the last epoch leaves no epoch above it: the space reports
+// KeyEpochExhausted and is not probed until an operator cleared the
+// LU's keys; the next scan then records what is left.
+func TestAKeyAtTheLastEpochHoldsTheSpace(t *testing.T) {
+	t.Parallel()
+
+	w := newPRWorld(t, nil)
+	stale, _ := w.target.Opener("old").Open("")
+
+	if err := stale.Register(0, reservation.Key(peer, reservation.MaxEpoch)); err != nil {
+		t.Fatal(err)
+	}
+
+	mustPass(t, w)
+	mustPass(t, w)
+
+	space := getSpace(t, w.cli)
+	cond := meta.FindStatusCondition(space.Status.Conditions, crdv1alpha1.SharedSpaceConditionReservations)
+
+	if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != ReasonKeyEpochExhausted ||
+		!strings.Contains(cond.Message, reservation.FormatPrefix(peer)) {
+		t.Fatalf("condition %+v", cond)
+	}
+
+	if space.Status.Reservations.State != "" {
+		t.Fatalf("the space was probed over an exhausted key: %q", space.Status.Reservations.State)
+	}
+
+	// The operator clears the LU's keys.
+	if err := stale.Clear(reservation.Key(peer, reservation.MaxEpoch)); err != nil {
+		t.Fatal(err)
+	}
+
+	mustPass(t, w)
+
+	space = getSpace(t, w.cli)
+	if scan := space.Status.Reservations.KeyScan; !scan.Done || len(scan.MaxEpochByPrefix) != 0 {
+		t.Fatalf("scan after the clear %+v", scan)
+	}
+
+	if space.Status.Reservations.State != crdv1alpha1.SharedSpaceReservationsEnabling {
+		t.Fatalf("state after the clear %q", space.Status.Reservations.State)
 	}
 }

@@ -25,6 +25,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/go-logr/logr"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -48,6 +49,15 @@ var (
 	ErrSharedVGInvalid = errors.New("a shared pool names a volume group, without a thin pool")
 	// ErrNoSharedStore: the store does not keep shared objects.
 	ErrNoSharedStore = errors.New("this store does not keep shared spaces")
+	// ErrSharedSpaceLost refuses a pool of a space whose storage was
+	// declared lost (docs/storage-pool-lost.md 4.2): a new LUN is a new
+	// space.
+	ErrSharedSpaceLost = errors.New("the shared space was declared lost; create the pool with a new shared_space id")
+	// ErrLostLeftovers refuses a new space whose volume group has the
+	// name of a lost space's while nodes still report devices of it
+	// (docs/storage-pool-lost.md 4.2): the new space's devices would
+	// collide with them or be taken for them.
+	ErrLostLeftovers = errors.New("nodes still have devices of a lost shared space with this volume group name")
 	// ErrSharedSpaceRemoving: the space is being removed, its last pool
 	// gone (docs/shared-lun.md D61); a pool is created again once it is
 	// gone, and adopts the volume group anew.
@@ -87,7 +97,7 @@ func RegisterSharedPool(ctx context.Context, st Store, node *apiv1.Node, pool *a
 		return fmt.Errorf("%w: %s on %s", ErrSharedKindNotServed, pool.ProviderKind, node.Name)
 	}
 
-	err = ensureSharedSpace(ctx, shared, node.Name, pool.SharedSpaceID, vgName, beforeAdopt)
+	err = ensureSharedSpace(ctx, st, shared, node.Name, pool.SharedSpaceID, vgName, beforeAdopt)
 	if err != nil {
 		return err
 	}
@@ -120,9 +130,13 @@ func RegisterSharedPool(ctx context.Context, st Store, node *apiv1.Node, pool *a
 
 // ensureSharedSpace checks that the space exists with the pool's volume
 // group, or creates it for adoption from node.
-func ensureSharedSpace(ctx context.Context, shared SharedStore, node, spaceID, vgName string, beforeAdopt func() error) error {
+func ensureSharedSpace(ctx context.Context, st Store, shared SharedStore, node, spaceID, vgName string, beforeAdopt func() error) error {
 	space, err := shared.SharedSpaces().Get(ctx, spaceID)
 	if err == nil {
+		if space.Spec.Lost != nil {
+			return fmt.Errorf("%w: %s, at %s", ErrSharedSpaceLost, spaceID, space.Spec.Lost.At.UTC().Format(time.RFC3339))
+		}
+
 		if !space.DeletionTimestamp.IsZero() {
 			return fmt.Errorf("%w: %s", ErrSharedSpaceRemoving, spaceID)
 		}
@@ -136,6 +150,11 @@ func ensureSharedSpace(ctx context.Context, shared SharedStore, node, spaceID, v
 
 	if !errors.Is(err, ErrNotFound) {
 		return fmt.Errorf("get shared space %s: %w", spaceID, err)
+	}
+
+	err = refuseLostLeftovers(ctx, st, shared, vgName)
+	if err != nil {
+		return err
 	}
 
 	err = refuseRemovingVG(ctx, shared, vgName)
@@ -158,11 +177,89 @@ func ensureSharedSpace(ctx context.Context, shared SharedStore, node, spaceID, v
 	})
 	if errors.Is(err, ErrAlreadyExists) {
 		// Another door won the race; its space decides.
-		return ensureSharedSpace(ctx, shared, node, spaceID, vgName, nil)
+		return ensureSharedSpace(ctx, st, shared, node, spaceID, vgName, nil)
 	}
 
 	if err != nil {
 		return fmt.Errorf("create shared space %s for adoption: %w", spaceID, err)
+	}
+
+	return nil
+}
+
+// refuseLostLeftovers refuses a new space with vgName while a lost space
+// of that volume group name has nodes that report devices of it.
+func refuseLostLeftovers(ctx context.Context, st Store, shared SharedStore, vgName string) error {
+	spaces, err := shared.SharedSpaces().List(ctx)
+	if err != nil {
+		return fmt.Errorf("list shared spaces: %w", err)
+	}
+
+	for i := range spaces {
+		space := &spaces[i]
+		if space.Spec.Lost == nil || space.Spec.VGName != vgName || len(space.Status.LostLeftovers) == 0 {
+			continue
+		}
+
+		nodes, err := leftoverNodes(ctx, st, space)
+		if err != nil {
+			return err
+		}
+
+		if len(nodes) > 0 {
+			return fmt.Errorf("%w: %s on %s", ErrLostLeftovers, space.Name, strings.Join(nodes, ", "))
+		}
+	}
+
+	return nil
+}
+
+// leftoverNodes are the nodes of space's leftover entries that still
+// exist: a node removed without `node lost` blocks nothing either.
+func leftoverNodes(ctx context.Context, st Store, space *crdv1alpha1.SharedSpace) ([]string, error) {
+	var nodes []string
+
+	for _, left := range space.Status.LostLeftovers {
+		_, err := st.Nodes().Get(ctx, left.Node)
+		if errors.Is(err, ErrNotFound) {
+			continue
+		}
+
+		if err != nil {
+			return nil, fmt.Errorf("get node %s: %w", left.Node, err)
+		}
+
+		nodes = append(nodes, left.Node)
+	}
+
+	return nodes, nil
+}
+
+// DropLostLeftovers removes node's entries from the leftovers of the lost
+// spaces: a node declared lost has nothing left to report.
+func DropLostLeftovers(ctx context.Context, st Store, node string) error {
+	shared, ok := st.(SharedStore)
+	if !ok {
+		return nil
+	}
+
+	spaces, err := shared.SharedSpaces().List(ctx)
+	if err != nil {
+		return fmt.Errorf("list shared spaces: %w", err)
+	}
+
+	for i := range spaces {
+		mine := func(left crdv1alpha1.SharedSpaceLeftover) bool { return naming.Same(left.Node, node) }
+		if !slices.ContainsFunc(spaces[i].Status.LostLeftovers, mine) {
+			continue
+		}
+
+		err = shared.SharedSpaces().PatchStatus(ctx, spaces[i].Name, func(status *crdv1alpha1.SharedSpaceStatus) {
+			status.LostLeftovers = slices.DeleteFunc(status.LostLeftovers, mine)
+		})
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			return fmt.Errorf("drop the leftovers of %s on shared space %s: %w", node, spaces[i].Name, err)
+		}
 	}
 
 	return nil

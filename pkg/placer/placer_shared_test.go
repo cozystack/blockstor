@@ -20,6 +20,7 @@ package placer_test
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -27,6 +28,7 @@ import (
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/placer"
+	"github.com/cozystack/blockstor/pkg/sharedlun/thin"
 	"github.com/cozystack/blockstor/pkg/store"
 )
 
@@ -513,6 +515,46 @@ func TestPlaceQcow2NeedsOnlyItsInitialAllocation(t *testing.T) {
 			t.Errorf("%s: placed %d: %v", name, placed, err)
 		case !tc.placed && err == nil:
 			t.Errorf("%s: placed %d on %v", name, placed, replicaNodes(t, st, "pvc-1"))
+		}
+	}
+}
+
+// A qcow2 volume that does not fit because of the LV it starts with is
+// refused with that LV's size, not its virtual size, and with the reason:
+// a 128 MiB volume needs more than the 508 MiB a small space has, since
+// its cap keeps suspendBelowMiB of headroom (docs/shared-lun-qcow2.md
+// 4.2, 4.3). A raw volume's shortfall is its own size.
+func TestAQcow2ShortfallNamesTheInitialLV(t *testing.T) {
+	t.Parallel()
+
+	const virtual = 131072
+
+	for name, tc := range map[string]struct {
+		kind  string
+		free  int64
+		qcow2 bool
+	}{
+		"qcow2": {kind: apiv1.StoragePoolKindSharedLVMQcow2, free: 520192, qcow2: true},
+		"raw":   {kind: apiv1.StoragePoolKindSharedLVM, free: 65536},
+	} {
+		st := store.NewInMemory()
+		seedQcow2Space(t, st, tc.kind, tc.free, tc.free, virtual)
+
+		_, _, err := placer.New(st).Place(t.Context(), "pvc-1", &apiv1.AutoSelectFilter{PlaceCount: 2, StoragePool: "san"})
+
+		var capErr *placer.CapacityShortfallError
+		if !errors.As(err, &capErr) {
+			t.Fatalf("%s: got %v", name, err)
+		}
+
+		initial, _ := thin.Sizes(&crdv1alpha1.SharedSpaceQcow2{}, 4<<10, virtual)
+
+		switch {
+		case tc.qcow2 && (capErr.RequiredKib != initial || capErr.VirtualKib != virtual || capErr.MaxFreeKib != tc.free ||
+			!strings.Contains(capErr.Error(), "a qcow2 volume of 131072 KiB starts with an LV of")):
+			t.Errorf("%s: %+v %q, want the initial LV of %d KiB", name, capErr, capErr.Error(), initial)
+		case !tc.qcow2 && (capErr.RequiredKib != virtual || capErr.VirtualKib != 0 || capErr.Qcow2Reason() != ""):
+			t.Errorf("%s: %+v", name, capErr)
 		}
 	}
 }

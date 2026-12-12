@@ -327,7 +327,7 @@ The conditions are `ImageFull`, `ExtendFailed` and `Contended` on the `SharedVol
 | `Resource.status.shared[].allocatedKib` | how far into the LV the image has written | the writer's satellite, from the supervisor |
 | `Resource.status.volumes[].allocatedKib` | the LV's size, served as `allocated_size_kib` | the writer's satellite |
 
-The initial size is `min(cap, extendBelowMiB + minExtendStepMiB)`, 4.5 GiB with the defaults. vdsm starts a new disk at one chunk, 2.5 GiB, and asks for the next chunk after 512 MiB of writes; this start leaves a full step before the first request. A volume whose cap is below that is fully allocated from the start and never grows.
+The initial size is `min(cap, extendBelowMiB + minExtendStepMiB)`, 4.5 GiB with the defaults. vdsm starts a new disk at one chunk, 2.5 GiB, and asks for the next chunk after 512 MiB of writes; this start leaves a full step before the first request. A volume whose cap is below that is fully allocated from the start and never grows. The first LV is never below `suspendBelowMiB`, which the cap keeps as headroom (4.3), so a volume group smaller than the first LV of a one-extent volume, about 1 GiB with the defaults, holds no qcow2 volume at all. The policy is not shrunk to fit: below `suspendBelowMiB` a write could fail instead of pausing (7.4). The coordinator sets the condition `Qcow2PolicyFits` false with reason `PolicyLargerThanSpace` on such a space that has a qcow2 pool, with a Warning Event naming both sizes, and the placer's refusal of a qcow2 volume names the LV it would start with instead of its virtual size. The way out is a larger LUN or a lower `suspendBelowMiB`, which must still exceed what the device's queues can hold in flight.
 
 ### 4.3 The cap
 

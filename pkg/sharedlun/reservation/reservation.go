@@ -237,5 +237,38 @@ func FormatKey(key uint64) string {
 // FormatPrefix is the part of node's keys every epoch shares, blockstor's
 // marker and the node's hash, as logs show it.
 func FormatPrefix(node string) string {
-	return FormatKey(Key(node, 0) >> bits.Len64(MaxEpoch))
+	return KeyPrefix(Key(node, 0))
+}
+
+// KeyPrefix is the part of key every epoch shares, as FormatPrefix
+// prints it.
+func KeyPrefix(key uint64) string {
+	return FormatKey(key >> bits.Len64(MaxEpoch))
+}
+
+// EpochsExhausted names the prefixes a scan found a key of at MaxEpoch:
+// no member of those prefixes can be given an epoch above it, so no
+// member registers until the key is cleared from the LU
+// (docs/storage-pool-lost.md 4.2).
+func EpochsExhausted(maxEpochByPrefix map[string]int64) []string {
+	var out []string
+
+	for prefix, epoch := range maxEpochByPrefix {
+		if epoch >= MaxEpoch {
+			out = append(out, prefix)
+		}
+	}
+
+	slices.Sort(out)
+
+	return out
+}
+
+// EpochFloor is the highest epoch of node's key a LU carried before the
+// space registered any (docs/storage-pool-lost.md 4.2); found false when
+// it carried none.
+func EpochFloor(maxEpochByPrefix map[string]int64, node string) (int64, bool) {
+	floor, found := maxEpochByPrefix[FormatPrefix(node)]
+
+	return floor, found
 }

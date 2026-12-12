@@ -170,6 +170,15 @@ type Config struct {
 	// wires vg.SysfsDevices over Exec.
 	SharedDevices member.Devices
 
+	// ProbeHost lists what a probe of a pool's backing reads of the host
+	// (docs/storage-pool-lost.md 4.4); nil means dmsetup, losetup and
+	// /dev/zvol over Exec. Tests set it.
+	ProbeHost satellite.HostView
+
+	// KernelStatus reads the DRBD disk states a probe checks; nil means
+	// drbdsetup over Exec. Tests set it.
+	KernelStatus KernelStatusReader
+
 	// QSDStateDir is the state directory of the node's blockstor-qsd
 	// pod: its socket and the permit files (docs/shared-lun-qcow2.md
 	// 5.3). Empty means qcow2 volumes are neither created nor served on
@@ -184,6 +193,10 @@ type Config struct {
 	// SharedCheckWait bounds the pool pass's check of a shared pool
 	// (member.PoolChecks); zero means member.CheckPoolWait. Tests set it.
 	SharedCheckWait time.Duration
+
+	// ProbeWait bounds the probe of a pool's backing for `sp lost`;
+	// zero means the package's ProbeWait. Tests set it.
+	ProbeWait time.Duration
 }
 
 // QSDVisibility is the qsd pod's GET /v1/health and GET /v1/visibility.

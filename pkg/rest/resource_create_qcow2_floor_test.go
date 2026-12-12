@@ -20,7 +20,9 @@ package rest
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
+	"strings"
 	"testing"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -42,11 +44,13 @@ func TestResourceCreateOnAQcow2PoolNeedsOnlyItsInitialAllocation(t *testing.T) {
 		free    int64
 		ratio   string
 		refused bool
+		reason  string
 	}{
 		"qcow2 under a ratio that allows it": {kind: apiv1.StoragePoolKindSharedLVMQcow2, free: 8 * gib, ratio: "200"},
 		"qcow2 under the default ratio":      {kind: apiv1.StoragePoolKindSharedLVMQcow2, free: 8 * gib, refused: true},
 		"qcow2 without its initial allocation free": {
 			kind: apiv1.StoragePoolKindSharedLVMQcow2, free: 1 << 10, ratio: "2000000", refused: true,
+			reason: "Because a qcow2 volume of 1073741824 KiB starts with an LV of",
 		},
 		"raw shared": {kind: apiv1.StoragePoolKindSharedLVM, free: 8 * gib, ratio: "200", refused: true},
 	} {
@@ -101,12 +105,17 @@ func TestResourceCreateOnAQcow2PoolNeedsOnlyItsInitialAllocation(t *testing.T) {
 		})
 
 		resp := httpPost(t, base+"/v1/resource-definitions/pvc-1/resources/n1", body)
+		answer, _ := io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
 
 		stop()
 
 		if refused := resp.StatusCode == http.StatusConflict; refused != tc.refused {
 			t.Errorf("%s: status %d, want refused %v", name, resp.StatusCode, tc.refused)
+		}
+
+		if tc.reason != "" && !strings.Contains(string(answer), tc.reason) {
+			t.Errorf("%s: the refusal does not name the initial LV: %s", name, answer)
 		}
 	}
 }
