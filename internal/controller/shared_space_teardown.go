@@ -63,6 +63,11 @@ const (
 	teardownAction            = "RemoveSharedSpace"
 )
 
+// The removal of a space deletes its coordinator's Lease in the
+// controller's namespace (D61); the leader-election Role is not bound on a
+// deployment that runs without leader election.
+// +kubebuilder:rbac:groups=coordination.k8s.io,resources=leases,verbs=delete,namespace=system
+
 // ensureFinalizer adds the finalizer of D61 to a space that lacks it, so
 // that its removal waits for its members.
 func (r *FenceReconciler) ensureFinalizer(ctx context.Context, space *blockstoriov1alpha1.SharedSpace) error {
