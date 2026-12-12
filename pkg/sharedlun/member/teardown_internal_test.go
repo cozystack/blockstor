@@ -354,20 +354,85 @@ func TestJanitorRemovesTheCopiesOfAGoneSpace(t *testing.T) {
 	t.Parallel()
 
 	w := newTeardownWorld(t, nil)
-	gone := filepath.Join(w.runner.BackupDir, "san-gone")
-
-	err := os.MkdirAll(gone, 0o700)
-	if err != nil {
-		t.Fatal(err)
-	}
+	gone := writeDir(t, filepath.Join(w.runner.BackupDir, "san-gone"), "vg-3.vg", "pending")
 
 	w.runner.janitor(t.Context(), map[string]bool{})
 
-	if _, err = os.Stat(gone); !os.IsNotExist(err) {
+	if _, err := os.Stat(gone); !os.IsNotExist(err) {
 		t.Fatal("the copies of a gone space must go")
 	}
 
 	if w.recordsGone(t) {
 		t.Fatal("the copies of an existing space must stay")
 	}
+}
+
+// D61, stand run 3: the janitor removes only what it can tell is
+// blockstor's record of a space that is gone. An operator's renamed
+// backup of a copy directory (lio-a.old-20261204), a directory that holds
+// files blockstor does not write, a marked directory renamed by hand and
+// an empty one are left alone; a stale space directory, with the marker
+// or written before it, goes. The directory of a space this node serves
+// gets the marker.
+func TestJanitorLeavesDirectoriesThatAreNotBlockstors(t *testing.T) {
+	t.Parallel()
+
+	w := newTeardownWorld(t, nil)
+	root := w.runner.BackupDir
+
+	keepDirs := []string{
+		writeDir(t, filepath.Join(root, "lio-a.old-20261204"), "vg-12.vg", "vg-13.vg"),
+		writeDir(t, filepath.Join(root, "lio-b-notes"), "vg-1.vg", "README"),
+		writeDir(t, filepath.Join(root, "empty")),
+		writeDir(t, filepath.Join(root, "lio-x-copy"), "vg-1.vg"),
+	}
+
+	err := coordinator.MarkRecordDir(keepDirs[3], "lio-x")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	legacy := writeDir(t, filepath.Join(root, "lio-c"), "vg-4.vg", "pending")
+	marked := writeDir(t, filepath.Join(root, "lio-d.v2"), "vg-9.vg")
+
+	err = coordinator.MarkRecordDir(marked, "lio-d.v2")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	w.runner.janitor(t.Context(), map[string]bool{"san-a": true})
+
+	for _, dir := range keepDirs {
+		if _, err = os.Stat(dir); err != nil {
+			t.Errorf("%s is not blockstor's and must stay: %v", filepath.Base(dir), err)
+		}
+	}
+
+	for _, dir := range []string{legacy, marked} {
+		if _, err = os.Stat(dir); !os.IsNotExist(err) {
+			t.Errorf("the copies of gone space %s must go", filepath.Base(dir))
+		}
+	}
+
+	if id, ok := coordinator.RecordDirID(w.dir); !ok || id != "san-a" {
+		t.Errorf("the directory of a live space must get the marker, got %q %v", id, ok)
+	}
+}
+
+func writeDir(t *testing.T, dir string, files ...string) string {
+	t.Helper()
+
+	err := os.MkdirAll(dir, 0o700)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, f := range files {
+		err = os.WriteFile(filepath.Join(dir, f), []byte("x\n"), 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	return dir
 }

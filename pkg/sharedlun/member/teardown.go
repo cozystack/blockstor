@@ -30,6 +30,7 @@ import (
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
@@ -460,9 +461,13 @@ func clip(s string) string {
 
 // janitor removes the metadata copies of spaces that are gone, at most
 // every JanitorInterval: a node that was offline while its space was
-// removed (D61) still has them. A directory is removed only when a direct
+// removed (D61) still has them. It removes only a directory it can tell
+// is blockstor's record of a space (ownRecords), and only when a direct
 // read finds no space of its name: the copies of a live space are the
 // source of a restore (5.2), and a cache that has not synced lists none.
+// Anything else under the root, such as an operator's renamed copy, is
+// left alone and logged once. The directories of the spaces in keep get
+// the marker, so that those written before it are told apart later.
 func (r *Runner) janitor(ctx context.Context, keep map[string]bool) {
 	now := r.clock()
 
@@ -489,7 +494,22 @@ func (r *Runner) janitor(ctx context.Context, keep map[string]bool) {
 	}
 
 	for _, entry := range entries {
-		if !entry.IsDir() || keep[entry.Name()] {
+		if !entry.IsDir() {
+			continue
+		}
+
+		dir := filepath.Join(root, entry.Name())
+
+		if keep[entry.Name()] {
+			r.markLive(dir, entry.Name())
+
+			continue
+		}
+
+		why := ownRecords(dir, entry.Name())
+		if why != "" {
+			r.leaveAlone(entry.Name(), why)
+
 			continue
 		}
 
@@ -500,7 +520,7 @@ func (r *Runner) janitor(ctx context.Context, keep map[string]bool) {
 			continue
 		}
 
-		err = os.RemoveAll(filepath.Join(root, entry.Name()))
+		err = os.RemoveAll(dir)
 		if err != nil {
 			r.Log.Info("remove the metadata copies of a removed shared space", "space", entry.Name(), "err", err)
 
@@ -508,5 +528,65 @@ func (r *Runner) janitor(ctx context.Context, keep map[string]bool) {
 		}
 
 		r.Log.Info("removed the metadata copies of a shared space that is gone", "space", entry.Name())
+	}
+}
+
+// ownRecords answers why dir, under the backup root, is not blockstor's
+// record of the space name, or "" when it is. A directory with the marker
+// is when the marker names name; one written before the marker existed
+// is when name is a space id with no dot (a DNS-1123 label, which an
+// operator's name.old or name.bak is not). Either way it holds only the
+// files the coordinator writes, and at least one.
+func ownRecords(dir, name string) string {
+	id, marked := coordinator.RecordDirID(dir)
+
+	switch {
+	case marked && id != name:
+		return "its marker names the shared space " + id
+	case !marked && len(validation.IsDNS1123Label(name)) > 0:
+		return "it has no marker and its name is not a shared space id blockstor writes"
+	}
+
+	n, err := coordinator.OnlyRecords(dir)
+	if err != nil {
+		return err.Error()
+	}
+
+	if n == 0 {
+		return "it is empty"
+	}
+
+	return ""
+}
+
+// markLive writes the marker into the directory of a space this node
+// serves, when it lacks one.
+func (r *Runner) markLive(dir, spaceID string) {
+	if _, ok := coordinator.RecordDirID(dir); ok {
+		return
+	}
+
+	err := coordinator.MarkRecordDir(dir, spaceID)
+	if err != nil {
+		r.Log.Info("mark the metadata copies of the shared space", "space", spaceID, "err", err)
+	}
+}
+
+// leaveAlone logs, once per name, a directory under the backup root the
+// janitor does not remove.
+func (r *Runner) leaveAlone(name, why string) {
+	r.mu.Lock()
+
+	if r.janitorLeft == nil {
+		r.janitorLeft = map[string]bool{}
+	}
+
+	logged := r.janitorLeft[name]
+	r.janitorLeft[name] = true
+	r.mu.Unlock()
+
+	if !logged {
+		r.Log.Info("a directory under the metadata copy root is not blockstor's record of a shared space; "+
+			"it is left alone", "dir", name, "why", why)
 	}
 }

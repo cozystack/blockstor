@@ -594,7 +594,8 @@ func TestNoWriteWithoutDeadline(t *testing.T) {
 	}
 }
 
-// 5.2: a copy per write under <dir>/<id>/vg-<seqno>.vg, the newest Keep.
+// 5.2: a copy per write under <dir>/<id>/vg-<seqno>.vg, the newest Keep,
+// and the marker of the directory (D61).
 func TestMetadataCopies(t *testing.T) {
 	t.Parallel()
 
@@ -609,9 +610,23 @@ func TestMetadataCopies(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	copies := 0
+
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), "vg-") {
+			copies++
+		}
+	}
+
 	newest := filepath.Join(c.cfg.BackupDir, spaceID, "vg-"+strconv.FormatInt(lvm.Seqno, 10)+".vg")
-	if len(entries) != c.cfg.Keep {
-		t.Fatalf("%d copies, want %d", len(entries), c.cfg.Keep)
+	if copies != c.cfg.Keep {
+		t.Fatalf("%d copies, want %d", copies, c.cfg.Keep)
+	}
+
+	// D61: the directory carries the marker that tells it from anything
+	// else kept under the root.
+	if id, ok := RecordDirID(filepath.Join(c.cfg.BackupDir, spaceID)); !ok || id != spaceID {
+		t.Fatalf("marker %q %v, want %s", id, ok, spaceID)
 	}
 
 	text, err := os.ReadFile(newest)
