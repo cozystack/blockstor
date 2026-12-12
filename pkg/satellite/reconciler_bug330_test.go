@@ -95,7 +95,7 @@ func TestBug330ToggleDisklessIssuesDrbdadmDetach(t *testing.T) {
 	// the lvs probe before DeleteVolume is dispatched; we leave the
 	// thin LVM provider wired so the satellite's diskless-cleanup
 	// path is exercised against a realistic command stream.
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-bug330_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-bug330_00000",
 		storage.FakeResponse{Stdout: []byte("pvc-bug330_00000\n")})
 
 	thin := lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "tp"}, fx)

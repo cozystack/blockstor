@@ -39,9 +39,9 @@ func TestApplyLUKSOverAPlaintextVolumeIsRefused(t *testing.T) {
 	const dev = "/dev/vg/pvc-plain_00000"
 
 	fx := storage.NewFakeExec()
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-plain_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-plain_00000",
 		storage.FakeResponse{Stdout: []byte("pvc-plain_00000\n")})
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-plain_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-plain_00000",
 		storage.FakeResponse{Stdout: []byte(dev + "|1048576\n")})
 	fx.Expect("cryptsetup isLuks "+dev, storage.FakeResponse{Err: errNotALUKSDevice})
 	fx.Expect("blkid -p -o export "+dev, storage.FakeResponse{Stdout: []byte("DEVNAME=" + dev + "\nTYPE=drbd\n")})

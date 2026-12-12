@@ -20,6 +20,7 @@ package controllers
 
 import (
 	"context"
+	"time"
 
 	"github.com/go-logr/logr"
 )
@@ -41,4 +42,10 @@ func ScanOnceForTest(ctx context.Context, p *PhysicalDeviceDiscoveryRunnable, lo
 // loop's error-logging path.
 func DiscoveryTickForTest(ctx context.Context, d *DiscoveredStorageRunnable, logger logr.Logger) error {
 	return d.tick(ctx, logger)
+}
+
+// SetHeartbeatAfterForTest replaces the heartbeat's wait between stamps,
+// so a test steps the loop by hand.
+func SetHeartbeatAfterForTest(h *HeartbeatRunnable, after func(time.Duration) <-chan time.Time) {
+	h.after = after
 }

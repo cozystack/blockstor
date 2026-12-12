@@ -1,0 +1,194 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/*
+Copyright 2026 Cozystack contributors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controllers
+
+import (
+	"context"
+	"slices"
+	"time"
+
+	"github.com/cockroachdb/errors"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/manager"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+
+	blockstoriov1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
+	"github.com/cozystack/blockstor/pkg/naming"
+	"github.com/cozystack/blockstor/pkg/sharedlun/attacher"
+	"github.com/cozystack/blockstor/pkg/sharedlun/member"
+)
+
+// sharedSweepInterval is how often the satellite looks for mappings of
+// its shared spaces' LVs that nothing accounts for (D23).
+const sharedSweepInterval = 30 * time.Second
+
+// sharedAttacher is the attach side of this node for the shared pools.
+func sharedAttacher(cli client.Client, cfg *Config) *attacher.Attacher {
+	reader := cfg.APIReader
+	if reader == nil {
+		reader = cli
+	}
+
+	return &attacher.Attacher{
+		Node: cfg.NodeName, Client: cli, Reader: reader, LVM: cfg.SharedLVM, Devices: cfg.SharedDevices,
+		Exec: sharedExec(cfg), Log: log.Log.WithName("shared-attach"),
+	}
+}
+
+// sharedExec is the runner the attacher formats with; nil, and no
+// format, when the satellite has none.
+func sharedExec(cfg *Config) attacher.Runner {
+	if cfg.Exec == nil {
+		return nil
+	}
+
+	return cfg.Exec
+}
+
+// sharedPoolOf reports whether res is placed in a pool of a shared kind on
+// this node. A replica of a shared pool never goes through the DRBD and
+// local-storage apply chain: its mapping is the attacher's alone.
+func (r *ResourceReconciler) sharedPoolOf(ctx context.Context, res *blockstoriov1alpha1.Resource) (bool, error) {
+	if res.Spec.StoragePool == "" {
+		return false, nil
+	}
+
+	var pools blockstoriov1alpha1.StoragePoolList
+
+	err := r.List(ctx, &pools)
+	if err != nil {
+		return false, errors.Wrap(err, "list storage pools")
+	}
+
+	return slices.ContainsFunc(pools.Items, func(p blockstoriov1alpha1.StoragePool) bool {
+		return naming.Same(p.Spec.NodeName, r.Config.NodeName) && naming.Same(p.Spec.PoolName, res.Spec.StoragePool) &&
+			apiv1.IsSharedPoolKind(p.Spec.ProviderKind)
+	}), nil
+}
+
+// reconcileShared syncs a live replica of a shared pool and looks again
+// after attacher.Poll, since the open count and the LV size change
+// without any object changing.
+func (r *ResourceReconciler) reconcileShared(ctx context.Context, res *blockstoriov1alpha1.Resource) (ctrl.Result, error) {
+	_, err := sharedAttacher(r.Client, &r.Config).Sync(ctx, res)
+	if err != nil {
+		return ctrl.Result{}, errors.Wrapf(err, "attach %s", res.Name)
+	}
+
+	return ctrl.Result{RequeueAfter: attacher.Poll}, nil
+}
+
+// deleteShared lets a replica of a shared pool go once nothing of it is
+// mapped and its node is in no volume's attach.nodes or attach.releasing:
+// the controller drains a release on the report this replica carries, so
+// the replica stays until it has. The LV stays: it goes only with its
+// SharedVolume (D12).
+func (r *ResourceReconciler) deleteShared(ctx context.Context, res *blockstoriov1alpha1.Resource) (ctrl.Result, error) {
+	result, err := sharedAttacher(r.Client, &r.Config).Sync(ctx, res)
+	if err != nil {
+		return ctrl.Result{}, errors.Wrapf(err, "detach %s", res.Name)
+	}
+
+	if !result.Released {
+		return ctrl.Result{RequeueAfter: attacher.Poll}, nil
+	}
+
+	if !slices.Contains(res.Finalizers, SatelliteResourceFinalizer) {
+		return ctrl.Result{}, nil
+	}
+
+	res.Finalizers = slices.DeleteFunc(res.Finalizers, func(f string) bool { return f == SatelliteResourceFinalizer })
+
+	err = r.Update(ctx, res)
+	if err != nil {
+		return ctrl.Result{}, errors.Wrap(err, "remove finalizer")
+	}
+
+	return ctrl.Result{}, nil
+}
+
+// enqueueForSharedVolume maps a SharedVolume to this node's replica of
+// its definition: a change of attach is what the node acts on.
+func (r *ResourceReconciler) enqueueForSharedVolume(_ context.Context, obj client.Object) []reconcile.Request {
+	vol, ok := obj.(*blockstoriov1alpha1.SharedVolume)
+	if !ok {
+		return nil
+	}
+
+	return []reconcile.Request{{
+		NamespacedName: client.ObjectKey{Name: naming.Key(vol.Spec.ResourceDefinition + "." + r.Config.NodeName)},
+	}}
+}
+
+// addSharedSweep registers the orphan sweep of D23. Runnables start once
+// the caches synced; every kill rests on a direct read on top of that.
+func addSharedSweep(mgr manager.Manager, cfg *Config, swept *member.Swept) error {
+	att := sharedAttacher(mgr.GetClient(), cfg)
+	logger := log.Log.WithName("shared-sweep")
+
+	sweep := func(ctx context.Context) {
+		var pools blockstoriov1alpha1.StoragePoolList
+
+		err := mgr.GetClient().List(ctx, &pools)
+		if err != nil {
+			return
+		}
+
+		seen := map[string]bool{}
+
+		for i := range pools.Items {
+			pool := &pools.Items[i]
+			if !naming.Same(pool.Spec.NodeName, cfg.NodeName) || !apiv1.IsSharedPoolKind(pool.Spec.ProviderKind) ||
+				pool.Spec.SharedSpaceID == "" || seen[pool.Spec.SharedSpaceID] {
+				continue
+			}
+
+			seen[pool.Spec.SharedSpaceID] = true
+
+			err = att.Sweep(ctx, pool.Spec.SharedSpaceID)
+			if err != nil {
+				logger.Info("sweep", "space", pool.Spec.SharedSpaceID, "err", err.Error())
+
+				continue
+			}
+
+			swept.Mark(pool.Spec.SharedSpaceID)
+		}
+	}
+
+	runnable := manager.RunnableFunc(func(ctx context.Context) error {
+		ticker := time.NewTicker(sharedSweepInterval)
+		defer ticker.Stop()
+
+		for {
+			sweep(ctx)
+
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-ticker.C:
+			}
+		}
+	})
+
+	return errors.Wrap(mgr.Add(runnable), "add the shared sweep")
+}

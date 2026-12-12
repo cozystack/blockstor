@@ -37,7 +37,7 @@ func applyFreshReplica(t *testing.T, peerSlots *int32) []string {
 	t.Helper()
 
 	fx := storage.NewFakeExec()
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-slots_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-slots_00000",
 		storage.FakeResponse{Stdout: []byte("")})
 
 	rec := satellite.NewReconciler(satellite.ReconcilerConfig{

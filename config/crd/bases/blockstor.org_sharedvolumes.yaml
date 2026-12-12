@@ -1,0 +1,336 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.20.1
+  name: sharedvolumes.blockstor.org
+spec:
+  group: blockstor.org
+  names:
+    kind: SharedVolume
+    listKind: SharedVolumeList
+    plural: sharedvolumes
+    singular: sharedvolume
+  scope: Cluster
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.sharedSpaceID
+      name: Space
+      type: string
+    - jsonPath: .spec.resourceDefinition
+      name: Definition
+      type: string
+    - jsonPath: .spec.format
+      name: Format
+      type: string
+    - jsonPath: .spec.attach.epoch
+      name: Epoch
+      type: integer
+    - jsonPath: .status.phase
+      name: Phase
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          SharedVolume is one LV of a shared space: its format, its sizes, and
+          who may map it. Its lifetime is explicit and independent of the
+          Resources that attach it (docs/shared-lun.md, D12).
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: spec defines the desired state of SharedVolume
+            properties:
+              attach:
+                default: {}
+                description: attach says who may map the LV.
+                properties:
+                  epoch:
+                    default: 0
+                    description: epoch is incremented by one on every change of this
+                      struct.
+                    format: int64
+                    minimum: 0
+                    type: integer
+                  fenced:
+                    description: fenced are nodes overruled on fence evidence.
+                    items:
+                      description: SharedVolumeFence is a node overruled on fence
+                        evidence.
+                      properties:
+                        epoch:
+                          description: epoch is the attach epoch of the write that
+                            fenced the node.
+                          format: int64
+                          minimum: 0
+                          type: integer
+                        node:
+                          description: node is the fenced node.
+                          maxLength: 253
+                          minLength: 1
+                          type: string
+                      required:
+                      - epoch
+                      - node
+                      type: object
+                    maxItems: 64
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - node
+                    x-kubernetes-list-type: map
+                  nodes:
+                    description: |-
+                      nodes may map the LV. At most two: one, and a second only for a
+                      second ReadWriteMany consumer.
+                    items:
+                      maxLength: 253
+                      minLength: 1
+                      type: string
+                    maxItems: 2
+                    type: array
+                    x-kubernetes-list-type: set
+                  releasing:
+                    description: releasing are nodes removed from nodes that have
+                      not confirmed yet.
+                    items:
+                      description: |-
+                        SharedVolumeRelease is a node that was removed from attach.nodes and
+                        has not yet confirmed that it let go.
+                      properties:
+                        node:
+                          description: node is the node that has to let go.
+                          maxLength: 253
+                          minLength: 1
+                          type: string
+                        sinceEpoch:
+                          description: |-
+                            sinceEpoch is the attach epoch at which the node was removed. The
+                            entry leaves only on a report of releasedEpoch >= sinceEpoch, or
+                            moves to fenced on fence evidence.
+                          format: int64
+                          minimum: 0
+                          type: integer
+                      required:
+                      - node
+                      - sinceEpoch
+                      type: object
+                    maxItems: 2
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - node
+                    x-kubernetes-list-type: map
+                  writerNode:
+                    description: |-
+                      writerNode is, for qcow2, the member of nodes whose storage daemon
+                      opens the image. Empty for raw.
+                    maxLength: 253
+                    type: string
+                type: object
+                x-kubernetes-validations:
+                - message: writerNode must be empty or a member of nodes
+                  rule: '!has(self.writerNode) || self.writerNode.size() == 0 || (has(self.nodes)
+                    && self.writerNode in self.nodes)'
+                - message: every change of attach must set epoch to the old epoch
+                    plus one
+                  rule: 'self == oldSelf || self.epoch == oldSelf.epoch + 1 || (self.epoch
+                    == oldSelf.epoch && (has(self.nodes) ? self.nodes : []) == (has(oldSelf.nodes)
+                    ? oldSelf.nodes : []) && (has(self.writerNode) ? self.writerNode
+                    : "") == (has(oldSelf.writerNode) ? oldSelf.writerNode : "") &&
+                    (has(self.releasing) ? self.releasing : []) == (has(oldSelf.releasing)
+                    ? oldSelf.releasing : []) && (has(self.fenced) ? self.fenced :
+                    []) == (has(oldSelf.fenced) ? oldSelf.fenced : []))'
+                - message: writerNode may change only when the old writer leaves nodes
+                    in the same write
+                  rule: '!has(oldSelf.writerNode) || oldSelf.writerNode.size() ==
+                    0 || (has(self.writerNode) && self.writerNode == oldSelf.writerNode)
+                    || !has(self.nodes) || !(oldSelf.writerNode in self.nodes)'
+                - message: a node that leaves nodes must enter releasing with sinceEpoch
+                    equal to the new epoch, or fenced
+                  rule: '!has(oldSelf.nodes) || oldSelf.nodes.all(n, (has(self.nodes)
+                    && n in self.nodes) || (has(self.releasing) && self.releasing.exists(r,
+                    r.node == n && r.sinceEpoch == self.epoch)) || (has(self.fenced)
+                    && self.fenced.exists(f, f.node == n && f.epoch == self.epoch)))'
+              format:
+                description: format is raw (thick) or qcow2 (thin).
+                enum:
+                - raw
+                - qcow2
+                type: string
+                x-kubernetes-validations:
+                - message: format is immutable
+                  rule: self == oldSelf
+              maxPhysicalSizeKib:
+                description: maxPhysicalSizeKib is, for qcow2, the fully allocated
+                  size.
+                format: int64
+                minimum: 0
+                type: integer
+              physicalSizeKib:
+                description: physicalSizeKib is the floor for the LV size. It never
+                  decreases.
+                format: int64
+                minimum: 0
+                type: integer
+                x-kubernetes-validations:
+                - message: physicalSizeKib never decreases
+                  rule: self >= oldSelf
+              resourceDefinition:
+                description: resourceDefinition is the definition's name as given
+                  on the wire.
+                maxLength: 253
+                minLength: 1
+                type: string
+                x-kubernetes-validations:
+                - message: resourceDefinition is immutable
+                  rule: self == oldSelf
+              sharedSpaceID:
+                description: sharedSpaceID names the SharedSpace the LV lives in.
+                maxLength: 63
+                minLength: 1
+                type: string
+                x-kubernetes-validations:
+                - message: sharedSpaceID is immutable
+                  rule: self == oldSelf
+              virtualSizeKib:
+                description: virtualSizeKib is the size the consumer sees.
+                format: int64
+                minimum: 1
+                type: integer
+              volumeNumber:
+                description: volumeNumber is the volume's number in the definition.
+                format: int32
+                minimum: 0
+                type: integer
+                x-kubernetes-validations:
+                - message: volumeNumber is immutable
+                  rule: self == oldSelf
+            required:
+            - format
+            - physicalSizeKib
+            - resourceDefinition
+            - sharedSpaceID
+            - virtualSizeKib
+            - volumeNumber
+            type: object
+            x-kubernetes-validations:
+            - message: writerNode is set only for qcow2 volumes
+              rule: self.format == 'qcow2' || !has(self.attach.writerNode) || self.attach.writerNode.size()
+                == 0
+          status:
+            description: status defines the observed state of SharedVolume
+            properties:
+              conditions:
+                description: conditions represent the current state of the volume.
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+              creatingNode:
+                description: |-
+                  creatingNode is set while the coordinator has the LV mapped for
+                  create.
+                maxLength: 253
+                type: string
+              lvUUID:
+                description: lvUUID is the LV's UUID. Set once.
+                maxLength: 64
+                type: string
+              phase:
+                description: phase is the lifecycle phase.
+                enum:
+                - Creating
+                - Ready
+                - Deleting
+                - Failed
+                type: string
+              physicalSizeKib:
+                description: physicalSizeKib is the LV's current size.
+                format: int64
+                type: integer
+            type: object
+        required:
+        - spec
+        type: object
+        x-kubernetes-validations:
+        - message: status.lvUUID is immutable once set
+          rule: '!has(oldSelf.status) || !has(oldSelf.status.lvUUID) || oldSelf.status.lvUUID.size()
+            == 0 || (has(self.status) && has(self.status.lvUUID) && self.status.lvUUID
+            == oldSelf.status.lvUUID)'
+    served: true
+    storage: true
+    subresources:
+      status: {}

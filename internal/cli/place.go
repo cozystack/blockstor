@@ -63,6 +63,11 @@ func autoPlace(
 		return nil
 	}
 
+	err = refuseSharedAutoplace(ctx, run, rdName, filter)
+	if err != nil {
+		return err
+	}
+
 	placed, want, err := placer.New(run.Store).Place(ctx, rdName, filter)
 	if err != nil {
 		return fmt.Errorf("autoplace %s: %w", rdName, err)

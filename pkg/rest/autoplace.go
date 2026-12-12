@@ -129,8 +129,12 @@ func (s *Server) handleResourceList(w http.ResponseWriter, r *http.Request) {
 	vdSizes := s.definitionVolumeSizes(r.Context(), rdName)
 
 	out := make([]apiv1.ResourceWithVolumes, 0, len(resList))
+	kinds := s.providerKinds()
+
 	for i := range resList {
-		out = append(out, wrapResourceWithLayers(&resList[i], rd.LayerStack, s.placeholderPool(r.Context(), &resList[i]), vdSizes))
+		rwv := wrapResourceWithLayers(&resList[i], rd.LayerStack, s.placeholderPool(r.Context(), &resList[i]), vdSizes)
+		kinds.stamp(r.Context(), &resList[i], rwv.Volumes)
+		out = append(out, rwv)
 	}
 
 	// Bug 188 (P0): scrub deny-listed sensitive keys (passphrase,
@@ -295,7 +299,10 @@ func (s *Server) handleResourceGet(w http.ResponseWriter, r *http.Request) {
 	// outer `volumes` JSON key serialises as `[]` instead of `null` when
 	// the Resource carries no Volumes; protects python-linstor's
 	// `rsc._rest_data['volumes']` dereference.
-	writeJSON(w, http.StatusOK, wrapResourceWithLayers(&res, rd.LayerStack, s.placeholderPool(r.Context(), &res), s.definitionVolumeSizes(r.Context(), rdName)))
+	rwv := wrapResourceWithLayers(&res, rd.LayerStack, s.placeholderPool(r.Context(), &res), s.definitionVolumeSizes(r.Context(), rdName))
+	s.providerKinds().stamp(r.Context(), &res, rwv.Volumes)
+
+	writeJSON(w, http.StatusOK, rwv)
 }
 
 // handleAutoplace selects up to `place_count` nodes that have a storage
@@ -365,9 +372,10 @@ func (s *Server) handleAutoplace(w http.ResponseWriter, r *http.Request) {
 	// diverges on the first write and the operator only finds out
 	// much later.
 	//
-	// Three operator-actionable ways forward are listed in the error
-	// envelope: add DRBD to the layer list, drop the place_count to
-	// 1, or (TODO) wait for shared-LUN support.
+	// Two operator-actionable ways forward are listed in the error
+	// envelope: add DRBD to the layer list, or drop the place_count to
+	// 1. An autoplace into shared pools passes: its replicas share one
+	// copy of the data.
 	//
 	// Gate runs after resolveAdditionalPlaceCount so the effective
 	// PlaceCount reflects `--auto-place +1` too: 1+1=2 on a STORAGE-
@@ -459,17 +467,22 @@ func (s *Server) writeAutoplaceDone(w http.ResponseWriter, r *http.Request, rdNa
 // every test that omits LayerStack) continue to pass — they DO have
 // replication by default and the gate must not fire on them.
 //
-// TODO(shared-lun): when shared-LUN active-active support lands
-// (likely thin LVM with lvmlockd, cooperative deactivate-others +
-// activate-on-one semantics for the rest), extend this gate to
-// permit multi-place with an explicit `--shared-lun` flag. Until
-// then, shared-LUN multi-place is unsupported and the safe default
-// is to reject the request loudly.
+// Shared pools (docs/shared-lun.md 10.2) are the exception: there every
+// replica attaches the one copy of its space, so place_count replicas
+// without DRBD share their data rather than diverge. An autoplace that
+// names shared pools may place several replicas with the layer list
+// STORAGE (DRBD and LUKS are refused there), and the placer keeps them
+// in one space. Local pools keep the refusal.
 //
-// Returns true when the caller may proceed (PlaceCount<=1 OR the
-// stack contains a replication layer), false when the HTTP error has
-// already been written.
+// Returns true when the caller may proceed (shared pools, PlaceCount<=1
+// OR the stack contains a replication layer), false when the HTTP error
+// has already been written.
 func (s *Server) refuseAutoplaceMultiPlaceWithoutReplication(ctx context.Context, w http.ResponseWriter, rd *apiv1.ResourceDefinition, filter *apiv1.AutoSelectFilter) bool {
+	shared, ok := s.refuseSharedAutoplace(ctx, w, rd, filter)
+	if !ok || shared {
+		return ok
+	}
+
 	if filter.PlaceCount <= 1 {
 		return true
 	}
@@ -484,7 +497,7 @@ func (s *Server) refuseAutoplaceMultiPlaceWithoutReplication(ctx context.Context
 			" with no replication layer (DRBD) would create independent local "+
 			"volumes whose data diverges on the first write. Either add DRBD to "+
 			"the layer list, drop the place_count to 1 (single local volume), or "+
-			"wait for shared-LUN multi-host support (currently unsupported).")
+			"place into pools of a shared space.")
 
 	return false
 }
@@ -677,6 +690,14 @@ func (s *Server) runPlaceAndReport(w http.ResponseWriter, r *http.Request, rdNam
 		var capErr *placer.CapacityShortfallError
 		if errors.As(err, &capErr) {
 			writeAutoplaceShortfall(w, filter, srcKind, capErr)
+
+			return nil, false
+		}
+
+		// Shared pools whose spaces cannot hold all the replicas
+		// (docs/shared-lun.md 10.2) are a shortfall, not a fault.
+		if errors.Is(err, placer.ErrNoSharedSpaceFits) {
+			writeError(w, http.StatusConflict, err.Error())
 
 			return nil, false
 		}
@@ -1718,6 +1739,13 @@ func (s *Server) createOneResource(w http.ResponseWriter, r *http.Request, rdNam
 	// never copy flags from peers.
 	s.resolveStorPoolForFreshCreate(r.Context(), rdName, &res)
 
+	// docs/shared-lun.md 6.5: a replica in a shared pool carries no DRBD,
+	// LUKS or DISKLESS flag, and a definition never mixes a shared space
+	// with another space or with local pools.
+	if !s.refuseSharedReplicaCreate(w, r, rdName, &res) {
+		return nil, false
+	}
+
 	// Issue #45: per-pool capacity gate on the real linstor-csi
 	// CreateVolume path. linstor-csi's manual scheduler (StorageClass
 	// with `nodeList` + `placementCount=1`) fires
@@ -2657,6 +2685,12 @@ func (s *Server) handleResourceMakeAvailable(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
+	// docs/shared-lun.md 8.1: a volume in a shared pool is attached by
+	// the attach gate, not by a DISKLESS replica.
+	if s.sharedMakeAvailable(w, r, rdName, node, req.AutoManageDualPrimary) {
+		return
+	}
+
 	// Pass-through for CSI-supplied layer_list, identical to the
 	// autoplace / explicit-create flows. RD-level LayerStack wins.
 	//
@@ -2937,12 +2971,7 @@ func (s *Server) handleResourceDelete(w http.ResponseWriter, r *http.Request) {
 			// Bug 56 idempotent envelope, Bug 67 no-bump on no-op,
 			// Bug 124 informer-cache drain — unchanged semantics
 			// from the pre-Bug-342 single-Delete-call path.
-			s.waitForResourceDeletionVisible(r.Context(), rdName, node)
-
-			writeJSON(w, http.StatusOK, []apiv1.APICallRc{{
-				RetCode: warnRscNotFound,
-				Message: "resource already absent: " + rdName + " on " + node,
-			}})
+			s.writeResourceAlreadyAbsent(r.Context(), w, rdName, node)
 
 			return
 		}
@@ -3000,12 +3029,7 @@ func (s *Server) handleResourceDelete(w http.ResponseWriter, r *http.Request) {
 			// Race between Get above and Delete here (concurrent
 			// finalizer-strip or cascade); fold to the same
 			// idempotent envelope as the initial NotFound branch.
-			s.waitForResourceDeletionVisible(r.Context(), rdName, node)
-
-			writeJSON(w, http.StatusOK, []apiv1.APICallRc{{
-				RetCode: warnRscNotFound,
-				Message: "resource already absent: " + rdName + " on " + node,
-			}})
+			s.writeResourceAlreadyAbsent(r.Context(), w, rdName, node)
 
 			return
 		}
@@ -3021,6 +3045,10 @@ func (s *Server) handleResourceDelete(w http.ResponseWriter, r *http.Request) {
 	// pkg/rest/cache_invalidation.go.
 	converged := s.waitForResourceDeletionVisible(r.Context(), rdName, node)
 
+	if !s.deleteSharedVolumesWithLastReplica(r.Context(), w, rdName) {
+		return
+	}
+
 	// Drop a witness the delete left without a tie to break before
 	// replying, as upstream does for the shapes where its helper no
 	// longer wants one, so the caller's next listing shows it as going.
@@ -3034,6 +3062,17 @@ func (s *Server) handleResourceDelete(w http.ResponseWriter, r *http.Request) {
 	s.bumpPeerChangedOnSiblings(r.Context(), rdName, node)
 
 	writeJSON(w, http.StatusOK, resourceDeletedAnswer(rdName, node, converged))
+}
+
+// writeResourceAlreadyAbsent is the replica delete's answer for a replica
+// that is gone already, once the local cache agrees (Bug 56, Bug 124).
+func (s *Server) writeResourceAlreadyAbsent(ctx context.Context, w http.ResponseWriter, rdName, node string) {
+	s.waitForResourceDeletionVisible(ctx, rdName, node)
+
+	writeJSON(w, http.StatusOK, []apiv1.APICallRc{{
+		RetCode: warnRscNotFound,
+		Message: "resource already absent: " + rdName + " on " + node,
+	}})
 }
 
 // resourceDeletedAnswer is the replica delete's answer, with the in-progress

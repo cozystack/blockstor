@@ -27,6 +27,8 @@ rules:
   - resourcedefinitions
   - resourcegroups
   - resources
+  - sharedspaces
+  - sharedvolumes
   - snapshots
   - storagepools
   verbs:
@@ -44,6 +46,8 @@ rules:
   - resourcedefinitions/finalizers
   - resourcegroups/finalizers
   - resources/finalizers
+  - sharedspaces/finalizers
+  - sharedvolumes/finalizers
   - snapshots/finalizers
   - storagepools/finalizers
   verbs:
@@ -55,6 +59,8 @@ rules:
   - resourcedefinitions/status
   - resourcegroups/status
   - resources/status
+  - sharedspaces/status
+  - sharedvolumes/status
   - snapshots/status
   - storagepools/status
   verbs:
@@ -68,3 +74,16 @@ rules:
   verbs:
   - create
   - patch
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: manager-role
+  namespace: system
+rules:
+- apiGroups:
+  - coordination.k8s.io
+  resources:
+  - leases
+  verbs:
+  - delete

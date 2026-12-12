@@ -119,6 +119,12 @@ func (s *Server) registerResourceLifecycle(mux *http.ServeMux) {
 // against a collision. Operators opt in only when they actively want
 // the port to be reshuffled.
 func (s *Server) handleResourceActivate(w http.ResponseWriter, r *http.Request) {
+	// docs/shared-lun.md 6.1: on a shared pool activate is make-available,
+	// so every door to a mapping meets the same gate.
+	if s.sharedMakeAvailable(w, r, r.PathValue("rd"), r.PathValue("node"), false) {
+		return
+	}
+
 	if queryFlag(r, "reallocate-port") {
 		rdName := r.PathValue("rd")
 		node := r.PathValue("node")
@@ -138,6 +144,10 @@ func (s *Server) handleResourceActivate(w http.ResponseWriter, r *http.Request) 
 // drbdadm down runs on the satellite. The Resource CRD is intact so
 // activate flips it back without losing port/node-id allocations.
 func (s *Server) handleResourceDeactivate(w http.ResponseWriter, r *http.Request) {
+	if s.sharedUnmakeAvailable(w, r, r.PathValue("rd"), r.PathValue("node")) {
+		return
+	}
+
 	mutateResourceFlag(w, r, s, "INACTIVE", true, "resource deactivated")
 }
 

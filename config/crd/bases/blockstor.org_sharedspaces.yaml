@@ -1,0 +1,551 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.20.1
+  name: sharedspaces.blockstor.org
+spec:
+  group: blockstor.org
+  names:
+    kind: SharedSpace
+    listKind: SharedSpaceList
+    plural: sharedspaces
+    singular: sharedspace
+  scope: Cluster
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.vgName
+      name: VG
+      type: string
+    - jsonPath: .status.coordinator.node
+      name: Coordinator
+      type: string
+    - jsonPath: .status.reservations.state
+      name: Reservations
+      type: string
+    - jsonPath: .status.reservations.persistThroughPowerLoss
+      name: Persistent
+      type: boolean
+    - jsonPath: .status.freeCapacity
+      name: Free-KiB
+      type: integer
+    - jsonPath: .status.totalCapacity
+      name: Total-KiB
+      type: integer
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          SharedSpace is one LUN shared by several nodes: the identity of its
+          volume group, its capacity, the thin policy, and who coordinates its
+          metadata. The pools of kinds SHARED_LVM and SHARED_LVM_THIN name it in
+          spec.sharedSpaceID. See docs/shared-lun.md, section 4.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: spec defines the desired state of SharedSpace
+            properties:
+              members:
+                description: |-
+                  members is the fence decision about each node that ever had a pool
+                  of the space (D51): the epoch of its reservation key and whether
+                  it is fenced. Only the controller writes it; satellites register a
+                  key only for a member entry that is not fenced, at its epoch. An
+                  entry is never removed, its epoch never goes down, and fenced is
+                  cleared only together with a higher epoch.
+                items:
+                  description: |-
+                    SharedSpaceMember is the fence decision about one node of a shared
+                    space (D51).
+                  properties:
+                    evidence:
+                      description: evidence is the statement the fence acted on.
+                      maxLength: 1024
+                      type: string
+                    fenced:
+                      description: |-
+                        fenced is set on evidence that the node is dead (9.2). The
+                        coordinator then preempts every key of the node, and the node's
+                        volumes go elsewhere only after it verified that.
+                      type: boolean
+                    keyEpoch:
+                      description: |-
+                        keyEpoch is the epoch the node's reservation key is derived from
+                        (D43). It rises when the node is admitted again after a fence and
+                        when its registration was lost.
+                      format: int64
+                      maximum: 16777215
+                      minimum: 1
+                      type: integer
+                    node:
+                      description: node is the member node.
+                      maxLength: 253
+                      minLength: 1
+                      type: string
+                    preempted:
+                      description: |-
+                        preempted records that the coordinator verified the preempt of
+                        every key of the fenced node at this epoch; only then do the
+                        node's volumes go elsewhere. The controller copies it from the
+                        coordinator's report, so a lost status does not lose it. It is
+                        cleared only together with a higher epoch.
+                      type: boolean
+                  required:
+                  - keyEpoch
+                  - node
+                  type: object
+                  x-kubernetes-validations:
+                  - message: only a fenced member can be preempted
+                    rule: '!(has(self.preempted) && self.preempted) || (has(self.fenced)
+                      && self.fenced)'
+                maxItems: 256
+                type: array
+                x-kubernetes-list-map-keys:
+                - node
+                x-kubernetes-list-type: map
+              reservations:
+                default: Auto
+                description: |-
+                  reservations is Auto to fence nodes with the LUN's persistent
+                  reservations when it supports them, or Disabled.
+                enum:
+                - Auto
+                - Disabled
+                type: string
+              reservationsEnforced:
+                description: |-
+                  reservationsEnforced records that the space reached Enabled: its
+                  reservation is held and nodes write only with a registered key.
+                  The controller sets it from the coordinator's report and clears it
+                  only when reservations is Disabled, so a lost status does not make
+                  the space trust the API alone again (9.6).
+                type: boolean
+              targetDrainSeconds:
+                description: |-
+                  targetDrainSeconds is the least a fence of a node waits after its
+                  keys were preempted before its volumes are released (D57): the
+                  target may still complete writes of the node that it accepted
+                  before the preempt, as LIO does. Unset is 30 s, the initiator's
+                  default SCSI command timeout; raise it for a target whose backstore
+                  can hold a write longer.
+                format: int32
+                maximum: 3600
+                minimum: 1
+                type: integer
+              thick:
+                description: thick is the policy for thick volumes.
+                properties:
+                  zeroOnCreate:
+                    description: |-
+                      zeroOnCreate zeroes a new thick LV before it is handed out, so a
+                      consumer cannot read what an earlier volume left on its extents.
+                    type: boolean
+                type: object
+              thin:
+                default:
+                  extendBelowMiB: 2048
+                  extendStepMiB: 4096
+                  suspendBelowMiB: 1024
+                description: thin is the growth policy for thin volumes.
+                properties:
+                  extendBelowMiB:
+                    default: 2048
+                    description: |-
+                      extendBelowMiB is the free space above the highest written offset
+                      below which the writer asks for an extension.
+                    format: int64
+                    minimum: 1
+                    type: integer
+                  extendStepMiB:
+                    default: 4096
+                    description: |-
+                      extendStepMiB is how much an extension adds above the request
+                      margin, and the initial size of a new thin LV.
+                    format: int64
+                    minimum: 1
+                    type: integer
+                  suspendBelowMiB:
+                    default: 1024
+                    description: |-
+                      suspendBelowMiB is the free space below which the device is
+                      suspended until the extension arrives.
+                    format: int64
+                    minimum: 1
+                    type: integer
+                type: object
+                x-kubernetes-validations:
+                - message: suspendBelowMiB must be below extendBelowMiB, or a volume
+                    is suspended before it asks for space
+                  rule: self.suspendBelowMiB < self.extendBelowMiB
+              vgName:
+                description: |-
+                  vgName is the volume group on the shared device. It names the VG
+                  on every node of the space and cannot change.
+                maxLength: 127
+                minLength: 1
+                type: string
+                x-kubernetes-validations:
+                - message: vgName is immutable
+                  rule: self == oldSelf
+            required:
+            - vgName
+            type: object
+            x-kubernetes-validations:
+            - message: a member cannot be removed, its keyEpoch cannot go down, and
+                fenced or preempted is cleared only with a higher keyEpoch
+              rule: '!has(oldSelf.members) || (has(self.members) && oldSelf.members.all(o,
+                self.members.exists(n, n.node == o.node && n.keyEpoch >= o.keyEpoch
+                && (!(has(o.fenced) && o.fenced) || (has(n.fenced) && n.fenced) ||
+                n.keyEpoch > o.keyEpoch) && (!(has(o.preempted) && o.preempted) ||
+                (has(n.preempted) && n.preempted) || n.keyEpoch > o.keyEpoch))))'
+            - message: reservationsEnforced is cleared only when reservations is Disabled
+              rule: '!(has(oldSelf.reservationsEnforced) && oldSelf.reservationsEnforced)
+                || (has(self.reservationsEnforced) && self.reservationsEnforced) ||
+                (has(self.reservations) && self.reservations == ''Disabled'')'
+          status:
+            description: status defines the observed state of SharedSpace
+            properties:
+              conditions:
+                description: |-
+                  conditions: Initialized, CoordinatorReady, MetadataConsistent,
+                  Reservations, Teardown.
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+              coordinator:
+                description: |-
+                  coordinator names the node that may have a metadata command in
+                  progress.
+                properties:
+                  node:
+                    description: |-
+                      node is the coordinator's node. Set before its first metadata
+                      command, cleared on a clean step-down or on fence evidence.
+                    maxLength: 253
+                    type: string
+                  since:
+                    description: since is when that node took the role.
+                    format: date-time
+                    type: string
+                type: object
+              extentSizeKib:
+                description: extentSizeKib is the VG's physical extent size.
+                format: int64
+                type: integer
+              freeCapacity:
+                description: freeCapacity is the VG free space in KiB.
+                format: int64
+                type: integer
+              pvUUIDs:
+                description: |-
+                  pvUUIDs are the UUIDs of the physical volumes of the VG. An entry,
+                  once recorded, stays.
+                items:
+                  maxLength: 64
+                  type: string
+                maxItems: 64
+                type: array
+                x-kubernetes-list-type: set
+              reservations:
+                description: reservations is the state of the LUN's persistent reservation.
+                properties:
+                  nodes:
+                    description: nodes are the member nodes' entries.
+                    items:
+                      description: |-
+                        SharedSpaceNodeReservation is what is observed of one member node's
+                        key (D43). The node's satellite writes Registered and Unregistered for
+                        the epoch of its member entry; the coordinator writes Fenced and
+                        preempted. The decision itself is spec.members.
+                      properties:
+                        checkFailing:
+                          description: |-
+                            checkFailing says why the node's registration checks reached no
+                            decision (a path failure, an I/O error) for several passes in a
+                            row; the registration is kept and the check is repeated on the
+                            next pass. Empty once a check answered.
+                          maxLength: 1024
+                          type: string
+                        checkStuck:
+                          description: |-
+                            checkStuck is set once the checks have reached no decision for a
+                            long streak: the registration is still kept, but the node is no
+                            longer offered for new volumes of the space. Cleared with
+                            checkFailing.
+                          type: boolean
+                        conflictsUnwatched:
+                          description: |-
+                            conflictsUnwatched says why the node's satellite cannot read the
+                            kernel log for reservation conflicts (dmesg_restrict, no
+                            CAP_SYSLOG); a lost registration is then found only by the
+                            periodic check. Empty while the log is watched.
+                          maxLength: 1024
+                          type: string
+                        device:
+                          description: |-
+                            device is how the node reaches the LUN, as its satellite last
+                            reported: SinglePath or Multipath. Unset until it reported; a
+                            fence of a node not reported SinglePath waits longer than the
+                            target drain before it is recorded (D52, D57).
+                          enum:
+                          - SinglePath
+                          - Multipath
+                          type: string
+                        keyEpoch:
+                          description: keyEpoch is the member epoch this observation
+                            is about.
+                          format: int64
+                          maximum: 16777215
+                          minimum: 1
+                          type: integer
+                        node:
+                          description: node is the member node.
+                          maxLength: 253
+                          minLength: 1
+                          type: string
+                        pathCommandBoundSeconds:
+                          description: |-
+                            pathCommandBoundSeconds is, for a node on a multipath map, how long
+                            a reservation command sent to one of its paths can still reach the
+                            target: the largest, over the map's paths, of the transport's
+                            recovery time (iSCSI recovery_tmo, FC fast_io_fail_tmo or
+                            dev_loss_tmo) plus the SCSI command and error-handler timeouts.
+                            Unset when not known; the coordinator then waits its longest
+                            settle (D52).
+                          format: int32
+                          maximum: 86400
+                          minimum: 0
+                          type: integer
+                        preempted:
+                          description: |-
+                            preempted is set on a Fenced entry once the coordinator's preempt
+                            and abort of the node's keys returned GOOD and every key of the
+                            node is gone from the LUN while the reservation is held: from then
+                            on the node's writes are refused, and the controller releases its
+                            volumes (D45).
+                          type: boolean
+                        reason:
+                          description: reason says why the node is not registered,
+                            when it is not.
+                          maxLength: 1024
+                          type: string
+                        settling:
+                          description: |-
+                            settling is set on a Fenced entry while the coordinator waits,
+                            after the node's keys were preempted, before it records the fence
+                            as preempted (D52, D57); reason says until when.
+                          type: boolean
+                        state:
+                          description: state is Registered, Fenced or Unregistered.
+                          enum:
+                          - Registered
+                          - Fenced
+                          - Unregistered
+                          type: string
+                      required:
+                      - keyEpoch
+                      - node
+                      - state
+                      type: object
+                    maxItems: 256
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - node
+                    x-kubernetes-list-type: map
+                  persistThroughPowerLoss:
+                    description: |-
+                      persistThroughPowerLoss is true when the target reports that the
+                      reservation survives its restart (PTPL_A).
+                    type: boolean
+                  probedAt:
+                    description: |-
+                      probedAt is when the state was last set to Unsupported; the probe
+                      is repeated after a while (D47).
+                    format: date-time
+                    type: string
+                  probedBy:
+                    description: |-
+                      probedBy is the coordinator node that last set the state to
+                      Unsupported; another coordinator probes again.
+                    maxLength: 253
+                    type: string
+                  reason:
+                    description: reason explains the state.
+                    maxLength: 1024
+                    type: string
+                  state:
+                    description: state is Enabling, Enabled, Unsupported or Disabled.
+                    enum:
+                    - Enabling
+                    - Enabled
+                    - Unsupported
+                    - Disabled
+                    type: string
+                type: object
+              teardown:
+                description: |-
+                  teardown is the removal of the space once its last pool is gone
+                  (D61).
+                properties:
+                  nodes:
+                    description: nodes are the members' reports.
+                    items:
+                      description: |-
+                        SharedSpaceTeardownNode is one member's report on the removal of its
+                        state for a space being removed (D61), written by its satellite.
+                      properties:
+                        done:
+                          description: |-
+                            done is set once the node removed its keys from the LUN, or found
+                            none it could remove, its metadata copies and its other state of
+                            the space.
+                          type: boolean
+                        leftBehind:
+                          description: |-
+                            leftBehind names what the node could not remove: keys of its
+                            prefix held by nexuses it no longer uses, or a reservation it
+                            could not release. Empty when nothing was left.
+                          maxLength: 1024
+                          type: string
+                        node:
+                          description: node is the member node.
+                          maxLength: 253
+                          minLength: 1
+                          type: string
+                        reason:
+                          description: |-
+                            reason says why the node is not done yet (a device that cannot be
+                            resolved, a command that failed); it tries again on its next pass.
+                          maxLength: 1024
+                          type: string
+                      required:
+                      - node
+                      type: object
+                    maxItems: 256
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - node
+                    x-kubernetes-list-type: map
+                  since:
+                    description: |-
+                      since is when the controller found the space being deleted with no
+                      pool and no volume left and asked its members to remove their
+                      state. Members act only once it is set.
+                    format: date-time
+                    type: string
+                type: object
+              totalCapacity:
+                description: totalCapacity is the VG size in KiB.
+                format: int64
+                type: integer
+              vgMetadataSHA256:
+                description: |-
+                  vgMetadataSHA256 is the hash of the VG metadata text after that
+                  write.
+                maxLength: 64
+                type: string
+              vgSeqno:
+                description: |-
+                  vgSeqno is the VG metadata sequence number after the
+                  coordinator's last write.
+                format: int64
+                type: integer
+              vgUUID:
+                description: |-
+                  vgUUID is the UUID of the volume group. Set once; every node of
+                  the space must see a VG with this UUID.
+                maxLength: 64
+                type: string
+            type: object
+        required:
+        - spec
+        type: object
+        x-kubernetes-validations:
+        - message: metadata.name (the shared space id) must be at most 63 characters
+          rule: self.metadata.name.size() <= 63
+        - message: status.vgUUID is immutable once set
+          rule: '!has(oldSelf.status) || !has(oldSelf.status.vgUUID) || oldSelf.status.vgUUID.size()
+            == 0 || (has(self.status) && has(self.status.vgUUID) && self.status.vgUUID
+            == oldSelf.status.vgUUID)'
+        - message: a recorded status.pvUUIDs entry cannot be removed
+          rule: '!has(oldSelf.status) || !has(oldSelf.status.pvUUIDs) || (has(self.status)
+            && has(self.status.pvUUIDs) && oldSelf.status.pvUUIDs.all(u, u in self.status.pvUUIDs))'
+    served: true
+    storage: true
+    subresources:
+      status: {}

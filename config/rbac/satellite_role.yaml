@@ -51,11 +51,22 @@ rules:
 - apiGroups:
   - blockstor.org
   resources:
+  - sharedspaces
+  - sharedvolumes
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - blockstor.org
+  resources:
   - resources/status
   - storagepools/status
   - nodes/status
   - snapshots/status
   - physicaldevices/status
+  - sharedspaces/status
+  - sharedvolumes/status
   verbs:
   - get
   - update

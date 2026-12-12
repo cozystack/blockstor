@@ -263,6 +263,18 @@ spec:
                   earlier process, so its state predates the restart and is not
                   shown. Written by the satellite heartbeat; do not hand-set.
                 type: string
+              storageProviders:
+                description: |-
+                  storageProviders lists the storage pool kinds this node's satellite
+                  serves. A pool of a kind a node does not list is not created on it,
+                  so a shared pool waits for its satellite to be upgraded
+                  (docs/shared-lun.md 11). Written by the satellite heartbeat.
+                items:
+                  maxLength: 32
+                  type: string
+                maxItems: 32
+                type: array
+                x-kubernetes-list-type: set
             type: object
         required:
         - spec

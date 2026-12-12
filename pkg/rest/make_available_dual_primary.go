@@ -422,6 +422,12 @@ func (s *Server) handleResourceUnmakeAvailable(w http.ResponseWriter, r *http.Re
 		return
 	}
 
+	// docs/shared-lun.md 8.1: on a shared pool the node leaves the
+	// volume's attach.nodes for releasing; its replica stays.
+	if s.sharedUnmakeAvailable(w, r, rdName, node) {
+		return
+	}
+
 	present, err := s.replicaOrNil(ctx, rdName, node)
 	if err != nil {
 		writeStoreError(w, err)
@@ -459,7 +465,7 @@ func writeStillInUse(w http.ResponseWriter, rdName, node string) {
 	writeJSON(w, http.StatusConflict, []apiv1.APICallRc{{
 		RetCode: apiCallRcError | apiCallRcFailInUse,
 		Message: fmt.Sprintf("Resource '%s' is still in use.", rdName),
-		Cause:   "Resource is mounted/in use.",
+		Cause:   causeInUse,
 		Correc:  fmt.Sprintf("Un-mount resource '%s' on the node '%s'.", rdName, node),
 		ObjRefs: map[string]string{objRefRscDfn: rdName, objRefNode: node},
 	}})
