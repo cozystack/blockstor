@@ -207,3 +207,21 @@ func TestSharedReplicaDeleteWaitsForTheRelease(t *testing.T) {
 		t.Fatal("the LV went with the replica")
 	}
 }
+
+// A satellite without the qsd state directory leaves qcow2 unserved: a
+// nil Thin, not a typed nil the attacher would call into.
+func TestThinPathFollowsTheQSDStateDir(t *testing.T) {
+	t.Parallel()
+
+	if att := sharedAttacher(nil, &Config{}); att.Thin != nil {
+		t.Fatalf("thin path without a qsd pod: %#v", att.Thin)
+	}
+
+	if qsdClient(&Config{}) != nil {
+		t.Fatal("a qsd client without a state directory")
+	}
+
+	if att := sharedAttacher(nil, &Config{QSDStateDir: t.TempDir()}); att.Thin == nil {
+		t.Fatal("no thin path with a qsd pod")
+	}
+}

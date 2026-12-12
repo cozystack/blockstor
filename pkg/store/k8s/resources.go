@@ -1448,6 +1448,7 @@ func sharedFromStatus(in []crdv1alpha1.ResourceSharedStatus) []apiv1.SharedAttac
 			ReleasedEpoch: st.ReleasedEpoch, ImageOpenEpoch: st.ImageOpenEpoch,
 			ForwardStoppedEpoch: st.ForwardStoppedEpoch, RefreshedSizeKib: st.RefreshedSizeKib,
 			RequestedPhysicalSizeKib: st.RequestedPhysicalSizeKib, ForwardEndpoint: st.ForwardEndpoint,
+			Waiting: st.Waiting, Holder: string(st.Holder),
 		})
 	}
 

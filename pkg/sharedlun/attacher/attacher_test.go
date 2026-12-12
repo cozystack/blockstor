@@ -532,8 +532,8 @@ func TestSyncSecondConsumerRaw(t *testing.T) {
 	}
 }
 
-// qcow2 over a shared LUN is not served yet: a node never maps a qcow2
-// volume's LV, which raw would hand the consumer the image's metadata.
+// A node without a qsd pod never maps a qcow2 volume's LV, which raw
+// would hand the consumer the image's metadata.
 func TestSyncNeverMapsQcow2(t *testing.T) {
 	t.Parallel()
 

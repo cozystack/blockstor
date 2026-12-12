@@ -35,6 +35,7 @@ import (
 
 	blockstoriov1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	"github.com/cozystack/blockstor/pkg/naming"
+	"github.com/cozystack/blockstor/pkg/qsd/hostdev"
 	"github.com/cozystack/blockstor/pkg/satellite"
 	"github.com/cozystack/blockstor/pkg/storage"
 	"github.com/cozystack/blockstor/pkg/uevent"
@@ -161,6 +162,10 @@ type PhysicalDeviceDiscoveryRunnable struct {
 	// unit tests can inject a fake that supplies a buffered channel
 	// without opening a real netlink socket.
 	Uevent UeventNotifier
+
+	// SysRoot replaces "/sys" when the devices of qcow2 volumes are
+	// looked up (test-only).
+	SysRoot string
 }
 
 // UeventNotifier is the narrow interface the discovery runnable
@@ -249,7 +254,7 @@ func (p *PhysicalDeviceDiscoveryRunnable) Start(ctx context.Context) error {
 		logger.Info("udev fast-path active; subscribing to discovery trigger",
 			"debounce", debounce, "period", period)
 
-		go runUeventBridge(ctx, logger, p.Uevent.Events(), trigger, debounce)
+		go runUeventBridge(ctx, logger, ownEvents(ctx, p.SysRoot, p.Uevent.Events()), trigger, debounce)
 	} else {
 		logger.Info("pure-polling discovery (no udev listener wired)", "period", period)
 	}
@@ -275,6 +280,32 @@ func (p *PhysicalDeviceDiscoveryRunnable) Start(ctx context.Context) error {
 			}
 		}
 	}
+}
+
+// ownEvents passes on the uevents of every device but those of qcow2
+// volumes (docs/shared-lun-qcow2.md 9.2, R1): their devices change on
+// every handover of an image, and a scan per handover is what fed the
+// storm the scan skip above stops.
+func ownEvents(ctx context.Context, sysRoot string, in <-chan uevent.Event) <-chan uevent.Event {
+	out := make(chan uevent.Event)
+
+	go func() {
+		defer close(out)
+
+		for event := range in {
+			if hostdev.IsVolumeDevpath(event.Devpath) || hostdev.IsVolumeDevice(sysRoot, event.Kernel) {
+				continue
+			}
+
+			select {
+			case out <- event:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+
+	return out
 }
 
 // runUeventBridge consumes the raw udev event stream and emits one
@@ -452,6 +483,17 @@ func (p *PhysicalDeviceDiscoveryRunnable) scanOnce(ctx context.Context, logger l
 		// volume delete, for a device that was never going to be
 		// published anyway.
 		if isZVOLKName(row.KName) {
+			continue
+		}
+
+		// The VDUSE disk of a qcow2 volume, or a partition of one
+		// (docs/shared-lun-qcow2.md 9.2, R1): pvs and wipefs on it
+		// are requests, and on a standby node a request takes the
+		// image from the node that runs the VM. Every takeover sends
+		// uevents, which bring the next scan: a stand without this
+		// skip ran 433 takeovers in 169 s. The device holds a
+		// guest's data and is never a pool candidate anyway.
+		if hostdev.IsVolumeDevice(p.SysRoot, row.KName) {
 			continue
 		}
 

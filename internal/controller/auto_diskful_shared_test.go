@@ -132,7 +132,7 @@ func TestAutoDiskfulTimerNeverTargetsSharedPool(t *testing.T) {
 		}
 
 		err = st.StoragePools().Create(ctx, &apiv1.StoragePool{
-			StoragePoolName: "san", NodeName: n, ProviderKind: apiv1.StoragePoolKindSharedLVMThin, SharedSpaceID: "san-a",
+			StoragePoolName: "san", NodeName: n, ProviderKind: apiv1.StoragePoolKindSharedLVMQcow2, SharedSpaceID: "san-a",
 		})
 		if err != nil {
 			t.Fatalf("seed shared pool: %v", err)

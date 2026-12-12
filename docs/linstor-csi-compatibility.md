@@ -95,7 +95,7 @@ A replica of such a volume looks like any storage-only replica: state `Created`,
 ## Not served
 
 - RWX block volumes without DRBD on a pool that is only labelled with `shared_space` (an `LVM` or `LVM_THIN` pool created with `--shared-space`). The driver reads such a pool as shared, as it does on LINSTOR, so CreateVolume succeeds there, and every attach then fails with `FAIL_INVLD_LAYER_STACK`, since blockstor activates only pools of the `SHARED_LVM` kind on several nodes; see row 113 of `cli-parity-known-deltas.md`. A pool without `shared_space` reads as local and the driver refuses the volume at CreateVolume with "ReadWriteMany volumes require a DRBD layer or shared storage".
-- Thin volumes on shared storage (the `SHARED_LVM_THIN` kind) are refused; see row 123.
+- Thin volumes on shared storage (the `SHARED_LVM_QCOW2` kind) are refused; see row 123.
 - Clone `volume_sizes` (REST 1.29.1), see above.
 - Backups and shipping to remotes.
 

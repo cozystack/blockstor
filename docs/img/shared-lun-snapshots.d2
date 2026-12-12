@@ -1,0 +1,35 @@
+direction: right
+
+api: Kubernetes API {
+  snap: "Snapshot s1\n(vm-a, volume 0)"
+  va: "SharedVolume vm-a-0\nchain: [L0, L1]\ntop: T-a, writer node-1"
+  vb: "SharedVolume vm-b-0\n(restored from s1)\nchain: [L0, L1]\ntop: T-b, writer node-2"
+  l0: "SharedLayer L0\nbacking: none\nhidden: no snapshot names it"
+  l1: "SharedLayer L1\nbacking: L0"
+  l1 -> l0: backing
+  snap -> l1: layer
+  va -> l1: chain
+  vb -> l1: chain
+}
+
+lun: Shared VG on the LUN {
+  lv0: "LV of L0\nfrozen, permission r"
+  lv1: "LV of L1\nfrozen, permission r"
+  lva: "LV of T-a\nqcow2 top, rw"
+  lvb: "LV of T-b\nqcow2 top, rw"
+}
+
+n1: node-1 {
+  qa: "qsd daemon of vm-a\nT-a (rw) over L1 (ro) over L0 (ro)"
+}
+
+n2: node-2 {
+  qb: "qsd daemon of vm-b\nT-b (rw) over L1 (ro) over L0 (ro)"
+}
+
+n1.qa -> lun.lva: read and write
+n1.qa -> lun.lv1: read {style.stroke-dash: 3}
+n1.qa -> lun.lv0: read {style.stroke-dash: 3}
+n2.qb -> lun.lvb: read and write
+n2.qb -> lun.lv1: read {style.stroke-dash: 3}
+n2.qb -> lun.lv0: read {style.stroke-dash: 3}

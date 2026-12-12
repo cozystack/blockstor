@@ -72,8 +72,25 @@ func DecorateSharedPools(ctx context.Context, st Store, pools []apiv1.StoragePoo
 
 		if space != nil {
 			pools[i].Reports = append(pools[i].Reports, reservationWarnings(space, &pools[i])...)
+			spaceCapacity(space, &pools[i])
 		}
 	}
+}
+
+// spaceCapacity puts on pool the capacity of its space as the space's
+// coordinator last recorded it (docs/shared-lun.md 4.4). The volume
+// group is one for every node, so every node's row shows the same
+// number, and a node whose satellite stopped reporting does not show a
+// stale one that a scheduler would take. A node that does not see the
+// volume group keeps its own row, as does a space that has recorded no
+// capacity yet.
+func spaceCapacity(space *crdv1alpha1.SharedSpace, pool *apiv1.StoragePool) {
+	if pool.PoolMissing || space.Status.TotalCapacity == 0 {
+		return
+	}
+
+	pool.TotalCapacity = space.Status.TotalCapacity
+	pool.FreeCapacity = space.Status.FreeCapacity
 }
 
 // reservationWarnings are the warnings of one pool of space.
@@ -86,6 +103,10 @@ func reservationWarnings(space *crdv1alpha1.SharedSpace, pool *apiv1.StoragePool
 	var out []apiv1.APICallRc
 
 	if msg, cause := SpaceReservationWarning(space); msg != "" {
+		if pool.ProviderKind == apiv1.StoragePoolKindSharedLVMQcow2 {
+			msg += qcow2Untrusted
+		}
+
 		out = append(out, warn(msg, cause))
 	}
 
@@ -152,6 +173,13 @@ func reportWarning(spaceName, node string, seen *crdv1alpha1.SharedSpaceNodeRese
 // unreachable node (docs/shared-lun.md 9.2).
 const trustedOnly = "the volumes of an unreachable node move to another node only on the out-of-service " +
 	"taint or node lost, which are trusted as given without the storage stopping the node"
+
+// qcow2Untrusted is what the same holds for a qcow2 pool
+// (docs/shared-lun-qcow2.md 2.5, QN11): a false statement lets a second
+// daemon open an image the first still writes.
+const qcow2Untrusted = "; on this qcow2 pool such a statement made while the node still runs lets a second " +
+	"daemon open an image the first still writes, which can corrupt the image's metadata beyond what " +
+	"qemu-img check repairs"
 
 // dmCoordinatorCause says why a space stays without reservations whatever
 // its state says: its coordinator cannot send reservation commands

@@ -41,7 +41,7 @@ import (
 func sharedFixture(t *testing.T, extra ...client.Object) client.Client {
 	t.Helper()
 
-	objs := make([]client.Object, 0, 3+len(extra))
+	objs := make([]client.Object, 0, 4+len(extra))
 	objs = append(objs,
 		&blockstoriov1alpha1.ResourceDefinition{
 			ObjectMeta: metav1.ObjectMeta{Name: "pvc-1", UID: "rd-uid"},
@@ -52,7 +52,7 @@ func sharedFixture(t *testing.T, extra ...client.Object) client.Client {
 		&blockstoriov1alpha1.StoragePool{
 			ObjectMeta: metav1.ObjectMeta{Name: "san.n1"},
 			Spec: blockstoriov1alpha1.StoragePoolSpec{
-				NodeName: "n1", PoolName: "san", ProviderKind: apiv1.StoragePoolKindSharedLVMThin, SharedSpaceID: "san-a",
+				NodeName: "n1", PoolName: "san", ProviderKind: apiv1.StoragePoolKindSharedLVMQcow2, SharedSpaceID: "san-a",
 			},
 		},
 		&blockstoriov1alpha1.StoragePool{
@@ -60,6 +60,20 @@ func sharedFixture(t *testing.T, extra ...client.Object) client.Client {
 			Spec:       blockstoriov1alpha1.StoragePoolSpec{NodeName: "n1", PoolName: "thin", ProviderKind: apiv1.StoragePoolKindLVMThin},
 		},
 	)
+
+	// The space san-a, unless the test brings its own.
+	if !slices.ContainsFunc(extra, func(o client.Object) bool { _, ok := o.(*blockstoriov1alpha1.SharedSpace); return ok }) {
+		objs = append(objs, &blockstoriov1alpha1.SharedSpace{
+			ObjectMeta: metav1.ObjectMeta{Name: "san-a"},
+			Spec: blockstoriov1alpha1.SharedSpaceSpec{
+				VGName: "san_a", Qcow2: blockstoriov1alpha1.SharedSpaceQcow2{
+					ExtendBelowMiB: 2048, SuspendBelowMiB: 1024, MinExtendStepMiB: 2560, MaxExtendStepMiB: 2560,
+					ExtendHorizonSeconds: 60, GrowthReservePercent: 0,
+				},
+			},
+			Status: blockstoriov1alpha1.SharedSpaceStatus{ExtentSizeKib: 4096},
+		})
+	}
 
 	return fake.NewClientBuilder().WithScheme(newScheme(t)).
 		WithStatusSubresource(&blockstoriov1alpha1.SharedVolume{}, &blockstoriov1alpha1.SharedSpace{}).
@@ -130,6 +144,13 @@ func TestSharedVolumeFollowsTheFirstSharedReplica(t *testing.T) {
 				len(vol.OwnerReferences) != 1 || vol.OwnerReferences[0].UID != "rd-uid" {
 				t.Fatalf("shared volume %+v", vol)
 			}
+
+			// Q3: the cap is the fully allocated image plus suspendBelow,
+			// 1 GiB, for leaked clusters; a volume below one step starts
+			// there.
+			if vol.Spec.MaxPhysicalSizeKib != 1052672 || vol.Spec.PhysicalSizeKib != 1052672 {
+				t.Fatalf("sizes %+v", vol.Spec)
+			}
 		})
 	}
 }
@@ -155,7 +176,8 @@ func TestSharedVolumeGrowsWithTheDefinition(t *testing.T) {
 	var vol blockstoriov1alpha1.SharedVolume
 	_ = cli.Get(t.Context(), client.ObjectKey{Name: "pvc-1-00000"}, &vol)
 
-	if vol.Spec.VirtualSizeKib != 4096 || vol.Spec.PhysicalSizeKib != 4096 {
+	// A thin volume's LV grows with its writes: only the ceiling moves.
+	if vol.Spec.VirtualSizeKib != 4096 || vol.Spec.PhysicalSizeKib != 1052672 || vol.Spec.MaxPhysicalSizeKib != 1056768 {
 		t.Fatalf("spec %+v", vol.Spec)
 	}
 }

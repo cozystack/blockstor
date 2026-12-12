@@ -160,10 +160,12 @@ spec:
                     ? oldSelf.releasing : []) && (has(self.fenced) ? self.fenced :
                     []) == (has(oldSelf.fenced) ? oldSelf.fenced : []))'
                 - message: writerNode may change only when the old writer leaves nodes
-                    in the same write
+                    in the same write, or to the other member of two unchanged nodes
                   rule: '!has(oldSelf.writerNode) || oldSelf.writerNode.size() ==
                     0 || (has(self.writerNode) && self.writerNode == oldSelf.writerNode)
-                    || !has(self.nodes) || !(oldSelf.writerNode in self.nodes)'
+                    || !has(self.nodes) || !(oldSelf.writerNode in self.nodes) ||
+                    (has(oldSelf.nodes) && self.nodes.size() == 2 && self.nodes ==
+                    oldSelf.nodes && has(self.writerNode) && self.writerNode in self.nodes)'
                 - message: a node that leaves nodes must enter releasing with sinceEpoch
                     equal to the new epoch, or fenced
                   rule: '!has(oldSelf.nodes) || oldSelf.nodes.all(n, (has(self.nodes)

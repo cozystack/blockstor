@@ -42,7 +42,7 @@ spec:
         description: |-
           SharedSpace is one LUN shared by several nodes: the identity of its
           volume group, its capacity, the thin policy, and who coordinates its
-          metadata. The pools of kinds SHARED_LVM and SHARED_LVM_THIN name it in
+          metadata. The pools of kinds SHARED_LVM and SHARED_LVM_QCOW2 name it in
           spec.sharedSpaceID. See docs/shared-lun.md, section 4.
         properties:
           apiVersion:
@@ -123,6 +123,77 @@ spec:
                 x-kubernetes-list-map-keys:
                 - node
                 x-kubernetes-list-type: map
+              qcow2:
+                default:
+                  extendBelowMiB: 2048
+                  extendHorizonSeconds: 60
+                  growthReservePercent: 0
+                  maxExtendStepMiB: 2560
+                  minExtendStepMiB: 2560
+                  suspendBelowMiB: 1024
+                description: qcow2 is the growth policy for qcow2 volumes.
+                properties:
+                  extendBelowMiB:
+                    default: 2048
+                    description: |-
+                      extendBelowMiB is the free space above the highest written offset
+                      below which the writer asks for an extension. The first mark.
+                    format: int64
+                    minimum: 1
+                    type: integer
+                  extendHorizonSeconds:
+                    default: 60
+                    description: |-
+                      extendHorizonSeconds is how many seconds of writes at the current
+                      rate one extension is meant to cover, within the step bounds.
+                    format: int64
+                    maximum: 3600
+                    minimum: 1
+                    type: integer
+                  growthReservePercent:
+                    default: 0
+                    description: |-
+                      growthReservePercent is the share of the volume group that new
+                      volumes of the space may not take while qcow2 volumes below their
+                      cap exist, so that those can still grow. Off (0) by default: like
+                      LVM_THIN in LINSTOR, the pool is governed by the oversubscription
+                      ratios alone.
+                    format: int32
+                    maximum: 90
+                    minimum: 0
+                    type: integer
+                  maxExtendStepMiB:
+                    default: 2560
+                    description: |-
+                      maxExtendStepMiB is the largest step. Equal to minExtendStepMiB,
+                      the default, the step is fixed and the write rate is not used.
+                    format: int64
+                    minimum: 1
+                    type: integer
+                  minExtendStepMiB:
+                    default: 2560
+                    description: |-
+                      minExtendStepMiB is the smallest step an extension adds beyond
+                      the first mark.
+                    format: int64
+                    minimum: 1
+                    type: integer
+                  suspendBelowMiB:
+                    default: 1024
+                    description: |-
+                      suspendBelowMiB is the free space below which the consumer's
+                      device is suspended until the extension arrives. The second mark;
+                      it must exceed what can be in flight below the device.
+                    format: int64
+                    minimum: 64
+                    type: integer
+                type: object
+                x-kubernetes-validations:
+                - message: suspendBelowMiB must be below extendBelowMiB, or a volume
+                    is suspended before it asks for space
+                  rule: self.suspendBelowMiB < self.extendBelowMiB
+                - message: minExtendStepMiB must not exceed maxExtendStepMiB
+                  rule: self.minExtendStepMiB <= self.maxExtendStepMiB
               reservations:
                 default: Auto
                 description: |-
@@ -161,42 +232,6 @@ spec:
                       consumer cannot read what an earlier volume left on its extents.
                     type: boolean
                 type: object
-              thin:
-                default:
-                  extendBelowMiB: 2048
-                  extendStepMiB: 4096
-                  suspendBelowMiB: 1024
-                description: thin is the growth policy for thin volumes.
-                properties:
-                  extendBelowMiB:
-                    default: 2048
-                    description: |-
-                      extendBelowMiB is the free space above the highest written offset
-                      below which the writer asks for an extension.
-                    format: int64
-                    minimum: 1
-                    type: integer
-                  extendStepMiB:
-                    default: 4096
-                    description: |-
-                      extendStepMiB is how much an extension adds above the request
-                      margin, and the initial size of a new thin LV.
-                    format: int64
-                    minimum: 1
-                    type: integer
-                  suspendBelowMiB:
-                    default: 1024
-                    description: |-
-                      suspendBelowMiB is the free space below which the device is
-                      suspended until the extension arrives.
-                    format: int64
-                    minimum: 1
-                    type: integer
-                type: object
-                x-kubernetes-validations:
-                - message: suspendBelowMiB must be below extendBelowMiB, or a volume
-                    is suspended before it asks for space
-                  rule: self.suspendBelowMiB < self.extendBelowMiB
               vgName:
                 description: |-
                   vgName is the volume group on the shared device. It names the VG

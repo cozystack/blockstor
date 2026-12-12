@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/cockroachdb/errors"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
@@ -30,9 +31,12 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 
 	blockstoriov1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
+	"github.com/cozystack/blockstor/pkg/qsd/permit"
 	"github.com/cozystack/blockstor/pkg/sharedlun/coordinator"
 	"github.com/cozystack/blockstor/pkg/sharedlun/member"
 	"github.com/cozystack/blockstor/pkg/sharedlun/reservation"
+	"github.com/cozystack/blockstor/pkg/sharedlun/thin"
 	"github.com/cozystack/blockstor/pkg/sharedlun/vg"
 )
 
@@ -95,7 +99,20 @@ func (r *StoragePoolReconciler) writeSharedCapacity(ctx context.Context, pool *b
 	}
 
 	changed := meta.SetStatusCondition(&pool.Status.Conditions, cond)
+
 	missing := state.Reason != ""
+
+	if pool.Spec.ProviderKind == apiv1.StoragePoolKindSharedLVMQcow2 {
+		signals, faulty := r.qsdSignals(ctx)
+		for _, signal := range signals {
+			r.noteHandover(pool, &signal)
+			changed = meta.SetStatusCondition(&pool.Status.Conditions, signal) || changed
+		}
+
+		// A node whose qsd pod cannot serve qcow2 volumes is no place
+		// for one: the pool is Faulty, and the placer passes it by.
+		missing = missing || faulty
+	}
 
 	if !changed && pool.Status.PoolMissing == missing &&
 		pool.Status.FreeCapacity == state.FreeKib && pool.Status.TotalCapacity == state.TotalKib {
@@ -111,6 +128,22 @@ func (r *StoragePoolReconciler) writeSharedCapacity(ctx context.Context, pool *b
 	if err != nil {
 		logger.Info("Status.Update for a shared pool", "err", err)
 	}
+}
+
+// noteHandover emits a Warning on the pool when the QSDHandover
+// condition turns to stuck, or names other volumes, so that the stop of
+// the qsd rollout is seen where the operator looks.
+func (r *StoragePoolReconciler) noteHandover(pool *blockstoriov1alpha1.StoragePool, next *metav1.Condition) {
+	if next.Type != StoragePoolConditionQSDHandover || next.Reason != reasonHandoverStuck || r.Config.Recorder == nil {
+		return
+	}
+
+	prev := meta.FindStatusCondition(pool.Status.Conditions, next.Type)
+	if prev != nil && prev.Reason == next.Reason && prev.Message == next.Message {
+		return
+	}
+
+	r.Config.Recorder.Eventf(pool, nil, corev1.EventTypeWarning, reasonHandoverStuck, "QSDHandover", "%s", next.Message)
 }
 
 // writeSharedUnknown records a pool check that has not returned: the
@@ -166,6 +199,16 @@ func addSharedRunner(mgr manager.Manager, cfg *Config, swept *member.Swept) erro
 		Events:       cfg.Recorder,
 		Swept:        swept,
 		Wake:         make(chan struct{}, 1),
+	}
+
+	if pod := qsdClient(cfg); pod != nil {
+		runner.Images = pod
+	}
+
+	if pod := qsdClient(cfg); pod != nil {
+		path := &thin.Exporter{QSD: pod, Permits: permit.In(cfg.QSDStateDir)}
+		runner.Thin = path
+		runner.ThinState = path
 	}
 
 	err = mgr.Add(runner)

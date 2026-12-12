@@ -80,7 +80,7 @@ func TestVolumeProviderKindPerPoolKind(t *testing.T) {
 		{"pk-file", "file", apiv1.StoragePoolKindFile, "FILE"},
 		{"pk-file-thin", "file-thin", apiv1.StoragePoolKindFileThin, "FILE_THIN"},
 		{"pk-shared", "shared", apiv1.StoragePoolKindSharedLVM, "LVM"},
-		{"pk-shared-thin", "shared-thin", apiv1.StoragePoolKindSharedLVMThin, "LVM_THIN"},
+		{"pk-shared-thin", "shared-thin", apiv1.StoragePoolKindSharedLVMQcow2, "LVM_THIN"},
 	}
 
 	want := map[[2]string]string{}
@@ -248,7 +248,7 @@ func TestSharedThickVolumeAllowsConcurrentActivation(t *testing.T) {
 	st := store.NewInMemory()
 	seedKindNodes(t, st, "n1", "n2")
 	seedSharedPair(t, st, "pvc-thick", "shared", apiv1.StoragePoolKindSharedLVM)
-	seedSharedPair(t, st, "pvc-qcow2", "shared-thin", apiv1.StoragePoolKindSharedLVMThin)
+	seedSharedPair(t, st, "pvc-qcow2", "shared-thin", apiv1.StoragePoolKindSharedLVMQcow2)
 
 	base, stop := startServerWithStore(t, st)
 	defer stop()

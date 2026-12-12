@@ -19,12 +19,15 @@ limitations under the License.
 package controllers
 
 import (
+	"context"
 	"time"
 
 	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
+	"github.com/cozystack/blockstor/pkg/qsd/server"
+	"github.com/cozystack/blockstor/pkg/qsd/supervisor"
 	"github.com/cozystack/blockstor/pkg/satellite"
 	"github.com/cozystack/blockstor/pkg/satellite/stream"
 	"github.com/cozystack/blockstor/pkg/sharedlun/member"
@@ -167,9 +170,26 @@ type Config struct {
 	// wires vg.SysfsDevices over Exec.
 	SharedDevices member.Devices
 
+	// QSDStateDir is the state directory of the node's blockstor-qsd
+	// pod: its socket and the permit files (docs/shared-lun-qcow2.md
+	// 5.3). Empty means qcow2 volumes are neither created nor served on
+	// this node.
+	QSDStateDir string
+
+	// QSDVisibility reads whether the qsd pod can serve qcow2 volumes,
+	// sees QEMU's locks and counts flushes; nil means the pod at
+	// QSDStateDir. Tests set it.
+	QSDVisibility QSDVisibility
+
 	// SharedCheckWait bounds the pool pass's check of a shared pool
 	// (member.PoolChecks); zero means member.CheckPoolWait. Tests set it.
 	SharedCheckWait time.Duration
+}
+
+// QSDVisibility is the qsd pod's GET /v1/health and GET /v1/visibility.
+type QSDVisibility interface {
+	Health(ctx context.Context) (server.Health, error)
+	Visibility(ctx context.Context) (supervisor.Visibility, error)
 }
 
 // DefaultResourceWorkers is how many local Resources the satellite applies

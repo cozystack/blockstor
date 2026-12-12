@@ -112,6 +112,10 @@ const (
 	// SharedSpaceConditionReservations is True while the space's
 	// reservation is held and enforced (9.6).
 	SharedSpaceConditionReservations = "Reservations"
+	// SharedSpaceConditionGrowthStarved is True while the volume group
+	// has less free space than the qcow2 volumes of the space ask for
+	// (docs/shared-lun-qcow2.md 10).
+	SharedSpaceConditionGrowthStarved = "GrowthStarved"
 	// SharedSpaceConditionTeardown is set once the space is being
 	// removed (D61): False with reason Referenced while a pool or a
 	// volume still names it, Unknown with reason TearingDown while its
@@ -133,30 +137,60 @@ type SharedSpaceThick struct {
 	ZeroOnCreate bool `json:"zeroOnCreate,omitempty"`
 }
 
-// SharedSpaceThin is the growth policy for thin (qcow2) volumes of a
-// shared space. All sizes are in MiB.
+// SharedSpaceQcow2 is the growth policy for the qcow2 volumes of a
+// shared space (docs/shared-lun-qcow2.md 7). The defaults are oVirt's
+// (vdsm): a fixed step of 2560 MiB, asked for when less than 2048 MiB
+// is free. Widening the step range lets the step follow the write rate.
 // +kubebuilder:validation:XValidation:rule="self.suspendBelowMiB < self.extendBelowMiB",message="suspendBelowMiB must be below extendBelowMiB, or a volume is suspended before it asks for space"
-type SharedSpaceThin struct {
-	// extendStepMiB is how much an extension adds above the request
-	// margin, and the initial size of a new thin LV.
-	// +kubebuilder:default=4096
-	// +kubebuilder:validation:Minimum=1
-	// +optional
-	ExtendStepMiB int64 `json:"extendStepMiB"`
-
+// +kubebuilder:validation:XValidation:rule="self.minExtendStepMiB <= self.maxExtendStepMiB",message="minExtendStepMiB must not exceed maxExtendStepMiB"
+type SharedSpaceQcow2 struct {
 	// extendBelowMiB is the free space above the highest written offset
-	// below which the writer asks for an extension.
+	// below which the writer asks for an extension. The first mark.
 	// +kubebuilder:default=2048
 	// +kubebuilder:validation:Minimum=1
 	// +optional
-	ExtendBelowMiB int64 `json:"extendBelowMiB"`
+	ExtendBelowMiB int64 `json:"extendBelowMiB,omitempty"`
 
-	// suspendBelowMiB is the free space below which the device is
-	// suspended until the extension arrives.
+	// suspendBelowMiB is the free space below which the consumer's
+	// device is suspended until the extension arrives. The second mark;
+	// it must exceed what can be in flight below the device.
 	// +kubebuilder:default=1024
+	// +kubebuilder:validation:Minimum=64
+	// +optional
+	SuspendBelowMiB int64 `json:"suspendBelowMiB,omitempty"`
+
+	// minExtendStepMiB is the smallest step an extension adds beyond
+	// the first mark.
+	// +kubebuilder:default=2560
 	// +kubebuilder:validation:Minimum=1
 	// +optional
-	SuspendBelowMiB int64 `json:"suspendBelowMiB"`
+	MinExtendStepMiB int64 `json:"minExtendStepMiB,omitempty"`
+
+	// maxExtendStepMiB is the largest step. Equal to minExtendStepMiB,
+	// the default, the step is fixed and the write rate is not used.
+	// +kubebuilder:default=2560
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	MaxExtendStepMiB int64 `json:"maxExtendStepMiB,omitempty"`
+
+	// extendHorizonSeconds is how many seconds of writes at the current
+	// rate one extension is meant to cover, within the step bounds.
+	// +kubebuilder:default=60
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=3600
+	// +optional
+	ExtendHorizonSeconds int64 `json:"extendHorizonSeconds,omitempty"`
+
+	// growthReservePercent is the share of the volume group that new
+	// volumes of the space may not take while qcow2 volumes below their
+	// cap exist, so that those can still grow. Off (0) by default: like
+	// LVM_THIN in LINSTOR, the pool is governed by the oversubscription
+	// ratios alone.
+	// +kubebuilder:default=0
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=90
+	// +optional
+	GrowthReservePercent int32 `json:"growthReservePercent,omitempty"`
 }
 
 // SharedSpaceMember is the fence decision about one node of a shared
@@ -251,10 +285,10 @@ type SharedSpaceSpec struct {
 	// +optional
 	Thick SharedSpaceThick `json:"thick,omitzero"`
 
-	// thin is the growth policy for thin volumes.
-	// +kubebuilder:default={extendStepMiB: 4096, extendBelowMiB: 2048, suspendBelowMiB: 1024}
+	// qcow2 is the growth policy for qcow2 volumes.
+	// +kubebuilder:default={extendBelowMiB: 2048, suspendBelowMiB: 1024, minExtendStepMiB: 2560, maxExtendStepMiB: 2560, extendHorizonSeconds: 60, growthReservePercent: 0}
 	// +optional
-	Thin SharedSpaceThin `json:"thin,omitzero"`
+	Qcow2 SharedSpaceQcow2 `json:"qcow2,omitzero"`
 }
 
 // SharedSpaceCoordinator names the satellite that may have a VG metadata
@@ -517,7 +551,7 @@ type SharedSpaceStatus struct {
 
 // SharedSpace is one LUN shared by several nodes: the identity of its
 // volume group, its capacity, the thin policy, and who coordinates its
-// metadata. The pools of kinds SHARED_LVM and SHARED_LVM_THIN name it in
+// metadata. The pools of kinds SHARED_LVM and SHARED_LVM_QCOW2 name it in
 // spec.sharedSpaceID. See docs/shared-lun.md, section 4.
 type SharedSpace struct {
 	metav1.TypeMeta `json:",inline"`

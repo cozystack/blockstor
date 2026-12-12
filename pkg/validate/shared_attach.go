@@ -69,11 +69,32 @@ func SharedVolumeAttach(format v1alpha1.SharedVolumeFormat, attach *v1alpha1.Sha
 		return fmt.Errorf("%w: attach.writerNode is set only for qcow2 volumes", ErrSharedAttach)
 	}
 
-	if !slices.Contains(attach.Nodes, attach.WriterNode) {
+	if !hasNode(attach.Nodes, attach.WriterNode) {
 		return fmt.Errorf("%w: attach.writerNode %q is not a member of attach.nodes", ErrSharedAttach, attach.WriterNode)
 	}
 
 	return nil
+}
+
+// writerSwap reports whether after moves the writer to the other member
+// of two nodes that stay as they were: the takeover of 9.2.
+func writerSwap(before, after *v1alpha1.SharedVolumeAttach) bool {
+	if len(after.Nodes) != 2 || len(before.Nodes) != 2 || after.WriterNode == "" {
+		return false
+	}
+
+	for _, node := range before.Nodes {
+		if !hasNode(after.Nodes, node) {
+			return false
+		}
+	}
+
+	return hasNode(after.Nodes, after.WriterNode)
+}
+
+// hasNode reports whether nodes names node, in any spelling.
+func hasNode(nodes []string, node string) bool {
+	return slices.ContainsFunc(nodes, func(n string) bool { return naming.Same(n, node) })
 }
 
 // SharedVolumeAttachChange checks a write that replaces before with after
@@ -81,7 +102,8 @@ func SharedVolumeAttach(format v1alpha1.SharedVolumeFormat, attach *v1alpha1.Sha
 //
 //   - any change sets epoch to the old epoch plus one;
 //   - writerNode changes only when the old writer was empty or leaves
-//     nodes in the same write;
+//     nodes in the same write, or moves to the other member of two nodes
+//     that stay as they were (docs/shared-lun-qcow2.md 9.2);
 //   - a node that leaves nodes enters releasing with sinceEpoch equal to
 //     the new epoch, or fenced with the new epoch.
 //
@@ -102,14 +124,14 @@ func SharedVolumeAttachChange(format v1alpha1.SharedVolumeFormat, before, after 
 			after.Epoch, before.Epoch+1)
 	}
 
-	if before.WriterNode != "" && after.WriterNode != before.WriterNode &&
-		slices.Contains(after.Nodes, before.WriterNode) {
-		return fmt.Errorf("%w: attach.writerNode moves from %q, which stays in nodes; the writer changes only when the old one leaves", ErrSharedAttach,
-			before.WriterNode)
+	if before.WriterNode != "" && !naming.Same(after.WriterNode, before.WriterNode) &&
+		hasNode(after.Nodes, before.WriterNode) && !writerSwap(before, after) {
+		return fmt.Errorf("%w: attach.writerNode moves from %q, which stays in nodes; the writer changes only when the old one leaves, "+
+			"or to the other member of two unchanged nodes", ErrSharedAttach, before.WriterNode)
 	}
 
 	for _, node := range before.Nodes {
-		if slices.ContainsFunc(after.Nodes, func(n string) bool { return naming.Same(n, node) }) {
+		if hasNode(after.Nodes, node) {
 			continue
 		}
 

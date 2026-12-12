@@ -41,6 +41,7 @@ type options struct {
 	streamTLS           stream.TLSFiles
 	resourceWorkers     int
 	workarounds         controllers.WorkaroundsConfig
+	qsdStateDir         string
 }
 
 // parseFlags registers the satellite's flags on flagSet, parses args and
@@ -69,6 +70,10 @@ func parseFlags(flagSet *flag.FlagSet, args []string) (options, error) {
 
 	flagSet.IntVar(&opts.resourceWorkers, "resource-workers", controllers.DefaultResourceWorkers,
 		"How many local resources the satellite applies at once, for instance when it brings every replica of the node up after a reboot.")
+
+	flagSet.StringVar(&opts.qsdStateDir, "qsd-state-dir", "",
+		"State directory of the blockstor-qsd pod of this node (/run/blockstor/qsd), shared through a hostPath. "+
+			"Empty: qcow2 volumes of shared pools are neither created nor served on this node.")
 
 	registerWorkaroundFlags(flagSet, &opts.workarounds)
 
