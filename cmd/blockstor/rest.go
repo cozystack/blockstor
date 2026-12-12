@@ -24,15 +24,18 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	corev1client "k8s.io/client-go/kubernetes/typed/core/v1"
 	"k8s.io/client-go/rest"
@@ -69,9 +72,10 @@ const restTimeout = 2 * time.Minute
 const portForwardTimeout = 30 * time.Second
 
 var (
-	errNoAPIServerPod  = errors.New("no ready blockstor-apiserver pod")
-	errPartialCerts    = errors.New("--certfile, --keyfile and --cafile go together")
-	errNoForwardedPort = errors.New("the port-forward reported no local port")
+	errNoAPIServerPod     = errors.New("no ready blockstor-apiserver pod")
+	errAPIServerAmbiguous = errors.New("more than one blockstor installation")
+	errPartialCerts       = errors.New("--certfile, --keyfile and --cafile go together")
+	errNoForwardedPort    = errors.New("the port-forward reported no local port")
 )
 
 // openREST reaches the REST apiserver: through --controllers (or
@@ -218,9 +222,12 @@ func portForwardCaller(ctx context.Context, target cli.KubeTarget) (*httpCaller,
 		return nil, fmt.Errorf("load kubeconfig: %w", err)
 	}
 
-	namespaceName := namespace()
+	core, err := corev1client.NewForConfig(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("connect to the Kubernetes API: %w", err)
+	}
 
-	pod, err := readyAPIServerPod(ctx, cfg, namespaceName)
+	namespaceName, pod, err := findAPIServerPod(ctx, core)
 	if err != nil {
 		return nil, err
 	}
@@ -238,24 +245,77 @@ func portForwardCaller(ctx context.Context, target cli.KubeTarget) (*httpCaller,
 	}, nil
 }
 
-func readyAPIServerPod(ctx context.Context, cfg *rest.Config, namespaceName string) (string, error) {
-	core, err := corev1client.NewForConfig(cfg)
-	if err != nil {
-		return "", fmt.Errorf("connect to the Kubernetes API: %w", err)
+// findAPIServerPod finds a ready apiserver pod and its namespace. When
+// BLOCKSTOR_NAMESPACE is set, only that namespace is looked at. Otherwise
+// the pods of the label are listed in every namespace, since blockstor
+// runs in blockstor-system on its own manifests and in cozy-linstor on
+// cozystack, and the other commands, which read cluster-scoped objects,
+// need no namespace either. A pod in the namespace the CLI would use
+// otherwise (its own pod's, or blockstor-system) is preferred; ready
+// pods in several other namespaces are refused as ambiguous. When the
+// kubeconfig user may not list pods across namespaces, that namespace is
+// looked at alone.
+func findAPIServerPod(ctx context.Context, core corev1client.PodsGetter) (string, string, error) {
+	hint := namespace()
+
+	if os.Getenv("BLOCKSTOR_NAMESPACE") != "" {
+		return readyAPIServerPod(ctx, core, hint)
 	}
 
+	pods, err := core.Pods(metav1.NamespaceAll).List(ctx, metav1.ListOptions{LabelSelector: apiServerPodSelector})
+	if apierrors.IsForbidden(err) {
+		return readyAPIServerPod(ctx, core, hint)
+	}
+
+	if err != nil {
+		return "", "", fmt.Errorf("list the apiserver pods: %w", err)
+	}
+
+	byNamespace := map[string]string{}
+
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		if _, seen := byNamespace[pod.Namespace]; !seen && podReady(pod) {
+			byNamespace[pod.Namespace] = pod.Name
+		}
+	}
+
+	if pod, ok := byNamespace[hint]; ok {
+		return hint, pod, nil
+	}
+
+	switch len(byNamespace) {
+	case 0:
+		return "", "", fmt.Errorf("%w in any namespace (selector %s); set BLOCKSTOR_NAMESPACE or pass --controllers",
+			errNoAPIServerPod, apiServerPodSelector)
+	case 1:
+		for ns, pod := range byNamespace {
+			return ns, pod, nil
+		}
+	}
+
+	namespaces := slices.Sorted(maps.Keys(byNamespace))
+
+	return "", "", fmt.Errorf("%w: ready apiserver pods in namespaces %s; set BLOCKSTOR_NAMESPACE to one of them "+
+		"or pass --controllers", errAPIServerAmbiguous, strings.Join(namespaces, ", "))
+}
+
+// readyAPIServerPod finds a ready apiserver pod in namespaceName.
+func readyAPIServerPod(ctx context.Context, core corev1client.PodsGetter, namespaceName string) (
+	string, string, error,
+) {
 	pods, err := core.Pods(namespaceName).List(ctx, metav1.ListOptions{LabelSelector: apiServerPodSelector})
 	if err != nil {
-		return "", fmt.Errorf("list the apiserver pods in %s: %w", namespaceName, err)
+		return "", "", fmt.Errorf("list the apiserver pods in %s: %w", namespaceName, err)
 	}
 
 	for i := range pods.Items {
 		if podReady(&pods.Items[i]) {
-			return pods.Items[i].Name, nil
+			return namespaceName, pods.Items[i].Name, nil
 		}
 	}
 
-	return "", fmt.Errorf("%w in namespace %s (selector %s); set BLOCKSTOR_NAMESPACE or pass --controllers",
+	return "", "", fmt.Errorf("%w in namespace %s (selector %s); set BLOCKSTOR_NAMESPACE or pass --controllers",
 		errNoAPIServerPod, namespaceName, apiServerPodSelector)
 }
 
