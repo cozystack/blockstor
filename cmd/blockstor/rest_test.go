@@ -20,6 +20,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -30,6 +31,12 @@ import (
 	"testing"
 
 	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	kubefake "k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 	"sigs.k8s.io/yaml"
 
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
@@ -150,5 +157,89 @@ func TestKubeconfigUserNamesTheContextsUser(t *testing.T) {
 
 	if got := kubeconfigUser(cli.KubeTarget{Kubeconfig: path, Context: "staging"}); got != "ops" {
 		t.Errorf("--context staging: %q", got)
+	}
+}
+
+func apiServerPod(namespaceName, name string, ready bool) *corev1.Pod {
+	status := corev1.ConditionFalse
+	if ready {
+		status = corev1.ConditionTrue
+	}
+
+	return &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespaceName, Labels: map[string]string{"app": "blockstor-apiserver"}},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning, Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: status}},
+		},
+	}
+}
+
+// Stand run 3: on cozystack the apiserver runs in cozy-linstor, and the
+// REST door found it only with BLOCKSTOR_NAMESPACE set by hand. Without
+// the variable the door looks in every namespace and prefers the
+// default one; the variable, when set, is obeyed alone.
+func TestThePortForwardFindsTheAPIServerInAnyNamespace(t *testing.T) {
+	cases := []struct {
+		name, env   string
+		pods        []runtime.Object
+		forbidAll   bool
+		wantNS, pod string
+		wantErr     error
+	}{{
+		name:   "cozystack",
+		pods:   []runtime.Object{apiServerPod("cozy-linstor", "api-0", true), apiServerPod("other", "api-x", false)},
+		wantNS: "cozy-linstor", pod: "api-0",
+	}, {
+		name:   "the default namespace first",
+		pods:   []runtime.Object{apiServerPod("cozy-linstor", "api-0", true), apiServerPod(defaultNamespace, "api-1", true)},
+		wantNS: defaultNamespace, pod: "api-1",
+	}, {
+		name:    "two other installations",
+		pods:    []runtime.Object{apiServerPod("a", "api-0", true), apiServerPod("b", "api-1", true)},
+		wantErr: errAPIServerAmbiguous,
+	}, {
+		name:    "none ready",
+		pods:    []runtime.Object{apiServerPod("cozy-linstor", "api-0", false)},
+		wantErr: errNoAPIServerPod,
+	}, {
+		name:   "the variable wins",
+		env:    "cozy-linstor",
+		pods:   []runtime.Object{apiServerPod("cozy-linstor", "api-0", true), apiServerPod(defaultNamespace, "api-1", true)},
+		wantNS: "cozy-linstor", pod: "api-0",
+	}, {
+		name:      "no list across namespaces",
+		forbidAll: true,
+		pods:      []runtime.Object{apiServerPod("cozy-linstor", "api-0", true), apiServerPod(defaultNamespace, "api-1", true)},
+		wantNS:    defaultNamespace, pod: "api-1",
+	}}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("BLOCKSTOR_NAMESPACE", tc.env)
+
+			clientset := kubefake.NewClientset(tc.pods...)
+			if tc.forbidAll {
+				clientset.PrependReactor("list", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+					if action.GetNamespace() != metav1.NamespaceAll {
+						return false, nil, nil
+					}
+
+					return true, nil, apierrors.NewForbidden(corev1.Resource("pods"), "", nil)
+				})
+			}
+
+			ns, pod, err := findAPIServerPod(t.Context(), clientset.CoreV1())
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("want %v, got %q %q %v", tc.wantErr, ns, pod, err)
+				}
+
+				return
+			}
+
+			if err != nil || ns != tc.wantNS || pod != tc.pod {
+				t.Fatalf("want %s/%s, got %q %q %v", tc.wantNS, tc.pod, ns, pod, err)
+			}
+		})
 	}
 }
