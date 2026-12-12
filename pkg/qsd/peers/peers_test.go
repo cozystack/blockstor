@@ -25,6 +25,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/cozystack/blockstor/pkg/qsd/peers"
 )
@@ -46,8 +47,9 @@ func dir(t *testing.T) peers.Dir {
 
 // recorder is a pod's API that records the handovers it is asked for.
 type recorder struct {
-	mu  sync.Mutex
-	got []string
+	mu   sync.Mutex
+	got  []string
+	open int
 }
 
 func (r *recorder) listen(t *testing.T, sock string) {
@@ -66,11 +68,28 @@ func (r *recorder) listen(t *testing.T, sock string) {
 		w.WriteHeader(http.StatusNoContent)
 	})
 
-	srv := &http.Server{Handler: mux}
+	srv := &http.Server{Handler: mux, ConnState: func(_ net.Conn, state http.ConnState) {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+
+		switch state { //nolint:exhaustive // only opening and closing count
+		case http.StateNew:
+			r.open++
+		case http.StateClosed, http.StateHijacked:
+			r.open--
+		}
+	}}
 
 	go func() { _ = srv.Serve(listener) }()
 
 	t.Cleanup(func() { _ = srv.Close() })
+}
+
+func (r *recorder) conns() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	return r.open
 }
 
 func (r *recorder) calls() []string {
@@ -78,6 +97,43 @@ func (r *recorder) calls() []string {
 	defer r.mu.Unlock()
 
 	return slices.Clone(r.got)
+}
+
+// A handover closes its connection to the older pod: a client left with
+// an idle connection per call grew both processes by a socket each time.
+func TestHandOverLeavesNoConnectionOpen(t *testing.T) {
+	t.Parallel()
+
+	d := dir(t)
+
+	var old recorder
+
+	if _, err := d.Join("pod-old"); err != nil {
+		t.Fatal(err)
+	}
+
+	old.listen(t, d.Socket("pod-old"))
+
+	self, err := d.Join("pod-self")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for range 5 {
+		err = peers.Peers{Dir: d, Self: self}.HandOver(t.Context(), "bsq-v")
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for old.conns() > 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	if n := old.conns(); n > 0 {
+		t.Fatalf("5 handovers left %d connections open to the older pod", n)
+	}
 }
 
 // 5.6: every pod gets a generation above all before it and keeps it

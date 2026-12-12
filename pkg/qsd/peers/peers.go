@@ -210,7 +210,11 @@ func (p Peers) HandOver(ctx context.Context, name string) error {
 			continue
 		}
 
-		err = client.New(p.Dir.Socket(pod)).HandOver(ctx, name, p.Self.Generation)
+		cli := client.New(p.Dir.Socket(pod))
+		err = cli.HandOver(ctx, name, p.Self.Generation)
+
+		cli.Close()
+
 		if err != nil {
 			return errors.Wrapf(err, "peers: hand %s over from %s", name, pod)
 		}

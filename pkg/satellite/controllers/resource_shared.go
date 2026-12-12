@@ -22,6 +22,7 @@ import (
 	"context"
 	"path/filepath"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -51,6 +52,11 @@ import (
 	"github.com/cozystack/blockstor/pkg/sharedlun/thin"
 )
 
+// qsdClients holds one client per socket path. A client owns its
+// connections to the pod, so one built per reconcile would leave an
+// idle connection behind on every pass.
+var qsdClients sync.Map //nolint:gochecknoglobals // one client per socket for the whole process
+
 // qsdClient is the node's blockstor-qsd pod, or nil when the satellite
 // was not given its state directory.
 func qsdClient(cfg *Config) *qsdclient.Client {
@@ -58,7 +64,15 @@ func qsdClient(cfg *Config) *qsdclient.Client {
 		return nil
 	}
 
-	return qsdclient.New(filepath.Join(cfg.QSDStateDir, server.SocketName))
+	path := filepath.Join(cfg.QSDStateDir, server.SocketName)
+
+	if c, ok := qsdClients.Load(path); ok {
+		return c.(*qsdclient.Client) //nolint:forcetypeassert // the map holds only clients
+	}
+
+	c, _ := qsdClients.LoadOrStore(path, qsdclient.New(path))
+
+	return c.(*qsdclient.Client) //nolint:forcetypeassert // the map holds only clients
 }
 
 // thinPath is the qcow2 data path of this node, or nil when qcow2
