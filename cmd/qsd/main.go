@@ -253,6 +253,7 @@ func serve(
 			Supervisor: sup, Images: server.QemuImg{Exec: exec}, Prober: server.HostProber{Exec: exec},
 		}).Handler(),
 		ReadHeaderTimeout: server.DefaultWait,
+		IdleTimeout:       apiIdleTimeout,
 	}
 
 	go func() {
@@ -274,6 +275,11 @@ func serve(
 
 	return api, nil
 }
+
+// apiIdleTimeout is how long the pod keeps a connection open that no
+// request uses: a satellite that leaks its clients leaves nothing behind
+// here past it.
+const apiIdleTimeout = 2 * time.Minute
 
 // publish makes sock reachable under name: a hard link to a temporary
 // name, renamed over name, so that name never is missing.

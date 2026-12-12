@@ -78,6 +78,12 @@ func New(path string) *Client {
 	}}}
 }
 
+// Close closes the connections the client keeps open for reuse; a
+// client built for one call is closed after it.
+func (c *Client) Close() {
+	c.http.CloseIdleConnections()
+}
+
 // Put serves the volume of spec, or grows it to a larger virtual size,
 // and returns the consumer's device path.
 func (c *Client) Put(ctx context.Context, spec *supervisor.VolumeSpec) (string, error) {
