@@ -35,6 +35,7 @@ import (
 	controllerpkg "github.com/cozystack/blockstor/internal/controller"
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/sharedlun/coordinator"
+	"github.com/cozystack/blockstor/pkg/sharedlun/vg"
 	storek8s "github.com/cozystack/blockstor/pkg/store/k8s"
 )
 
@@ -406,3 +407,39 @@ func slicesContains(list []string, s string) bool {
 
 // TeardownWaitForTest is the bound of D61.
 func TeardownWaitForTest() time.Duration { return controllerpkg.TeardownWait }
+
+// D61, stand run 3 (lio-c): members that are online but find no device of
+// the space's PV are reported as a LUN that no longer exists, not as
+// members whose keys stay until they come back.
+func TestARemovalOfAGoneLUNSaysNothingIsLeftOnADevice(t *testing.T) {
+	t.Parallel()
+
+	w := newTeardownWorld(t, blockstoriov1alpha1.NodeConnectionStatusOnline)
+
+	reconcileSpace(t, w.r)
+	reconcileSpace(t, w.r)
+
+	space, _ := w.space(t)
+	for _, n := range []string{"n1", "n2"} {
+		space.Status.Teardown.Nodes = append(space.Status.Teardown.Nodes, blockstoriov1alpha1.SharedSpaceTeardownNode{
+			Node: n, Reason: "resolve the PV of san-a: PV abc: " + vg.ErrDeviceNotFound.Error(),
+		})
+	}
+
+	if err := w.cli.Status().Update(t.Context(), &space); err != nil {
+		t.Fatal(err)
+	}
+
+	w.now = w.now.Add(2 * TeardownWaitForTest())
+	reconcileSpace(t, w.r)
+
+	if _, ok := w.space(t); ok {
+		t.Fatal("past the bound the space must go")
+	}
+
+	got := w.events()
+	if !strings.Contains(got, "TeardownLeftBehind") || !strings.Contains(got, "no longer exists") ||
+		strings.Contains(got, "come back") || strings.Contains(got, "until the node returns") {
+		t.Fatalf("want a gone LUN reported as such, got %q", got)
+	}
+}
