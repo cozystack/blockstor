@@ -300,6 +300,9 @@ type Runner struct {
 	// janitorRan is when the janitor last looked for the metadata copies
 	// of removed spaces.
 	janitorRan time.Time
+	// janitorLeft are the directories the janitor logged as not
+	// blockstor's, so that each is logged once.
+	janitorLeft map[string]bool
 	// stepping are the spaces whose pass runs; stopped is set once Start
 	// waits for the candidates, after which none is started.
 	stepping map[string]bool

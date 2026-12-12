@@ -470,6 +470,11 @@ func (c *Coordinator) writePending(note pendingRecord) error {
 		return fmt.Errorf("pending record directory: %w", err)
 	}
 
+	err = MarkRecordDir(filepath.Dir(path), c.cfg.SpaceID)
+	if err != nil {
+		return err
+	}
+
 	text := fmt.Sprintf("%d %s %d %s\n", note.BaseSeqno, orDash(note.BaseSum), note.Seqno, note.Sum)
 
 	err = os.WriteFile(path, []byte(text), backupMode)
@@ -529,6 +534,11 @@ func (c *Coordinator) backup(seqno int64, section []byte) error {
 	err := os.MkdirAll(filepath.Dir(path), 0o700) //nolint:mnd // owner only
 	if err != nil {
 		return fmt.Errorf("metadata copy directory: %w", err)
+	}
+
+	err = MarkRecordDir(filepath.Dir(path), c.cfg.SpaceID)
+	if err != nil {
+		return err
 	}
 
 	err = os.WriteFile(path, section, backupMode)
