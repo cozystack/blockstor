@@ -40,6 +40,7 @@ import (
 	blockstoriov1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	"github.com/cozystack/blockstor/pkg/naming"
 	"github.com/cozystack/blockstor/pkg/sharedlun/coordinator"
+	"github.com/cozystack/blockstor/pkg/sharedlun/vg"
 )
 
 // TeardownWait bounds how long the removal of a space waits for a member
@@ -191,7 +192,7 @@ func (r *FenceReconciler) tearDown(ctx context.Context, space *blockstoriov1alph
 	left := r.clock().Sub(space.Status.Teardown.Since.Time)
 	if len(waiting) > 0 && left < TeardownWait {
 		until := space.Status.Teardown.Since.Add(TeardownWait).UTC().Format(time.RFC3339)
-		msg := "waiting for " + strings.Join(waiting, "; ") + "; what they keep is reported left behind after " + until
+		msg := "waiting for " + joinWaiting(waiting, "; ") + "; what they keep is reported left behind after " + until
 
 		return reconcile.Result{RequeueAfter: min(teardownRecheck, TeardownWait-left)}, false,
 			r.setTeardown(ctx, space.Name, false, metav1.ConditionUnknown, teardownReasonTearingDown, msg)
@@ -200,11 +201,36 @@ func (r *FenceReconciler) tearDown(ctx context.Context, space *blockstoriov1alph
 	return reconcile.Result{}, false, r.finishTeardown(ctx, space, waiting)
 }
 
-// teardownWaiting names the members whose report is not done, with why:
+// waitingMember is a member whose teardown report is not done, with
+// why: the reason it reported, or that its node is not online.
+type waitingMember struct {
+	node string
+	why  string
+	// offline: its node is not online, so it could not act at all.
+	offline bool
+	// noPV: its node is online and found no device of the space's PV, so
+	// the LUN or its PV no longer exists there.
+	noPV bool
+}
+
+func (w waitingMember) String() string { return w.node + " (" + w.why + ")" }
+
+func joinWaiting(waiting []waitingMember, sep string) string {
+	names := make([]string, 0, len(waiting))
+	for _, w := range waiting {
+		names = append(names, w.String())
+	}
+
+	return strings.Join(names, sep)
+}
+
+// teardownWaiting lists the members whose report is not done, with why:
 // the reason they reported, or that their node is not online. A member
 // whose blockstor Node is gone (node lost) has nothing to report.
-func (r *FenceReconciler) teardownWaiting(ctx context.Context, space *blockstoriov1alpha1.SharedSpace) ([]string, error) {
-	var out []string
+func (r *FenceReconciler) teardownWaiting(ctx context.Context, space *blockstoriov1alpha1.SharedSpace) (
+	[]waitingMember, error,
+) {
+	var out []waitingMember
 
 	for _, m := range space.Spec.Members {
 		i := slices.IndexFunc(space.Status.Teardown.Nodes, func(n blockstoriov1alpha1.SharedSpaceTeardownNode) bool {
@@ -225,26 +251,31 @@ func (r *FenceReconciler) teardownWaiting(ctx context.Context, space *blockstori
 			return nil, fmt.Errorf("read the Node %s: %w", m.Node, err)
 		}
 
-		why := "its node is " + strings.ToLower(bn.Status.ConnectionStatus)
+		w := waitingMember{node: m.Node, why: "its node is " + strings.ToLower(bn.Status.ConnectionStatus)}
 		if bn.Status.ConnectionStatus == blockstoriov1alpha1.NodeConnectionStatusOnline {
-			why = "not reported yet"
+			w.why = "not reported yet"
+		} else {
+			w.offline = true
 		}
 
 		if i >= 0 && space.Status.Teardown.Nodes[i].Reason != "" {
-			why = space.Status.Teardown.Nodes[i].Reason
+			w.why = space.Status.Teardown.Nodes[i].Reason
+			w.noPV = !w.offline && strings.Contains(w.why, vg.ErrDeviceNotFound.Error())
 		}
 
-		out = append(out, m.Node+" ("+why+")")
+		out = append(out, w)
 	}
 
-	sort.Strings(out)
+	sort.Slice(out, func(a, b int) bool { return out[a].node < out[b].node })
 
 	return out, nil
 }
 
 // finishTeardown removes the coordinator's Lease and the node properties,
 // reports what was left behind, and drops the finalizer.
-func (r *FenceReconciler) finishTeardown(ctx context.Context, space *blockstoriov1alpha1.SharedSpace, waiting []string) error {
+func (r *FenceReconciler) finishTeardown(ctx context.Context, space *blockstoriov1alpha1.SharedSpace,
+	waiting []waitingMember,
+) error {
 	logger := log.FromContext(ctx).WithValues("space", space.Name)
 
 	if r.Namespace != "" {
@@ -283,13 +314,44 @@ func (r *FenceReconciler) finishTeardown(ctx context.Context, space *blockstorio
 }
 
 // leftBehind is what the removal leaves: the members not done with their
-// part, and what the done ones could not remove.
-func leftBehind(space *blockstoriov1alpha1.SharedSpace, waiting []string) string {
+// part, and what the done ones could not remove. A member not done says
+// different things by why: a node that is not online keeps its keys and
+// copies until it returns; an online node that finds no device of the
+// space's PV has no key of the space on any device it reaches, since the
+// LUN or the PV is gone there; any other online node may keep its keys.
+// The copies of an online node go with its janitor once the space is gone.
+func leftBehind(space *blockstoriov1alpha1.SharedSpace, waiting []waitingMember) string {
+	var offline, noPV, failed []waitingMember
+
+	for _, w := range waiting {
+		switch {
+		case w.offline:
+			offline = append(offline, w)
+		case w.noPV:
+			noPV = append(noPV, w)
+		default:
+			failed = append(failed, w)
+		}
+	}
+
 	var parts []string
 
-	if len(waiting) > 0 {
-		parts = append(parts, "not done after "+TeardownWait.String()+", their keys on the LUN and metadata "+
-			"copies stay until they come back: "+strings.Join(waiting, ", "))
+	after := "not done after " + TeardownWait.String()
+
+	if len(offline) > 0 {
+		parts = append(parts, after+", their node is not online; their keys on the LUN and metadata copies "+
+			"may stay until the node returns: "+joinWaiting(offline, ", "))
+	}
+
+	if len(noPV) > 0 {
+		parts = append(parts, after+", no device on their node carries the PV of the space: the LUN or its PV "+
+			"no longer exists there, so no key of the space is left on a device they reach, and their metadata "+
+			"copies are removed by their satellite: "+joinWaiting(noPV, ", "))
+	}
+
+	if len(failed) > 0 {
+		parts = append(parts, after+", their node is online but its part failed; their keys may stay on the LUN "+
+			"(sg_persist removes them) and their metadata copies are removed by their satellite: "+joinWaiting(failed, ", "))
 	}
 
 	for _, n := range space.Status.Teardown.Nodes {
