@@ -275,3 +275,39 @@ func TestNonQcow2SnapshotsStayOnTheNativeDoor(t *testing.T) {
 		}
 	})
 }
+
+// --controllers is used by a snapshot verb that went to the REST door,
+// so no note says it was ignored; a snapshot written natively still
+// says so.
+func TestControllersNoteFollowsTheDoorTaken(t *testing.T) {
+	t.Parallel()
+
+	const note = "--controllers is ignored"
+
+	cases := map[string]struct {
+		argv     []string
+		wantNote bool
+	}{
+		"qcow2 snapshot through REST": {
+			[]string{"snapshot", "create", "pvc-q", "s1", "--controllers", "http://example:3370"}, false,
+		},
+		"local snapshot written natively": {
+			[]string{"snapshot", "create", "pvc-l", "s1", "--controllers", "http://example:3370"}, true,
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			fake := &recordingREST{status: http.StatusCreated, answer: `[{"ret_code":1,"message":"done"}]`}
+			app, _, _, errBuf := newRESTApp(t, fake)
+
+			_ = app.Run(t.Context(), tc.argv)
+
+			if got := strings.Contains(errBuf.String(), note); got != tc.wantNote {
+				t.Fatalf("note printed = %v, want %v: %q", got, tc.wantNote, errBuf.String())
+			}
+		})
+	}
+}

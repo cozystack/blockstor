@@ -205,10 +205,20 @@ func (a *App) dispatch(ctx context.Context, cmd command.Command, run handler, fl
 	}
 
 	// --controllers names the apiserver a REST command calls; for every
-	// other command it is ignored, and said so.
-	if !restOnly[cmd.String()] {
+	// other command it is ignored, and said so. A command that goes to
+	// the REST door only for some definitions (the snapshot verbs on a
+	// qcow2 shared pool) says so afterwards, when it did not.
+	usedREST := false
+
+	if !restOnly[cmd.String()] && !mayUseREST[cmd.String()] {
 		a.noteIgnoredFlags(flags)
 	}
+
+	defer func() {
+		if mayUseREST[cmd.String()] && !usedREST {
+			a.noteIgnoredFlags(flags)
+		}
+	}()
 
 	err = run(ctx, &runContext{
 		Store: backend,
@@ -218,7 +228,7 @@ func (a *App) dispatch(ctx context.Context, cmd command.Command, run handler, fl
 		Flags: flags,
 		Color: color.New(color.EnabledFor(mode, a.tty())),
 		Kube:  a.KubeFor,
-		REST:  a.restFor(flags),
+		REST:  a.restFor(flags, &usedREST),
 	})
 	if err != nil {
 		return a.fail(err)
@@ -227,15 +237,33 @@ func (a *App) dispatch(ctx context.Context, cmd command.Command, run handler, fl
 	return exitOK
 }
 
-// restFor binds RESTFor to the invocation's flags.
-func (a *App) restFor(flags *flagSet) func(ctx context.Context) (RESTCaller, error) {
+// restFor binds RESTFor to the invocation's flags and records in used
+// that the command reached for the REST door.
+func (a *App) restFor(flags *flagSet, used *bool) func(ctx context.Context) (RESTCaller, error) {
 	if a.RESTFor == nil {
 		return nil
 	}
 
 	target := restTargetOf(flags)
 
-	return func(ctx context.Context) (RESTCaller, error) { return a.RESTFor(ctx, target) }
+	return func(ctx context.Context) (RESTCaller, error) {
+		*used = true
+
+		return a.RESTFor(ctx, target)
+	}
+}
+
+// mayUseREST names the commands that go to the REST door only for some
+// definitions: the snapshot verbs on a qcow2 shared pool.
+//
+//nolint:gochecknoglobals // a fixed, tiny set matched in one place
+var mayUseREST = map[string]bool{
+	"snapshot create":                      true,
+	"snapshot create-multiple":             true,
+	"snapshot resource restore":            true,
+	"snapshot resource-definition restore": true,
+	"snapshot volume-definition restore":   true,
+	"resource-definition clone":            true,
 }
 
 // localOnly names the commands that answer without a cluster, and so
