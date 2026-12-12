@@ -31,6 +31,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"time"
 
 	"github.com/cozystack/blockstor/pkg/qsd/server"
 	"github.com/cozystack/blockstor/pkg/qsd/supervisor"
@@ -60,7 +61,12 @@ type Client struct {
 	http *http.Client
 }
 
-// New returns a client for the socket at path.
+// idleTimeout is how long a connection to the pod stays open unused.
+const idleTimeout = time.Minute
+
+// New returns a client for the socket at path. A client keeps its
+// connections open for reuse: build one per socket and keep it, not one
+// per call.
 func New(path string) *Client {
 	dialer := &net.Dialer{}
 
@@ -68,6 +74,7 @@ func New(path string) *Client {
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			return dialer.DialContext(ctx, "unix", path)
 		},
+		IdleConnTimeout: idleTimeout,
 	}}}
 }
 
