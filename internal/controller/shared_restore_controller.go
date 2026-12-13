@@ -89,7 +89,7 @@ func (r *SharedRestoreReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 
 	cond := metav1.Condition{
 		Type:   blockstoriov1alpha1.ResourceDefinitionConditionSharedVolumesRestored,
-		Status: metav1.ConditionTrue, ObservedGeneration: rd.Generation,
+		Status: metav1.ConditionTrue,
 		Reason: blockstoriov1alpha1.SharedRestoreReasonRestored, Message: "every volume restored from a shared snapshot has its shared volume",
 	}
 	result := ctrl.Result{}
@@ -103,9 +103,39 @@ func (r *SharedRestoreReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	case waiting != "":
 		cond.Status, cond.Reason, cond.Message = metav1.ConditionFalse, blockstoriov1alpha1.SharedRestoreReasonWaiting, waiting
 		result.RequeueAfter = sharedRestoreWaitPoll
+	default:
+		// Restored: the declarations go, so the volume definitions are
+		// ordinary ones from here on and a volume deleted later is made
+		// empty, not restored again from a snapshot that may be gone. The
+		// condition is reported at the generation without them, which is
+		// what a door waiting on it reads.
+		err = r.dropDeclarations(ctx, &rd)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 
+	cond.ObservedGeneration = rd.Generation
+
 	return result, r.report(ctx, &rd, &cond)
+}
+
+// dropDeclarations removes the restore property from the volume
+// definitions of rd once their volumes are restored.
+func (r *SharedRestoreReconciler) dropDeclarations(ctx context.Context, rd *blockstoriov1alpha1.ResourceDefinition) error {
+	for i := range rd.Spec.VolumeDefinitions {
+		vd := &rd.Spec.VolumeDefinitions[i]
+		if _, ok := take.DeclaredFrom(vd.VolumeNumber, vd.SizeKib, vd.Props); ok && !vd.Deleting() {
+			delete(vd.Props, store.RestoreFromSnapshotProp)
+		}
+	}
+
+	err := r.Update(ctx, rd)
+	if err != nil {
+		return fmt.Errorf("drop the restore declarations of %s: %w", rd.Name, err)
+	}
+
+	return nil
 }
 
 // declaredRestores are the volumes of rd restored from a shared

@@ -121,6 +121,17 @@ func restoreCondition(t *testing.T, cli client.Client) *metav1.Condition {
 	return apimeta.FindStatusCondition(rd.Status.Conditions, blockstoriov1alpha1.ResourceDefinitionConditionSharedVolumesRestored)
 }
 
+func restoreTarget(t *testing.T, cli client.Client) blockstoriov1alpha1.ResourceDefinition {
+	t.Helper()
+
+	var rd blockstoriov1alpha1.ResourceDefinition
+	if err := cli.Get(t.Context(), client.ObjectKey{Name: "pvc-2"}, &rd); err != nil {
+		t.Fatal(err)
+	}
+
+	return rd
+}
+
 func restoredVolume(t *testing.T, cli client.Client) (blockstoriov1alpha1.SharedVolume, bool) {
 	t.Helper()
 
@@ -158,9 +169,16 @@ func TestASharedRestoreDeclaredOnAVolumeIsMade(t *testing.T) {
 		t.Fatalf("restored volume: %v, %+v", ok, vol)
 	}
 
+	// The declaration is gone with the restore done, and the condition is
+	// at the generation without it, where a door waiting on it reads it.
+	rd := restoreTarget(t, cli)
+	if _, declared := rd.Spec.VolumeDefinitions[0].Props[store.RestoreFromSnapshotProp]; declared {
+		t.Fatalf("the restore declaration was kept: %+v", rd.Spec.VolumeDefinitions[0].Props)
+	}
+
 	cond := restoreCondition(t, cli)
-	if cond == nil || cond.Status != metav1.ConditionTrue || cond.ObservedGeneration != 3 {
-		t.Fatalf("condition: %+v", cond)
+	if cond == nil || cond.Status != metav1.ConditionTrue || cond.ObservedGeneration != rd.Generation {
+		t.Fatalf("condition: %+v at generation %d", cond, rd.Generation)
 	}
 
 	// A pass over a restored definition changes nothing.
@@ -221,6 +239,16 @@ func TestNoEmptyVolumeForARestoredVolumeDefinition(t *testing.T) {
 	t.Parallel()
 
 	cli := restoreFixture(t, false, false)
+	addRestoreReplica(t, cli)
+
+	if ensureVolume(t, cli); func() bool { _, ok := restoredVolume(t, cli); return ok }() {
+		t.Fatal("the volume controller made an empty volume for a restored volume definition")
+	}
+}
+
+// addRestoreReplica places pvc-2's replica on n1 in the space's pool.
+func addRestoreReplica(t *testing.T, cli client.Client) {
+	t.Helper()
 
 	for _, obj := range []client.Object{
 		&blockstoriov1alpha1.StoragePool{
@@ -238,6 +266,11 @@ func TestNoEmptyVolumeForARestoredVolumeDefinition(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+}
+
+// ensureVolume runs the volume controller's pass on pvc-2's replica.
+func ensureVolume(t *testing.T, cli client.Client) {
+	t.Helper()
 
 	r := &controllerpkg.SharedVolumeReconciler{Client: cli}
 
@@ -245,8 +278,78 @@ func TestNoEmptyVolumeForARestoredVolumeDefinition(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+}
 
-	if _, ok := restoredVolume(t, cli); ok {
-		t.Fatal("the volume controller made an empty volume for a restored volume definition")
+// S47: a restored volume definition is an ordinary one: when its volume
+// goes later (a delete of the volume, a truncate of the definition), the
+// volume controller makes an empty one, and nothing is restored again.
+func TestARestoredVolumeDeletedLaterIsMadeEmpty(t *testing.T) {
+	t.Parallel()
+
+	cli := restoreFixture(t, true, false)
+	addRestoreReplica(t, cli)
+	restoreReconcile(t, cli)
+
+	vol, ok := restoredVolume(t, cli)
+	if !ok {
+		t.Fatal("not restored")
+	}
+
+	vol.Finalizers = nil
+	if err := cli.Update(t.Context(), &vol); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := cli.Delete(t.Context(), &vol); err != nil {
+		t.Fatal(err)
+	}
+
+	ensureVolume(t, cli)
+	restoreReconcile(t, cli)
+
+	vol, ok = restoredVolume(t, cli)
+	if !ok || vol.Labels[take.LabelRestoredFrom] != "" || len(vol.Spec.Chain) != 0 {
+		t.Fatalf("the volume made again: %v, %+v", ok, vol)
+	}
+}
+
+// S11, S47: a clone deletes its internal snapshot once restored. When
+// the clone's volume goes later, the definition, its declaration gone,
+// gets an empty volume, and does not turn Refused every 10 seconds for a
+// snapshot that is gone.
+func TestARestoreStaysDoneWhenItsSnapshotGoes(t *testing.T) {
+	t.Parallel()
+
+	cli := restoreFixture(t, true, false)
+	addRestoreReplica(t, cli)
+	restoreReconcile(t, cli)
+
+	if err := cli.Delete(t.Context(), &blockstoriov1alpha1.Snapshot{ObjectMeta: metav1.ObjectMeta{Name: "pvc-1.snap1"}}); err != nil {
+		t.Fatal(err)
+	}
+
+	vol, _ := restoredVolume(t, cli)
+	vol.Finalizers = nil
+
+	if err := cli.Update(t.Context(), &vol); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := cli.Delete(t.Context(), &vol); err != nil {
+		t.Fatal(err)
+	}
+
+	ensureVolume(t, cli)
+
+	if _, ok := restoredVolume(t, cli); !ok {
+		t.Fatal("no volume made for the clone's volume definition")
+	}
+
+	if res := restoreReconcile(t, cli); res.RequeueAfter != 0 {
+		t.Fatalf("a done restore was tried again: %+v", res)
+	}
+
+	if cond := restoreCondition(t, cli); cond == nil || cond.Status != metav1.ConditionTrue {
+		t.Fatalf("condition after the snapshot went: %+v", cond)
 	}
 }
