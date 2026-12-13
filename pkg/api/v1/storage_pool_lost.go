@@ -21,8 +21,8 @@ package v1
 import "time"
 
 // HeaderRequesterHint carries who a client says is calling, when the
-// connection itself does not tell: `blockstor sp lost` over a kube
-// port-forward names the kubeconfig user. The apiserver records it
+// connection itself does not tell: a client calling `sp lost` over a
+// kube port-forward may name the kubeconfig user. The apiserver records it
 // marked as client-supplied and unverified; the port-forward's entry in
 // the kube-apiserver audit log is the authoritative identity.
 const HeaderRequesterHint = "X-Blockstor-Requester-Hint"

@@ -27,6 +27,7 @@ import (
 	"io"
 	"os"
 	"sort"
+	"time"
 
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -73,9 +74,14 @@ type App struct {
 	// say why they cannot run rather than failing obscurely.
 	KubeFor func(ctx context.Context) (ctrlclient.Client, string, error)
 
-	// RESTFor reaches the REST apiserver, for the commands whose checks
-	// live there (restOnly). nil leaves them unable to run.
-	RESTFor func(ctx context.Context, target RESTTarget) (RESTCaller, error)
+	// WhoAmI tells the caller's Kubernetes username, which a request
+	// to declare a pool's storage lost names. nil leaves `sp lost`
+	// unable to run.
+	WhoAmI func(ctx context.Context) (string, error)
+
+	// LostWait bounds the wait for the controller's answer to such a
+	// request; zero means poollost.DefaultAnswerWait.
+	LostWait time.Duration
 }
 
 // handler runs one command.
@@ -94,9 +100,12 @@ type runContext struct {
 	// access beyond the CRD surface.
 	Kube func(ctx context.Context) (ctrlclient.Client, string, error)
 
-	// REST is nil unless the invocation was wired with a way to reach
-	// the REST apiserver.
-	REST func(ctx context.Context) (RESTCaller, error)
+	// WhoAmI is nil unless the invocation was wired with a way to learn
+	// the caller's Kubernetes username.
+	WhoAmI func(ctx context.Context) (string, error)
+
+	// LostWait bounds the wait for the answer to a lost request.
+	LostWait time.Duration
 }
 
 // Run executes argv and returns the process exit code.
@@ -197,45 +206,31 @@ func (a *App) dispatch(ctx context.Context, cmd command.Command, run handler, fl
 	// `controller version` exit 10 on a host with no kubeconfig —
 	// which is exactly the sanity check a CI image runs on a freshly
 	// built binary, before any cluster exists.
-	if !localOnly[cmd.String()] && !restOnly[cmd.String()] {
+	if !localOnly[cmd.String()] {
 		backend, err = a.StoreFor(ctx)
 		if err != nil {
 			return a.fail(err)
 		}
 	}
 
-	// --controllers names the apiserver a REST command calls; for every
-	// other command it is ignored, and said so.
-	if !restOnly[cmd.String()] {
-		a.noteIgnoredFlags(flags)
-	}
+	a.noteIgnoredFlags(flags)
 
 	err = run(ctx, &runContext{
-		Store: backend,
-		Out:   a.Out,
-		Err:   a.Err,
-		In:    a.In,
-		Flags: flags,
-		Color: color.New(color.EnabledFor(mode, a.tty())),
-		Kube:  a.KubeFor,
-		REST:  a.restFor(flags),
+		Store:    backend,
+		Out:      a.Out,
+		Err:      a.Err,
+		In:       a.In,
+		Flags:    flags,
+		Color:    color.New(color.EnabledFor(mode, a.tty())),
+		Kube:     a.KubeFor,
+		WhoAmI:   a.WhoAmI,
+		LostWait: a.LostWait,
 	})
 	if err != nil {
 		return a.fail(err)
 	}
 
 	return exitOK
-}
-
-// restFor binds RESTFor to the invocation's flags.
-func (a *App) restFor(flags *flagSet) func(ctx context.Context) (RESTCaller, error) {
-	if a.RESTFor == nil {
-		return nil
-	}
-
-	target := restTargetOf(flags)
-
-	return func(ctx context.Context) (RESTCaller, error) { return a.RESTFor(ctx, target) }
 }
 
 // localOnly names the commands that answer without a cluster, and so

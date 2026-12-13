@@ -21,138 +21,152 @@ package cli_test
 import (
 	"bytes"
 	"context"
-	"net/http"
+	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
+	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
+	"github.com/cozystack/blockstor/pkg/poollost"
+	"github.com/cozystack/blockstor/pkg/poollost/poollosttest"
 	"github.com/cozystack/blockstor/pkg/store"
 
 	"github.com/cozystack/blockstor/internal/cli"
 )
 
-type fakeREST struct {
-	status        int
-	body          string
-	method, path  string
-	closed        bool
-	target        cli.RESTTarget
-	storeOpened   bool
-	exit          int
-	stdout, stder string
+// lostCLI is the in-memory store with the ONLINE node n1 and its LVM
+// pool lvm, and the controller deciding the requests on it, with the
+// satellite answering probes with backingPresent.
+func lostCLI(t *testing.T, backingPresent bool) *store.InMemory {
+	t.Helper()
+
+	st := store.NewInMemory()
+	ctx := t.Context()
+
+	if err := st.Nodes().Create(ctx, &apiv1.Node{Name: "n1"}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := st.Nodes().SetConnectionStatus(ctx, "n1", apiv1.NodeTypeOnline); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := st.StoragePools().Create(ctx, &apiv1.StoragePool{
+		NodeName: "n1", StoragePoolName: "lvm", ProviderKind: apiv1.StoragePoolKindLVM,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	st.SetPoolProber(func(_ apiv1.StoragePool, token string) *apiv1.PoolProbe {
+		return &apiv1.PoolProbe{Token: token, ObservedAt: time.Now(), BackingPresent: backingPresent}
+	})
+
+	poollosttest.Serve(t, &poollost.Decider{Store: st, ProbeWait: time.Second})
+
+	return st
 }
 
-func (f *fakeREST) Do(_ context.Context, method, path string) (int, []byte, error) {
-	f.method, f.path = method, path
-
-	return f.status, []byte(f.body), nil
+type lostRun struct {
+	exit           int
+	stdout, stderr string
 }
 
-func (f *fakeREST) Close() error {
-	f.closed = true
-
-	return nil
-}
-
-func runLost(t *testing.T, fake *fakeREST, args ...string) {
+func runLost(t *testing.T, st store.Store, whoAmI func(context.Context) (string, error), args ...string) lostRun {
 	t.Helper()
 
 	var out, errBuf bytes.Buffer
 
 	app := &cli.App{
-		Out: &out,
-		Err: &errBuf,
-		StoreFor: func(context.Context) (store.Store, error) {
-			fake.storeOpened = true
-
-			return store.NewInMemory(), nil
-		},
-		RESTFor: func(_ context.Context, target cli.RESTTarget) (cli.RESTCaller, error) {
-			fake.target = target
-
-			return fake, nil
-		},
+		Out:      &out,
+		Err:      &errBuf,
+		StoreFor: func(context.Context) (store.Store, error) { return st, nil },
+		WhoAmI:   whoAmI,
+		LostWait: 10 * time.Second,
 	}
 
-	fake.exit = app.Run(t.Context(), args)
-	fake.stdout, fake.stder = out.String(), errBuf.String()
+	exit := app.Run(t.Context(), args)
+
+	return lostRun{exit: exit, stdout: out.String(), stderr: errBuf.String()}
 }
 
-// docs/storage-pool-lost.md 3: `blockstor sp lost` calls the REST
-// endpoint and opens no store; --controllers and the certificate flags
-// pick the apiserver, as in the linstor client.
-func TestSPLostCallsTheRESTEndpoint(t *testing.T) {
+func alice(context.Context) (string, error) { return "alice", nil }
+
+// docs/storage-pool-lost.md 3: `blockstor sp lost` writes the request on
+// the StoragePool for the caller's Kubernetes username, and prints the
+// controller's answer as the REST call gives it.
+func TestSPLostWritesTheRequestOnTheCRD(t *testing.T) {
 	t.Parallel()
 
-	fake := &fakeREST{
-		status: http.StatusOK,
-		body:   `[{"ret_code":1,"message":"storage pool lvm on node n1 declared lost"}]`,
+	st := lostCLI(t, false)
+
+	run := runLost(t, st, alice, "sp", "lost", "n1", "lvm")
+	if run.exit != 0 || !strings.Contains(run.stdout, "SUCCESS:\n    storage pool lvm on node n1 declared lost\n") ||
+		!strings.Contains(run.stdout, "Details:\n    no replica uses the pool") {
+		t.Fatalf("exit %d, stdout %q, stderr %q", run.exit, run.stdout, run.stderr)
 	}
 
-	runLost(t, fake, "sp", "lost", "n1", "lvm", "--controllers", "https://ctl:3371", "--certfile", "c", "--keyfile", "k", "--cafile", "a")
-
-	if fake.exit != 0 || fake.method != http.MethodDelete || fake.path != "/v1/nodes/n1/storage-pools/lvm/lost" {
-		t.Fatalf("exit %d, %s %s, stderr %q", fake.exit, fake.method, fake.path, fake.stder)
+	sp, err := st.StoragePools().Get(t.Context(), "n1", "lvm")
+	if err != nil {
+		t.Fatal(err)
 	}
 
-	if fake.storeOpened || !fake.closed {
-		t.Errorf("store opened %v, caller closed %v", fake.storeOpened, fake.closed)
+	if sp.LostRequest == nil || sp.LostRequest.Requester != "alice" || sp.Lost == nil || sp.Lost.Requester != "alice" {
+		t.Fatalf("request %+v, record %+v", sp.LostRequest, sp.Lost)
 	}
 
-	want := cli.RESTTarget{Controllers: "https://ctl:3371", CertFile: "c", KeyFile: "k", CAFile: "a"}
-	if fake.target != want {
-		t.Errorf("target %+v", fake.target)
-	}
+	// A second call answers at once that the pool is lost already.
+	run = runLost(t, st, alice, "sp", "lost", "n1", "lvm", "-o", "json")
 
-	if !strings.Contains(fake.stdout, "SUCCESS:\n    storage pool lvm on node n1 declared lost") {
-		t.Errorf("stdout %q", fake.stdout)
-	}
-
-	if strings.Contains(fake.stder, "ignored") {
-		t.Errorf("--controllers reported ignored: %q", fake.stder)
+	var rcs []apiv1.APICallRc
+	if err := json.Unmarshal([]byte(run.stdout), &rcs); err != nil || run.exit != 0 || len(rcs) != 1 ||
+		!strings.Contains(rcs[0].Message, "is lost already") || !strings.Contains(rcs[0].Message, "by alice") {
+		t.Fatalf("second call: exit %d, stdout %q, %v", run.exit, run.stdout, err)
 	}
 }
 
-// A refusal is an API failure: exit 10 with the reason printed.
+// A refusal is an API failure: exit 10 with the controller's reason, its
+// cause and its correction, and nothing recorded.
 func TestSPLostRefusalFails(t *testing.T) {
 	t.Parallel()
 
-	fake := &fakeREST{
-		status: http.StatusConflict,
-		body:   `[{"ret_code":-4611686018426076187,"message":"not declared lost","cause":"the backing is there","correction":"use sp d"}]`,
+	st := lostCLI(t, true)
+
+	run := runLost(t, st, alice, "sp", "lost", "n1", "lvm")
+	if run.exit != 10 {
+		t.Fatalf("exit %d, stdout %q", run.exit, run.stdout)
 	}
 
-	runLost(t, fake, "sp", "lost", "n1", "lvm")
-
-	if fake.exit != 10 {
-		t.Fatalf("exit %d", fake.exit)
-	}
-
-	for _, part := range []string{"ERROR:\n    not declared lost", "Cause:\n    the backing is there", "Correction:\n    use sp d"} {
-		if !strings.Contains(fake.stdout, part) {
-			t.Errorf("stdout %q lacks %q", fake.stdout, part)
+	for _, part := range []string{
+		"ERROR:\n    storage pool lvm on node n1 is not declared lost: the backing of n1/lvm is there",
+		"Cause:\n    the satellite's probe found the VG",
+		"Correction:\n    a pool whose storage is there is not lost",
+	} {
+		if !strings.Contains(run.stdout, part) {
+			t.Errorf("stdout %q lacks %q", run.stdout, part)
 		}
 	}
 
-	// An error entry fails the command even under a 200.
-	fake = &fakeREST{status: http.StatusOK, body: `[{"ret_code":-4611686018426076187,"message":"no"}]`}
-	runLost(t, fake, "sp", "lost", "n1", "lvm")
+	if sp, _ := st.StoragePools().Get(t.Context(), "n1", "lvm"); sp.Lost != nil {
+		t.Fatalf("a refused request recorded %+v", sp.Lost)
+	}
+}
 
-	if fake.exit != 10 {
-		t.Fatalf("error entry under 200: exit %d", fake.exit)
+// The command needs a node and a pool, and the caller's name.
+func TestSPLostNeedsItsArgumentsAndTheCaller(t *testing.T) {
+	t.Parallel()
+
+	st := lostCLI(t, false)
+
+	if run := runLost(t, st, alice, "sp", "lost", "n1"); run.exit != 2 {
+		t.Fatalf("one argument: exit %d", run.exit)
 	}
 
-	// An error status fails it even without an error entry.
-	fake = &fakeREST{status: http.StatusInternalServerError, body: `[]`}
-	runLost(t, fake, "sp", "lost", "n1", "lvm")
-
-	if fake.exit != 10 {
-		t.Fatalf("HTTP 500: exit %d", fake.exit)
+	run := runLost(t, st, nil, "sp", "lost", "n1", "lvm")
+	if run.exit == 0 || !strings.Contains(run.stderr, "names its caller") {
+		t.Fatalf("no identity: exit %d, stderr %q", run.exit, run.stderr)
 	}
 
-	fake = &fakeREST{status: http.StatusOK}
-	runLost(t, fake, "sp", "lost", "n1")
-
-	if fake.exit != 2 || fake.method != "" {
-		t.Fatalf("one argument: exit %d, called %q", fake.exit, fake.method)
+	if sp, _ := st.StoragePools().Get(t.Context(), "n1", "lvm"); sp.LostRequest != nil {
+		t.Fatalf("a call that could not name its caller wrote %+v", sp.LostRequest)
 	}
 }
