@@ -21,6 +21,7 @@ package store
 import (
 	"errors"
 	"testing"
+	"time"
 
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 )
@@ -256,4 +257,42 @@ func TestPatchCarriesAnnotationsOnEveryStore(t *testing.T) {
 			t.Errorf("a patch that nilled Annotations cleared them: %v", got.Annotations)
 		}
 	})
+}
+
+// The times a pool carries survive a patch of something else: the walk of
+// the copy cannot set a time.Time's unexported fields, and it read the
+// record of a lost pool as declared at the zero time.
+func TestPatchKeepsTheTimesOfAPool(t *testing.T) {
+	t.Parallel()
+
+	s := NewInMemory()
+	ctx := t.Context()
+	at := time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC)
+
+	err := s.StoragePools().Create(ctx, &apiv1.StoragePool{
+		NodeName: "node-1", StoragePoolName: "data",
+		Lost:        &apiv1.StorageLost{At: at, Requester: "ops"},
+		LostRequest: &apiv1.StorageLostRequest{At: at, Requester: "ops"},
+	})
+	if err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	err = s.StoragePools().PatchStoragePoolSpec(ctx, "node-1", "data", func(pool *apiv1.StoragePool) error {
+		pool.Props = map[string]string{"Aux/x": "y"}
+
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := s.StoragePools().Get(ctx, "node-1", "data")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !got.Lost.At.Equal(at) || !got.LostRequest.At.Equal(at) {
+		t.Fatalf("after a patch: lost at %v, request at %v; want %v", got.Lost.At, got.LostRequest.At, at)
+	}
 }

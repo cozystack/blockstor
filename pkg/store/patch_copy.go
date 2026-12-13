@@ -18,7 +18,10 @@ limitations under the License.
 
 package store
 
-import "reflect"
+import (
+	"reflect"
+	"time"
+)
 
 // cloneForPatch returns a copy a mutator may edit freely, so a mutator that
 // fails changes nothing.
@@ -89,6 +92,15 @@ func deepCopyValue(val reflect.Value) reflect.Value {
 		return out
 
 	case reflect.Struct:
+		// A time.Time keeps its instant in unexported fields, which the
+		// walk below cannot set; it is a value with nothing a mutator can
+		// reach through, so it copies by assignment. Walked, it read as
+		// the zero time after any patch of its carrier (a lost pool's
+		// record, a probe's answer, a lost request).
+		if val.Type() == reflect.TypeFor[time.Time]() {
+			return val
+		}
+
 		out := reflect.New(val.Type()).Elem()
 		for i := range val.NumField() {
 			// An unexported field cannot be set through reflection. None
