@@ -105,6 +105,18 @@ func seedLostSpaceSnapshot(ctx context.Context, t *testing.T, cli client.Client)
 		t.Fatal(err)
 	}
 
+	// The store writes no status on a create; a finished take leaves the
+	// snapshot SUCCESSFUL.
+	var taken blockstoriov1alpha1.Snapshot
+	if err := cli.Get(ctx, client.ObjectKey{Name: "pvc-gone.s1"}, &taken); err != nil {
+		t.Fatal(err)
+	}
+
+	taken.Status.Flags = []string{blockstoriov1alpha1.SnapshotStatusFlagSuccessful}
+	if err := cli.Status().Update(ctx, &taken); err != nil {
+		t.Fatal(err)
+	}
+
 	return name
 }
 
