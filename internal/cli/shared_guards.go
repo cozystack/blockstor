@@ -88,40 +88,40 @@ func sharedActivate(ctx context.Context, run *runContext, rdName, node string, i
 	return true, nil
 }
 
-// sharedSnapshotDoor refuses a snapshot or clone of a definition in a
-// raw shared pool, and reports whether rdName is in a qcow2 shared pool,
-// whose snapshots the REST door takes (sharedSnapshotQcow2).
-func sharedSnapshotDoor(ctx context.Context, run *runContext, rdName string) (bool, error) {
+// sharedSnapshotSpace refuses a snapshot or clone of a definition in a
+// raw shared pool, and returns the shared space of rdName when it is in a
+// qcow2 shared pool, whose snapshots are layers on the LUN; empty for any
+// other definition.
+func sharedSnapshotSpace(ctx context.Context, run *runContext, rdName string) (string, error) {
 	replicas, pools, err := sharedFacts(ctx, run, rdName)
 	if err != nil {
-		return false, err
+		return "", err
 	}
 
-	qcow2, err := sharedSnapshotQcow2(replicas, pools)
+	space, err := sharedSnapshotQcow2(replicas, pools)
 	if err != nil {
-		return false, fmt.Errorf("snapshot of %s refused: %w", rdName, err)
+		return "", fmt.Errorf("snapshot of %s refused: %w", rdName, err)
 	}
 
-	return qcow2, nil
+	return space, nil
 }
 
 // sharedSnapshotQcow2 is the REST door's rule: a definition in a raw
 // shared pool has no snapshots or clones (S20); one in a qcow2 shared
-// pool, reported true, takes them as layers on the LUN, which only the
-// REST door writes and restores (docs/shared-lun-snapshots.md 13.1), so
-// the native verbs send it there (rest_shared.go).
-func sharedSnapshotQcow2(replicas []apiv1.Resource, pools []apiv1.StoragePool) (bool, error) {
+// pool takes them as layers on the LUN (docs/shared-lun-snapshots.md
+// 13.1), and its space is returned.
+func sharedSnapshotQcow2(replicas []apiv1.Resource, pools []apiv1.StoragePool) (string, error) {
 	pool, ok := validate.DefinitionSharedPool(replicas, pools)
 	if ok && pool.ProviderKind == apiv1.StoragePoolKindSharedLVMQcow2 {
-		return true, nil
+		return pool.SharedSpaceID, nil
 	}
 
 	err := validate.SharedSnapshot(replicas, pools)
 	if err != nil {
-		return false, fmt.Errorf("shared pool: %w", err)
+		return "", fmt.Errorf("shared pool: %w", err)
 	}
 
-	return false, nil
+	return "", nil
 }
 
 // definitionStack returns the layer stack a replica of rdName is asked

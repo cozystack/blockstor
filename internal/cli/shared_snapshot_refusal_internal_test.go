@@ -53,12 +53,12 @@ func TestSharedSnapshotRefusalFollowsThePoolKind(t *testing.T) {
 				pool.SharedSpaceID = "space-a"
 			}
 
-			qcow2, err := sharedSnapshotQcow2(replicas, []apiv1.StoragePool{pool})
+			space, err := sharedSnapshotQcow2(replicas, []apiv1.StoragePool{pool})
 			if got := errors.Is(err, validate.ErrSharedSnapshot); got != tc.refused {
 				t.Fatalf("refused = %v, want %v (err %v)", got, tc.refused, err)
 			}
 
-			if qcow2 != tc.qcow2 {
+			if qcow2 := space != ""; qcow2 != tc.qcow2 {
 				t.Fatalf("qcow2 = %v, want %v", qcow2, tc.qcow2)
 			}
 		})

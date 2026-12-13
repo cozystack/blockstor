@@ -152,23 +152,24 @@ func resourceDefinitionClone(ctx context.Context, run *runContext) error {
 		}
 	}
 
-	qcow2, err := sharedSnapshotDoor(ctx, run, srcName)
+	space, err := sharedSnapshotSpace(ctx, run, srcName)
 	if err != nil {
 		return fmt.Errorf("clone of %s: %w", srcName, err)
 	}
 
-	if qcow2 {
-		return sharedClone(ctx, run, srcName, target)
+	err = refuseLostSpace(ctx, run, space, "clone of "+srcName)
+	if err != nil {
+		return err
 	}
 
-	err = checkClonePreconditions(ctx, run, &src, target)
+	err = checkClonePreconditions(ctx, run, &src, target, space == "")
 	if err != nil {
 		return err
 	}
 
 	snapName := cloneSnapshotName(target)
 
-	err = ensureCloneSnapshot(ctx, run, &src, snapName, target)
+	err = ensureCloneSnapshot(ctx, run, &src, snapName, target, space)
 	if err != nil {
 		return err
 	}
@@ -180,8 +181,66 @@ func resourceDefinitionClone(ctx context.Context, run *runContext) error {
 	run.Flags.Values["from-snapshot"] = snapName
 	run.Flags.Values["to-resource"] = target
 
+	if space != "" {
+		return sharedClone(ctx, run, srcName, snapName)
+	}
+
 	return snapshotRestoreResource(ctx, run)
 }
+
+// sharedClone restores a clone from the shared internal snapshot snapName
+// of srcName once the controllers took it, on the nodes of the source's
+// replicas that can restore it, and then deletes the snapshot: the
+// clone's volumes reference the layer, which outlives the snapshot (S11).
+// A snapshot the controller refused or failed is deleted, and the clone
+// fails with its reason.
+func sharedClone(ctx context.Context, run *runContext, srcName, snapName string) error {
+	err := awaitSharedTake(ctx, run, srcName, snapName)
+	if errors.Is(err, errSharedSnapshotRefused) {
+		_ = run.Store.Snapshots().Delete(ctx, srcName, snapName)
+	}
+
+	if err != nil {
+		return fmt.Errorf("clone of %s refused: %w", srcName, err)
+	}
+
+	if len(run.Flags.Nodes) == 0 {
+		snap, getErr := run.Store.Snapshots().Get(ctx, srcName, snapName)
+		if getErr != nil {
+			return fmt.Errorf("get clone snapshot %s: %w", snapName, getErr)
+		}
+
+		getErr = showSharedNodes(ctx, run, &snap)
+		if getErr != nil {
+			return getErr
+		}
+
+		run.Flags.Nodes, getErr = sharedClonePlacement(ctx, run, srcName, &snap)
+		if getErr != nil {
+			return getErr
+		}
+
+		if len(run.Flags.Nodes) == 0 {
+			return fmt.Errorf("clone of %s refused: %w", srcName, errNoSharedCloneNode)
+		}
+	}
+
+	err = snapshotRestoreResource(ctx, run)
+	if err != nil {
+		return err
+	}
+
+	err = run.Store.Snapshots().Delete(ctx, srcName, snapName)
+	if err != nil && !isNotFound(err) {
+		fmt.Fprintf(run.Err, "warning: could not delete the internal snapshot %s of %s: %v\n", snapName, srcName, err)
+	}
+
+	return nil
+}
+
+// errNoSharedCloneNode refuses a shared clone with no node to place it on.
+var errNoSharedCloneNode = errors.New("no node of the source's replicas can restore it; " +
+	"place a replica of the source on a node of its shared space")
 
 // ensureCloneSnapshot takes the internal snapshot, tolerating one that
 // a previous attempt already left behind.
@@ -247,7 +306,7 @@ func checkCloneSnapshotIsCurrent(
 }
 
 func ensureCloneSnapshot(
-	ctx context.Context, run *runContext, src *apiv1.ResourceDefinition, snapName, target string,
+	ctx context.Context, run *runContext, src *apiv1.ResourceDefinition, snapName, target, space string,
 ) error {
 	existing, err := run.Store.Snapshots().Get(ctx, src.Name, snapName)
 	if err == nil {
@@ -276,6 +335,12 @@ func ensureCloneSnapshot(
 	}
 
 	snap.Props[store.CloneSnapshotOwnerProp] = target
+
+	// A source in a qcow2 shared pool has a layer on the LUN, taken by the
+	// controllers like any shared snapshot (S47).
+	if space != "" {
+		store.PrepareSharedSnapshot(snap, space)
+	}
 
 	err = run.Store.Snapshots().Create(ctx, snap)
 	if err != nil {
@@ -463,7 +528,7 @@ var (
 // REST answers 400 on both before it writes anything; this path writes the
 // CRDs directly, so the same two questions have to be asked here.
 func checkClonePreconditions(
-	ctx context.Context, run *runContext, src *apiv1.ResourceDefinition, target string,
+	ctx context.Context, run *runContext, src *apiv1.ResourceDefinition, target string, checkPools bool,
 ) error {
 	_, err := run.Store.ResourceDefinitions().Get(ctx, target)
 
@@ -472,6 +537,12 @@ func checkClonePreconditions(
 		return fmt.Errorf("%w: %s", errCloneTargetExists, target)
 	case !isNotFound(err):
 		return fmt.Errorf("get resource definition %s: %w", target, err)
+	}
+
+	// A source in a qcow2 shared pool snapshots as a layer on the LUN,
+	// which its pool does not advertise per node.
+	if !checkPools {
+		return nil
 	}
 
 	return checkSourcePoolsSnapshot(ctx, run, src.Name)

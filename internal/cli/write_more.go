@@ -880,18 +880,22 @@ func snapshotCreate(ctx context.Context, run *runContext) error {
 		Nodes:        run.Flags.Positionals[:count-2],
 	}
 
-	qcow2, err := sharedSnapshotDoor(ctx, run, snap.ResourceName)
+	space, err := sharedSnapshotSpace(ctx, run, snap.ResourceName)
 	if err != nil {
 		return err
 	}
 
-	if qcow2 {
-		return sharedSnapshotCreate(ctx, run, snap.ResourceName, snap.Name, snap.Nodes)
-	}
+	asked := len(snap.Nodes) > 0
 
 	err = hydrateSnapshot(ctx, run, snap)
 	if err != nil {
 		return err
+	}
+
+	// A snapshot of a qcow2 shared pool is written like any other, with
+	// its space and no nodes; the controllers check it and take it (S47).
+	if space != "" {
+		prepareSharedCreate(run, snap, space, asked)
 	}
 
 	err = run.Store.Snapshots().Create(ctx, snap)
