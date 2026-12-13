@@ -31,6 +31,7 @@ import (
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/store"
+	"github.com/cozystack/blockstor/pkg/validate"
 )
 
 // Declared is a volume a definition restores from a shared snapshot: its
@@ -184,12 +185,50 @@ func restoreSource(ctx context.Context, st store.Store, shared store.SharedStore
 		return "", "", err
 	}
 
+	err = targetInSpace(ctx, st, definition, snap.SharedSpaceID)
+	if err != nil {
+		return "", "", err
+	}
+
 	idx := slices.IndexFunc(snap.SharedLayers, func(l apiv1.SnapshotSharedLayer) bool { return l.VolumeNumber == decl.VolumeNumber })
 	if idx < 0 {
 		return "", "", fmt.Errorf("%w: snapshot %s names no layer of volume %d", ErrRestoreRefused, decl.Snapshot, decl.VolumeNumber)
 	}
 
 	return snap.SharedLayers[idx].Layer, "", nil
+}
+
+// targetInSpace refuses a restore into a definition whose replicas are
+// not in a qcow2 shared pool of space: its volume would reference layers
+// of a LUN its replicas do not read. A definition with no replica yet
+// passes; a door places its replicas in the space's pools once restored.
+func targetInSpace(ctx context.Context, st store.Store, definition, space string) error {
+	replicas, err := st.Resources().ListByDefinition(ctx, definition)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return fmt.Errorf("list the replicas of %s: %w", definition, err)
+	}
+
+	if len(replicas) == 0 {
+		return nil
+	}
+
+	pools, err := st.StoragePools().List(ctx)
+	if err != nil {
+		return fmt.Errorf("list storage pools: %w", err)
+	}
+
+	pool, ok := validate.DefinitionSharedPool(replicas, pools)
+
+	switch {
+	case !ok || pool.ProviderKind != apiv1.StoragePoolKindSharedLVMQcow2:
+		return fmt.Errorf("%w: the replicas of %s are not in a %s pool", ErrRestoreRefused, definition,
+			apiv1.StoragePoolKindSharedLVMQcow2)
+	case pool.SharedSpaceID != space:
+		return fmt.Errorf("%w: the replicas of %s are in shared space %s, the snapshot in %s", ErrRestoreRefused,
+			definition, pool.SharedSpaceID, space)
+	}
+
+	return nil
 }
 
 // spaceNotLost refuses a restore from a lost space (S43): nothing reads

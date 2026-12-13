@@ -20,6 +20,7 @@ package controller_test
 
 import (
 	"bytes"
+	"strings"
 	"testing"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -351,5 +352,41 @@ func TestARestoreStaysDoneWhenItsSnapshotGoes(t *testing.T) {
 
 	if cond := restoreCondition(t, cli); cond == nil || cond.Status != metav1.ConditionTrue {
 		t.Fatalf("condition after the snapshot went: %+v", cond)
+	}
+}
+
+// S47: a restore into a definition whose replicas are in a pool outside
+// the snapshot's space is refused.
+func TestASharedRestoreIntoAnotherSpaceIsRefused(t *testing.T) {
+	t.Parallel()
+
+	cli := restoreFixture(t, true, false)
+
+	for _, obj := range []client.Object{
+		&blockstoriov1alpha1.StoragePool{
+			ObjectMeta: metav1.ObjectMeta{Name: "other.n1"},
+			Spec: blockstoriov1alpha1.StoragePoolSpec{
+				NodeName: "n1", PoolName: "other", ProviderKind: apiv1.StoragePoolKindSharedLVMQcow2, SharedSpaceID: "san-b",
+			},
+		},
+		&blockstoriov1alpha1.Resource{
+			ObjectMeta: metav1.ObjectMeta{Name: "pvc-2.n1"},
+			Spec:       blockstoriov1alpha1.ResourceSpec{ResourceDefinitionName: "pvc-2", NodeName: "n1", StoragePool: "other"},
+		},
+	} {
+		if err := cli.Create(t.Context(), obj); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	restoreReconcile(t, cli)
+
+	cond := restoreCondition(t, cli)
+	if cond == nil || cond.Reason != blockstoriov1alpha1.SharedRestoreReasonRefused || !strings.Contains(cond.Message, "shared space san-b") {
+		t.Fatalf("condition: %+v", cond)
+	}
+
+	if _, ok := restoredVolume(t, cli); ok {
+		t.Fatal("a volume restored into another space")
 	}
 }
