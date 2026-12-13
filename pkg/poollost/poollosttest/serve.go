@@ -60,6 +60,8 @@ func Serve(t *testing.T, d *poollost.Decider) {
 }
 
 func answerPending(ctx context.Context, t *testing.T, d *poollost.Decider) {
+	t.Helper()
+
 	pools, err := d.Store.StoragePools().List(ctx)
 	if err != nil {
 		return

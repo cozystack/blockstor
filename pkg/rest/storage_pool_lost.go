@@ -48,14 +48,14 @@ func (s *Server) handleStoragePoolLost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rc, refused := poollost.APICallRc(node, pool, answer)
+	entry, refused := poollost.APICallRc(node, pool, answer)
 
 	status := http.StatusOK
 	if refused {
 		status = http.StatusConflict
 	}
 
-	writeJSON(w, status, []apiv1.APICallRc{rc})
+	writeJSON(w, status, []apiv1.APICallRc{entry})
 }
 
 // requester names who made the call: the subject of its client

@@ -109,7 +109,11 @@ func awaitAnswer(
 			return got.LostAnswer, nil
 		}
 
-		if time.Now().After(deadline) || ctx.Err() != nil {
+		if ctx.Err() != nil {
+			return nil, errors.Wrap(ctx.Err(), "wait for the answer to the lost request")
+		}
+
+		if time.Now().After(deadline) {
 			return refusedAnswer(pool, &refusal{
 				message: "the controller has not answered the request within " + wait.String(),
 				cause:   "the blockstor controller decides the request: it probes the satellites and checks their answers",
