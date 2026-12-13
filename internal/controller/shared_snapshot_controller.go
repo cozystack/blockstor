@@ -82,7 +82,7 @@ func (r *SharedSnapshotReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
-	if !IsSharedSnapshot(&snap) || !snap.DeletionTimestamp.IsZero() || takeEnded(&snap) {
+	if !IsSharedSnapshot(&snap) || !snap.DeletionTimestamp.IsZero() || takeEnded(&snap) || namedElsewhere(&snap) {
 		return ctrl.Result{}, nil
 	}
 
@@ -299,6 +299,15 @@ func planRecorded(snap *blockstoriov1alpha1.Snapshot) bool {
 	}
 
 	return false
+}
+
+// namedElsewhere reports a snapshot that names its layers with no take
+// of this controller recorded: written with its layers, as an import or a
+// store that writes the spec before the status does, it was not taken
+// here, and a take started over it would fail it and drop the layers it
+// names.
+func namedElsewhere(snap *blockstoriov1alpha1.Snapshot) bool {
+	return len(snap.Spec.SharedLayers) > 0 && !planRecorded(snap)
 }
 
 // volumeNumbers are the numbers of snap's volumes.

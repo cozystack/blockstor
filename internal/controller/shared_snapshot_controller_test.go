@@ -267,3 +267,33 @@ func TestSharedSnapshotSkipsOtherSnapshots(t *testing.T) {
 		t.Fatalf("a next top was asked for: %+v", vol.Spec.NextTop)
 	}
 }
+
+// A shared snapshot written with its layers already named, before its
+// status says SUCCESSFUL (an import, or a store writing the spec before
+// the status), was not taken here: no take starts over it, which would
+// fail it for a volume that is gone and drop the layers it names.
+func TestASnapshotThatNamesItsLayersIsNotTakenAgain(t *testing.T) {
+	t.Parallel()
+
+	cli := takeFixture(t, nil)
+
+	vol := takeVolume(t, cli)
+	if err := cli.Delete(t.Context(), &vol); err != nil {
+		t.Fatal(err)
+	}
+
+	snap := takeSnapshot(t, cli)
+	named := []blockstoriov1alpha1.SnapshotSharedLayer{{VolumeNumber: 0, Layer: layer.ObjectName("san-a", "0000000a")}}
+	snap.Spec.SharedLayers = named
+
+	if err := cli.Update(t.Context(), &snap); err != nil {
+		t.Fatal(err)
+	}
+
+	takeReconcile(t, cli, takeStart)
+
+	after := takeSnapshot(t, cli)
+	if len(after.Status.Flags) != 0 || len(after.Status.Conditions) != 0 || !slices.Equal(after.Spec.SharedLayers, named) {
+		t.Fatalf("a snapshot that names its layers was taken again: spec %+v, status %+v", after.Spec, after.Status)
+	}
+}
