@@ -16,6 +16,7 @@ import (
 	blockstoriov1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	controllerpkg "github.com/cozystack/blockstor/internal/controller"
 	"github.com/cozystack/blockstor/pkg/sharedlun/layer"
+	"github.com/cozystack/blockstor/pkg/sharedlun/take"
 	"github.com/cozystack/blockstor/pkg/store"
 	storek8s "github.com/cozystack/blockstor/pkg/store/k8s"
 )
@@ -250,5 +251,88 @@ func TestASharedBatchFailsWhenASnapshotOfItIsDeleted(t *testing.T) {
 				t.Fatalf("the layer of the failed snapshot is still held: %+v", item.Spec.MergeHold)
 			}
 		})
+	}
+}
+
+// attachVolume sets the attach of rd's volume.
+func attachVolume(t *testing.T, cli client.Client, rd string, nodes ...string) {
+	t.Helper()
+
+	var vol blockstoriov1alpha1.SharedVolume
+	if err := cli.Get(t.Context(), client.ObjectKey{Name: store.SharedVolumeName(rd, 0)}, &vol); err != nil {
+		t.Fatal(err)
+	}
+
+	vol.Spec.Attach = blockstoriov1alpha1.SharedVolumeAttach{Epoch: 3, Nodes: nodes, WriterNode: nodes[0]}
+	if err := cli.Update(t.Context(), &vol); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// S24, S47: the cut of a group's running volumes is decided once, by
+// its first member, and copied by the others: every member switches in
+// the same cut.
+func TestASharedGroupsCutIsDecidedOnce(t *testing.T) {
+	t.Parallel()
+
+	cli := batchFixture(t)
+	attachVolume(t, cli, "pvc-1", "n1")
+	attachVolume(t, cli, "pvc-2", "n1")
+
+	// The follower waits while the leader has not decided.
+	batchReconcile(t, cli, "pvc-2", 0x2a, takeStart)
+
+	if snap := batchSnapshot(t, cli, "pvc-2"); snap.Annotations[blockstoriov1alpha1.SnapshotAnnotationSharedCut] != "" {
+		t.Fatalf("a follower decided the cut: %v", snap.Annotations)
+	}
+
+	for range 2 {
+		batchReconcile(t, cli, "pvc-1", 0x1a, takeStart)
+		batchReconcile(t, cli, "pvc-2", 0x2a, takeStart)
+	}
+
+	first, second := batchSnapshot(t, cli, "pvc-1"), batchSnapshot(t, cli, "pvc-2")
+
+	value := first.Annotations[blockstoriov1alpha1.SnapshotAnnotationSharedCut]
+	if value == "" || second.Annotations[blockstoriov1alpha1.SnapshotAnnotationSharedCut] != value {
+		t.Fatalf("the members' cuts differ: %q and %q", value, second.Annotations[blockstoriov1alpha1.SnapshotAnnotationSharedCut])
+	}
+
+	cut, err := take.ParseCut(value)
+	if err != nil || cut.Node != "n1" || len(cut.Volumes) != 2 {
+		t.Fatalf("the group's cut: %+v, %v", cut, err)
+	}
+}
+
+// S46, S47: a member of a group refused by its checks fails the group
+// before any take writes a volume.
+func TestARefusedMemberFailsTheGroup(t *testing.T) {
+	t.Parallel()
+
+	cli := batchFixture(t)
+	attachVolume(t, cli, "pvc-2", "n1", "n2")
+
+	for range 2 {
+		batchReconcile(t, cli, "pvc-1", 0x1a, takeStart)
+		batchReconcile(t, cli, "pvc-2", 0x2a, takeStart)
+	}
+
+	refused := batchSnapshot(t, cli, "pvc-2")
+	if cond := completeCondition(&refused); !failed(&refused) || cond == nil || cond.Reason != blockstoriov1alpha1.SnapshotReasonInUse {
+		t.Fatalf("pvc-2 not refused: %+v, %+v", refused.Status.Flags, refused.Status.Conditions)
+	}
+
+	snap := batchSnapshot(t, cli, "pvc-1")
+	if !failed(&snap) {
+		t.Fatalf("pvc-1 went on beside a refused member: %+v", snap.Status.Flags)
+	}
+
+	var vol blockstoriov1alpha1.SharedVolume
+	if err := cli.Get(t.Context(), client.ObjectKey{Name: store.SharedVolumeName("pvc-1", 0)}, &vol); err != nil {
+		t.Fatal(err)
+	}
+
+	if vol.Spec.NextTop != nil {
+		t.Fatalf("the group's take wrote pvc-1's volume: %+v", vol.Spec.NextTop)
 	}
 }
