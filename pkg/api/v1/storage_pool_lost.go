@@ -36,6 +36,38 @@ type StorageLost struct {
 	Pool string
 }
 
+// StorageLostRequest is a request to declare a pool's storage lost, an
+// internal carrier of StoragePool.LostRequest, not on the wire.
+type StorageLostRequest struct {
+	Requester string
+	At        time.Time
+}
+
+// The results of a request to declare a pool's storage lost.
+const (
+	StorageLostDeclared    = "Declared"
+	StorageLostAlreadyLost = "AlreadyLost"
+	StorageLostRefused     = "Refused"
+)
+
+// StorageLostAnswer is the controller's answer to a StorageLostRequest,
+// an internal carrier of StoragePool.LostAnswer, not on the wire.
+type StorageLostAnswer struct {
+	// Requester and At are those of the request answered.
+	Requester string
+	At        time.Time
+	// Result is StorageLostDeclared, StorageLostAlreadyLost or
+	// StorageLostRefused.
+	Result                              string
+	Message, Details, Cause, Correction string
+	DecidedAt                           time.Time
+}
+
+// Answers tells whether the answer is to req itself.
+func (a *StorageLostAnswer) Answers(req *StorageLostRequest) bool {
+	return a != nil && req != nil && a.Requester == req.Requester && a.At.Equal(req.At)
+}
+
 // PoolProbe is a satellite's answer to a probe request, an internal
 // carrier of StoragePool.Probe, not on the wire.
 type PoolProbe struct {

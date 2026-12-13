@@ -96,10 +96,95 @@ type StoragePoolSpec struct {
 	Props map[string]string `json:"props,omitempty"`
 
 	// lost records that the pool's storage was declared lost with
-	// `sp lost` (docs/storage-pool-lost.md). Only the REST handler of
-	// that call sets it, after its checks; once set it never changes.
+	// `sp lost` (docs/storage-pool-lost.md). Only the controller sets
+	// it, when it decides a lostRequest and the checks pass; once set
+	// it never changes.
 	// +optional
 	Lost *StorageLost `json:"lost,omitempty"`
+
+	// lostRequest asks the controller to declare the pool's storage
+	// lost (docs/storage-pool-lost.md 3). The controller probes the
+	// satellites, and answers in status.lostRequest and the condition
+	// LostRequest; it sets lost only when the checks pass.
+	// +optional
+	LostRequest *StorageLostRequest `json:"lostRequest,omitempty"`
+}
+
+// StorageLostRequest is a request to declare a pool's storage lost.
+type StorageLostRequest struct {
+	// requester is who asks: the writer's own username, which the
+	// policy blockstor-storage-lost checks; only the apiserver writes
+	// another, the caller of the REST call.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +required
+	Requester string `json:"requester"`
+
+	// at is when the request was made. A request is answered once: a
+	// new attempt after a refusal carries a later at.
+	// +required
+	At metav1.Time `json:"at"`
+}
+
+// StorageLostResult is how the controller answered a lostRequest.
+// +kubebuilder:validation:Enum=Declared;AlreadyLost;Refused
+type StorageLostResult string
+
+const (
+	// StorageLostDeclared: the checks passed and the storage was
+	// declared lost.
+	StorageLostDeclared StorageLostResult = "Declared"
+	// StorageLostAlreadyLost: the storage was lost already.
+	StorageLostAlreadyLost StorageLostResult = "AlreadyLost"
+	// StorageLostRefused: a check failed; nothing was recorded.
+	StorageLostRefused StorageLostResult = "Refused"
+)
+
+// StoragePoolConditionLostRequest is the condition of a StoragePool
+// that carries the answer to its lostRequest: True with reason Declared
+// or AlreadyLost, False with reason Refused.
+const StoragePoolConditionLostRequest = "LostRequest"
+
+// StorageLostAnswer is the controller's answer to a lostRequest. Its
+// message, cause and correction are those the REST call answers with.
+type StorageLostAnswer struct {
+	// requester is the requester of the request this answers.
+	// +kubebuilder:validation:MaxLength=253
+	// +required
+	Requester string `json:"requester"`
+
+	// at is the time of the request this answers.
+	// +required
+	At metav1.Time `json:"at"`
+
+	// result is how the request ended.
+	// +required
+	Result StorageLostResult `json:"result"`
+
+	// message says what was decided.
+	// +kubebuilder:validation:MaxLength=4096
+	// +optional
+	Message string `json:"message,omitempty"`
+
+	// details names, for a declared loss, the replicas whose deletion
+	// now completes.
+	// +kubebuilder:validation:MaxLength=4096
+	// +optional
+	Details string `json:"details,omitempty"`
+
+	// cause says, for a refusal, why.
+	// +kubebuilder:validation:MaxLength=4096
+	// +optional
+	Cause string `json:"cause,omitempty"`
+
+	// correction says what to do next.
+	// +kubebuilder:validation:MaxLength=4096
+	// +optional
+	Correction string `json:"correction,omitempty"`
+
+	// decidedAt is when the controller decided.
+	// +required
+	DecidedAt metav1.Time `json:"decidedAt"`
 }
 
 // AnnotationProbeRequested is the annotation on a StoragePool that asks
@@ -120,7 +205,7 @@ type StorageLost struct {
 	// +required
 	At metav1.Time `json:"at"`
 
-	// requester is who made the call, as the REST layer knows it.
+	// requester is the requester of the lostRequest that was decided.
 	// +kubebuilder:validation:MaxLength=253
 	// +optional
 	Requester string `json:"requester,omitempty"`
@@ -205,6 +290,11 @@ type StoragePoolStatus struct {
 	// token of the annotation blockstor.org/probe-requested.
 	// +optional
 	Probe *PoolProbe `json:"probe,omitempty"`
+
+	// lostRequest is the controller's answer to spec.lostRequest
+	// (docs/storage-pool-lost.md 3).
+	// +optional
+	LostRequest *StorageLostAnswer `json:"lostRequest,omitempty"`
 
 	// conditions represent the current state of the StoragePool resource.
 	// +listType=map

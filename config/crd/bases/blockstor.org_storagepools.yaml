@@ -81,8 +81,9 @@ spec:
               lost:
                 description: |-
                   lost records that the pool's storage was declared lost with
-                  `sp lost` (docs/storage-pool-lost.md). Only the REST handler of
-                  that call sets it, after its checks; once set it never changes.
+                  `sp lost` (docs/storage-pool-lost.md). Only the controller sets
+                  it, when it decides a lostRequest and the checks pass; once set
+                  it never changes.
                 properties:
                   at:
                     description: at is when the storage was declared lost.
@@ -95,12 +96,37 @@ spec:
                     maxLength: 253
                     type: string
                   requester:
-                    description: requester is who made the call, as the REST layer
-                      knows it.
+                    description: requester is the requester of the lostRequest that
+                      was decided.
                     maxLength: 253
                     type: string
                 required:
                 - at
+                type: object
+              lostRequest:
+                description: |-
+                  lostRequest asks the controller to declare the pool's storage
+                  lost (docs/storage-pool-lost.md 3). The controller probes the
+                  satellites, and answers in status.lostRequest and the condition
+                  LostRequest; it sets lost only when the checks pass.
+                properties:
+                  at:
+                    description: |-
+                      at is when the request was made. A request is answered once: a
+                      new attempt after a refusal carries a later at.
+                    format: date-time
+                    type: string
+                  requester:
+                    description: |-
+                      requester is who asks: the writer's own username, which the
+                      policy blockstor-storage-lost checks; only the apiserver writes
+                      another, the caller of the REST call.
+                    maxLength: 253
+                    minLength: 1
+                    type: string
+                required:
+                - at
+                - requester
                 type: object
               nodeName:
                 description: |-
@@ -244,6 +270,54 @@ spec:
                   can read this field directly without a unit conversion.
                 format: int64
                 type: integer
+              lostRequest:
+                description: |-
+                  lostRequest is the controller's answer to spec.lostRequest
+                  (docs/storage-pool-lost.md 3).
+                properties:
+                  at:
+                    description: at is the time of the request this answers.
+                    format: date-time
+                    type: string
+                  cause:
+                    description: cause says, for a refusal, why.
+                    maxLength: 4096
+                    type: string
+                  correction:
+                    description: correction says what to do next.
+                    maxLength: 4096
+                    type: string
+                  decidedAt:
+                    description: decidedAt is when the controller decided.
+                    format: date-time
+                    type: string
+                  details:
+                    description: |-
+                      details names, for a declared loss, the replicas whose deletion
+                      now completes.
+                    maxLength: 4096
+                    type: string
+                  message:
+                    description: message says what was decided.
+                    maxLength: 4096
+                    type: string
+                  requester:
+                    description: requester is the requester of the request this answers.
+                    maxLength: 253
+                    type: string
+                  result:
+                    description: result is how the request ended.
+                    enum:
+                    - Declared
+                    - AlreadyLost
+                    - Refused
+                    type: string
+                required:
+                - at
+                - decidedAt
+                - requester
+                - result
+                type: object
               poolMissing:
                 description: |-
                   poolMissing indicates the satellite's last PoolStatus probe failed —

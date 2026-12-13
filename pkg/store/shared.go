@@ -61,6 +61,14 @@ type PoolProbes interface {
 	RequestPoolProbe(ctx context.Context, node, pool, token string) error
 }
 
+// PoolLostAnswers is implemented by the storage-pool stores that record
+// the controller's answer to a request to declare a pool's storage lost
+// (docs/storage-pool-lost.md 3).
+type PoolLostAnswers interface {
+	// SetPoolLostAnswer records the answer in the pool's status.
+	SetPoolLostAnswer(ctx context.Context, node, pool string, answer *apiv1.StorageLostAnswer) error
+}
+
 // SharedVolumeStore persists the SharedVolume objects (5.3).
 type SharedVolumeStore interface {
 	Get(ctx context.Context, name string) (crdv1alpha1.SharedVolume, error)

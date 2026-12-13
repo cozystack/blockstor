@@ -384,6 +384,8 @@ func crdToWireStoragePool(crd *crdv1alpha1.StoragePool) apiv1.StoragePool {
 		Lost:             lost,
 		Probe:            probeToWire(crd.Status.Probe),
 		ProbeRequested:   crd.Annotations[AnnotationProbeRequested],
+		LostRequest:      lostRequestToWire(crd.Spec.LostRequest),
+		LostAnswer:       lostAnswerToWire(crd.Status.LostRequest),
 	}
 }
 
@@ -563,6 +565,7 @@ func wireToCRDStoragePoolSpec(in *apiv1.StoragePool) crdv1alpha1.StoragePoolSpec
 		SharedSpaceID: in.SharedSpaceID,
 		Props:         in.Props,
 		Lost:          lostToCRD(in.Lost),
+		LostRequest:   lostRequestToCRD(in.LostRequest),
 	}
 }
 

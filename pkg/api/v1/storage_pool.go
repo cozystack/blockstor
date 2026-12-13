@@ -98,6 +98,15 @@ type StoragePool struct {
 	// ProbeRequested is an internal carrier, not on the wire: the token
 	// of the last probe request.
 	ProbeRequested string `json:"-"`
+
+	// LostRequest is an internal carrier, not on the wire: the pending
+	// request to declare the pool's storage lost
+	// (docs/storage-pool-lost.md 3). Carried through every spec write.
+	LostRequest *StorageLostRequest `json:"-"`
+
+	// LostAnswer is an internal carrier, not on the wire: the
+	// controller's answer to the last LostRequest it decided.
+	LostAnswer *StorageLostAnswer `json:"-"`
 }
 
 // APICallRc is the upstream `ApiCallRc` envelope. We define a minimal subset

@@ -27,7 +27,10 @@ import (
 	"github.com/cozystack/blockstor/pkg/naming"
 )
 
-var _ PoolProbes = (*inMemoryStoragePools)(nil)
+var (
+	_ PoolProbes      = (*inMemoryStoragePools)(nil)
+	_ PoolLostAnswers = (*inMemoryStoragePools)(nil)
+)
 
 // PoolProber answers a probe request in the in-memory store, as a
 // satellite would; nil leaves the request unanswered.
@@ -60,6 +63,25 @@ func (s *inMemoryStoragePools) RequestPoolProbe(_ context.Context, node, pool, t
 		existing.Probe = s.prober(existing, token)
 	}
 
+	s.m[key] = existing
+
+	return nil
+}
+
+// SetPoolLostAnswer implements PoolLostAnswers.
+func (s *inMemoryStoragePools) SetPoolLostAnswer(_ context.Context, node, pool string, answer *apiv1.StorageLostAnswer) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	key := spKey{naming.Key(node), naming.Key(pool)}
+
+	existing, ok := s.m[key]
+	if !ok {
+		return errors.Wrapf(ErrNotFound, "storage pool %q on node %q", pool, node)
+	}
+
+	recorded := *answer
+	existing.LostAnswer = &recorded
 	s.m[key] = existing
 
 	return nil

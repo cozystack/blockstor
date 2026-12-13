@@ -293,8 +293,8 @@ type SharedSpaceSpec struct {
 
 	// lost records that the space's storage was declared lost with
 	// `sp lost` on one of its pools (docs/storage-pool-lost.md 4.2).
-	// Only the REST handler of that call sets it; once set it never
-	// changes.
+	// Only the controller sets it, when it decides a pool's lostRequest
+	// and the checks pass; once set it never changes.
 	// +optional
 	Lost *StorageLost `json:"lost,omitempty"`
 
