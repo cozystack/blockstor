@@ -24,7 +24,6 @@ import (
 	"encoding/hex"
 	"math"
 	"net/http"
-	"strconv"
 	"strings"
 
 	"github.com/cockroachdb/errors"
@@ -260,38 +259,9 @@ func (s *Server) mixedRunningMulti(ctx context.Context, entries []multiSnapshotC
 	return running > 0, err //nolint:wrapcheck // the store's read, answered as such
 }
 
-// setSharedBatch records on the shared snapshots of a checked batch with
-// more than one of them the batch they are taken in (S46): the batch is
-// all or nothing after its write too, so none of them is SUCCESSFUL
-// unless every one of them is, and a failed one takes the others down.
-// A batch with one shared entry needs no record: its take is the
-// snapshot's own.
+// setSharedBatch is store.SetSharedBatch.
 func setSharedBatch(snaps []apiv1.Snapshot, groupID string) {
-	shared := 0
-
-	for i := range snaps {
-		if snaps[i].SharedSpaceID != "" {
-			shared++
-		}
-	}
-
-	for i := range snaps {
-		if snaps[i].SharedSpaceID == "" {
-			continue
-		}
-
-		delete(snaps[i].Annotations, crdv1alpha1.SnapshotAnnotationSharedBatch)
-
-		if shared < 2 {
-			continue
-		}
-
-		if snaps[i].Annotations == nil {
-			snaps[i].Annotations = map[string]string{}
-		}
-
-		snaps[i].Annotations[crdv1alpha1.SnapshotAnnotationSharedBatch] = groupID + ":" + strconv.Itoa(shared)
-	}
+	store.SetSharedBatch(snaps, groupID)
 }
 
 // prepareMulti checks every entry of a batch and builds its snapshot

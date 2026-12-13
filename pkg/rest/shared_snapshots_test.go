@@ -587,7 +587,7 @@ func TestSharedSnapshotRestoreVolumeDefinition(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		base, stop := startServerWithStore(t, st)
+		base, stop := startServerWithRestores(t, st)
 
 		code, body := sharedCall(t, http.MethodPost, base+"/v1/resource-definitions/pvc-q/snapshot-restore-volume-definition/s1", `{"to_resource":"pvc-r"}`)
 
@@ -646,7 +646,7 @@ func TestASharedRestoreRefusedForOneVolumeLeavesNone(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	base, stop := startServerWithStore(t, st)
+	base, stop := startServerWithRestores(t, st)
 	defer stop()
 
 	code, body := sharedCall(t, http.MethodPost, base+"/v1/resource-definitions/pvc-q/snapshot-restore-volume-definition/s1", `{"to_resource":"pvc-r"}`)
@@ -667,7 +667,7 @@ func TestSharedSnapshotRestoreResource(t *testing.T) {
 	st := seedQcow2Definition(t, nil)
 	seedTakenSnapshot(t, st, false)
 
-	base, stop := startServerWithStore(t, st)
+	base, stop := startServerWithRestores(t, st)
 	defer stop()
 
 	code, body := sharedCall(t, http.MethodPost, base+"/v1/resource-definitions/pvc-q/snapshot-restore-resource/s1", `{"to_resource":"pvc-r","nodes":["n2"]}`)
@@ -740,7 +740,7 @@ func TestSharedSnapshotNodesFollowTheSpace(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	base, stop := startServerWithStore(t, st)
+	base, stop := startServerWithRestores(t, st)
 	defer stop()
 
 	code, body := getCall(t, base+"/v1/resource-definitions/pvc-q/snapshots/s1")

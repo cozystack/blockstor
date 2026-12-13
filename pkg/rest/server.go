@@ -92,6 +92,12 @@ type Server struct {
 	// rely on.
 	SnapshotTakeWait time.Duration
 
+	// SharedRestoreWait bounds how long a restore or clone from a shared
+	// snapshot waits for the controller to restore its volumes
+	// (docs/shared-lun-snapshots.md S47); zero means
+	// take.DefaultRestoreWait.
+	SharedRestoreWait time.Duration
+
 	// LostProbeWait bounds how long `sp lost` waits for the probe answers
 	// it decides on; zero means DefaultLostProbeWait.
 	LostProbeWait time.Duration

@@ -20,15 +20,9 @@ package rest
 
 import (
 	"context"
-	"crypto/rand"
 	"errors"
-	"fmt"
 	"net/http"
 	"slices"
-	"strings"
-
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
@@ -91,20 +85,9 @@ func (s *Server) sharedSnapshotTarget(
 	return space, notes, true
 }
 
-// prepareSharedSnapshot makes snap a shared snapshot of space: no nodes
-// and no group of the per-node path, and none of the annotations the
-// controller decides, the cut and the plans of the take (S47), which a
-// request does not set.
+// prepareSharedSnapshot is store.PrepareSharedSnapshot.
 func prepareSharedSnapshot(snap *apiv1.Snapshot, space string) {
-	for key := range snap.Annotations {
-		if key == crdv1alpha1.SnapshotAnnotationSharedCut || key == crdv1alpha1.SnapshotAnnotationSharedBatch ||
-			strings.HasPrefix(key, crdv1alpha1.SnapshotAnnotationSharedTakePrefix) {
-			delete(snap.Annotations, key)
-		}
-	}
-
-	snap.SharedSpaceID, snap.Nodes = space, nil
-	snap.GroupID, snap.GroupSize = "", 0
+	store.PrepareSharedSnapshot(snap, space)
 }
 
 // snapshotDeleteCoversEveryNode decides a snapshot delete that names
@@ -263,110 +246,20 @@ func writeSharedInUse(w http.ResponseWriter, rd, message string) {
 	}})
 }
 
-// restoreSharedVolumes creates the SharedVolumes of rd restored from the
-// shared snapshot snap (docs/shared-lun-snapshots.md S10), before any of
-// rd's replicas is placed: the volume controller then finds them and
-// creates none. Each goes with rd. A refusal wraps take.ErrRestoreRefused
-// and takes back the volumes restored before it, so that a retry starts
-// clean.
-func (s *Server) restoreSharedVolumes(ctx context.Context, rd string, snap *apiv1.Snapshot) error {
-	shared, ok := s.Store.(store.SharedStore)
-	if !ok {
-		return fmt.Errorf("%w: this server keeps no shared volumes", take.ErrRestoreRefused)
-	}
-
-	def, err := s.Store.ResourceDefinitions().Get(ctx, rd)
-	if err != nil {
-		return fmt.Errorf("read resource definition %s: %w", rd, err)
-	}
-
-	owner := &metav1.OwnerReference{
-		APIVersion: crdv1alpha1.GroupVersion.String(), Kind: "ResourceDefinition",
-		Name: naming.Key(rd), UID: types.UID(def.UUID),
-	}
-
-	type restored struct {
-		from   string
-		target *take.Target
-		chain  []crdv1alpha1.SharedChainEntry
-	}
-
-	var done []restored
-
-	for i := range snap.VolumeDefinitions {
-		vd := &snap.VolumeDefinitions[i]
-
-		idx := slices.IndexFunc(snap.SharedLayers, func(l apiv1.SnapshotSharedLayer) bool { return l.VolumeNumber == vd.VolumeNumber })
-		if idx < 0 {
-			err = fmt.Errorf("%w: snapshot %s names no layer of volume %d", take.ErrRestoreRefused, snap.Name, vd.VolumeNumber)
-
-			break
-		}
-
-		next := restored{from: snap.SharedLayers[idx].Layer, target: &take.Target{
-			Definition: rd, VolumeNumber: vd.VolumeNumber, VirtualSizeKib: vd.SizeKib, Owner: owner,
-		}}
-
-		next.chain, err = take.Restore(ctx, shared, next.from, next.target, rand.Reader)
-		if err != nil {
-			err = fmt.Errorf("restore volume %d of %s: %w", vd.VolumeNumber, rd, err)
-
-			break
-		}
-
-		done = append(done, next)
-	}
-
-	if err == nil {
-		return nil
-	}
-
-	errs := []error{err}
-	for _, back := range done {
-		errs = append(errs, take.Unrestore(ctx, shared, back.from, back.chain, back.target))
-	}
-
-	return errors.Join(errs...)
+// markSharedRestore is take.MarkRestore.
+func markSharedRestore(props map[string]string, snap *apiv1.Snapshot) map[string]string {
+	return take.MarkRestore(props, snap)
 }
 
-// showSharedSnapshotNodes fills the nodes of every shared snapshot in
-// snaps, computed when read (S12): the nodes of its space that have a
-// pool of it and are not fenced. The data is on the LUN, so any of them
-// can restore it, and each node's pool is the space's pool there, so a
-// restore stays in the space (S10).
+// awaitSharedRestore is take.AwaitRestore within the server's
+// SharedRestoreWait.
+func (s *Server) awaitSharedRestore(ctx context.Context, rd string) error {
+	return take.AwaitRestore(ctx, s.Store, rd, s.SharedRestoreWait) //nolint:wrapcheck // the controller's message is the answer
+}
+
+// showSharedSnapshotNodes is store.ShowSharedSnapshotNodes.
 func (s *Server) showSharedSnapshotNodes(ctx context.Context, snaps []apiv1.Snapshot) error {
-	nodes := map[string][]string{}
-	pools := map[string]map[string]string{}
-
-	for i := range snaps {
-		snap := &snaps[i]
-
-		space := snap.SharedSpaceID
-		if space == "" {
-			continue
-		}
-
-		if _, ok := nodes[space]; !ok {
-			members, byNode, err := s.sharedSpaceNodes(ctx, space)
-			if err != nil {
-				return err
-			}
-
-			nodes[space], pools[space] = members, byNode
-		}
-
-		snap.Nodes = slices.Clone(nodes[space])
-		perNode := make([]apiv1.SnapshotPerNode, 0, len(snap.Nodes))
-
-		for _, entry := range makeSnapshotPerNode(snap.Name, snap.Nodes, snap.VolumeDefinitions) {
-			entry.StoragePool = pools[space][naming.Key(entry.NodeName)]
-			perNode = append(perNode, entry)
-		}
-
-		snap.Snapshots = perNode
-	}
-
-	return nil
+	return store.ShowSharedSnapshotNodes(ctx, s.Store, snaps) //nolint:wrapcheck // names what failed
 }
 
 // showSharedSnapshot is showSharedSnapshotNodes for one snapshot. False
@@ -386,51 +279,7 @@ func (s *Server) showSharedSnapshot(w http.ResponseWriter, r *http.Request, snap
 	return true
 }
 
-// sharedSpaceNodes returns the nodes with a SHARED_LVM_QCOW2 pool of
-// space that are not fenced, sorted, and the pool of each by node key;
-// none for a lost space.
+// sharedSpaceNodes is store.SharedSpaceNodes.
 func (s *Server) sharedSpaceNodes(ctx context.Context, space string) ([]string, map[string]string, error) {
-	pools, err := s.Store.StoragePools().List(ctx)
-	if err != nil {
-		return nil, nil, fmt.Errorf("list storage pools: %w", err)
-	}
-
-	fenced := map[string]bool{}
-
-	if shared, ok := s.Store.(store.SharedStore); ok {
-		obj, err := shared.SharedSpaces().Get(ctx, space)
-		if err != nil && !errors.Is(err, store.ErrNotFound) {
-			return nil, nil, fmt.Errorf("read shared space %s: %w", space, err)
-		}
-
-		// A lost space's snapshots are on no node: nothing reads its LUN
-		// (docs/shared-lun-snapshots.md, the lost space).
-		if obj.Spec.Lost != nil {
-			return nil, map[string]string{}, nil
-		}
-
-		for _, member := range obj.Spec.Members {
-			fenced[naming.Key(member.Node)] = member.Fenced
-		}
-	}
-
-	var out []string
-
-	byNode := map[string]string{}
-
-	for i := range pools {
-		pool := &pools[i]
-
-		key := naming.Key(pool.NodeName)
-		if pool.SharedSpaceID != space || pool.ProviderKind != apiv1.StoragePoolKindSharedLVMQcow2 || fenced[key] || byNode[key] != "" {
-			continue
-		}
-
-		byNode[key] = pool.StoragePoolName
-		out = append(out, pool.NodeName)
-	}
-
-	slices.Sort(out)
-
-	return out, byNode, nil
+	return store.SharedSpaceNodes(ctx, s.Store, space) //nolint:wrapcheck // names what failed
 }

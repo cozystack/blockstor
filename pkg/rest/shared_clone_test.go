@@ -42,10 +42,7 @@ func TestSharedClone(t *testing.T) {
 	st := seedQcow2Definition(t, nil)
 	layerName := seedTakenSnapshot(t, st, false)
 
-	base, stop := startServerCustom(t, &Server{
-		Addr: pickFreeAddr(t), Store: st, Client: newFakeRESTClient(t), Namespace: testRESTNamespace,
-		SnapshotTakeWait: 5 * time.Second,
-	})
+	base, stop := startServerWithRestores(t, st)
 	defer stop()
 
 	ctx, cancel := context.WithCancel(t.Context())
@@ -94,10 +91,7 @@ func TestASharedCloneOfALayerBeingRemovedIsInUse(t *testing.T) {
 	st := seedQcow2Definition(t, nil)
 	layerName := seedTakenSnapshot(t, st, true)
 
-	base, stop := startServerCustom(t, &Server{
-		Addr: pickFreeAddr(t), Store: st, Client: newFakeRESTClient(t), Namespace: testRESTNamespace,
-		SnapshotTakeWait: 5 * time.Second,
-	})
+	base, stop := startServerWithRestores(t, st)
 	defer stop()
 
 	ctx, cancel := context.WithCancel(t.Context())
@@ -157,7 +151,10 @@ func TestSharedCloneRefusals(t *testing.T) {
 	layerName := seedTakenSnapshot(t, detached, false)
 	takeCloneSnapshot(t.Context(), detached, "pvc-c", layerName)
 
-	code, body = sharedCall(t, http.MethodPost, base2+"/v1/resource-definitions/pvc-q/clone", `{"name":"pvc-c"}`)
+	base3, stop3 := startServerWithRestores(t, detached)
+	defer stop3()
+
+	code, body = sharedCall(t, http.MethodPost, base3+"/v1/resource-definitions/pvc-q/clone", `{"name":"pvc-c"}`)
 	if code != http.StatusCreated {
 		t.Fatalf("retry: %d %s", code, body)
 	}

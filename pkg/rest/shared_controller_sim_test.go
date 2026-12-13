@@ -26,6 +26,9 @@ import (
 	"testing"
 	"time"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/sharedlun/take"
@@ -45,8 +48,23 @@ import (
 const simulatedTakeWait = 10 * time.Second
 
 // startServerWithTakes is startServerWithStore with the answer point on
-// and the stand-in for the shared snapshot controller running.
+// and the stand-ins for the shared snapshot and restore controllers
+// running.
 func startServerWithTakes(t *testing.T, st *store.InMemory) (string, func()) {
+	t.Helper()
+
+	return startServerSimulating(t, st, true)
+}
+
+// startServerWithRestores is startServerWithTakes with only the restore
+// controller's stand-in: the test takes its snapshots itself.
+func startServerWithRestores(t *testing.T, st *store.InMemory) (string, func()) {
+	t.Helper()
+
+	return startServerSimulating(t, st, false)
+}
+
+func startServerSimulating(t *testing.T, st *store.InMemory, takes bool) (string, func()) {
 	t.Helper()
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -55,8 +73,14 @@ func startServerWithTakes(t *testing.T, st *store.InMemory) (string, func()) {
 	go func() {
 		defer close(done)
 
+		refused := map[string]time.Time{}
+
 		for ctx.Err() == nil {
-			simulateSharedTakes(ctx, st)
+			if takes {
+				simulateSharedTakes(ctx, st)
+			}
+
+			simulateSharedRestores(ctx, st, refused)
 
 			select {
 			case <-ctx.Done():
@@ -170,6 +194,58 @@ func failGroup(ctx context.Context, st *store.InMemory, members []apiv1.Snapshot
 		}
 
 		_ = st.Snapshots().Update(ctx, &members[i])
+	}
+}
+
+// simulateSharedRestores stands in for the shared restore controller:
+// every definition with volume definitions declared restored from a
+// shared snapshot is restored with take.RestoreVolumes, and its report
+// recorded as the controller's condition reads through the store. A
+// refused one is tried again after the controller's back-off, kept in
+// refused.
+func simulateSharedRestores(ctx context.Context, st *store.InMemory, refused map[string]time.Time) {
+	rds, err := st.ResourceDefinitions().List(ctx)
+	if err != nil {
+		return
+	}
+
+	for i := range rds {
+		rd := &rds[i]
+
+		vds, err := st.VolumeDefinitions().List(ctx, rd.Name)
+		if err != nil {
+			continue
+		}
+
+		var declared []take.Declared
+
+		for j := range vds {
+			if decl, ok := take.DeclaredFrom(vds[j].VolumeNumber, vds[j].SizeKib, vds[j].Props); ok {
+				declared = append(declared, decl)
+			}
+		}
+
+		if len(declared) == 0 || time.Since(refused[rd.Name]) < 10*time.Second {
+			continue
+		}
+
+		owner := &metav1.OwnerReference{
+			APIVersion: crdv1alpha1.GroupVersion.String(), Kind: "ResourceDefinition", Name: rd.Name, UID: types.UID(rd.UUID),
+		}
+
+		waiting, err := take.RestoreVolumes(ctx, st, st, rd.Name, owner, declared, nil)
+
+		state := store.SharedRestoreState{Status: "True", Reason: crdv1alpha1.SharedRestoreReasonRestored}
+
+		switch {
+		case err != nil:
+			state = store.SharedRestoreState{Status: "False", Reason: crdv1alpha1.SharedRestoreReasonRefused, Message: err.Error()}
+			refused[rd.Name] = time.Now()
+		case waiting != "":
+			state = store.SharedRestoreState{Status: "False", Reason: crdv1alpha1.SharedRestoreReasonWaiting, Message: waiting}
+		}
+
+		st.SetSharedRestore(rd.Name, state)
 	}
 }
 

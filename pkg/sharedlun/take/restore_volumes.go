@@ -59,6 +59,24 @@ func DeclaredFrom(volumeNumber int32, sizeKib int64, props map[string]string) (D
 // definition restored from snapshot of source carries.
 func Marker(source, snapshot string) string { return source + ":" + snapshot }
 
+// MarkRestore declares on a volume definition's props that its volume
+// is restored from the shared snapshot snap (S47), the way every door
+// writes it; props of a volume of any other snapshot are returned as
+// they are.
+func MarkRestore(props map[string]string, snap *apiv1.Snapshot) map[string]string {
+	if snap.SharedSpaceID == "" {
+		return props
+	}
+
+	if props == nil {
+		props = map[string]string{}
+	}
+
+	props[store.RestoreFromSnapshotProp] = Marker(snap.ResourceName, snap.Name)
+
+	return props
+}
+
 // restoredVolume is a volume a RestoreVolumes call made, for its undo.
 type restoredVolume struct {
 	from   string

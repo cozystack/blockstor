@@ -2136,6 +2136,10 @@ func hydrateVolumesFromSnapshot(ctx context.Context, s *Server, rdName string, s
 			vd.Props = restoredVolumeProps(svd.VolumeDefinitionProps, scope.levels(svd.VolumeNumber)...)
 		}
 
+		// A volume of a shared snapshot is declared restored on its
+		// volume definition, and the controller makes it (S47).
+		vd.Props = markSharedRestore(vd.Props, snap)
+
 		err := s.Store.VolumeDefinitions().Create(ctx, rdName, &vd)
 		if err == nil {
 			continue
@@ -2167,7 +2171,7 @@ func hydrateVolumesFromSnapshot(ctx context.Context, s *Server, rdName string, s
 			return err //nolint:wrapcheck // wrapped as materialiseAfterCreateError by the caller
 		}
 
-		if copyProps {
+		if copyProps || snap.SharedSpaceID != "" {
 			patchErr := copySnapshotVolumeProps(ctx, s, rdName, svd.VolumeNumber, vd.Props)
 			if patchErr != nil {
 				return patchErr
@@ -2176,9 +2180,10 @@ func hydrateVolumesFromSnapshot(ctx context.Context, s *Server, rdName string, s
 	}
 
 	// A shared snapshot's volumes are restored before any replica is
-	// placed (docs/shared-lun-snapshots.md S10).
+	// placed (docs/shared-lun-snapshots.md S10), by the controller from
+	// the volume definitions (S47).
 	if snap.SharedSpaceID != "" {
-		return s.restoreSharedVolumes(ctx, rdName, snap)
+		return s.awaitSharedRestore(ctx, rdName)
 	}
 
 	return nil
