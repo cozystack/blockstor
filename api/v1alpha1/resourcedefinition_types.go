@@ -291,6 +291,26 @@ func (v *ResourceDefinitionVolume) Deleting() bool {
 }
 
 // ResourceDefinitionStatus is the observed state.
+// ResourceDefinitionConditionSharedVolumesRestored is the condition the
+// shared restore controller keeps on a definition whose volume
+// definitions are restored from a shared snapshot, those carrying the
+// property BlockstorRestoreFromSnapshot (docs/shared-lun-snapshots.md
+// S47), at the definition's generation.
+const ResourceDefinitionConditionSharedVolumesRestored = "SharedVolumesRestored"
+
+// The reasons of ResourceDefinitionConditionSharedVolumesRestored.
+const (
+	// SharedRestoreReasonRestored: every such volume has its
+	// SharedVolume over the snapshot's layer (True).
+	SharedRestoreReasonRestored = "Restored"
+	// SharedRestoreReasonWaiting: a snapshot is still being taken
+	// (False).
+	SharedRestoreReasonWaiting = "Waiting"
+	// SharedRestoreReasonRefused: the restore was refused; the message
+	// says why, and it is tried again (False).
+	SharedRestoreReasonRefused = "Refused"
+)
+
 type ResourceDefinitionStatus struct {
 	// conditions represent the current state of the ResourceDefinition.
 	// +listType=map

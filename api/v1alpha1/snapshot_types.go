@@ -351,6 +351,42 @@ func IsSnapshotAbortNotUpToDate(reason string) bool {
 // satellite-unreachable) alongside the terminal Flags marker.
 const SnapshotStatusConditionType = "SnapshotComplete"
 
+// The reasons of a SnapshotComplete=False condition on a shared
+// snapshot refused before its take's first write
+// (docs/shared-lun-snapshots.md S47): each tells a door which answer
+// to give, as it gave when it checked the take itself. SnapshotReasonAborted
+// is a take that failed after it started, on any pool.
+const (
+	// SnapshotReasonInUse: a volume is missing, attached on two nodes,
+	// at a full chain a merge can shorten, or has a chain change
+	// pending; a retry may pass (FAIL_IN_USE).
+	SnapshotReasonInUse = "InUse"
+	// SnapshotReasonChainSealed: a full chain whose every layer a
+	// snapshot names; only deleting a snapshot clears it
+	// (FAIL_SNAPSHOTS_NOT_SUPPORTED).
+	SnapshotReasonChainSealed = "ChainSealed"
+	// SnapshotReasonGroupAcrossNodes: running volumes written on
+	// several nodes, a cut this phase does not serve (501).
+	SnapshotReasonGroupAcrossNodes = "GroupAcrossNodes"
+	// SnapshotReasonNotSupported: a definition in a raw shared pool,
+	// which has no snapshots (FAIL_SNAPSHOTS_NOT_SUPPORTED).
+	SnapshotReasonNotSupported = "NotSupported"
+	// SnapshotReasonAborted: the take failed after it started.
+	SnapshotReasonAborted = "Aborted"
+)
+
+// IsSnapshotRefusalReason reports whether a SnapshotComplete reason is
+// a refusal before the take's first write, which a door answers as it
+// answered its own check, rather than a failed take.
+func IsSnapshotRefusalReason(reason string) bool {
+	switch reason {
+	case SnapshotReasonInUse, SnapshotReasonChainSealed, SnapshotReasonGroupAcrossNodes, SnapshotReasonNotSupported:
+		return true
+	}
+
+	return false
+}
+
 // SnapshotIOSuspendedConditionType is the Status.Conditions[] type the
 // controller-side SnapshotReconciler keeps in step with the per-node
 // suspendIOAcked bits: True, naming the nodes, while any replica's
