@@ -39,8 +39,22 @@ type StorageLost struct {
 // StorageLostRequest is a request to declare a pool's storage lost, an
 // internal carrier of StoragePool.LostRequest, not on the wire.
 type StorageLostRequest struct {
+	// Requester and At identify the request; At counts to the second,
+	// as the API keeps a time.
 	Requester string
 	At        time.Time
+	// WrittenAt is when the API server took the request, as it stamps
+	// the write (the time of the managedFields entry that owns it),
+	// not the writer's clock; zero when the store cannot tell. The
+	// age limit of a request is measured from it.
+	WrittenAt time.Time
+}
+
+// SameSecond tells whether two request times are the same, to the second:
+// the API writes a time without its fraction, so a request whose at
+// carried one reads back in its answer without it.
+func SameSecond(a, b time.Time) bool {
+	return a.Truncate(time.Second).Equal(b.Truncate(time.Second))
 }
 
 // The results of a request to declare a pool's storage lost.
@@ -48,6 +62,7 @@ const (
 	StorageLostDeclared    = "Declared"
 	StorageLostAlreadyLost = "AlreadyLost"
 	StorageLostRefused     = "Refused"
+	StorageLostFailed      = "Failed"
 )
 
 // StorageLostAnswer is the controller's answer to a StorageLostRequest,
@@ -56,8 +71,8 @@ type StorageLostAnswer struct {
 	// Requester and At are those of the request answered.
 	Requester string
 	At        time.Time
-	// Result is StorageLostDeclared, StorageLostAlreadyLost or
-	// StorageLostRefused.
+	// Result is StorageLostDeclared, StorageLostAlreadyLost,
+	// StorageLostRefused or StorageLostFailed.
 	Result                              string
 	Message, Details, Cause, Correction string
 	DecidedAt                           time.Time
@@ -65,7 +80,7 @@ type StorageLostAnswer struct {
 
 // Answers tells whether the answer is to req itself.
 func (a *StorageLostAnswer) Answers(req *StorageLostRequest) bool {
-	return a != nil && req != nil && a.Requester == req.Requester && a.At.Equal(req.At)
+	return a != nil && req != nil && a.Requester == req.Requester && SameSecond(a.At, req.At)
 }
 
 // PoolProbe is a satellite's answer to a probe request, an internal

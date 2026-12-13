@@ -311,6 +311,7 @@ spec:
                     - Declared
                     - AlreadyLost
                     - Refused
+                    - Failed
                     type: string
                 required:
                 - at

@@ -127,7 +127,7 @@ type StorageLostRequest struct {
 }
 
 // StorageLostResult is how the controller answered a lostRequest.
-// +kubebuilder:validation:Enum=Declared;AlreadyLost;Refused
+// +kubebuilder:validation:Enum=Declared;AlreadyLost;Refused;Failed
 type StorageLostResult string
 
 const (
@@ -138,11 +138,15 @@ const (
 	StorageLostAlreadyLost StorageLostResult = "AlreadyLost"
 	// StorageLostRefused: a check failed; nothing was recorded.
 	StorageLostRefused StorageLostResult = "Refused"
+	// StorageLostFailed: the decision could not be made, as reading or
+	// writing the cluster state failed; nothing was recorded unless the
+	// message says so, and the request may be written again.
+	StorageLostFailed StorageLostResult = "Failed"
 )
 
 // StoragePoolConditionLostRequest is the condition of a StoragePool
 // that carries the answer to its lostRequest: True with reason Declared
-// or AlreadyLost, False with reason Refused.
+// or AlreadyLost, False with reason Refused or Failed.
 const StoragePoolConditionLostRequest = "LostRequest"
 
 // StorageLostAnswer is the controller's answer to a lostRequest. Its
