@@ -29,6 +29,7 @@ import (
 
 	eventsv1 "k8s.io/api/events/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -145,6 +146,88 @@ func TestStoragePoolLostSharedFlow(t *testing.T) {
 	}
 }
 
+// docs/storage-pool-lost.md 3: the request is a field on the
+// StoragePool, as kubectl writes it. The controller refuses it while the
+// satellite sees the backing, recording nothing, and records the loss
+// for a later request once it does not; the record names the request's
+// requester and the condition LostRequest carries each answer.
+func TestStoragePoolLostRequestOnTheCRD(t *testing.T) {
+	stack := harness.StartStack(t)
+	harness.SeedThreeNodeCluster(t, stack)
+
+	ctx := context.Background()
+	cli := stack.Env.Client
+	at := metav1.NewTime(time.Now().Add(-time.Minute).Truncate(time.Second))
+
+	answer := requestLost(ctx, t, cli, "lvm-thin.worker-1", "alice", at)
+	if answer.Result != blockstoriov1alpha1.StorageLostRefused ||
+		answer.Message != "storage pool lvm-thin on node worker-1 is not declared lost: the backing of worker-1/lvm-thin is there" {
+		t.Fatalf("answer over a present backing: %+v", answer)
+	}
+
+	var pool blockstoriov1alpha1.StoragePool
+	harness.MustGet(t, cli, "lvm-thin.worker-1", &pool)
+
+	cond := meta.FindStatusCondition(pool.Status.Conditions, blockstoriov1alpha1.StoragePoolConditionLostRequest)
+	if pool.Spec.Lost != nil || cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != "Refused" {
+		t.Fatalf("a refused request: lost %+v, condition %+v", pool.Spec.Lost, cond)
+	}
+
+	stack.Satellite.SimulatePoolMissing("worker-1", "lvm-thin")
+
+	answer = requestLost(ctx, t, cli, "lvm-thin.worker-1", "alice", metav1.NewTime(at.Add(time.Second)))
+	if answer.Result != blockstoriov1alpha1.StorageLostDeclared {
+		t.Fatalf("answer over a missing backing: %+v", answer)
+	}
+
+	// The empty pool goes; read it before it does.
+	err := cli.Get(ctx, client.ObjectKey{Name: "lvm-thin.worker-1"}, &pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cond = meta.FindStatusCondition(pool.Status.Conditions, blockstoriov1alpha1.StoragePoolConditionLostRequest)
+	if pool.Spec.Lost == nil || pool.Spec.Lost.Requester != "alice" || cond == nil || cond.Status != metav1.ConditionTrue {
+		t.Fatalf("a declared loss: lost %+v, condition %+v", pool.Spec.Lost, cond)
+	}
+
+	assertLostEvent(ctx, t, cli)
+	waitGone(t, cli, "lvm-thin.worker-1", &blockstoriov1alpha1.StoragePool{})
+}
+
+// requestLost writes a lost request on the pool and waits for its answer.
+func requestLost(
+	ctx context.Context, t *testing.T, cli client.Client, name, requester string, at metav1.Time,
+) *blockstoriov1alpha1.StorageLostAnswer {
+	t.Helper()
+
+	var pool blockstoriov1alpha1.StoragePool
+	harness.MustGet(t, cli, name, &pool)
+
+	base := pool.DeepCopy()
+	pool.Spec.LostRequest = &blockstoriov1alpha1.StorageLostRequest{Requester: requester, At: at}
+
+	err := cli.Patch(ctx, &pool, client.MergeFrom(base))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var answer *blockstoriov1alpha1.StorageLostAnswer
+
+	harness.Eventually(t, lostFlowTimeout, func() bool {
+		err := cli.Get(ctx, client.ObjectKey{Name: name}, &pool)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		answer = pool.Status.LostRequest
+
+		return answer != nil && answer.At.Equal(&at)
+	}, "the controller's answer to the request")
+
+	return answer
+}
+
 func createReplica(ctx context.Context, t *testing.T, cli client.Client, rd, node, pool string) {
 	t.Helper()
 
@@ -181,7 +264,7 @@ func assertLostEvent(ctx context.Context, t *testing.T, cli client.Client) {
 		for i := range events.Items {
 			ev := &events.Items[i]
 			if ev.Reason == "StorageLost" && ev.Type == "Warning" && strings.Contains(ev.Note, "backing present=false") &&
-				ev.ReportingController == "blockstor-apiserver" && ev.ReportingInstance != "" &&
+				ev.ReportingController == "blockstor-controller" && ev.ReportingInstance != "" &&
 				ev.Regarding.Kind == "StoragePool" && ev.Regarding.UID != "" {
 				return true
 			}

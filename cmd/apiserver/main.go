@@ -242,7 +242,6 @@ func registerProbesAndREST(mgr manager.Manager, st store.Store, flags *apiserver
 		ResourceReadyWait:  rest.DefaultResourceReadyWait,
 		ResourceDeployWait: rest.DefaultResourceDeployWait,
 		SharedProbeWait:    rest.DefaultSharedProbeWait,
-		Events:             mgr.GetEventRecorder("blockstor-apiserver"),
 	})
 	if err != nil {
 		return errors.Wrap(err, "add rest server")

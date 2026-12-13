@@ -22,6 +22,7 @@ import (
 	"context"
 	"slices"
 	"testing"
+	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -106,6 +107,45 @@ func TestALostPoolGoesOnceEmpty(t *testing.T) {
 
 			if poolExists(ctx, t, cli) == lost {
 				t.Fatalf("empty pool, lost=%v: exists=%v", lost, !lost)
+			}
+		})
+	}
+}
+
+// docs/storage-pool-lost.md 4.3: an empty lost pool stays while the
+// request on it is not answered, and for a while after its answer, so
+// that the door waiting for the answer reads it before the row goes.
+func TestALostPoolStaysForTheAnswerToItsRequest(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	at := metav1.NewTime(time.Now().Add(-time.Hour))
+
+	for name, tc := range map[string]struct {
+		answer *blockstoriov1alpha1.StorageLostAnswer
+		stays  bool
+	}{
+		"not answered": {nil, true},
+		"just answered": {&blockstoriov1alpha1.StorageLostAnswer{
+			Requester: "ops", At: at, Result: blockstoriov1alpha1.StorageLostDeclared, DecidedAt: metav1.Now(),
+		}, true},
+		"answered a while ago": {&blockstoriov1alpha1.StorageLostAnswer{
+			Requester: "ops", At: at, Result: blockstoriov1alpha1.StorageLostDeclared, DecidedAt: at,
+		}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			pool := lostPool(true)
+			pool.Spec.LostRequest = &blockstoriov1alpha1.StorageLostRequest{Requester: "ops", At: at}
+			pool.Status.LostRequest = tc.answer
+
+			cli := fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(pool).
+				WithStatusSubresource(&blockstoriov1alpha1.StoragePool{}).Build()
+
+			res := reconcilePool(ctx, t, cli)
+			if poolExists(ctx, t, cli) != tc.stays || tc.stays && res.RequeueAfter == 0 {
+				t.Fatalf("stays=%v, want %v; result %+v", poolExists(ctx, t, cli), tc.stays, res)
 			}
 		})
 	}

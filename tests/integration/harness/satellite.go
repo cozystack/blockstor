@@ -641,6 +641,10 @@ func (s *Satellite) desiredPoolStatus(pool *blockstoriov1alpha1.StoragePool) blo
 		PoolMissing:       missing || pool.Spec.Lost != nil,
 		StaticTraits:      map[string]string{"kind": pool.Spec.ProviderKind},
 		Probe:             pool.Status.Probe,
+		// The controller's answer to a lost request is its own, and a
+		// real satellite keeps it, as every field it does not own.
+		LostRequest: pool.Status.LostRequest,
+		Conditions:  pool.Status.Conditions,
 	}
 
 	// A probe request is answered as the real satellite answers it

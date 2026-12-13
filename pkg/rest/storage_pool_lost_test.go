@@ -38,6 +38,8 @@ import (
 
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
+	"github.com/cozystack/blockstor/pkg/poollost"
+	"github.com/cozystack/blockstor/pkg/poollost/poollosttest"
 	"github.com/cozystack/blockstor/pkg/store"
 )
 
@@ -121,13 +123,14 @@ func newLostFixture(t *testing.T, online bool, answer func(apiv1.StoragePool) *a
 
 	// The pool's object in the API, which the Event regards.
 	cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(&crdv1alpha1.StoragePool{
-		ObjectMeta: metav1.ObjectMeta{Name: crdStoragePoolName("n1", "lvm"), UID: "uid-n1-lvm"},
+		ObjectMeta: metav1.ObjectMeta{Name: poollost.ObjectName("n1", "lvm"), UID: "uid-n1-lvm"},
 	}).Build()
 	events := &eventLog{}
 
-	return &lostFixture{st: st, events: events, srv: &Server{
-		Store: st, Client: cli, Events: events, LostProbeWait: 300 * time.Millisecond,
-	}}
+	// The controller decides the requests the call writes.
+	poollosttest.Serve(t, &poollost.Decider{Store: st, Client: cli, Events: events, ProbeWait: 300 * time.Millisecond})
+
+	return &lostFixture{st: st, events: events, srv: &Server{Store: st, Client: cli, LostAnswerWait: 10 * time.Second}}
 }
 
 func (f *lostFixture) call(t *testing.T, method, node, pool string) (int, []apiv1.APICallRc) {
@@ -164,7 +167,7 @@ func (f *lostFixture) eventCount(t *testing.T) int {
 
 	list := f.events.all()
 	for _, ev := range list {
-		if ev.reason != lostEventReason || ev.eventtype != "Warning" {
+		if ev.reason != poollost.EventReason || ev.eventtype != "Warning" {
 			t.Fatalf("event %+v", ev)
 		}
 	}
@@ -576,28 +579,6 @@ func TestSPLostDoesNotDecideOnAnEarlierAnswer(t *testing.T) {
 	code, rcs := f.call(t, http.MethodDelete, "n1", "lvm")
 	if code != http.StatusConflict || !strings.Contains(rcs[0].Message, "no probe answer") {
 		t.Fatalf("answer %d %+v", code, rcs)
-	}
-}
-
-// 4.6: a call that races another keeps the record the first one wrote.
-func TestSPLostKeepsTheFirstRecord(t *testing.T) {
-	t.Parallel()
-
-	f := newLostFixture(t, true, gone)
-	ctx := t.Context()
-	pool := f.pool(t, "n1", "lvm")
-	first := &apiv1.StorageLost{At: time.Unix(1000, 0).UTC(), Requester: "first", Pool: "n1/lvm"}
-
-	if err := f.srv.markPoolLost(ctx, &pool, first); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := f.srv.markPoolLost(ctx, &pool, &apiv1.StorageLost{At: time.Now(), Requester: "second", Pool: "n1/lvm"}); err != nil {
-		t.Fatal(err)
-	}
-
-	if got := f.pool(t, "n1", "lvm").Lost; got == nil || got.Requester != "first" {
-		t.Fatalf("record %+v", got)
 	}
 }
 

@@ -45,6 +45,7 @@ import (
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/apihealth"
 	"github.com/cozystack/blockstor/pkg/passphrase"
+	"github.com/cozystack/blockstor/pkg/poollost"
 	"github.com/cozystack/blockstor/pkg/rest"
 	"github.com/cozystack/blockstor/pkg/store"
 	storek8s "github.com/cozystack/blockstor/pkg/store/k8s"
@@ -242,6 +243,16 @@ func main() {
 		Store:  st,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "storagepool")
+		os.Exit(1)
+	}
+	if err := (&controller.StoragePoolLostReconciler{
+		Client:    mgr.GetClient(),
+		APIReader: mgr.GetAPIReader(),
+		Decider: &poollost.Decider{
+			Store: st, Client: mgr.GetClient(), Events: mgr.GetEventRecorder("blockstor-controller"),
+		},
+	}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "Failed to create controller", "controller", "storagepool-lost")
 		os.Exit(1)
 	}
 	if err := (&controller.ResourceGroupReconciler{
@@ -474,7 +485,6 @@ func addRESTServer(mgr ctrl.Manager, st *storek8s.Store, ready *readyState, rest
 		ResourceReadyWait:  rest.DefaultResourceReadyWait,
 		ResourceDeployWait: rest.DefaultResourceDeployWait,
 		SharedProbeWait:    rest.DefaultSharedProbeWait,
-		Events:             mgr.GetEventRecorder("blockstor-controller"),
 	}); err != nil {
 		setupLog.Error(err, "Failed to register REST API server")
 		os.Exit(1)

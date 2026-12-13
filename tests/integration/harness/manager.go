@@ -40,6 +40,7 @@ import (
 	blockstoriov1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	"github.com/cozystack/blockstor/internal/controller"
 	"github.com/cozystack/blockstor/pkg/passphrase"
+	"github.com/cozystack/blockstor/pkg/poollost"
 	"github.com/cozystack/blockstor/pkg/rest"
 	storek8s "github.com/cozystack/blockstor/pkg/store/k8s"
 )
@@ -297,6 +298,17 @@ func wireStoragePoolReconciler(mgr manager.Manager, store *storek8s.Store) error
 		return fmt.Errorf("storagepool: %w", err)
 	}
 
+	err = (&controller.StoragePoolLostReconciler{
+		Client:    mgr.GetClient(),
+		APIReader: mgr.GetAPIReader(),
+		Decider: &poollost.Decider{
+			Store: store, Client: mgr.GetClient(), Events: mgr.GetEventRecorder("blockstor-controller"),
+		},
+	}).SetupWithManager(mgr)
+	if err != nil {
+		return fmt.Errorf("storagepool-lost: %w", err)
+	}
+
 	return nil
 }
 
@@ -399,7 +411,6 @@ func mountREST(mgr manager.Manager, store *storek8s.Store) (string, error) {
 		Namespace:    restNamespace,
 		SecretReader: mgr.GetAPIReader(),
 		StateReader:  watches,
-		Events:       mgr.GetEventRecorder("blockstor-apiserver"),
 	})
 	if err != nil {
 		return "", fmt.Errorf("add REST: %w", err)

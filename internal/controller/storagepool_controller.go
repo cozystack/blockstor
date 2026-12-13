@@ -102,6 +102,11 @@ func (r *StoragePoolReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return ctrl.Result{RequeueAfter: lostPoolRecheck}, nil
 	}
 
+	hold := lostAnswerHoldLeft(&pool, time.Now())
+	if hold > 0 {
+		return ctrl.Result{RequeueAfter: hold}, nil
+	}
+
 	err = r.Store.StoragePools().Delete(ctx, pool.Spec.NodeName, pool.Spec.PoolName)
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		return ctrl.Result{}, fmt.Errorf("remove the empty lost pool %s: %w", pool.Name, err)
@@ -115,6 +120,26 @@ func (r *StoragePoolReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	logf.FromContext(ctx).Info("removed the empty lost storage pool", "pool", pool.Name, "lost", pool.Spec.Lost.Pool)
 
 	return ctrl.Result{}, nil
+}
+
+// lostAnswerHold is how long an empty lost pool stays after the
+// controller answered a request on it, so that the door waiting for the
+// answer reads it before the row goes (docs/storage-pool-lost.md 4.3).
+const lostAnswerHold = 10 * time.Second
+
+// lostAnswerHoldLeft is how much longer the pool's row is held for the
+// answer to its request: while the request is not answered yet, as the
+// loss is recorded before the answer, and for lostAnswerHold after.
+func lostAnswerHoldLeft(pool *blockstoriov1alpha1.StoragePool, now time.Time) time.Duration {
+	if lostRequestPending(pool) {
+		return time.Second
+	}
+
+	if pool.Status.LostRequest == nil {
+		return 0
+	}
+
+	return max(pool.Status.LostRequest.DecidedAt.Add(lostAnswerHold).Sub(now), 0)
 }
 
 // lostPoolContents names the replicas and snapshots still in the pool.
