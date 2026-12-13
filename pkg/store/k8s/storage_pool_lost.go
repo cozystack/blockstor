@@ -20,6 +20,8 @@ package k8s
 
 import (
 	"context"
+	"encoding/json"
+	"time"
 
 	"github.com/cockroachdb/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -59,12 +61,52 @@ func lostToCRD(in *apiv1.StorageLost) *crdv1alpha1.StorageLost {
 	return &crdv1alpha1.StorageLost{At: metav1.NewTime(in.At), Requester: in.Requester, Pool: in.Pool}
 }
 
-func lostRequestToWire(in *crdv1alpha1.StorageLostRequest) *apiv1.StorageLostRequest {
+// StoragePoolToWire is the wire carrier of a StoragePool object read
+// elsewhere, as the controller reads one past its cache.
+func StoragePoolToWire(crd *crdv1alpha1.StoragePool) apiv1.StoragePool {
+	return crdToWireStoragePool(crd)
+}
+
+func lostRequestToWire(crd *crdv1alpha1.StoragePool) *apiv1.StorageLostRequest {
+	in := crd.Spec.LostRequest
 	if in == nil {
 		return nil
 	}
 
-	return &apiv1.StorageLostRequest{Requester: in.Requester, At: in.At.Time}
+	return &apiv1.StorageLostRequest{
+		Requester: in.Requester, At: in.At.Truncate(time.Second), WrittenAt: lostRequestWrittenAt(crd),
+	}
+}
+
+// lostRequestWrittenAt is when the API server took the pool's lost
+// request: the newest time among the managedFields entries of the main
+// resource that own spec.lostRequest. The API server stamps that time,
+// so it does not depend on the writer's clock; a later write by the same
+// manager moves it on, which only makes the request look younger. Zero
+// when no entry owns the field, as when managedFields are not kept.
+func lostRequestWrittenAt(crd *crdv1alpha1.StoragePool) time.Time {
+	var newest time.Time
+
+	for i := range crd.ManagedFields {
+		entry := &crd.ManagedFields[i]
+		if entry.Subresource != "" || entry.Time == nil || entry.FieldsV1 == nil {
+			continue
+		}
+
+		var fields struct {
+			Spec map[string]json.RawMessage `json:"f:spec"`
+		}
+
+		if json.Unmarshal(entry.FieldsV1.Raw, &fields) != nil {
+			continue
+		}
+
+		if _, owns := fields.Spec["f:lostRequest"]; owns && entry.Time.After(newest) {
+			newest = entry.Time.Time
+		}
+	}
+
+	return newest
 }
 
 func lostRequestToCRD(in *apiv1.StorageLostRequest) *crdv1alpha1.StorageLostRequest {
@@ -81,7 +123,7 @@ func lostAnswerToWire(in *crdv1alpha1.StorageLostAnswer) *apiv1.StorageLostAnswe
 	}
 
 	return &apiv1.StorageLostAnswer{
-		Requester: in.Requester, At: in.At.Time, Result: string(in.Result),
+		Requester: in.Requester, At: in.At.Truncate(time.Second), Result: string(in.Result),
 		Message: in.Message, Details: in.Details, Cause: in.Cause, Correction: in.Correction,
 		DecidedAt: in.DecidedAt.Time,
 	}
@@ -98,7 +140,7 @@ func lostAnswerToCRD(in *apiv1.StorageLostAnswer) *crdv1alpha1.StorageLostAnswer
 // lostAnswerCondition is the condition LostRequest that carries answer.
 func lostAnswerCondition(answer *apiv1.StorageLostAnswer, generation int64) metav1.Condition {
 	status := metav1.ConditionTrue
-	if answer.Result == apiv1.StorageLostRefused {
+	if answer.Result == apiv1.StorageLostRefused || answer.Result == apiv1.StorageLostFailed {
 		status = metav1.ConditionFalse
 	}
 

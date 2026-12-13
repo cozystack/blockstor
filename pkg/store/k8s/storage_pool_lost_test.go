@@ -127,3 +127,39 @@ func TestAProbeRequestIsATokenAndItsAnswerIsRead(t *testing.T) {
 		t.Fatalf("wire %+v %+v", got.ProbeRequested, got.Probe)
 	}
 }
+
+// docs/storage-pool-lost.md 3: a request reads to the second, as its
+// answer will, and carries when the API server took it: the newest
+// managedFields entry of the main resource that owns spec.lostRequest,
+// not the writer's at.
+func TestALostRequestReadsWithTheAPIServersStamp(t *testing.T) {
+	t.Parallel()
+
+	at := time.Date(2026, 12, 13, 10, 0, 0, 500_000_000, time.UTC)
+	written := metav1.NewTime(time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC))
+	other := metav1.NewTime(written.Add(time.Hour))
+
+	crd := &crdv1alpha1.StoragePool{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "lvm.n1",
+			ManagedFields: []metav1.ManagedFieldsEntry{
+				{Manager: "kubectl-patch", Time: &written, FieldsV1: &metav1.FieldsV1{
+					Raw: []byte(`{"f:spec":{"f:lostRequest":{".":{},"f:at":{},"f:requester":{}}}}`),
+				}},
+				{Manager: "satellite", Time: &other, FieldsV1: &metav1.FieldsV1{Raw: []byte(`{"f:spec":{"f:props":{}}}`)}},
+				{Manager: "controller", Time: &other, Subresource: "status", FieldsV1: &metav1.FieldsV1{
+					Raw: []byte(`{"f:status":{"f:lostRequest":{}}}`),
+				}},
+			},
+		},
+		Spec: crdv1alpha1.StoragePoolSpec{
+			NodeName: "n1", PoolName: "lvm", ProviderKind: "LVM",
+			LostRequest: &crdv1alpha1.StorageLostRequest{Requester: "alice", At: metav1.NewTime(at)},
+		},
+	}
+
+	req := k8s.StoragePoolToWire(crd).LostRequest
+	if req == nil || !req.At.Equal(at.Truncate(time.Second)) || !req.WrittenAt.Equal(written.Time) {
+		t.Fatalf("request %+v", req)
+	}
+}

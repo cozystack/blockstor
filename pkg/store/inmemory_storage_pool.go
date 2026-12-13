@@ -262,6 +262,7 @@ func (s *inMemoryStoragePools) PatchStoragePoolSpec(_ context.Context, node, poo
 		return errors.Wrapf(err, "patch storage pool %q on node %q", pool, node)
 	}
 
+	stampLostRequest(&sp, &working)
 	s.m[key] = working
 
 	return nil

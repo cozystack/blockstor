@@ -20,6 +20,7 @@ package store
 
 import (
 	"context"
+	"time"
 
 	"github.com/cockroachdb/errors"
 
@@ -66,6 +67,24 @@ func (s *inMemoryStoragePools) RequestPoolProbe(_ context.Context, node, pool, t
 	s.m[key] = existing
 
 	return nil
+}
+
+// stampLostRequest stamps a new lost request with the time the store took
+// it, as the API server stamps the write of one.
+func stampLostRequest(prev, next *apiv1.StoragePool) {
+	req := next.LostRequest
+	if req == nil {
+		return
+	}
+
+	old := prev.LostRequest
+	if old != nil && old.Requester == req.Requester && apiv1.SameSecond(old.At, req.At) {
+		return
+	}
+
+	stamped := *req
+	stamped.WrittenAt = time.Now()
+	next.LostRequest = &stamped
 }
 
 // SetPoolLostAnswer implements PoolLostAnswers.
