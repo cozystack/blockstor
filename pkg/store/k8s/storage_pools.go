@@ -277,7 +277,18 @@ func (s *storagePools) PatchStoragePoolSpec(ctx context.Context, node, pool stri
 
 		existing.Spec = wireToCRDStoragePoolSpec(&wire)
 
-		return s.c.Patch(ctx, &existing, ctrlclient.MergeFromWithOptions(base, ctrlclient.MergeFromWithOptimisticLock{}))
+		err = s.c.Patch(ctx, &existing, ctrlclient.MergeFromWithOptions(base, ctrlclient.MergeFromWithOptimisticLock{}))
+		if err != nil {
+			return err //nolint:wrapcheck // wrapped once below, after the retries
+		}
+
+		// The object written back is the API server's: a CRD that
+		// predates spec.lostRequest pruned it.
+		if wire.LostRequest != nil && existing.Spec.LostRequest == nil {
+			return store.ErrLostRequestPruned
+		}
+
+		return nil
 	}), "patch StoragePool %s/%s", node, pool)
 }
 

@@ -48,8 +48,7 @@ const (
 
 // ErrOutdatedCRD is returned when the API dropped the request written:
 // the StoragePool CRD installed predates spec.lostRequest.
-var ErrOutdatedCRD = errors.New("the StoragePool CRD installed does not know spec.lostRequest and dropped the request; " +
-	"apply the CRDs of this blockstor version")
+var ErrOutdatedCRD = store.ErrLostRequestPruned
 
 // ErrDecisionFailed is returned when the controller could not decide the
 // request: reading or writing the cluster state failed.
@@ -86,15 +85,6 @@ func Request(
 	})
 	if err != nil {
 		return nil, pool, errors.Wrapf(err, "write the lost request on storage pool %s/%s", node, poolName)
-	}
-
-	written, err := st.StoragePools().Get(ctx, pool.NodeName, pool.StoragePoolName)
-	if err != nil {
-		return nil, pool, errors.Wrapf(err, "read storage pool %s/%s", node, poolName)
-	}
-
-	if written.LostRequest == nil {
-		return nil, pool, ErrOutdatedCRD
 	}
 
 	if wait <= 0 {

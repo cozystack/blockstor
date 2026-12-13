@@ -27,10 +27,15 @@ import (
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/store"
+	"github.com/cozystack/blockstor/pkg/store/k8s"
 )
 
 // The age of a request counts from when the store took it, not from the
@@ -214,35 +219,38 @@ func TestDecisionsOnOneSpaceDoNotOverwriteEachOthersProbes(t *testing.T) {
 	}
 }
 
-// droppingStore loses the lost request on every write, as an API server
-// with a StoragePool CRD that predates the field prunes it.
-type droppingStore struct{ *store.InMemory }
-
-func (s droppingStore) StoragePools() store.StoragePoolStore {
-	return droppingPools{s.InMemory.StoragePools()}
-}
-
-type droppingPools struct{ store.StoragePoolStore }
-
-func (p droppingPools) PatchStoragePoolSpec(ctx context.Context, node, pool string, mutate func(*apiv1.StoragePool) error) error {
-	return p.StoragePoolStore.PatchStoragePoolSpec(ctx, node, pool, func(sp *apiv1.StoragePool) error { //nolint:wrapcheck // a test double
-		err := mutate(sp)
-		sp.LostRequest = nil
-
-		return err
-	})
-}
-
-// A request the API dropped is an error that says so at once, not a wait
-// for an answer that cannot come.
+// A request the API pruned, as an API server with a StoragePool CRD that
+// predates the field does, is an error that says so at once, not a wait
+// for an answer that cannot come. The write's own answer tells, not a
+// read that a cache may serve from before the write.
 func TestRequestSaysTheCRDIsOutdated(t *testing.T) {
 	t.Parallel()
 
-	st := droppingStore{lostStore(t, true, goneProbe)}
+	scheme := runtime.NewScheme()
+	if err := crdv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+
+	pool := &crdv1alpha1.StoragePool{
+		ObjectMeta: metav1.ObjectMeta{Name: "lvm.n1"},
+		Spec:       crdv1alpha1.StoragePoolSpec{NodeName: "n1", PoolName: "lvm", ProviderKind: "LVM"},
+	}
+
+	cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pool).WithInterceptorFuncs(interceptor.Funcs{
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			sp, ok := obj.(*crdv1alpha1.StoragePool)
+			if ok {
+				sp.Spec.LostRequest = nil
+			}
+
+			return c.Patch(ctx, obj, patch, opts...)
+		},
+	}).Build()
+
 	start := time.Now()
 
-	_, _, err := Request(t.Context(), st, "n1", "lvm", "alice", 5*time.Second)
-	if err == nil || !strings.Contains(err.Error(), "CRD") || time.Since(start) > time.Second {
+	_, _, err := Request(t.Context(), k8s.New(cli), "n1", "lvm", "alice", 5*time.Second)
+	if !errors.Is(err, ErrOutdatedCRD) || time.Since(start) > time.Second {
 		t.Fatalf("err %v after %v", err, time.Since(start))
 	}
 }

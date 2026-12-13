@@ -61,6 +61,12 @@ type PoolProbes interface {
 	RequestPoolProbe(ctx context.Context, node, pool, token string) error
 }
 
+// ErrLostRequestPruned is returned when the API server dropped the lost
+// request written on a pool: the StoragePool CRD installed predates
+// spec.lostRequest.
+var ErrLostRequestPruned = errors.New("the StoragePool CRD installed does not know spec.lostRequest and dropped " +
+	"the request; apply the CRDs of this blockstor version")
+
 // PoolLostAnswers is implemented by the storage-pool stores that record
 // the controller's answer to a request to declare a pool's storage lost
 // (docs/storage-pool-lost.md 3).
