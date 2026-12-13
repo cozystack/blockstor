@@ -193,6 +193,7 @@ type SharedStore interface {
 	SharedVolumes() SharedVolumeStore
 	SharedLayers() SharedLayerStore
 	SnapshotLayers() SnapshotLayerStore
+	SharedRestores() SharedRestoreStore
 }
 
 // SharedVolumeName is the object name of a definition's volume:

@@ -258,6 +258,19 @@ func wireSharedReconcilers(mgr manager.Manager, store *storek8s.Store) error {
 		return fmt.Errorf("shared-attach: %w", err)
 	}
 
+	err = (&controller.SharedSnapshotReconciler{
+		SnapshotReconciler: controller.SnapshotReconciler{Client: mgr.GetClient(), Scheme: mgr.GetScheme(), Store: store},
+		Shared:             store,
+	}).SetupWithManager(mgr)
+	if err != nil {
+		return fmt.Errorf("shared-snapshot: %w", err)
+	}
+
+	err = (&controller.SharedRestoreReconciler{Client: mgr.GetClient(), Store: store, Shared: store}).SetupWithManager(mgr)
+	if err != nil {
+		return fmt.Errorf("shared-restore: %w", err)
+	}
+
 	err = (&controller.SharedLayerReconciler{Client: mgr.GetClient(), Shared: store, Store: store}).SetupWithManager(mgr)
 	if err != nil {
 		return fmt.Errorf("shared-layer: %w", err)

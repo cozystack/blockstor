@@ -405,6 +405,12 @@ func setupSharedVolumes(mgr ctrl.Manager, st store.Store, namespace string) {
 		os.Exit(1)
 	}
 
+	err = (&controller.SharedRestoreReconciler{Client: mgr.GetClient(), Store: st, Shared: shared}).SetupWithManager(mgr)
+	if err != nil {
+		setupLog.Error(err, "Failed to create controller", "controller", "shared-restore")
+		os.Exit(1)
+	}
+
 	err = (&controller.SharedLayerReconciler{Client: mgr.GetClient(), Shared: shared, Store: st}).SetupWithManager(mgr)
 	if err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "shared-layer")

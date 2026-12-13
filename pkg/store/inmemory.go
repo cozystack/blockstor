@@ -47,6 +47,7 @@ type InMemory struct {
 	sharedSpaces           *inMemorySharedSpaces
 	sharedVolumes          *inMemorySharedVolumes
 	sharedLayers           *inMemorySharedLayers
+	sharedRestores         *inMemorySharedRestores
 }
 
 // NewInMemory constructs an InMemory store with empty per-resource maps.
@@ -71,6 +72,7 @@ func NewInMemory() *InMemory {
 		sharedSpaces:           &inMemorySharedSpaces{m: map[string]crdv1alpha1.SharedSpace{}},
 		sharedVolumes:          &inMemorySharedVolumes{m: map[string]crdv1alpha1.SharedVolume{}},
 		sharedLayers:           &inMemorySharedLayers{m: map[string]crdv1alpha1.SharedLayer{}},
+		sharedRestores:         &inMemorySharedRestores{m: map[string]SharedRestoreState{}},
 	}
 }
 

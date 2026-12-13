@@ -41,6 +41,7 @@ import (
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/naming"
 	"github.com/cozystack/blockstor/pkg/sharedlun/coordinator"
+	"github.com/cozystack/blockstor/pkg/sharedlun/take"
 	"github.com/cozystack/blockstor/pkg/sharedlun/thin"
 	"github.com/cozystack/blockstor/pkg/store"
 )
@@ -160,6 +161,13 @@ func (r *SharedVolumeReconciler) ensureVolume(
 
 	err := r.Get(ctx, ctrl.ObjectKey{Name: name}, &vol)
 	if apierrors.IsNotFound(err) {
+		// A volume restored from a shared snapshot is made over the
+		// snapshot's layer by the restore controller, never empty here
+		// (S47).
+		if _, restored := take.DeclaredFrom(vd.VolumeNumber, vd.SizeKib, vd.Props); restored {
+			return nil
+		}
+
 		return r.createVolume(ctx, rd, rdName, vd, pool, name)
 	}
 
