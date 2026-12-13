@@ -48,6 +48,17 @@ var (
 	// the suspend of one node cannot hold together (S24).
 	ErrGroupAcrossNodes = errors.New("a snapshot of several running qcow2 volumes at one instant is served only " +
 		"when one node writes them all")
+	// ErrMixedRunning: a batch has a running qcow2 volume beside entries
+	// of other pools, whose suspend group would freeze them while the
+	// volume goes on writing (S24). Every door answers it with this text.
+	ErrMixedRunning = fmt.Errorf("%w; a running qcow2 volume is not cut beside the suspend group of other pools",
+		ErrGroupAcrossNodes)
+	// ErrMixedBatch: a group written with the generic group fields mixes
+	// definitions in a qcow2 shared pool with definitions in other pools;
+	// the doors take such a request as two, a kubectl group cannot be.
+	ErrMixedBatch = errors.New("a snapshot group mixes definitions in a qcow2 shared pool with definitions " +
+		"in other pools: write the qcow2 snapshots as a batch of their own " +
+		"(annotation " + crdv1alpha1.SnapshotAnnotationSharedBatch + ") and the others as a group")
 )
 
 // RefusalError is a take refused before its first write: Reason is the

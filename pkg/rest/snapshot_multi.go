@@ -134,7 +134,10 @@ func (s *Server) handleSnapshotCreateMulti(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	setSharedBatch(snaps, groupID)
+	// The shared entries are a batch under an id of their own: a batch
+	// sharing the suspend group's id is what a kubectl group mixing pools
+	// looks like, which the controller fails (S47).
+	setSharedBatch(snaps, groupID+"-shared")
 
 	created, refused := s.createMulti(r.Context(), body.Snapshots, snaps)
 	if len(refused) > 0 {
@@ -185,7 +188,7 @@ func (s *Server) answerRefusedMulti(ctx context.Context, w http.ResponseWriter, 
 			continue
 		}
 
-		if outcome.code == crdv1alpha1.SnapshotReasonGroupAcrossNodes {
+		if cutNotServed(outcome.code) {
 			writeError(w, http.StatusNotImplemented, "snapshot refused: "+outcome.reason)
 
 			return true
@@ -230,8 +233,7 @@ func (s *Server) refuseMixedMulti(ctx context.Context, w http.ResponseWriter, en
 	}
 
 	if mixed {
-		writeError(w, http.StatusNotImplemented, take.ErrGroupAcrossNodes.Error()+
-			"; a running qcow2 volume is not cut beside the suspend group of other pools")
+		writeError(w, http.StatusNotImplemented, take.ErrMixedRunning.Error())
 
 		return false
 	}

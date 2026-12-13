@@ -371,6 +371,10 @@ const (
 	// SnapshotReasonNotSupported: a definition in a raw shared pool,
 	// which has no snapshots (FAIL_SNAPSHOTS_NOT_SUPPORTED).
 	SnapshotReasonNotSupported = "NotSupported"
+	// SnapshotReasonMixedBatch: a group written with the generic group
+	// fields mixes definitions in a qcow2 shared pool with others, which
+	// cannot share one suspend group; every member fails (501).
+	SnapshotReasonMixedBatch = "MixedBatch"
 	// SnapshotReasonAborted: the take failed after it started.
 	SnapshotReasonAborted = "Aborted"
 )
@@ -380,7 +384,8 @@ const (
 // answered its own check, rather than a failed take.
 func IsSnapshotRefusalReason(reason string) bool {
 	switch reason {
-	case SnapshotReasonInUse, SnapshotReasonChainSealed, SnapshotReasonGroupAcrossNodes, SnapshotReasonNotSupported:
+	case SnapshotReasonInUse, SnapshotReasonChainSealed, SnapshotReasonGroupAcrossNodes, SnapshotReasonNotSupported,
+		SnapshotReasonMixedBatch:
 		return true
 	}
 

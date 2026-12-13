@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"slices"
 
-	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/naming"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -163,7 +162,7 @@ func (s *Server) answerRefusedClone(ctx context.Context, w http.ResponseWriter, 
 
 	message := "clone of resource definition '" + src.Name + "' refused: " + outcome.reason
 
-	if outcome.code == crdv1alpha1.SnapshotReasonGroupAcrossNodes {
+	if cutNotServed(outcome.code) {
 		writeCloneRefused(w, http.StatusNotImplemented, src.Name, req.Name, &apiv1.APICallRc{
 			RetCode: apiCallRcError, Message: message,
 		})

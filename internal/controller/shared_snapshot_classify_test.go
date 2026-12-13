@@ -21,6 +21,7 @@ package controller_test
 import (
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -260,5 +261,134 @@ func nameEveryLayer(t *testing.T, cli client.Client) {
 	old.Status.Flags = []string{blockstoriov1alpha1.SnapshotStatusFlagSuccessful}
 	if err := cli.Status().Update(t.Context(), old); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// mixedGroupFixture is directFixture with its snapshot in the group g of
+// two written with the generic fields, beside pvc-l/snap1 of a
+// definition in an LVM-thin pool, as kubectl writes a group.
+func mixedGroupFixture(t *testing.T) client.Client {
+	t.Helper()
+
+	cli := directFixture(t, apiv1.StoragePoolKindSharedLVMQcow2, nil)
+	ctx := t.Context()
+
+	snap := takeSnapshot(t, cli)
+	snap.Spec.GroupID, snap.Spec.GroupSize = "g", 2
+
+	objs := []client.Object{
+		&blockstoriov1alpha1.ResourceDefinition{ObjectMeta: metav1.ObjectMeta{Name: "pvc-l"}},
+		&blockstoriov1alpha1.StoragePool{
+			ObjectMeta: metav1.ObjectMeta{Name: "thin.n1"},
+			Spec:       blockstoriov1alpha1.StoragePoolSpec{NodeName: "n1", PoolName: "thin", ProviderKind: apiv1.StoragePoolKindLVMThin},
+		},
+		&blockstoriov1alpha1.Resource{
+			ObjectMeta: metav1.ObjectMeta{Name: "pvc-l.n1"},
+			Spec:       blockstoriov1alpha1.ResourceSpec{ResourceDefinitionName: "pvc-l", NodeName: "n1", StoragePool: "thin"},
+		},
+	}
+
+	for _, obj := range objs {
+		if err := cli.Create(ctx, obj); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := cli.Update(ctx, &snap); err != nil {
+		t.Fatal(err)
+	}
+
+	return cli
+}
+
+// writeLocalMember writes pvc-l/snap1, the member of group g outside the
+// shared pool.
+func writeLocalMember(t *testing.T, cli client.Client) {
+	t.Helper()
+
+	err := cli.Create(t.Context(), &blockstoriov1alpha1.Snapshot{
+		ObjectMeta: metav1.ObjectMeta{Name: "pvc-l.snap1", CreationTimestamp: metav1.NewTime(takeStart)},
+		Spec: blockstoriov1alpha1.SnapshotSpec{
+			ResourceDefinitionName: "pvc-l", SnapshotName: "snap1", Nodes: []string{"n1"}, GroupID: "g", GroupSize: 2,
+			VolumeDefinitions: []blockstoriov1alpha1.SnapshotVolumeRef{{VolumeNumber: 0, SizeKib: 1 << 20}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// reconcileMember runs the snapshot controller's pass on name.
+func reconcileMember(t *testing.T, cli client.Client, name string) {
+	t.Helper()
+
+	r := &controllerpkg.SnapshotReconciler{Client: cli, Store: storek8s.New(cli)}
+
+	_, err := r.Reconcile(t.Context(), reconcile.Request{NamespacedName: client.ObjectKey{Name: name}})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// S47: a group written with kubectl that mixes a qcow2 shared definition
+// with another pool would never assemble, the shared member leaving the
+// suspend group for a batch counting the group's size. Whichever member
+// comes first, the controller fails every member with the reason
+// MixedBatch, and the message says what to write instead.
+func TestAMixedGroupWrittenDirectlyFailsWhole(t *testing.T) {
+	t.Parallel()
+
+	for _, order := range []string{"local member first", "shared member first"} {
+		t.Run(order, func(t *testing.T) {
+			t.Parallel()
+
+			cli := mixedGroupFixture(t)
+
+			if order == "local member first" {
+				writeLocalMember(t, cli)
+				classify(t, cli)
+			} else {
+				classify(t, cli)
+				writeLocalMember(t, cli)
+				reconcileMember(t, cli, "pvc-l.snap1")
+			}
+
+			for _, name := range []string{"pvc-1.snap1", "pvc-l.snap1"} {
+				var snap blockstoriov1alpha1.Snapshot
+				if err := cli.Get(t.Context(), client.ObjectKey{Name: name}, &snap); err != nil {
+					t.Fatal(err)
+				}
+
+				cond := completeCondition(&snap)
+				if !slices.Contains(snap.Status.Flags, blockstoriov1alpha1.SnapshotStatusFlagFailed) || cond == nil ||
+					cond.Reason != blockstoriov1alpha1.SnapshotReasonMixedBatch || !strings.Contains(cond.Message, "batch of their own") {
+					t.Fatalf("%s not failed as a mixed group: flags %v, condition %+v", name, snap.Status.Flags, cond)
+				}
+			}
+		})
+	}
+}
+
+// The doors write the shared entries of a request mixing pools as a batch
+// under an id of their own: such a request is no mixed group.
+func TestADoorsBatchBesideAGroupIsNotMixed(t *testing.T) {
+	t.Parallel()
+
+	cli := mixedGroupFixture(t)
+
+	snap := takeSnapshot(t, cli)
+	snap.Spec.GroupID, snap.Spec.GroupSize = "", 0
+	snap.Labels = map[string]string{blockstoriov1alpha1.SnapshotLabelSharedSpace: "san-a"}
+	snap.Annotations = map[string]string{blockstoriov1alpha1.SnapshotAnnotationSharedBatch: "other:2"}
+
+	if err := cli.Update(t.Context(), &snap); err != nil {
+		t.Fatal(err)
+	}
+
+	writeLocalMember(t, cli)
+	reconcileMember(t, cli, "pvc-l.snap1")
+
+	if snap := takeSnapshot(t, cli); len(snap.Status.Flags) != 0 {
+		t.Fatalf("the door's batch was failed: %+v", snap.Status)
 	}
 }

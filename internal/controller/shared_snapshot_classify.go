@@ -53,32 +53,69 @@ func (r *SnapshotReconciler) classifyShared(ctx context.Context, snap *blockstor
 
 	rd := snap.Spec.ResourceDefinitionName
 
+	space, refusal, err := r.definitionSharedSpace(ctx, rd)
+	if err != nil {
+		return false, err
+	}
+
+	if refusal != "" {
+		return true, r.stampSnapshotOutcome(ctx, snap, blockstoriov1alpha1.SnapshotStatusFlagFailed,
+			blockstoriov1alpha1.SnapshotReasonNotSupported, "resource definition "+rd+": "+refusal)
+	}
+
+	if space == "" {
+		return false, nil
+	}
+
+	group := snap.Spec.GroupID
+
+	err = r.markShared(ctx, snap, space)
+	if err != nil {
+		return true, err
+	}
+
+	// A group written with the generic fields across this pool and others
+	// fails whole (S47): its members cannot share one suspend group.
+	_, err = r.failMixedGroup(ctx, group)
+
+	return true, err
+}
+
+// definitionSharedSpace returns the shared space of rd when its replicas
+// are in a qcow2 shared pool, empty for any other definition, and the
+// refusal of a snapshot of one in a raw shared pool (S20).
+func (r *SnapshotReconciler) definitionSharedSpace(ctx context.Context, rd string) (string, string, error) {
 	replicas, err := r.Store.Resources().ListByDefinition(ctx, rd)
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
-		return false, fmt.Errorf("list the replicas of %s: %w", rd, err)
+		return "", "", fmt.Errorf("list the replicas of %s: %w", rd, err)
 	}
 
 	pools, err := r.Store.StoragePools().List(ctx)
 	if err != nil {
-		return false, fmt.Errorf("list storage pools: %w", err)
+		return "", "", fmt.Errorf("list storage pools: %w", err)
 	}
 
 	pool, ok := validate.DefinitionSharedPool(replicas, pools)
 	if !ok {
-		return false, nil
+		return "", "", nil
 	}
 
 	if pool.ProviderKind != apiv1.StoragePoolKindSharedLVMQcow2 {
-		refusal := validate.SharedSnapshot(replicas, pools)
-		if refusal == nil {
-			return false, nil
-		}
-
-		return true, r.stampSnapshotOutcome(ctx, snap, blockstoriov1alpha1.SnapshotStatusFlagFailed,
-			blockstoriov1alpha1.SnapshotReasonNotSupported, fmt.Sprintf("resource definition %s: %s", rd, refusal))
+		return "", rawSnapshotRefusal(replicas, pools), nil
 	}
 
-	return true, r.markShared(ctx, snap, pool.SharedSpaceID)
+	return pool.SharedSpaceID, "", nil
+}
+
+// rawSnapshotRefusal is the refusal of a snapshot of a definition in a raw
+// shared pool, empty when there is none.
+func rawSnapshotRefusal(replicas []apiv1.Resource, pools []apiv1.StoragePool) string {
+	refusal := validate.SharedSnapshot(replicas, pools)
+	if refusal == nil {
+		return ""
+	}
+
+	return refusal.Error()
 }
 
 // perNodeStarted reports whether the per-node path has started a take
@@ -110,7 +147,12 @@ func (r *SnapshotReconciler) markShared(ctx context.Context, snap *blockstoriov1
 	}
 
 	// A satellite of a listed node may have put its finalizer on the
-	// snapshot before this write; nothing of it is on that node.
+	// snapshot before this write. Nothing of the snapshot is on that node,
+	// the per-node path not having started (perNodeStarted), and once the
+	// node list is cleared below the satellite ignores the snapshot for
+	// good, its delete included, so it would never drop the key itself:
+	// the keys of exactly the nodes unlisted here are dropped by name,
+	// never anything else (tests/safety allowlist).
 	snap.Finalizers = slices.DeleteFunc(snap.Finalizers, func(f string) bool {
 		return f == finalizers.SharedSatelliteSnapshot ||
 			slices.ContainsFunc(snap.Spec.Nodes, func(node string) bool { return f == finalizers.SnapshotNode(node) })
@@ -151,5 +193,13 @@ func (r *SnapshotReconciler) notPerNode(ctx context.Context, snap *blockstoriov1
 		return true, nil
 	}
 
-	return r.classifyShared(ctx, snap)
+	shared, err := r.classifyShared(ctx, snap)
+	if shared || err != nil || snap.Spec.GroupID == "" || takeEnded(snap) {
+		return shared, err
+	}
+
+	// A member of its group classified into a shared batch left the
+	// group: the group mixes a qcow2 shared pool with others and fails
+	// whole rather than wait for a member that never comes (S47).
+	return r.failMixedGroup(ctx, snap.Spec.GroupID)
 }

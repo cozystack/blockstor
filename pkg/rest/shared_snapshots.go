@@ -165,6 +165,12 @@ func sharedRefusalRc(rd, message, code string) (int, apiv1.APICallRc) {
 	}
 }
 
+// cutNotServed reports a refusal answered 501: a cut this phase does not
+// serve, across nodes or beside the suspend group of other pools.
+func cutNotServed(code string) bool {
+	return code == crdv1alpha1.SnapshotReasonGroupAcrossNodes || code == crdv1alpha1.SnapshotReasonMixedBatch
+}
+
 // sharedRefusal returns the first take in refs the controller refused
 // before its first write (S47).
 func sharedRefusal(refs []snapshotRef, outcomes map[snapshotRef]takeOutcome) (takeOutcome, bool) {
@@ -184,7 +190,7 @@ func sharedRefusal(refs []snapshotRef, outcomes map[snapshotRef]takeOutcome) (ta
 func answerSharedRefusal(w http.ResponseWriter, rd, what string, outcome takeOutcome) {
 	message := what + " refused: " + outcome.reason
 
-	if outcome.code == crdv1alpha1.SnapshotReasonGroupAcrossNodes {
+	if cutNotServed(outcome.code) {
 		writeError(w, http.StatusNotImplemented, message)
 
 		return
