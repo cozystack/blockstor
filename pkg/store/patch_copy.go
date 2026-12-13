@@ -92,29 +92,7 @@ func deepCopyValue(val reflect.Value) reflect.Value {
 		return out
 
 	case reflect.Struct:
-		// A time.Time keeps its instant in unexported fields, which the
-		// walk below cannot set; it is a value with nothing a mutator can
-		// reach through, so it copies by assignment. Walked, it read as
-		// the zero time after any patch of its carrier (a lost pool's
-		// record, a probe's answer, a lost request).
-		if val.Type() == reflect.TypeFor[time.Time]() {
-			return val
-		}
-
-		out := reflect.New(val.Type()).Elem()
-		for i := range val.NumField() {
-			// An unexported field cannot be set through reflection. None
-			// of the wire types carry one; if that changes, the field is
-			// left at its zero value rather than silently aliasing, which
-			// a test on the new type will catch.
-			if !out.Field(i).CanSet() {
-				continue
-			}
-
-			out.Field(i).Set(deepCopyValue(val.Field(i)))
-		}
-
-		return out
+		return deepCopyStruct(val)
 
 	case reflect.Interface:
 		if val.IsNil() {
@@ -129,4 +107,31 @@ func deepCopyValue(val reflect.Value) reflect.Value {
 	default:
 		return val
 	}
+}
+
+// deepCopyStruct is deepCopyValue of a struct.
+func deepCopyStruct(val reflect.Value) reflect.Value {
+	// A time.Time keeps its instant in unexported fields, which the
+	// walk below cannot set; it is a value with nothing a mutator can
+	// reach through, so it copies by assignment. Walked, it read as
+	// the zero time after any patch of its carrier (a lost pool's
+	// record, a probe's answer, a lost request).
+	if val.Type() == reflect.TypeFor[time.Time]() {
+		return val
+	}
+
+	out := reflect.New(val.Type()).Elem()
+	for i := range val.NumField() {
+		// An unexported field cannot be set through reflection. None
+		// of the wire types carry one; if that changes, the field is
+		// left at its zero value rather than silently aliasing, which
+		// a test on the new type will catch.
+		if !out.Field(i).CanSet() {
+			continue
+		}
+
+		out.Field(i).Set(deepCopyValue(val.Field(i)))
+	}
+
+	return out
 }
