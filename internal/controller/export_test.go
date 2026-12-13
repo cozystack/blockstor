@@ -254,3 +254,6 @@ const RDReconcileRequeue = rdReconcileRequeue
 func (r *NodeReconciler) CurrentDiskfulTarget(ctx context.Context, rdName, evictedNode string) (int, error) {
 	return r.currentDiskfulTarget(ctx, rdName, evictedNode)
 }
+
+// LostRequestPendingForTest exposes lostRequestPending.
+var LostRequestPendingForTest = lostRequestPending

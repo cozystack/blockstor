@@ -33,6 +33,7 @@ import (
 
 	blockstoriov1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	controllerpkg "github.com/cozystack/blockstor/internal/controller"
+	"github.com/cozystack/blockstor/pkg/poollost"
 	"github.com/cozystack/blockstor/pkg/store/k8s"
 )
 
@@ -148,6 +149,64 @@ func TestALostPoolStaysForTheAnswerToItsRequest(t *testing.T) {
 				t.Fatalf("stays=%v, want %v; result %+v", poolExists(ctx, t, cli), tc.stays, res)
 			}
 		})
+	}
+}
+
+// The API writes a time to the second: the answer to a request whose at
+// carried a fraction reads back without it, and still answers it. Else
+// the request read as pending for good: decided again and again, and its
+// empty pool held forever.
+func TestARequestWithAFractionalAtIsAnswered(t *testing.T) {
+	t.Parallel()
+
+	at := time.Date(2026, 12, 13, 10, 0, 0, 500_000_000, time.UTC)
+	pool := lostPool(true)
+	pool.Spec.LostRequest = &blockstoriov1alpha1.StorageLostRequest{Requester: "ops", At: metav1.NewTime(at)}
+	pool.Status.LostRequest = &blockstoriov1alpha1.StorageLostAnswer{
+		Requester: "ops", At: metav1.NewTime(at.Truncate(time.Second)), Result: blockstoriov1alpha1.StorageLostDeclared,
+	}
+
+	if controllerpkg.LostRequestPendingForTest(pool) {
+		t.Fatal("the answer to the request reads as pending")
+	}
+}
+
+// The controller decides the request it read past its cache, not the
+// one its cache still shows: a request the cache has not caught up with
+// is the one answered.
+func TestTheControllerDecidesTheRequestItReadPastTheCache(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	now := time.Now().Truncate(time.Second)
+
+	withRequest := func(at time.Time) *blockstoriov1alpha1.StoragePool {
+		pool := lostPool(false)
+		pool.Spec.LostRequest = &blockstoriov1alpha1.StorageLostRequest{Requester: "ops", At: metav1.NewTime(at)}
+
+		return pool
+	}
+
+	cache := fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(withRequest(now.Add(-time.Second))).
+		WithStatusSubresource(&blockstoriov1alpha1.StoragePool{}).Build()
+	api := fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(withRequest(now)).Build()
+
+	rec := &controllerpkg.StoragePoolLostReconciler{
+		Client: cache, APIReader: api,
+		Decider: &poollost.Decider{Store: k8s.New(cache), ProbeWait: 100 * time.Millisecond},
+	}
+
+	if _, err := rec.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "lvm.n2"}}); err != nil {
+		t.Fatal(err)
+	}
+
+	var pool blockstoriov1alpha1.StoragePool
+	if err := cache.Get(ctx, client.ObjectKey{Name: "lvm.n2"}, &pool); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := pool.Status.LostRequest; got == nil || !got.At.Equal(&metav1.Time{Time: now}) {
+		t.Fatalf("answered %+v, want the request at %v", got, now)
 	}
 }
 

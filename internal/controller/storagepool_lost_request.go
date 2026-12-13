@@ -29,7 +29,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	blockstoriov1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/poollost"
+	"github.com/cozystack/blockstor/pkg/store/k8s"
 )
 
 // lostRequestWorkers is how many requests are decided at once. A
@@ -82,7 +84,10 @@ func (r *StoragePoolLostReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		}
 	}
 
-	err = r.Decider.Answer(ctx, pool.Spec.NodeName, pool.Spec.PoolName)
+	// The decision works on the pool as just read, not on the cache's.
+	wire := k8s.StoragePoolToWire(&pool)
+
+	err = r.Decider.AnswerPool(ctx, &wire)
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("decide the lost request of %s: %w", pool.Name, err)
 	}
@@ -98,7 +103,9 @@ func lostRequestPending(pool *blockstoriov1alpha1.StoragePool) bool {
 		return false
 	}
 
-	return got == nil || got.Requester != want.Requester || !got.At.Equal(&want.At)
+	// To the second: the API drops the fraction of a time it writes, so
+	// the answer to a request whose at carried one reads back without it.
+	return got == nil || got.Requester != want.Requester || !apiv1.SameSecond(got.At.Time, want.At.Time)
 }
 
 // SetupWithManager sets up the controller with the Manager.

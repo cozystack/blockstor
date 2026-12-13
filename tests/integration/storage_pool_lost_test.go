@@ -31,6 +31,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	blockstoriov1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
@@ -193,6 +194,67 @@ func TestStoragePoolLostRequestOnTheCRD(t *testing.T) {
 
 	assertLostEvent(ctx, t, cli)
 	waitGone(t, cli, "lvm-thin.worker-1", &blockstoriov1alpha1.StoragePool{})
+}
+
+// The API writes a time to the second. A request whose at carries a
+// fraction, as kubectl may write it, is answered once, and its empty
+// pool goes: read at full precision the request never matched its
+// answer and was decided again and again, and the pool held forever.
+func TestStoragePoolLostRequestWithAFractionalAt(t *testing.T) {
+	stack := harness.StartStack(t)
+	harness.SeedThreeNodeCluster(t, stack)
+
+	ctx := context.Background()
+	cli := stack.Env.Client
+
+	stack.Satellite.SimulatePoolMissing("worker-1", "lvm-thin")
+
+	at := time.Now().UTC().Truncate(time.Second).Format("2006-01-02T15:04:05") + ".5Z"
+	patch := []byte(`{"spec":{"lostRequest":{"requester":"alice","at":"` + at + `"}}}`)
+	pool := &blockstoriov1alpha1.StoragePool{ObjectMeta: metav1.ObjectMeta{Name: "lvm-thin.worker-1"}}
+
+	if err := cli.Patch(ctx, pool, client.RawPatch(types.MergePatchType, patch)); err != nil {
+		t.Fatal(err)
+	}
+
+	var decided *metav1.Time
+
+	harness.Eventually(t, lostFlowTimeout, func() bool {
+		err := cli.Get(ctx, client.ObjectKey{Name: pool.Name}, pool)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if pool.Status.LostRequest != nil {
+			decided = &pool.Status.LostRequest.DecidedAt
+		}
+
+		return decided != nil
+	}, "the answer to the request")
+
+	if pool.Status.LostRequest.Result != blockstoriov1alpha1.StorageLostDeclared {
+		t.Fatalf("answer %+v", pool.Status.LostRequest)
+	}
+
+	first := decided.DeepCopy()
+
+	// Decided once: the answer stays as it was until the row goes.
+	harness.Eventually(t, lostFlowTimeout, func() bool {
+		err := cli.Get(ctx, client.ObjectKey{Name: pool.Name}, pool)
+		if apierrors.IsNotFound(err) {
+			return true
+		}
+
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if !pool.Status.LostRequest.DecidedAt.Equal(first) {
+			t.Fatalf("decided again: %v, first %v", pool.Status.LostRequest.DecidedAt, first)
+		}
+
+		return false
+	}, "the empty lost pool removed")
 }
 
 // requestLost writes a lost request on the pool and waits for its answer.
