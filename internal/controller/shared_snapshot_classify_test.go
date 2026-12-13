@@ -369,6 +369,29 @@ func TestAMixedGroupWrittenDirectlyFailsWhole(t *testing.T) {
 	}
 }
 
+// S47: the member outside the shared pool, reconciled while the qcow2
+// member is not classified yet, fails the group at once: the per-node
+// barrier never suspends it waiting for a member that will not join.
+func TestAMixedGroupFailsBeforeItsSharedMemberIsClassified(t *testing.T) {
+	t.Parallel()
+
+	cli := mixedGroupFixture(t)
+	writeLocalMember(t, cli)
+	reconcileMember(t, cli, "pvc-l.snap1")
+
+	for _, name := range []string{"pvc-1.snap1", "pvc-l.snap1"} {
+		var snap blockstoriov1alpha1.Snapshot
+		if err := cli.Get(t.Context(), client.ObjectKey{Name: name}, &snap); err != nil {
+			t.Fatal(err)
+		}
+
+		if cond := completeCondition(&snap); cond == nil || cond.Reason != blockstoriov1alpha1.SnapshotReasonMixedBatch ||
+			snap.Spec.SuspendIO {
+			t.Fatalf("%s: suspend %v, condition %+v", name, snap.Spec.SuspendIO, cond)
+		}
+	}
+}
+
 // The doors write the shared entries of a request mixing pools as a batch
 // under an id of their own: such a request is no mixed group.
 func TestADoorsBatchBesideAGroupIsNotMixed(t *testing.T) {

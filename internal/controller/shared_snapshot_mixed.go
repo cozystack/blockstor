@@ -72,7 +72,8 @@ func (r *SnapshotReconciler) failMixedGroup(ctx context.Context, id string) (boo
 // groupHalves splits the live, unfinished snapshots of group id into the
 // shared ones, of its batch, and the ones of definitions outside a qcow2
 // shared pool. A member not classified yet whose definition is in such a
-// pool is neither: it joins the shared half once classified.
+// pool counts as shared: it joins that half once classified, and the
+// group fails before the per-node barrier suspends anything for it.
 func (r *SnapshotReconciler) groupHalves(ctx context.Context, items []blockstoriov1alpha1.Snapshot, id string,
 ) ([]*blockstoriov1alpha1.Snapshot, []*blockstoriov1alpha1.Snapshot, error) {
 	var shared, others []*blockstoriov1alpha1.Snapshot
@@ -102,6 +103,8 @@ func (r *SnapshotReconciler) groupHalves(ctx context.Context, items []blockstori
 
 		if space == "" {
 			others = append(others, snap)
+		} else {
+			shared = append(shared, snap)
 		}
 	}
 
