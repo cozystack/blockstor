@@ -38,7 +38,7 @@ The answer is LINSTOR's `ApiCallRc` list: a success entry naming the pool (or ev
 
 The answer's `message`, `cause` and `correction` are those of the REST answer, word for word, so every door prints the same text.
 
-- **REST.** `DELETE /v1/nodes/{node}/storage-pools/{pool}/lost` answers a pool that is lost already at once. Otherwise it writes the request with the caller as `requester` (4.5) and an `at` later than any request already on the pool, waits for the answer to it, and answers it as before: 200 with the success or "lost already" entry, 409 with the refusal. It waits at most 40 s: the controller's 30 s for the probe answers (4.4) and 10 s for the controller to pick the request up and write the answer. Without an answer by then it answers 409 saying that the controller has not answered; the request stays on the pool, and the controller decides it when it runs. That decision is as safe as any: it rests on probes taken when it is made.
+- **REST.** `DELETE /v1/nodes/{node}/storage-pools/{pool}/lost` answers a pool that is lost already at once. Otherwise it writes the request with the caller as `requester` (4.5) and an `at` later than any request already on the pool, waits for the answer to it, and answers it as before: 200 with the success or "lost already" entry, 409 with the refusal. It waits at most 40 s: the controller's 30 s for the probe answers (4.4) and 10 s for the controller to pick the request up and write the answer. Without an answer by then it answers 409 saying that the controller has not answered; the request stays on the pool, and the controller decides it when it runs, within the age limit below.
 - **Native CLI.** `blockstor storage-pool lost <node> <pool>` (`blockstor sp lost`) writes the request through the Kubernetes API with the kubeconfig and `--context` of every other command (`docs/cli-design.md`), with the username the API server reports for it (`SelfSubjectReview`, as `kubectl auth whoami`) as `requester`, waits up to the same 40 s, and prints the same entries. The operator needs `get` and `patch` on `storagepools`.
 - **kubectl.** The request is a merge patch; the answer is read back from the status:
 
@@ -54,6 +54,8 @@ The answer's `message`, `cause` and `correction` are those of the REST answer, w
 The upstream `linstor` client has no such command and cannot send it. `docs/cli-parity-known-deltas.md` row 127 records the REST call.
 
 **Why a request and not the REST call alone.** The checks of 4.4 need fresh reports from satellites, and the controller is the one place that already runs for every door; the REST apiserver runs several replicas, and the native CLI and kubectl do not pass through it. With the request on the CRD the decision, its record and its Event come from one component, the native CLI needs no port-forward to the apiserver, and an operator without the CLI has kubectl.
+
+**Age limit. Decision: a request is decided only while it is at most 2 minutes old.** A request whose `at` is older than that when the controller first decides it ends `Refused`, with nothing probed or recorded: the message says that the request expired and how old it is, and the correction says to write it again. A request left behind by a door that stopped waiting, or written while the controller did not run, may no longer be what the operator wants, even though a decision on it would rest on fresh probes. The age is measured against the controller's clock, so `at` written by kubectl comes from a clock that is roughly right; the REST call and the native CLI write the current time.
 
 **Concurrent requests.** A request written over one that is not answered yet replaces it; a door that waits takes the answer to any request no older than its own, since that answer rests on probes taken after its request too. Requests on two pools of one space are decided independently; the second to finish finds the space lost and answers `AlreadyLost`.
 
@@ -136,6 +138,12 @@ A VG with the old name and a different UUID counts as absent for a shared space 
 The apiserver no longer writes `spec.lost` and no longer emits the Event; its role loses the right to create Events.
 
 Satellites, the coordinator and the placer read the field; the controller copies the space's mark into the conditions of its pools. A satellite removes its finalizer from a lost pool's row without probing the backing, so the row's removal (4.3) never waits for the storage.
+
+### 4.7 Upgrade notes
+
+- The request moves `sp lost` from the apiserver to the controller. During a rollout where the apiserver is new and the controller is old, a REST call writes a request nobody decides and answers after 40 s that the controller has not answered; the request then expires (section 3). Roll the controller out first, or call again once both run the new version.
+- The admission policy moves from the apiserver's manifest to the controller's and admits `spec.lost` only from the controller's service account; applying the new manifests replaces it.
+- A satellite of the old version rewrites a pool's status from its own types, which lack `status.lostRequest`, and can drop the controller's answer while the satellites roll. A door waiting at that moment may get the refusal that the controller has not answered, and the controller decides the request again: a pool declared lost meanwhile answers `AlreadyLost`, and a request past its age limit is refused as expired. Calling again gives the current state. This is accepted for the rollout window and needs nothing after it.
 
 ## 5. Alternatives
 

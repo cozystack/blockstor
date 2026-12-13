@@ -49,6 +49,11 @@ import (
 // answers it decides on (docs/storage-pool-lost.md 4.4).
 const DefaultProbeWait = 30 * time.Second
 
+// DefaultRequestTTL is how old a request may be when the controller
+// first decides it; an older one is refused as expired
+// (docs/storage-pool-lost.md 3).
+const DefaultRequestTTL = 2 * time.Minute
+
 // probePoll is how often the controller looks for the answers.
 const probePoll = 200 * time.Millisecond
 
@@ -77,6 +82,10 @@ type Decider struct {
 	// ProbeWait bounds the wait for probe answers; zero means
 	// DefaultProbeWait.
 	ProbeWait time.Duration
+
+	// RequestTTL is how old a request may be when it is decided; zero
+	// means DefaultRequestTTL.
+	RequestTTL time.Duration
 }
 
 // refusal is one reason a request is refused.
@@ -151,6 +160,11 @@ func (d *Decider) Answer(ctx context.Context, node, poolName string) error {
 // and deletes nothing (docs/storage-pool-lost.md 4.1). An error is one
 // of the store's, after which the request stays pending.
 func (d *Decider) decide(ctx context.Context, pool *apiv1.StoragePool, req *apiv1.StorageLostRequest) (*apiv1.StorageLostAnswer, error) {
+	refused := d.expired(req)
+	if refused != nil {
+		return refusedAnswer(pool, refused), nil
+	}
+
 	if apiv1.IsSharedPoolKind(pool.ProviderKind) {
 		return d.decideSpace(ctx, pool, req)
 	}
@@ -159,7 +173,7 @@ func (d *Decider) decide(ctx context.Context, pool *apiv1.StoragePool, req *apiv
 		return AlreadyLost(pool), nil
 	}
 
-	refused := d.checkNodeOnline(ctx, pool.NodeName)
+	refused = d.checkNodeOnline(ctx, pool.NodeName)
 	if refused != nil {
 		return refusedAnswer(pool, refused), nil
 	}
@@ -183,6 +197,28 @@ func (d *Decider) decide(ctx context.Context, pool *apiv1.StoragePool, req *apiv
 	d.recordLost(ctx, []apiv1.StoragePool{*pool}, lost, reports, "")
 
 	return d.declared(ctx, []apiv1.StoragePool{*pool}, ""), nil
+}
+
+// expired refuses a request older than RequestTTL: one left behind by a
+// door that stopped waiting, or written while the controller did not
+// run, may no longer be what the operator wants.
+func (d *Decider) expired(req *apiv1.StorageLostRequest) *refusal {
+	ttl := d.RequestTTL
+	if ttl <= 0 {
+		ttl = DefaultRequestTTL
+	}
+
+	age := time.Since(req.At)
+	if age <= ttl {
+		return nil
+	}
+
+	return &refusal{
+		message: "the request of " + req.Requester + " made at " + req.At.UTC().Format(time.RFC3339) +
+			" expired: it is " + age.Truncate(time.Second).String() + " old, and a request is decided only within " + ttl.String(),
+		cause:      "a request that waited this long may no longer be what was asked for; nothing was probed or recorded",
+		correction: "write the request again (call `sp lost` again, or set spec.lostRequest with a current at)",
+	}
 }
 
 // checkNodeOnline refuses a pool whose satellite is not ONLINE: it may
