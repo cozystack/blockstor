@@ -290,7 +290,6 @@ func (v *ResourceDefinitionVolume) Deleting() bool {
 	return v != nil && slices.Contains(v.Flags, VolumeDefinitionFlagDelete)
 }
 
-// ResourceDefinitionStatus is the observed state.
 // ResourceDefinitionConditionSharedVolumesRestored is the condition the
 // shared restore controller keeps on a definition whose volume
 // definitions are restored from a shared snapshot, those carrying the
@@ -311,6 +310,7 @@ const (
 	SharedRestoreReasonRefused = "Refused"
 )
 
+// ResourceDefinitionStatus is the observed state.
 type ResourceDefinitionStatus struct {
 	// conditions represent the current state of the ResourceDefinition.
 	// +listType=map

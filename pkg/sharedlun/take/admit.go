@@ -50,21 +50,21 @@ var (
 		"when one node writes them all")
 )
 
-// Refusal is a take refused before its first write: Reason is the
+// RefusalError is a take refused before its first write: Reason is the
 // reason of the snapshot's SnapshotComplete condition
 // (crdv1alpha1.SnapshotReason*), which tells a door how to answer it.
-type Refusal struct {
+type RefusalError struct {
 	Reason string
 	Err    error
 }
 
-func (r *Refusal) Error() string { return r.Err.Error() }
+func (r *RefusalError) Error() string { return r.Err.Error() }
 
-func (r *Refusal) Unwrap() error { return r.Err }
+func (r *RefusalError) Unwrap() error { return r.Err }
 
 // RefusalOf returns the refusal err carries, if any.
-func RefusalOf(err error) (*Refusal, bool) {
-	var refusal *Refusal
+func RefusalOf(err error) (*RefusalError, bool) {
+	var refusal *RefusalError
 	if errors.As(err, &refusal) {
 		return refusal, true
 	}
@@ -73,14 +73,14 @@ func RefusalOf(err error) (*Refusal, bool) {
 }
 
 func refuse(reason string, err error) error {
-	return &Refusal{Reason: reason, Err: err}
+	return &RefusalError{Reason: reason, Err: err}
 }
 
 // Admit checks the volumes numbered volumes of definition for a take:
 // every one has its SharedVolume, none is being deleted, attached on two
 // nodes (S7), at a full chain (S28) or with another take's next top
 // pending (S23). A merge is no refusal: the take cancels it. A refusal
-// is a *Refusal; any other error is one of reading.
+// is a *RefusalError; any other error is one of reading.
 func Admit(ctx context.Context, shared store.SharedStore, definition string, volumes []int32) error {
 	for _, vn := range volumes {
 		name := store.SharedVolumeName(definition, vn)
@@ -145,7 +145,7 @@ const cutIDBytes = 8
 // their running qcow2 volumes, sorted, when more than one runs; nil
 // when at most one does, whose own switch is its cut. Volumes written on
 // several nodes, with no writer, or more than a cut holds, are a
-// *Refusal with the reason GroupAcrossNodes; any other error is one of
+// *RefusalError with the reason GroupAcrossNodes; any other error is one of
 // reading. The id is read from random (nil: crypto/rand) and the
 // deadline is CutDeadline from now.
 func CutOf(ctx context.Context, shared store.SharedStore, rds []string, now time.Time, random io.Reader) (*Cut, error) {
@@ -187,9 +187,9 @@ func CutOf(ctx context.Context, shared store.SharedStore, rds []string, now time
 			fmt.Errorf("%w: %d volumes run, a cut holds at most %d", ErrGroupAcrossNodes, len(names), crdv1alpha1.MaxCutVolumes))
 	}
 
-	id := make([]byte, cutIDBytes)
+	cutID := make([]byte, cutIDBytes)
 
-	_, err = io.ReadFull(randomOr(random), id)
+	_, err = io.ReadFull(randomOr(random), cutID)
 	if err != nil {
 		return nil, fmt.Errorf("make the id of a cut: %w", err)
 	}
@@ -197,7 +197,7 @@ func CutOf(ctx context.Context, shared store.SharedStore, rds []string, now time
 	slices.Sort(names)
 
 	return &Cut{
-		ID: hex.EncodeToString(id), Node: slices.Collect(maps.Values(writers))[0], Volumes: names,
+		ID: hex.EncodeToString(cutID), Node: slices.Collect(maps.Values(writers))[0], Volumes: names,
 		Deadline: now.Add(CutDeadline).UTC().Truncate(time.Second),
 	}, nil
 }

@@ -367,6 +367,7 @@ func wireResourceReconcilers(mgr manager.Manager, store *storek8s.Store) error {
 	err = (&controller.SnapshotReconciler{
 		Client: mgr.GetClient(),
 		Scheme: mgr.GetScheme(),
+		Store:  store,
 	}).SetupWithManager(mgr)
 	if err != nil {
 		return fmt.Errorf("snapshot: %w", err)

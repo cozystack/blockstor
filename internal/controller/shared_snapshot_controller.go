@@ -26,6 +26,7 @@ import (
 	"maps"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -59,9 +60,6 @@ type SharedSnapshotReconciler struct {
 	SnapshotReconciler
 
 	Shared store.SharedStore
-	// Store reads the reports of the volumes' nodes (S23); nil reads
-	// none, as for a store that keeps no replicas.
-	Store store.Store
 
 	// Random is the source of layer ids; nil means crypto/rand.
 	Random io.Reader
@@ -88,14 +86,13 @@ func (r *SharedSnapshotReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		return ctrl.Result{}, nil
 	}
 
-	plans, planned, err := r.plan(ctx, &snap)
-	if err != nil || !planned {
+	plans, cut, ready, err := r.prepare(ctx, &snap)
+	if err != nil {
 		return r.fail(ctx, &snap, plans, nil, err)
 	}
 
-	cut, err := sharedCut(&snap)
-	if err != nil {
-		return r.fail(ctx, &snap, plans, nil, err)
+	if !ready {
+		return ctrl.Result{RequeueAfter: sharedTakePoll}, nil
 	}
 
 	layers, done, err := r.stepInTime(ctx, &snap, plans, cut)
@@ -133,6 +130,32 @@ func (r *SharedSnapshotReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	return ctrl.Result{}, r.clearCut(ctx, &snap, plans, cut)
 }
 
+// prepare readies the take of snap: the checks REST made before writing
+// the snapshot, made here before the take's first write whatever door
+// wrote it (S47), the plans and the cut. ready is false while the cut of
+// the snapshot's group is not decided yet.
+func (r *SharedSnapshotReconciler) prepare(ctx context.Context, snap *blockstoriov1alpha1.Snapshot,
+) (map[int32]take.Plan, *take.Cut, bool, error) {
+	if !planRecorded(snap) {
+		err := take.Admit(ctx, r.Shared, snap.Spec.ResourceDefinitionName, volumeNumbers(snap))
+		if err != nil {
+			return nil, nil, false, err
+		}
+	}
+
+	plans, planned, err := r.plan(ctx, snap)
+	if err != nil || !planned {
+		return plans, nil, false, err
+	}
+
+	cut, decided, err := r.decideCut(ctx, snap)
+	if err == nil && !decided {
+		err = r.cutInTime(ctx, snap)
+	}
+
+	return plans, cut, decided && err == nil, err
+}
+
 // stepInTime is a step of the take, which fails once a cut of it fails
 // or the take outlives its deadline. The deadline holds whatever the
 // step answers: a step that keeps failing in a way no retry mends ends
@@ -154,10 +177,11 @@ func (r *SharedSnapshotReconciler) stepInTime(ctx context.Context, snap *blockst
 }
 
 // sharedCut is the cut the snapshot's volumes switch in (S24); nil when
-// it records none.
+// it records none, or an empty one: the controller decided there is
+// none (S47).
 func sharedCut(snap *blockstoriov1alpha1.Snapshot) (*take.Cut, error) {
-	value, ok := snap.Annotations[blockstoriov1alpha1.SnapshotAnnotationSharedCut]
-	if !ok {
+	value := snap.Annotations[blockstoriov1alpha1.SnapshotAnnotationSharedCut]
+	if value == "" {
 		return nil, nil //nolint:nilnil // no cut is a nil one
 	}
 
@@ -226,7 +250,7 @@ func (r *SharedSnapshotReconciler) clearCut(ctx context.Context, snap *blockstor
 // is to be recorded.
 func (r *SharedSnapshotReconciler) plan(ctx context.Context, snap *blockstoriov1alpha1.Snapshot) (map[int32]take.Plan, bool, error) {
 	plans := map[int32]take.Plan{}
-	missing := false
+	missing, first := false, !planRecorded(snap)
 
 	for _, vd := range snap.Spec.VolumeDefinitions {
 		plan, ok := take.ParsePlan(snap.Annotations[sharedTakeKey(vd.VolumeNumber)])
@@ -256,7 +280,35 @@ func (r *SharedSnapshotReconciler) plan(ctx context.Context, snap *blockstoriov1
 		return plans, true, nil
 	}
 
+	// The cut is the controller's to decide (S47): one a snapshot was
+	// written with is dropped with the first plans, and decided again.
+	if first {
+		delete(snap.Annotations, blockstoriov1alpha1.SnapshotAnnotationSharedCut)
+	}
+
 	return plans, true, r.recordPlans(ctx, snap, plans)
+}
+
+// planRecorded reports whether a take of snap recorded its plan, which
+// it does once the snapshot passed its checks.
+func planRecorded(snap *blockstoriov1alpha1.Snapshot) bool {
+	for key := range snap.Annotations {
+		if strings.HasPrefix(key, blockstoriov1alpha1.SnapshotAnnotationSharedTakePrefix) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// volumeNumbers are the numbers of snap's volumes.
+func volumeNumbers(snap *blockstoriov1alpha1.Snapshot) []int32 {
+	out := make([]int32, 0, len(snap.Spec.VolumeDefinitions))
+	for _, vd := range snap.Spec.VolumeDefinitions {
+		out = append(out, vd.VolumeNumber)
+	}
+
+	return out
 }
 
 // recordPlans writes the plans the snapshot lacks, under the
@@ -413,7 +465,9 @@ func (r *SharedSnapshotReconciler) fail(ctx context.Context, snap *blockstoriov1
 		return ctrl.Result{}, nil
 	}
 
-	if !errors.Is(cause, take.ErrFailed) && !errors.Is(cause, take.ErrInUse) {
+	refusal, refused := take.RefusalOf(cause)
+
+	if !refused && !errors.Is(cause, take.ErrFailed) && !errors.Is(cause, take.ErrInUse) {
 		if apierrors.IsConflict(cause) {
 			return ctrl.Result{Requeue: true}, nil
 		}
@@ -445,6 +499,13 @@ func (r *SharedSnapshotReconciler) fail(ctx context.Context, snap *blockstoriov1
 	err = r.release(ctx, snap, plans)
 	if err != nil {
 		return ctrl.Result{}, err
+	}
+
+	// A refusal before the take's first write says which, and the
+	// message a door answers it with (S47).
+	if refused {
+		return ctrl.Result{}, r.stampSnapshotOutcome(ctx, snap, blockstoriov1alpha1.SnapshotStatusFlagFailed,
+			refusal.Reason, refusal.Error())
 	}
 
 	return ctrl.Result{}, r.stampSnapshotFailure(ctx, snap, blockstoriov1alpha1.SnapshotStatusFlagFailed,

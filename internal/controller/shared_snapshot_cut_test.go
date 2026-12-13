@@ -51,7 +51,7 @@ func cutTakeFixture(t *testing.T) client.Client {
 	}
 
 	snap := takeSnapshot(t, cli)
-	snap.Annotations = map[string]string{blockstoriov1alpha1.SnapshotAnnotationSharedCut: cut.String()}
+	snap.Annotations = decidedCut(cut.String())
 
 	node := &blockstoriov1alpha1.Node{ObjectMeta: metav1.ObjectMeta{Name: "n1"}}
 	res := &blockstoriov1alpha1.Resource{
@@ -104,6 +104,16 @@ func cutTakeFixture(t *testing.T) client.Client {
 	}
 
 	return cli
+}
+
+// decidedCut are the annotations of a snapshot whose take recorded its
+// plan and the cut value: the controller decided the cut, and keeps it
+// (S47).
+func decidedCut(value string) map[string]string {
+	return map[string]string{
+		blockstoriov1alpha1.SnapshotAnnotationSharedCut:              value,
+		blockstoriov1alpha1.SnapshotAnnotationSharedTakePrefix + "0": takeTop + ":" + takeNext,
+	}
 }
 
 // cutReports writes the writer replica's report, with how the cut ended.
@@ -190,7 +200,7 @@ func TestSharedSnapshotRefusesAMalformedCut(t *testing.T) {
 	cli := takeFixture(t, nil)
 
 	snap := takeSnapshot(t, cli)
-	snap.Annotations = map[string]string{blockstoriov1alpha1.SnapshotAnnotationSharedCut: "{"}
+	snap.Annotations = decidedCut("{")
 
 	if err := cli.Update(t.Context(), &snap); err != nil {
 		t.Fatal(err)
@@ -254,7 +264,7 @@ func TestSharedSnapshotFailsWithAFailedSnapshotOfItsCut(t *testing.T) {
 	annotations := map[string]string{blockstoriov1alpha1.SnapshotAnnotationSharedCut: cut.String()}
 
 	snap := takeSnapshot(t, cli)
-	snap.Annotations = annotations
+	snap.Annotations = decidedCut(cut.String())
 
 	if err := cli.Update(t.Context(), &snap); err != nil {
 		t.Fatal(err)

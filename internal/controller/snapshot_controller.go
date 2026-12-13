@@ -37,6 +37,7 @@ import (
 	blockstoriov1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	"github.com/cozystack/blockstor/pkg/conflict"
 	"github.com/cozystack/blockstor/pkg/naming"
+	"github.com/cozystack/blockstor/pkg/store"
 )
 
 // SnapshotReconciler orchestrates the Bug-351 cross-satellite
@@ -74,6 +75,12 @@ import (
 type SnapshotReconciler struct {
 	client.Client
 	Scheme *runtime.Scheme
+
+	// Store reads the replicas and pools that tell a snapshot of a
+	// shared qcow2 definition, which goes to the shared path
+	// (classifyShared), and the reports of a shared volume's nodes; nil
+	// classifies nothing and reads no reports.
+	Store store.Store
 
 	// conflicts retries a pass that lost an optimistic-concurrency
 	// race and counts such races per object.
@@ -117,8 +124,8 @@ func (r *SnapshotReconciler) ReconcilePass(ctx context.Context, req ctrl.Request
 	// satellite's finalizer-strip. A snapshot in a shared pool has no
 	// per-node copies; its take is SharedSnapshotReconciler's
 	// (docs/shared-lun-snapshots.md C15).
-	if !snap.DeletionTimestamp.IsZero() || IsSharedSnapshot(&snap) {
-		return ctrl.Result{}, nil
+	if elsewhere, err := r.notPerNode(ctx, &snap); elsewhere || err != nil {
+		return ctrl.Result{}, err
 	}
 
 	// Report which replicas still hold I/O suspended before anything

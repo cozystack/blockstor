@@ -79,6 +79,25 @@ func batchReconcile(t *testing.T, cli client.Client, rd string, next byte, now t
 	}
 }
 
+// batchStart runs the first passes of the batch's takes: each records
+// its plan, the first by name decides the group's cut once both did,
+// the other copies it, and each asks for its next top (S47).
+func batchStart(t *testing.T, cli client.Client) {
+	t.Helper()
+
+	for range 2 {
+		batchReconcile(t, cli, "pvc-1", 0x1a, takeStart)
+		batchReconcile(t, cli, "pvc-2", 0x2a, takeStart)
+	}
+
+	for _, rd := range []string{"pvc-1", "pvc-2"} {
+		snap := batchSnapshot(t, cli, rd)
+		if value, ok := snap.Annotations[blockstoriov1alpha1.SnapshotAnnotationSharedCut]; !ok || value != "" {
+			t.Fatalf("%s: the group's cut is %q (decided %v), want none decided", rd, value, ok)
+		}
+	}
+}
+
 // batchCreated is the coordinator's report of the next top of rd's
 // volume, which the take asked for under next.
 func batchCreated(t *testing.T, cli client.Client, rd string) {
@@ -122,8 +141,7 @@ func TestASharedBatchSucceedsTogether(t *testing.T) {
 
 	cli := batchFixture(t)
 
-	batchReconcile(t, cli, "pvc-1", 0x1a, takeStart)
-	batchReconcile(t, cli, "pvc-2", 0x2a, takeStart)
+	batchStart(t, cli)
 	batchCreated(t, cli, "pvc-1")
 	batchReconcile(t, cli, "pvc-1", 0x1a, takeStart.Add(time.Second))
 
@@ -150,8 +168,7 @@ func TestASharedBatchFailsTogether(t *testing.T) {
 
 	cli := batchFixture(t)
 
-	batchReconcile(t, cli, "pvc-1", 0x1a, takeStart)
-	batchReconcile(t, cli, "pvc-2", 0x2a, takeStart)
+	batchStart(t, cli)
 	batchCreated(t, cli, "pvc-1")
 	batchReconcile(t, cli, "pvc-1", 0x1a, takeStart.Add(time.Second))
 
@@ -196,8 +213,7 @@ func TestASharedBatchFailsWhenASnapshotOfItIsDeleted(t *testing.T) {
 
 			cli := batchFixture(t)
 
-			batchReconcile(t, cli, "pvc-1", 0x1a, takeStart)
-			batchReconcile(t, cli, "pvc-2", 0x2a, takeStart)
+			batchStart(t, cli)
 
 			gone := batchSnapshot(t, cli, "pvc-2")
 			if tc.finalizer {

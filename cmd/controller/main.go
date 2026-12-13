@@ -294,6 +294,7 @@ func main() {
 	if err := (&controller.SnapshotReconciler{
 		Client: mgr.GetClient(),
 		Scheme: mgr.GetScheme(),
+		Store:  st,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "snapshot")
 		os.Exit(1)
@@ -396,9 +397,8 @@ func setupSharedVolumes(mgr ctrl.Manager, st store.Store, namespace string) {
 	}
 
 	err = (&controller.SharedSnapshotReconciler{
-		SnapshotReconciler: controller.SnapshotReconciler{Client: mgr.GetClient(), Scheme: mgr.GetScheme()},
+		SnapshotReconciler: controller.SnapshotReconciler{Client: mgr.GetClient(), Scheme: mgr.GetScheme(), Store: st},
 		Shared:             shared,
-		Store:              st,
 	}).SetupWithManager(mgr)
 	if err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "shared-snapshot")

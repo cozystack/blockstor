@@ -62,15 +62,24 @@ func TestAdmitRefusals(t *testing.T) {
 		reason string
 		want   error
 	}{
-		{name: "two nodes", mutate: func(vol *crdv1alpha1.SharedVolume) { vol.Spec.Attach.Nodes = []string{"n1", "n2"} },
-			reason: crdv1alpha1.SnapshotReasonInUse, want: take.ErrInUse},
-		{name: "a next top pending", mutate: func(vol *crdv1alpha1.SharedVolume) {
-			vol.Spec.NextTop = &crdv1alpha1.SharedVolumeTop{ID: idB, LVName: layer.LVName(idB), PhysicalSizeKib: 4096}
-		}, reason: crdv1alpha1.SnapshotReasonInUse, want: take.ErrChainChange},
-		{name: "a full chain a merge can shorten", mutate: func(vol *crdv1alpha1.SharedVolume) { vol.Spec.Chain = fullChain() },
-			reason: crdv1alpha1.SnapshotReasonInUse, want: take.ErrInUse},
-		{name: "a sealed chain", mutate: func(vol *crdv1alpha1.SharedVolume) { vol.Spec.Chain = fullChain() }, sealed: true,
-			reason: crdv1alpha1.SnapshotReasonChainSealed, want: take.ErrChainSealed},
+		{
+			name: "two nodes", mutate: func(vol *crdv1alpha1.SharedVolume) { vol.Spec.Attach.Nodes = []string{"n1", "n2"} },
+			reason: crdv1alpha1.SnapshotReasonInUse, want: take.ErrInUse,
+		},
+		{
+			name: "a next top pending", mutate: func(vol *crdv1alpha1.SharedVolume) {
+				vol.Spec.NextTop = &crdv1alpha1.SharedVolumeTop{ID: idB, LVName: layer.LVName(idB), PhysicalSizeKib: 4096}
+			},
+			reason: crdv1alpha1.SnapshotReasonInUse, want: take.ErrChainChange,
+		},
+		{
+			name: "a full chain a merge can shorten", mutate: func(vol *crdv1alpha1.SharedVolume) { vol.Spec.Chain = fullChain() },
+			reason: crdv1alpha1.SnapshotReasonInUse, want: take.ErrInUse,
+		},
+		{
+			name: "a sealed chain", mutate: func(vol *crdv1alpha1.SharedVolume) { vol.Spec.Chain = fullChain() }, sealed: true,
+			reason: crdv1alpha1.SnapshotReasonChainSealed, want: take.ErrChainSealed,
+		},
 	}
 
 	for _, tc := range cases {

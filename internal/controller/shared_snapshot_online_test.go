@@ -39,9 +39,8 @@ func onlineTakeReconcile(t *testing.T, cli client.Client, now time.Time) {
 	t.Helper()
 
 	r := &controllerpkg.SharedSnapshotReconciler{
-		SnapshotReconciler: controllerpkg.SnapshotReconciler{Client: cli},
+		SnapshotReconciler: controllerpkg.SnapshotReconciler{Client: cli, Store: storek8s.New(cli)},
 		Shared:             storek8s.New(cli),
-		Store:              storek8s.New(cli),
 		Random:             bytes.NewReader([]byte{10, 10, 10, 10, 11, 11, 11, 11}),
 		Now:                func() time.Time { return now },
 	}
