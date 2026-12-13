@@ -84,11 +84,14 @@ const (
 )
 
 // takeOutcome is how the take of one snapshot ended and, for a failed
-// one, the flag and the abort reason the controller recorded.
+// one, the flag and the abort reason the controller recorded, and for a
+// shared snapshot it refused before the take's first write the kind of
+// refusal (S47).
 type takeOutcome struct {
 	end    takeEnd
 	flag   string
 	reason string
+	code   string
 }
 
 // waitSnapshotsSettled returns how each take in refs ended, once every one
@@ -198,7 +201,7 @@ func (s *Server) snapshotTakeOutcome(ctx context.Context, ref snapshotRef, seen 
 			end = takeRefused
 		}
 
-		return takeOutcome{end: end, flag: snap.Flags[i], reason: snap.AbortReason}
+		return takeOutcome{end: end, flag: snap.Flags[i], reason: snap.AbortReason, code: snap.AbortCode}
 	}
 
 	if slices.Contains(snap.Flags, apiv1.SnapshotFlagDelete) {

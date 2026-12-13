@@ -5,15 +5,11 @@ package rest
 import (
 	"encoding/json"
 	"net/http"
-	"slices"
 	"strings"
-	"sync/atomic"
 	"testing"
-	"time"
 
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
-	"github.com/cozystack/blockstor/pkg/sharedlun/take"
 	"github.com/cozystack/blockstor/pkg/store"
 )
 
@@ -81,14 +77,15 @@ func TestSharedSnapshotOfARunningVolume(t *testing.T) {
 	}
 }
 
-// S24: a snapshot of several qcow2 volumes running on one node is
-// served, from a definition and from a batch, with one cut of them all
-// recorded on the snapshot; a cut the request carries is not kept.
+// S24, S47: a snapshot of several qcow2 volumes running on one node is
+// served, from a definition and from a batch. The cut is the
+// controller's to decide (its tests): the door records none, and one the
+// request carries is not kept.
 func TestSharedSnapshotOfSeveralRunningVolumes(t *testing.T) {
 	st := seedQcow2Definition(t, runningOn("n1"))
 	addRunningVolume(t, st)
 
-	base, stop := startServerWithStore(t, st)
+	base, stop := startServerWithTakes(t, st)
 	defer stop()
 
 	forged := `{"name":"s1","annotations":{"` + crdv1alpha1.SnapshotAnnotationSharedCut + `":"{}"}}`
@@ -100,11 +97,9 @@ func TestSharedSnapshotOfSeveralRunningVolumes(t *testing.T) {
 
 	code, body = sharedCall(t, http.MethodPost, base+"/v1/actions/snapshot/multi",
 		`{"snapshots":[{"resource_name":"pvc-q","name":"m1"}]}`)
-	if !strings.Contains(body, "snapshot created: pvc-q/m1") {
+	if code != http.StatusCreated || !strings.Contains(body, "snapshot created: pvc-q/m1") {
 		t.Fatalf("batch: %d %s", code, body)
 	}
-
-	ids := map[string]bool{}
 
 	for _, name := range []string{"s1", "m1"} {
 		stored, err := st.Snapshots().Get(t.Context(), "pvc-q", name)
@@ -112,26 +107,19 @@ func TestSharedSnapshotOfSeveralRunningVolumes(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		cut, err := take.ParseCut(stored.Annotations[crdv1alpha1.SnapshotAnnotationSharedCut])
-		if err != nil || cut.Node != "n1" || !cut.Deadline.After(time.Now()) ||
-			!slices.Equal(cut.Volumes, []string{store.SharedVolumeName("pvc-q", 0), store.SharedVolumeName("pvc-q", 1)}) {
-			t.Fatalf("%s: the cut %+v, %v", name, cut, err)
+		if cut, ok := stored.Annotations[crdv1alpha1.SnapshotAnnotationSharedCut]; ok {
+			t.Fatalf("%s: the door recorded a cut: %s", name, cut)
 		}
-
-		ids[cut.ID] = true
-	}
-
-	if len(ids) != 2 {
-		t.Fatalf("two snapshots share a cut: %v", ids)
 	}
 }
 
-// S24, review r1 MINOR 15: an entry of a batch refused FAIL_IN_USE
+// S24, review r1 MINOR 15, S47: an entry of a batch refused FAIL_IN_USE
 // refuses the batch, so no sibling waits in a cut for a volume that
-// never stages: the refusal comes before any write of the batch. It is
-// the answer also when the refused volume runs on another node than its
-// siblings', which the cut of the batch could not hold: the batch
-// checks its entries before it makes its cut.
+// never stages: the controller refuses it before any take's first write,
+// and the door leaves nothing of the batch. It is the answer also when
+// the refused volume runs on another node than its siblings', which the
+// cut of the batch could not hold: the batch checks its entries before
+// it makes its cut.
 func TestABatchWithARefusedSharedEntryWritesNothing(t *testing.T) {
 	for _, writer := range []string{"n1", "n2"} {
 		t.Run("written on "+writer, func(t *testing.T) { batchWithARefusedSharedEntry(t, writer) })
@@ -173,9 +161,7 @@ func batchWithARefusedSharedEntry(t *testing.T, writer string) {
 		t.Fatal(err)
 	}
 
-	creates := &atomic.Int32{}
-
-	base, stop := startServerWithStore(t, countingSnapshotsStore{InMemory: st, creates: creates})
+	base, stop := startServerWithTakes(t, st)
 	defer stop()
 
 	code, body := sharedCall(t, http.MethodPost, base+"/v1/actions/snapshot/multi",
@@ -185,10 +171,6 @@ func batchWithARefusedSharedEntry(t *testing.T, writer string) {
 	if code < http.StatusBadRequest || json.Unmarshal([]byte(body), &rcs) != nil || len(rcs) == 0 ||
 		rcs[0].RetCode&apiCallRcFailInUse != apiCallRcFailInUse || !strings.Contains(rcs[0].Message, "pvc-w/m1") {
 		t.Fatalf("batch: %d %s", code, body)
-	}
-
-	if n := creates.Load(); n != 0 {
-		t.Errorf("the refused batch wrote %d snapshots", n)
 	}
 
 	for _, rd := range []string{"pvc-q", "pvc-w"} {
@@ -265,7 +247,7 @@ func TestSharedSnapshotOfVolumesOnSeveralNodes(t *testing.T) {
 	st := seedQcow2Definition(t, runningOn("n2"))
 	addRunningVolume(t, st)
 
-	base, stop := startServerWithStore(t, st)
+	base, stop := startServerWithTakes(t, st)
 	defer stop()
 
 	code, body := sharedCall(t, http.MethodPost, base+"/v1/resource-definitions/pvc-q/snapshots", `{"name":"s1"}`)

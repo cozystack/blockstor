@@ -125,7 +125,7 @@ func TestSharedCloneRefusals(t *testing.T) {
 		return true
 	})
 
-	base, stop := startServerWithStore(t, attached)
+	base, stop := startServerWithTakes(t, attached)
 	defer stop()
 
 	code, body := sharedCall(t, http.MethodPost, base+"/v1/resource-definitions/pvc-q/clone", `{"name":"pvc-c"}`)

@@ -32,6 +32,7 @@ import (
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/naming"
+	"github.com/cozystack/blockstor/pkg/sharedlun/take"
 	"github.com/cozystack/blockstor/pkg/store"
 	"github.com/cozystack/blockstor/pkg/validate"
 )
@@ -94,8 +95,7 @@ func (s *Server) handleSnapshotCreateMulti(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	sharedRDs, ok := s.refuseMixedMulti(r.Context(), w, body.Snapshots)
-	if !ok {
+	if !s.refuseMixedMulti(r.Context(), w, body.Snapshots) {
 		return
 	}
 
@@ -135,10 +135,6 @@ func (s *Server) handleSnapshotCreateMulti(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	if !s.cutMulti(r.Context(), w, snaps, sharedRDs) {
-		return
-	}
-
 	setSharedBatch(snaps, groupID)
 
 	created, refused := s.createMulti(r.Context(), body.Snapshots, snaps)
@@ -157,9 +153,52 @@ func (s *Server) handleSnapshotCreateMulti(w http.ResponseWriter, r *http.Reques
 
 	// Answer once the takes are over, as LINSTOR does: linstor-csi caches
 	// the view it reads right after this call.
-	failures := takeFailureRcs(created, s.waitSnapshotsSettled(r.Context(), created))
+	outcomes := s.waitSnapshotsSettled(r.Context(), created)
 
-	writeSnapshotCreateAnswer(w, results, failures)
+	// A shared entry the controller refused before its take's first write
+	// refuses the batch, which leaves nothing, as when the door checked it
+	// itself (S47).
+	if s.answerRefusedMulti(r.Context(), w, created, outcomes) {
+		return
+	}
+
+	writeSnapshotCreateAnswer(w, results, takeFailureRcs(created, outcomes))
+}
+
+// answerRefusedMulti answers a batch with an entry the controller
+// refused (S47), after deleting every snapshot of the batch: a cut this
+// phase does not serve with 501, other refusals entry by entry with
+// LINSTOR's status for their codes. False when none was refused.
+func (s *Server) answerRefusedMulti(ctx context.Context, w http.ResponseWriter, created []snapshotRef,
+	outcomes map[snapshotRef]takeOutcome,
+) bool {
+	if _, ok := sharedRefusal(created, outcomes); !ok {
+		return false
+	}
+
+	undo := s.dropRefused(ctx, created)
+
+	var refused []apiv1.APICallRc
+
+	for _, ref := range created {
+		outcome := outcomes[ref]
+		if outcome.end != takeFailed || !crdv1alpha1.IsSnapshotRefusalReason(outcome.code) {
+			continue
+		}
+
+		if outcome.code == crdv1alpha1.SnapshotReasonGroupAcrossNodes {
+			writeError(w, http.StatusNotImplemented, "snapshot refused: "+outcome.reason)
+
+			return true
+		}
+
+		_, rc := sharedRefusalRc(ref.rd, ref.rd+"/"+ref.name+": "+outcome.reason, outcome.code)
+		refused = append(refused, rc)
+	}
+
+	writeSnapshotCreateAnswer(w, append(refused, undo...), nil)
+
+	return true
 }
 
 // sharedMultiEntries counts the entries of a batch on definitions in a
@@ -183,43 +222,42 @@ func (s *Server) sharedMultiEntries(ctx context.Context, entries []multiSnapshot
 // beside entries of other pools (S24), and a read that failed as such;
 // otherwise it returns the definitions of the batch's shared entries,
 // and true.
-func (s *Server) refuseMixedMulti(ctx context.Context, w http.ResponseWriter, entries []multiSnapshotCreateEntry,
-) ([]string, bool) {
-	running, mixed, sharedRDs, err := s.sharedRunning(ctx, entries)
+func (s *Server) refuseMixedMulti(ctx context.Context, w http.ResponseWriter, entries []multiSnapshotCreateEntry) bool {
+	mixed, err := s.mixedRunningMulti(ctx, entries)
 	if err != nil {
 		writeStoreError(w, err)
 
-		return nil, false
-	}
-
-	if running > 0 && mixed {
-		writeError(w, http.StatusNotImplemented, errSharedGroupOnline.Error()+
-			"; a running qcow2 volume is not cut beside the suspend group of other pools")
-
-		return nil, false
-	}
-
-	return sharedRDs, true
-}
-
-// cutMulti records on the shared snapshots of a checked batch the cut of
-// its running qcow2 volumes; false when an answer has been written. The
-// batch takes every shared entry once none is refused, so the cut holds
-// the running volumes of all of them (S24). It is made after the check,
-// which answers a refused entry first.
-func (s *Server) cutMulti(ctx context.Context, w http.ResponseWriter, snaps []apiv1.Snapshot, sharedRDs []string) bool {
-	cut, err := s.sharedCutOf(ctx, sharedRDs)
-	if !s.answerSharedCut(w, "", err) {
 		return false
 	}
 
-	for i := range snaps {
-		if snaps[i].SharedSpaceID != "" {
-			setSharedCut(&snaps[i], cut)
-		}
+	if mixed {
+		writeError(w, http.StatusNotImplemented, take.ErrGroupAcrossNodes.Error()+
+			"; a running qcow2 volume is not cut beside the suspend group of other pools")
+
+		return false
 	}
 
 	return true
+}
+
+// mixedRunningMulti reports whether a batch has a running qcow2 volume
+// beside entries of other pools (S24), which the door refuses before
+// anything of the batch is written: the suspend group of the others
+// would freeze them while the volume goes on writing (S47).
+func (s *Server) mixedRunningMulti(ctx context.Context, entries []multiSnapshotCreateEntry) (bool, error) {
+	rds, mixed, err := s.sharedQcow2Entries(ctx, entries)
+	if err != nil || !mixed || len(rds) == 0 {
+		return false, err
+	}
+
+	shared, ok := s.Store.(store.SharedStore)
+	if !ok {
+		return false, nil
+	}
+
+	running, err := take.RunningVolumes(ctx, shared, rds)
+
+	return running > 0, err //nolint:wrapcheck // the store's read, answered as such
 }
 
 // setSharedBatch records on the shared snapshots of a checked batch with
@@ -479,12 +517,11 @@ func (s *Server) checkPoolFromMulti(ctx context.Context, entry *multiSnapshotCre
 	space string,
 ) *apiv1.APICallRc {
 	if space != "" {
+		// Its checks are the controller's, which fails the batch when
+		// one refuses it (S47).
 		prepareSharedFromMulti(snap, space)
 
-		// A shared entry its volumes refuse refuses the batch here,
-		// before any write: a sibling written first would wait in the
-		// cut for a volume that never stages.
-		return s.sharedMultiRefusal(ctx, entry, snap)
+		return nil
 	}
 
 	if rc, refused := s.multiSharedRefusal(ctx, entry); refused {

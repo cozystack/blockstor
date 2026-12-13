@@ -465,11 +465,22 @@ func (s *Server) answerSnapshotCreate(w http.ResponseWriter, r *http.Request, rd
 	s.waitForSnapshotCreateVisible(r.Context(), rd, name)
 
 	refs := []snapshotRef{{rd: rd, name: name}}
+	outcomes := s.waitSnapshotsSettled(r.Context(), refs)
+
+	// A shared snapshot the controller refused before its take's first
+	// write is answered as the door answered its own check, and leaves
+	// nothing (S47).
+	if refusal, ok := sharedRefusal(refs, outcomes); ok {
+		s.dropRefused(r.Context(), refs)
+		answerSharedRefusal(w, rd, "snapshot of resource definition '"+rd+"'", refusal)
+
+		return
+	}
 
 	writeSnapshotCreateAnswer(w, append([]apiv1.APICallRc{{
 		RetCode: maskInfo,
 		Message: "snapshot created: " + name,
-	}}, notes...), takeFailureRcs(refs, s.waitSnapshotsSettled(r.Context(), refs)))
+	}}, notes...), takeFailureRcs(refs, outcomes))
 }
 
 // writeSnapshotExistsConflict emits the Bug-hunt 2026-05-30 Finding 4

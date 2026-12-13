@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strings"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -55,22 +56,13 @@ func (s *Server) sharedSnapshotSpace(ctx context.Context, rd string) (string, er
 	return pool.SharedSpaceID, nil
 }
 
-var (
-	errSharedVolumeMissing = errors.New("the shared volume is not created yet")
-	errSharedChainChange   = errors.New("another chain change of the shared volume is pending")
-	// errSharedGroupOnline: the cut would span running qcow2 volumes
-	// that the suspend of one node cannot hold together (S24); answered
-	// 501.
-	errSharedGroupOnline = errors.New("a snapshot of several running qcow2 volumes at one instant is served only " +
-		"when one node writes them all")
-)
-
 // sharedSnapshotTarget makes snap a shared snapshot when rd is in a
-// shared qcow2 pool: no nodes, its space recorded (S32). A node list the
-// caller asked for (asked) is ignored, since the snapshot is one copy on
-// the LUN, and the answer says so (S40). It returns the space, empty for
-// any other definition, the notes for the answer, and false when an
-// answer has been written.
+// shared qcow2 pool: no nodes, its space recorded (S32). Its checks and
+// its cut are the controller's (S47). A node list the caller asked for
+// (asked) is ignored, since the snapshot is one copy on the LUN, and the
+// answer says so (S40). It returns the space, empty for any other
+// definition, the notes for the answer, and false when an answer has
+// been written.
 func (s *Server) sharedSnapshotTarget(
 	w http.ResponseWriter, r *http.Request, rd string, snap *apiv1.Snapshot, asked bool,
 ) (string, []apiv1.APICallRc, bool) {
@@ -85,17 +77,7 @@ func (s *Server) sharedSnapshotTarget(
 		return "", nil, true
 	}
 
-	if s.refuseSharedSnapshotVolumes(w, r, rd, snap) {
-		return "", nil, false
-	}
-
-	cut, err := s.sharedCutOf(r.Context(), []string{rd})
-	if !s.answerSharedCut(w, rd, err) {
-		return "", nil, false
-	}
-
-	setSharedCut(snap, cut)
-	snap.SharedSpaceID, snap.Nodes = space, nil
+	prepareSharedSnapshot(snap, space)
 
 	var notes []apiv1.APICallRc
 	if asked {
@@ -107,6 +89,22 @@ func (s *Server) sharedSnapshotTarget(
 	}
 
 	return space, notes, true
+}
+
+// prepareSharedSnapshot makes snap a shared snapshot of space: no nodes
+// and no group of the per-node path, and none of the annotations the
+// controller decides, the cut and the plans of the take (S47), which a
+// request does not set.
+func prepareSharedSnapshot(snap *apiv1.Snapshot, space string) {
+	for key := range snap.Annotations {
+		if key == crdv1alpha1.SnapshotAnnotationSharedCut || key == crdv1alpha1.SnapshotAnnotationSharedBatch ||
+			strings.HasPrefix(key, crdv1alpha1.SnapshotAnnotationSharedTakePrefix) {
+			delete(snap.Annotations, key)
+		}
+	}
+
+	snap.SharedSpaceID, snap.Nodes = space, nil
+	snap.GroupID, snap.GroupSize = "", 0
 }
 
 // snapshotDeleteCoversEveryNode decides a snapshot delete that names
@@ -161,117 +159,14 @@ func writeVolumeRestoreFailed(w http.ResponseWriter, target, snapName string, er
 	writeStoreError(w, err)
 }
 
-// refuseSharedSnapshotVolumes refuses a snapshot of a shared definition
-// whose volumes the offline take cannot serve: a volume without its
-// SharedVolume yet, one being deleted, attached anywhere (S7, S35), with
-// a merge or another chain change pending (S23). It answers FAIL_IN_USE,
-// which linstor-csi retries.
-func (s *Server) refuseSharedSnapshotVolumes(w http.ResponseWriter, r *http.Request, rd string, snap *apiv1.Snapshot) bool {
-	refusal, err := splitRefusal(s.sharedSnapshotVolumesRefusal(r.Context(), rd, snap))
-	if err != nil {
-		writeStoreError(w, err)
-
-		return true
-	}
-
-	if refusal != nil {
-		code, rc := sharedRefusalRc(rd, "snapshot of resource definition '"+rd+"' refused: "+refusal.Error(), refusal)
-		writeJSON(w, code, []apiv1.APICallRc{rc})
-
-		return true
-	}
-
-	return false
-}
-
-// volumeRefusalError is why the volumes of a shared snapshot cannot be taken
-// now, as opposed to an error of reading them.
-type volumeRefusalError struct{ error }
-
-func (r volumeRefusalError) Unwrap() error { return r.error }
-
-// splitRefusal separates a refusal from an error of reading: the first
-// result is the refusal, the second the failure.
-func splitRefusal(err error) (error, error) {
-	var ref volumeRefusalError
-	if errors.As(err, &ref) {
-		return ref.error, nil
-	}
-
-	return nil, err
-}
-
-// sharedSnapshotVolumesRefusal returns, as a volumeRefusalError, why a volume
-// of snap cannot be taken now (FAIL_IN_USE); any other error is one of
-// reading.
-func (s *Server) sharedSnapshotVolumesRefusal(ctx context.Context, rd string, snap *apiv1.Snapshot) error {
-	shared, ok := s.Store.(store.SharedStore)
-	if !ok {
-		return nil
-	}
-
-	for _, vd := range snap.VolumeDefinitions {
-		name := store.SharedVolumeName(rd, vd.VolumeNumber)
-
-		vol, err := shared.SharedVolumes().Get(ctx, name)
-
-		switch {
-		case errors.Is(err, store.ErrNotFound):
-			err = fmt.Errorf("%w: %s", errSharedVolumeMissing, name)
-		case err != nil:
-			return fmt.Errorf("read shared volume %s: %w", name, err)
-		default:
-			err = s.sealedChain(ctx, shared, &vol)
-			if err != nil && !errors.Is(err, take.ErrChainSealed) {
-				return err
-			}
-
-			// A merge is no refusal: the take cancels it (S23).
-			if err == nil {
-				err = take.Shaped(&vol)
-			}
-		}
-
-		if err == nil && vol.Spec.NextTop != nil {
-			err = fmt.Errorf("%w: %s", errSharedChainChange, name)
-		}
-
-		if err != nil {
-			return volumeRefusalError{err}
-		}
-	}
-
-	return nil
-}
-
-// sealedChain is take.Sealed on the snapshots' layers, read only for a
-// chain at its bound: a refusal wraps take.ErrChainSealed, any other
-// error is one of reading.
-func (s *Server) sealedChain(ctx context.Context, shared store.SharedStore, vol *crdv1alpha1.SharedVolume) error {
-	if len(vol.Spec.Chain) < crdv1alpha1.MaxChainEntries {
-		return nil
-	}
-
-	refs, err := shared.SnapshotLayers().List(ctx)
-	if err != nil {
-		return fmt.Errorf("list the layers of the snapshots: %w", err)
-	}
-
-	err = take.Sealed(vol, refs)
-	if err != nil {
-		return fmt.Errorf("snapshot of shared volume %s: %w", vol.Name, err)
-	}
-
-	return nil
-}
-
-// sharedRefusalRc answers a refusal of a shared snapshot's volumes:
+// sharedRefusalRc answers a shared snapshot the controller refused
+// before its take's first write, by the kind of refusal (S47):
 // FAIL_IN_USE, a state that passes, but for a chain no merge can shorten
-// (take.ErrChainSealed) FAIL_SNAPSHOTS_NOT_SUPPORTED with HTTP 400: no
+// and a raw shared pool FAIL_SNAPSHOTS_NOT_SUPPORTED with HTTP 400: no
 // retry clears it, only deleting a snapshot does. The CSI snapshotter
 // retries either; the code and the message tell the operator which.
-func sharedRefusalRc(rd, message string, refusal error) (int, apiv1.APICallRc) {
-	if errors.Is(refusal, take.ErrChainSealed) {
+func sharedRefusalRc(rd, message, code string) (int, apiv1.APICallRc) {
+	if code == crdv1alpha1.SnapshotReasonChainSealed || code == crdv1alpha1.SnapshotReasonNotSupported {
 		return http.StatusBadRequest, apiv1.APICallRc{
 			RetCode: apiCallRcError | apiCallRcFailSnapshotsNotSupported,
 			Message: message,
@@ -287,78 +182,75 @@ func sharedRefusalRc(rd, message string, refusal error) (int, apiv1.APICallRc) {
 	}
 }
 
-// sharedRunning counts the running volumes of the shared entries of a
-// batch, and returns those entries' definitions; mixed is true when the
-// batch has other entries too, which the suspend group cuts while a
-// running shared volume goes on writing. An error is a read that failed:
-// it decides nothing about the batch.
-func (s *Server) sharedRunning(ctx context.Context, entries []multiSnapshotCreateEntry) (int, bool, []string, error) {
-	shared, ok := s.Store.(store.SharedStore)
-	running, mixed := 0, false
+// sharedRefusal returns the first take in refs the controller refused
+// before its first write (S47).
+func sharedRefusal(refs []snapshotRef, outcomes map[snapshotRef]takeOutcome) (takeOutcome, bool) {
+	for _, ref := range refs {
+		if outcome, ok := outcomes[ref]; ok && outcome.end == takeFailed &&
+			crdv1alpha1.IsSnapshotRefusalReason(outcome.code) {
+			return outcome, true
+		}
+	}
 
+	return takeOutcome{}, false
+}
+
+// answerSharedRefusal answers a shared snapshot the controller refused,
+// what as the subject of the message: a cut this phase does not serve
+// with 501, any other refusal by sharedRefusalRc.
+func answerSharedRefusal(w http.ResponseWriter, rd, what string, outcome takeOutcome) {
+	message := what + " refused: " + outcome.reason
+
+	if outcome.code == crdv1alpha1.SnapshotReasonGroupAcrossNodes {
+		writeError(w, http.StatusNotImplemented, message)
+
+		return
+	}
+
+	code, rc := sharedRefusalRc(rd, message, outcome.code)
+	writeJSON(w, code, []apiv1.APICallRc{rc})
+}
+
+// dropRefused deletes the snapshots of a refused request: a refused
+// create leaves nothing, as when the door checked it itself.
+func (s *Server) dropRefused(ctx context.Context, refs []snapshotRef) []apiv1.APICallRc {
+	return s.undoMulti(ctx, refs)
+}
+
+// sharedQcow2Entries returns the definitions of the entries of a batch
+// in a shared qcow2 pool, and whether the batch has entries of other
+// pools too. An error is a read that failed: it decides nothing.
+func (s *Server) sharedQcow2Entries(ctx context.Context, entries []multiSnapshotCreateEntry) ([]string, bool, error) {
 	var rds []string
+
+	mixed := false
 
 	for i := range entries {
 		space, err := s.sharedSnapshotSpace(ctx, entries[i].ResourceName)
 		if err != nil {
-			return 0, false, nil, err
+			return nil, false, err
 		}
 
-		if space == "" || !ok {
+		if space == "" {
 			mixed = true
 
 			continue
 		}
 
 		rds = append(rds, entries[i].ResourceName)
-
-		vols, err := shared.SharedVolumes().List(ctx)
-		if err != nil {
-			return 0, false, nil, fmt.Errorf("list shared volumes: %w", err)
-		}
-
-		for j := range vols {
-			if naming.Same(vols[j].Spec.ResourceDefinition, entries[i].ResourceName) && len(vols[j].Spec.Attach.Nodes) > 0 {
-				running++
-			}
-		}
 	}
 
-	return running, mixed, rds, nil
+	return rds, mixed, nil
 }
 
 // prepareSharedFromMulti makes snap, an entry of a multi-snapshot on a
 // definition in a shared qcow2 pool, a layer on the LUN taken by the
 // controller alone, outside the suspend group of its siblings. The batch
 // runs no qcow2 volume beside other entries (handleSnapshotCreateMulti);
-// its running volumes switch in one cut, which the batch records on
-// every shared entry once all are checked (S24, S41).
+// the controller decides the cut of its running volumes (S24, S41, S47).
 func prepareSharedFromMulti(snap *apiv1.Snapshot, space string) {
-	setSharedCut(snap, nil)
-	snap.SharedSpaceID, snap.Nodes = space, nil
-	snap.GroupID, snap.GroupSize = "", 0
+	prepareSharedSnapshot(snap, space)
 	snap.Snapshots = makeSnapshotPerNode(snap.Name, snap.Nodes, snap.VolumeDefinitions)
-}
-
-// sharedMultiRefusal is the refusal of a shared entry of a batch whose
-// volumes cannot be taken now, or the error of reading them; nil when
-// the entry may be written.
-func (s *Server) sharedMultiRefusal(ctx context.Context, entry *multiSnapshotCreateEntry, snap *apiv1.Snapshot,
-) *apiv1.APICallRc {
-	refusal, err := splitRefusal(s.sharedSnapshotVolumesRefusal(ctx, entry.ResourceName, snap))
-	if err != nil {
-		rc := multiSnapshotEntryErr(entry, err)
-
-		return &rc
-	}
-
-	if refusal != nil {
-		_, rc := sharedRefusalRc(entry.ResourceName, entry.ResourceName+"/"+entry.Name+": "+refusal.Error(), refusal)
-
-		return &rc
-	}
-
-	return nil
 }
 
 // writeSharedInUse answers FAIL_IN_USE, which linstor-csi retries.

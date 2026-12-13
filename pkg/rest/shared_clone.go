@@ -4,10 +4,10 @@ package rest
 
 import (
 	"context"
-	"errors"
 	"net/http"
 	"slices"
 
+	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/naming"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -48,31 +48,9 @@ func (s *Server) cloneSharedSnapshotTarget(
 		return "", false
 	}
 
-	refusal, err := splitRefusal(s.sharedSnapshotVolumesRefusal(ctx, src.Name, snap))
-	if err != nil {
-		writeCloneStoreError(w, src.Name, cloneName, err)
-
-		return "", false
-	}
-
-	if errors.Is(refusal, errSharedGroupOnline) {
-		writeCloneRefused(w, http.StatusNotImplemented, src.Name, cloneName, &apiv1.APICallRc{
-			RetCode: apiCallRcError,
-			Message: "clone of resource definition '" + src.Name + "' refused: " + refusal.Error(),
-		})
-
-		return "", false
-	}
-
-	if refusal != nil {
-		code, rc := sharedRefusalRc(src.Name, "clone of resource definition '"+src.Name+"' refused: "+refusal.Error(), refusal)
-		rc.ObjRefs = nil
-		writeCloneRefused(w, code, src.Name, cloneName, &rc)
-
-		return "", false
-	}
-
-	snap.SharedSpaceID, snap.Nodes = space, nil
+	// The take's checks are the controller's (S47): the clone answers
+	// their refusal once the take ends (materializeSharedClone).
+	prepareSharedSnapshot(snap, space)
 
 	return space, true
 }
@@ -116,8 +94,13 @@ func (s *Server) materializeSharedClone(
 ) {
 	ctx := r.Context()
 	ref := snapshotRef{rd: src.Name, name: snap.Name}
+	outcomes := s.waitSnapshotsSettled(ctx, []snapshotRef{ref})
 
-	if failures := takeFailureRcs([]snapshotRef{ref}, s.waitSnapshotsSettled(ctx, []snapshotRef{ref})); len(failures) > 0 {
+	if s.answerRefusedClone(ctx, w, src, req, ref, outcomes) {
+		return
+	}
+
+	if failures := takeFailureRcs([]snapshotRef{ref}, outcomes); len(failures) > 0 {
 		_ = s.Store.Snapshots().Delete(ctx, src.Name, snap.Name)
 
 		rc := failures[0]
@@ -162,6 +145,37 @@ func (s *Server) materializeSharedClone(
 		log.FromContext(ctx).WithName("rest").Error(err, "delete the internal snapshot of a shared clone",
 			"source", src.Name, "snapshot", snap.Name)
 	}
+}
+
+// answerRefusedClone answers a clone whose internal snapshot the
+// controller refused before its take's first write (S47), as the door
+// answered its own check, after deleting the snapshot; false when it was
+// not refused.
+func (s *Server) answerRefusedClone(ctx context.Context, w http.ResponseWriter, src *apiv1.ResourceDefinition,
+	req *rdCloneRequest, ref snapshotRef, outcomes map[snapshotRef]takeOutcome,
+) bool {
+	outcome, refused := sharedRefusal([]snapshotRef{ref}, outcomes)
+	if !refused {
+		return false
+	}
+
+	s.dropRefused(ctx, []snapshotRef{ref})
+
+	message := "clone of resource definition '" + src.Name + "' refused: " + outcome.reason
+
+	if outcome.code == crdv1alpha1.SnapshotReasonGroupAcrossNodes {
+		writeCloneRefused(w, http.StatusNotImplemented, src.Name, req.Name, &apiv1.APICallRc{
+			RetCode: apiCallRcError, Message: message,
+		})
+
+		return true
+	}
+
+	code, rc := sharedRefusalRc(src.Name, message, outcome.code)
+	rc.ObjRefs = nil
+	writeCloneRefused(w, code, src.Name, req.Name, &rc)
+
+	return true
 }
 
 // cloneSharedPlacement returns the nodes of listed, the nodes a shared

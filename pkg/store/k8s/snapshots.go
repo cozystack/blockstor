@@ -26,6 +26,7 @@ import (
 
 	"github.com/cockroachdb/errors"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/retry"
@@ -449,6 +450,8 @@ func crdToWireSnapshot(
 		out.AbortReason = crd.Annotations[crdv1alpha1.AnnotationSnapshotAbortReason]
 	}
 
+	showSharedRefusal(crd, &out)
+
 	// Parent-RD-derived fields — guarded by nil-check so an orphan
 	// Snapshot whose RD has already been deleted still renders.
 	var vdPropsByNumber map[int32]map[string]string
@@ -849,4 +852,19 @@ func resourceCRDsNamedAnyOf(ctx context.Context, reader ctrlclient.Reader, spell
 	}
 
 	return out, nil
+}
+
+// showSharedRefusal shows the kind and the message of the refusal of a
+// shared snapshot refused before its take's first write, which its
+// condition records (docs/shared-lun-snapshots.md S47).
+func showSharedRefusal(crd *crdv1alpha1.Snapshot, out *apiv1.Snapshot) {
+	cond := apimeta.FindStatusCondition(crd.Status.Conditions, crdv1alpha1.SnapshotStatusConditionType)
+	if cond == nil || cond.Status != metav1.ConditionFalse || !crdv1alpha1.IsSnapshotRefusalReason(cond.Reason) {
+		return
+	}
+
+	out.AbortCode = cond.Reason
+	if out.AbortReason == "" {
+		out.AbortReason = cond.Message
+	}
 }

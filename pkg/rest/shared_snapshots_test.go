@@ -213,7 +213,7 @@ func TestSharedSnapshotCreateRefusals(t *testing.T) {
 			st := seedQcow2Definition(t, c.mutate)
 			ctx := t.Context()
 
-			base, stop := startServerWithStore(t, st)
+			base, stop := startServerWithTakes(t, st)
 			defer stop()
 
 			code, body := sharedCall(t, http.MethodPost, base+"/v1/resource-definitions/pvc-q/snapshots", `{"name":"s1"}`)
@@ -266,7 +266,7 @@ func TestASharedSnapshotOfASealedChainIsRefusedForGood(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	base, stop := startServerWithStore(t, st)
+	base, stop := startServerWithTakes(t, st)
 	defer stop()
 
 	for path, call := range map[string]struct {
@@ -348,7 +348,10 @@ func (f failingVolumesStore) SharedVolumes() store.SharedVolumeStore {
 }
 
 // Review r1 minor 13: a multi-snapshot whose shared volumes cannot be read
-// is answered with the read's error, not taken as if none ran.
+// is answered with the read's error, not taken as if none ran. The door
+// reads them only for a batch beside entries of other pools, whose mix it
+// refuses before anything is written (S47); the other checks are the
+// controller's.
 func TestASharedMultiSnapshotThatCannotReadItsVolumesFails(t *testing.T) {
 	st := seedQcow2Definition(t, nil)
 
@@ -356,7 +359,7 @@ func TestASharedMultiSnapshotThatCannotReadItsVolumesFails(t *testing.T) {
 	defer stop()
 
 	code, body := sharedCall(t, http.MethodPost, base+"/v1/actions/snapshot/multi",
-		`{"snapshots":[{"resource_name":"pvc-q","name":"m1"}]}`)
+		`{"snapshots":[{"resource_name":"pvc-q","name":"m1"},{"resource_name":"pvc-x","name":"m1"}]}`)
 	if code < http.StatusInternalServerError || code == http.StatusNotImplemented {
 		t.Fatalf("%d %s", code, body)
 	}
@@ -452,7 +455,7 @@ func TestSharedMultiSnapshot(t *testing.T) {
 		return true
 	})
 
-	base2, stop2 := startServerWithStore(t, attached)
+	base2, stop2 := startServerWithTakes(t, attached)
 	defer stop2()
 
 	_, body = sharedCall(t, http.MethodPost, base2+"/v1/actions/snapshot/multi",
