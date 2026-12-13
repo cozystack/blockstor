@@ -195,13 +195,20 @@ func resourceDefinitionClone(ctx context.Context, run *runContext) error {
 // A snapshot the controller refused or failed is deleted, and the clone
 // fails with its reason.
 func sharedClone(ctx context.Context, run *runContext, srcName, snapName string) error {
-	err := awaitSharedTake(ctx, run, srcName, snapName)
-	if errors.Is(err, errSharedSnapshotRefused) {
-		_ = run.Store.Snapshots().Delete(ctx, srcName, snapName)
+	pair := snapshotPair{resource: srcName, snapshot: snapName}
+
+	takes, err := awaitSharedTakes(ctx, run, []snapshotPair{pair})
+	if err != nil {
+		return err
 	}
 
-	if err != nil {
-		return fmt.Errorf("clone of %s refused: %w", srcName, err)
+	switch take := &takes[0]; {
+	case take.failed:
+		_ = run.Store.Snapshots().Delete(ctx, srcName, snapName)
+
+		return fmt.Errorf("clone of %s refused: %w: %s", srcName, errSharedSnapshotRefused, take.reason)
+	case !take.ended:
+		return fmt.Errorf("clone of %s: %w: its take did not end in %s", srcName, errSharedTakeOpen, sharedTakeWait)
 	}
 
 	if len(run.Flags.Nodes) == 0 {

@@ -23,8 +23,10 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
+	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/naming"
 	"github.com/cozystack/blockstor/pkg/sharedlun/take"
@@ -111,8 +113,7 @@ func refuseMixedBatch(ctx context.Context, run *runContext, sharedRDs []string, 
 	}
 
 	if running > 0 {
-		return fmt.Errorf("snapshot refused: %w; a running qcow2 volume is not cut beside the suspend group of other pools",
-			take.ErrGroupAcrossNodes)
+		return fmt.Errorf("snapshot refused: %w", take.ErrMixedRunning)
 	}
 
 	return nil
@@ -148,33 +149,168 @@ func awaitSharedRestore(ctx context.Context, run *runContext, rdName string, sna
 	return nil
 }
 
-// awaitSharedTake waits for the take of a shared snapshot to end: nil
-// once it is SUCCESSFUL, or the refusal or failure of the controller.
-func awaitSharedTake(ctx context.Context, run *runContext, rdName, snapName string) error {
+// sharedTake is how the take of one shared snapshot ended.
+type sharedTake struct {
+	pair   snapshotPair
+	ended  bool
+	failed bool
+	flag   string
+	reason string
+	code   string
+}
+
+// refused reports a take the controller refused before its first write
+// (S47), which leaves nothing, as when a door checked it itself.
+func (t *sharedTake) refused() bool {
+	return t.failed && crdv1alpha1.IsSnapshotRefusalReason(t.code)
+}
+
+// awaitSharedTakes waits, within sharedTakeWait, for the takes of the
+// shared snapshots pairs to end, as the REST door waits before it
+// answers.
+func awaitSharedTakes(ctx context.Context, run *runContext, pairs []snapshotPair) ([]sharedTake, error) {
 	ctx, cancel := context.WithTimeout(ctx, sharedTakeWait)
 	defer cancel()
 
-	for {
-		snap, err := run.Store.Snapshots().Get(ctx, rdName, snapName)
+	takes := make([]sharedTake, len(pairs))
+	for i := range pairs {
+		takes[i].pair = pairs[i]
+	}
 
-		switch {
-		case err != nil && ctx.Err() == nil:
-			return fmt.Errorf("read snapshot %s of %s: %w", snapName, rdName, err)
-		case err != nil:
-		case slices.Contains(snap.Flags, apiv1.SnapshotFlagSuccessful):
-			return nil
-		case snap.AbortReason != "":
-			return fmt.Errorf("%w: %s", errSharedSnapshotRefused, snap.AbortReason)
-		case slices.Contains(snap.Flags, apiv1.SnapshotFlagFailedDeployment):
-			return fmt.Errorf("%w: the take failed", errSharedSnapshotRefused)
+	for {
+		open := 0
+
+		for i := range takes {
+			if takes[i].ended {
+				continue
+			}
+
+			err := readSharedTake(ctx, run, &takes[i])
+			if err != nil && ctx.Err() == nil {
+				return nil, err
+			}
+
+			if !takes[i].ended {
+				open++
+			}
+		}
+
+		if open == 0 {
+			return takes, nil
 		}
 
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("%w: its take did not end in %s", errSharedTakeOpen, sharedTakeWait)
+			return takes, nil
 		case <-time.After(sharedTakePoll):
 		}
 	}
+}
+
+// readSharedTake records in take how its snapshot's take ended, if it
+// did.
+func readSharedTake(ctx context.Context, run *runContext, shot *sharedTake) error {
+	snap, err := run.Store.Snapshots().Get(ctx, shot.pair.resource, shot.pair.snapshot)
+	if err != nil {
+		return fmt.Errorf("read snapshot %s of %s: %w", shot.pair.snapshot, shot.pair.resource, err)
+	}
+
+	if slices.Contains(snap.Flags, apiv1.SnapshotFlagSuccessful) {
+		shot.ended = true
+
+		return nil
+	}
+
+	if i := slices.IndexFunc(snap.Flags, isFailedTakeFlag); i >= 0 {
+		shot.ended, shot.failed = true, true
+		shot.flag, shot.reason, shot.code = snap.Flags[i], snap.AbortReason, snap.AbortCode
+	}
+
+	return nil
+}
+
+// isFailedTakeFlag reports a flag that records a failed take.
+func isFailedTakeFlag(flag string) bool {
+	return flag == apiv1.SnapshotFlagFailedDeployment || flag == apiv1.SnapshotFlagFailedDisconnect ||
+		flag == crdv1alpha1.SnapshotStatusFlagFailed
+}
+
+// sharedRefusedError is a shared snapshot request the controller refused,
+// with the message the REST door answers.
+type sharedRefusedError struct{ message string }
+
+func (e sharedRefusedError) Error() string { return e.message }
+
+func (sharedRefusedError) Unwrap() error { return errSharedSnapshotRefused }
+
+// sharedTakesOutcome is the end of a snapshot request with the shared
+// takes takes, as the REST door answers it: a refusal deletes every
+// snapshot of the request and fails it with the refusal; a failed take
+// fails it with the take's abort; a take still running is said on stderr.
+// what names a request of one snapshot; empty names a batch.
+func sharedTakesOutcome(ctx context.Context, run *runContext, takes []sharedTake, created []snapshotPair, what string) error {
+	refused := slices.IndexFunc(takes, func(t sharedTake) bool { return t.refused() })
+	if refused >= 0 {
+		rollbackSnapshots(ctx, run, created)
+
+		return sharedRefusedError{message: refusalMessage(takes, what)}
+	}
+
+	var failures []error
+
+	for i := range takes {
+		shot := &takes[i]
+
+		switch {
+		case shot.failed:
+			message := "snapshot " + shot.pair.resource + "/" + shot.pair.snapshot + " aborted (" + shot.flag + ")"
+			if shot.reason != "" {
+				message += ": " + shot.reason
+			}
+
+			failures = append(failures, fmt.Errorf("%w: %s", errSharedSnapshotRefused, message))
+		case !shot.ended:
+			fmt.Fprintf(run.Err, "snapshot %s/%s is still being taken; `snapshot list` shows how it ends\n",
+				shot.pair.resource, shot.pair.snapshot)
+		}
+	}
+
+	return errors.Join(failures...)
+}
+
+// awaitSharedCreate waits for the takes of the shared snapshots pairs a
+// request created and ends the request as the REST door answers it.
+func awaitSharedCreate(ctx context.Context, run *runContext, pairs []snapshotPair, what string) error {
+	takes, err := awaitSharedTakes(ctx, run, pairs)
+	if err != nil {
+		return err
+	}
+
+	return sharedTakesOutcome(ctx, run, takes, pairs, what)
+}
+
+// refusalMessage is the REST door's message for the refused takes.
+func refusalMessage(takes []sharedTake, what string) string {
+	var parts []string
+
+	for i := range takes {
+		shot := &takes[i]
+		if !shot.refused() {
+			continue
+		}
+
+		if what != "" {
+			return what + " refused: " + shot.reason
+		}
+
+		if shot.code == crdv1alpha1.SnapshotReasonGroupAcrossNodes || shot.code == crdv1alpha1.SnapshotReasonMixedBatch {
+			return "snapshot refused: " + shot.reason
+		}
+
+		parts = append(parts, shot.pair.resource+"/"+shot.pair.snapshot+": "+shot.reason)
+	}
+
+	return strings.Join(parts, "; ")
 }
 
 // sharedClonePlacement returns the nodes of snap, a shared snapshot of

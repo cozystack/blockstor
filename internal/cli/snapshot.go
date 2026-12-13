@@ -115,7 +115,26 @@ func snapshotCreateMultiple(ctx context.Context, run *runContext) error {
 		created = append(created, snapshotPair{resource: snap.ResourceName, snapshot: snap.Name})
 	}
 
-	return nil
+	var shared []snapshotPair
+
+	for i := range snaps {
+		if snaps[i].SharedSpaceID != "" {
+			shared = append(shared, snapshotPair{resource: snaps[i].ResourceName, snapshot: snaps[i].Name})
+		}
+	}
+
+	if len(shared) == 0 {
+		return nil
+	}
+
+	// The batch is answered once its shared takes end, as the REST door
+	// answers it: a refusal leaves no snapshot of the batch.
+	takes, err := awaitSharedTakes(ctx, run, shared)
+	if err != nil {
+		return err
+	}
+
+	return sharedTakesOutcome(ctx, run, takes, created, "")
 }
 
 // boolOrder orders false before true.
@@ -201,7 +220,10 @@ func batchSnapshots(
 			"each is one copy on the LUN, listed on every node of its shared space that is not fenced")
 	}
 
-	store.SetSharedBatch(snaps, groupID)
+	// Under an id of their own: a batch sharing the suspend group's id is
+	// what a kubectl group mixing pools looks like, which the controller
+	// fails (S47).
+	store.SetSharedBatch(snaps, uuid.NewString())
 
 	return snaps, nil
 }

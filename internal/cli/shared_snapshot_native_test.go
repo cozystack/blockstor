@@ -126,6 +126,7 @@ func snapshotKeys(t *testing.T, backend store.Store) []string {
 // a restore is reported restored, or refused with refuseRestore.
 type controllerStandIn struct {
 	refuse        string
+	abortCode     string
 	refuseRestore string
 }
 
@@ -171,6 +172,9 @@ func (c controllerStandIn) pass(ctx context.Context, mem *store.InMemory) {
 		if c.refuse != "" {
 			snap.Flags = append(snap.Flags, apiv1.SnapshotFlagFailedDeployment)
 			snap.AbortReason, snap.AbortCode = c.refuse, crdv1alpha1.SnapshotReasonInUse
+			if c.abortCode != "" {
+				snap.AbortCode = c.abortCode
+			}
 		} else {
 			snap.Flags = append(snap.Flags, apiv1.SnapshotFlagSuccessful)
 		}
@@ -522,6 +526,71 @@ func TestSharedQcow2RestoreFromALostSpaceIsRefused(t *testing.T) {
 			}
 		})
 	}
+}
+
+// `snapshot create` and `create-multiple` of a qcow2 shared definition
+// end as the REST door answers them, once the take ends: a refusal fails
+// the command with its message and leaves no snapshot of the request; a
+// take that failed after it started fails it with its abort and keeps the
+// snapshot, as REST keeps it.
+func TestSharedQcow2SnapshotCreateWaitsForItsTake(t *testing.T) {
+	t.Parallel()
+
+	const reason = "volume 0 of pvc-q is attached on two nodes"
+
+	t.Run("refused", func(t *testing.T) {
+		t.Parallel()
+
+		app, backend, errBuf, _ := noRESTApp(t, controllerStandIn{refuse: reason})
+
+		if got := app.Run(t.Context(), []string{"snapshot", "create", "pvc-q", "s1"}); got == 0 {
+			t.Fatal("a refused snapshot succeeded")
+		}
+
+		if !strings.Contains(errBuf.String(), "snapshot of resource definition 'pvc-q' refused: "+reason) {
+			t.Fatalf("stderr %q", errBuf.String())
+		}
+
+		if _, err := backend.Snapshots().Get(t.Context(), "pvc-q", "s1"); err == nil {
+			t.Fatal("the refused snapshot was kept")
+		}
+	})
+
+	t.Run("failed", func(t *testing.T) {
+		t.Parallel()
+
+		app, backend, errBuf, _ := noRESTApp(t, controllerStandIn{refuse: "the take timed out", abortCode: crdv1alpha1.SnapshotReasonAborted})
+
+		if got := app.Run(t.Context(), []string{"snapshot", "create", "pvc-q", "s1"}); got == 0 {
+			t.Fatal("a failed snapshot succeeded")
+		}
+
+		if !strings.Contains(errBuf.String(), "snapshot pvc-q/s1 aborted (FAILED_DEPLOYMENT): the take timed out") {
+			t.Fatalf("stderr %q", errBuf.String())
+		}
+
+		if _, err := backend.Snapshots().Get(t.Context(), "pvc-q", "s1"); err != nil {
+			t.Fatalf("the failed snapshot was not kept: %v", err)
+		}
+	})
+
+	t.Run("batch refused", func(t *testing.T) {
+		t.Parallel()
+
+		app, backend, errBuf, _ := noRESTApp(t, controllerStandIn{refuse: reason})
+
+		if got := app.Run(t.Context(), []string{"snapshot", "create-multiple", "pvc-q:s1", "pvc-l:s2"}); got == 0 {
+			t.Fatal("a refused batch succeeded")
+		}
+
+		if !strings.Contains(errBuf.String(), "pvc-q/s1: "+reason) {
+			t.Fatalf("stderr %q", errBuf.String())
+		}
+
+		if keys := snapshotKeys(t, backend); len(keys) != 1 || keys[0] != "pvc-q/s0" {
+			t.Fatalf("the refused batch left snapshots: %v", keys)
+		}
+	})
 }
 
 // A raw shared definition is still refused, and a local one still taken

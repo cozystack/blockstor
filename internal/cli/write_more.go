@@ -903,7 +903,14 @@ func snapshotCreate(ctx context.Context, run *runContext) error {
 		return fmt.Errorf("create snapshot %s of %s: %w", snap.Name, snap.ResourceName, err)
 	}
 
-	return nil
+	if space == "" {
+		return nil
+	}
+
+	// A shared snapshot is answered once its take ends, as the REST door
+	// answers it: a refusal leaves nothing and fails the command.
+	return awaitSharedCreate(ctx, run, []snapshotPair{{resource: snap.ResourceName, snapshot: snap.Name}},
+		"snapshot of resource definition '"+snap.ResourceName+"'")
 }
 
 // snapshotDelete implements `snapshot delete <rd> <snap>`,
