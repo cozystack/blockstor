@@ -98,6 +98,8 @@ The old `SharedSpace` object stays, marked lost, as the record of what was lost,
 
 Once the last volume and the last snapshot volume of a lost pool are gone, the controller removes the pool row itself. This is the state upstream's `node lost` leaves for a pool (`CtrlNodeLostApiCallHandler.java:214-221` deletes the pools that no volume references), and the one `sp d` would reach. `sp d` of a lost pool with volumes left is refused as for any pool. A pool of the same name can then be created again on the node.
 
+An empty pool whose request is not answered yet stays, as does one for 10 s after the answer, so that the door waiting for the answer reads it before the row goes (section 3).
+
 The deletion of a replica wakes its pool's check at once. A snapshot object does not name the pool, so a pool whose last content was a snapshot volume is removed by the controller's periodic recheck, within 30 seconds.
 
 ### 4.4 When it is refused
