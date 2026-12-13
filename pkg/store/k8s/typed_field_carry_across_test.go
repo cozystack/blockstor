@@ -207,6 +207,7 @@ var classifications = map[string]specClassification{ //nolint:gochecknoglobals /
 			"SharedSpaceID": true,
 			"Props":         true,
 			"Lost":          true,
+			"LostRequest":   true,
 		},
 		mustCarryAcross: map[string]bool{},
 	},
