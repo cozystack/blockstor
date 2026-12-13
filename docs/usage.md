@@ -410,9 +410,9 @@ kubectl patch storagepool data.worker-1 --type merge \
 kubectl get storagepool data.worker-1 -o jsonpath='{.status.lostRequest}'
 ```
 
-The answer names the request it answers by its `at`; to try again after a refusal, write a request with a later `at`. Writing a request needs `get` and `patch` on `storagepools`.
+The answer names the request it answers by its `at`, to the second; to try again after a refusal, write a request with a later `at`. A request is decided only within 2 minutes of its write, counted by the API server's clock. A `Failed` answer means the controller could not read or write the cluster state; call again. Writing a request needs `get` and `patch` on `storagepools`. The command needs Kubernetes 1.28 or later, for `SelfSubjectReview` in `authentication.k8s.io/v1`, and the CRDs of its own version.
 
-The `ValidatingAdmissionPolicy` `blockstor-storage-lost` admits `spec.lost`, the record of the loss, only from the controller's service account, and a request only in the writer's own name (the apiserver writes the REST caller's). Deleting that policy lets anyone with `update` on the pools set `spec.lost` by hand and skip every check above.
+The `ValidatingAdmissionPolicy` `blockstor-storage-lost` admits `spec.lost`, the record of the loss, only from the controller's service account, a request only in the writer's own name (a REST server, the apiserver or the controller with its REST API, writes the REST caller's), and the answer in `status.lostRequest` only from the controller. Deleting that policy lets anyone with `update` on the pools set `spec.lost` by hand and skip every check above.
 
 ## Cleanup
 
