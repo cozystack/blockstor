@@ -47,8 +47,9 @@ const (
 
 // docs/storage-pool-lost.md 4.6: the admission policy shipped with the
 // controller admits setting spec.lost only from the controller, and a
-// lostRequest only in the writer's own name, except from the apiserver,
-// which writes the caller of the REST call. The policy is the one in
+// lostRequest only in the writer's own name, except from a REST server
+// (the apiserver, or the controller with its REST API), which writes the
+// caller of the REST call; status.lostRequest only from the controller. The policy is the one in
 // stand/blockstor-deploy.yaml, applied to a real API server.
 func TestStorageLostPolicy(t *testing.T) {
 	env := harness.Start(t)
@@ -91,6 +92,9 @@ func TestStorageLostPolicy(t *testing.T) {
 		{"the apiserver writing the REST caller", impersonating(t, env, apiserverSA), func(sp *blockstoriov1alpha1.StoragePool) {
 			sp.Spec.LostRequest = &blockstoriov1alpha1.StorageLostRequest{Requester: "CN=ops", At: metav1.NewTime(at.Add(time.Second))}
 		}, ""},
+		{"the controller's REST API writing the REST caller", impersonating(t, env, controllerSA), func(sp *blockstoriov1alpha1.StoragePool) {
+			sp.Spec.LostRequest = &blockstoriov1alpha1.StorageLostRequest{Requester: "CN=ops", At: metav1.NewTime(at.Add(2 * time.Second))}
+		}, ""},
 		{"another write that leaves the request alone", alice, func(sp *blockstoriov1alpha1.StoragePool) {
 			sp.Spec.Props = map[string]string{"Aux/note": "x"}
 		}, ""},
@@ -111,9 +115,42 @@ func TestStorageLostPolicy(t *testing.T) {
 		}
 	}
 
+	// status.lostRequest is the controller's answer: no one else sets
+	// or changes it, and a status write that leaves it alone passes.
+	answer := &blockstoriov1alpha1.StorageLostAnswer{
+		Requester: "CN=ops", At: metav1.NewTime(at.Add(2 * time.Second)), Result: blockstoriov1alpha1.StorageLostDeclared,
+		DecidedAt: metav1.Now(),
+	}
+
+	for _, tc := range []struct {
+		name   string
+		writer client.Client
+		mutate func(*blockstoriov1alpha1.StoragePool)
+		refuse bool
+	}{
+		{"a forged answer", alice, func(sp *blockstoriov1alpha1.StoragePool) { sp.Status.LostRequest = answer }, true},
+		{"the controller's answer", impersonating(t, env, controllerSA), func(sp *blockstoriov1alpha1.StoragePool) {
+			sp.Status.LostRequest = answer
+		}, false},
+		{"a satellite's status write", impersonating(t, env, "system:serviceaccount:blockstor-system:blockstor-satellite"),
+			func(sp *blockstoriov1alpha1.StoragePool) { sp.Status.FreeCapacity = 42 }, false},
+		{"an answer changed", alice, func(sp *blockstoriov1alpha1.StoragePool) { sp.Status.LostRequest.Result = "Refused" }, true},
+		{"an answer removed", alice, func(sp *blockstoriov1alpha1.StoragePool) { sp.Status.LostRequest = nil }, true},
+	} {
+		err := patchPoolStatus(ctx, tc.writer, tc.mutate)
+
+		switch {
+		case !tc.refuse && err != nil:
+			t.Errorf("%s: refused: %v", tc.name, err)
+		case tc.refuse && (err == nil || !strings.Contains(err.Error(), "written only by it")):
+			t.Errorf("%s: want a refusal, got %v", tc.name, err)
+		}
+	}
+
 	harness.MustGet(t, env.Client, "lvm.n1", pool)
 
-	if pool.Spec.Lost == nil || pool.Spec.LostRequest == nil || pool.Spec.LostRequest.Requester != "CN=ops" {
+	if pool.Spec.Lost == nil || pool.Spec.LostRequest == nil || pool.Spec.LostRequest.Requester != "CN=ops" ||
+		pool.Status.LostRequest == nil || pool.Status.LostRequest.Result != blockstoriov1alpha1.StorageLostDeclared {
 		t.Fatalf("pool %+v", pool.Spec)
 	}
 }
@@ -201,4 +238,19 @@ func patchPool(ctx context.Context, writer client.Client, mutate func(*blockstor
 	mutate(&pool)
 
 	return writer.Patch(ctx, &pool, client.MergeFrom(base)) //nolint:wrapcheck // as above
+}
+
+// patchPoolStatus applies mutate to the status of the pool lvm.n1 as writer.
+func patchPoolStatus(ctx context.Context, writer client.Client, mutate func(*blockstoriov1alpha1.StoragePool)) error {
+	var pool blockstoriov1alpha1.StoragePool
+
+	err := writer.Get(ctx, client.ObjectKey{Name: "lvm.n1"}, &pool)
+	if err != nil {
+		return err //nolint:wrapcheck // the test reads the API's own message
+	}
+
+	base := pool.DeepCopy()
+	mutate(&pool)
+
+	return writer.Status().Patch(ctx, &pool, client.MergeFrom(base)) //nolint:wrapcheck // as above
 }

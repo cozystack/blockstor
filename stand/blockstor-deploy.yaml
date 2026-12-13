@@ -178,8 +178,12 @@ spec:
 # spec.lostRequest is the request any door writes; who may write one is
 # RBAC (patch on storagepools), since it goes through every check before
 # it has an effect. Its requester must be the writer's own username, so
-# the record names an identity the API server authenticated; only the
-# apiserver writes another, the caller of the REST call.
+# the record names an identity the API server authenticated; only a REST
+# server writes another, the caller of the REST call: the apiserver, or
+# the controller run with its REST API enabled (--enable-rest-api).
+# status.lostRequest is the controller's answer, which the doors print:
+# only the controller may set or change it, so no one else can forge an
+# answer.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -191,7 +195,7 @@ spec:
       - apiGroups: [blockstor.org]
         apiVersions: ["*"]
         operations: [CREATE, UPDATE]
-        resources: [storagepools, sharedspaces]
+        resources: [storagepools, storagepools/status, sharedspaces]
   validations:
     - expression: >-
         !has(object.spec.lost) ||
@@ -202,8 +206,16 @@ spec:
         !has(object.spec.lostRequest) ||
         (oldObject != null && has(oldObject.spec.lostRequest) && oldObject.spec.lostRequest == object.spec.lostRequest) ||
         object.spec.lostRequest.requester == request.userInfo.username ||
-        request.userInfo.username == 'system:serviceaccount:blockstor-system:blockstor-apiserver'
+        request.userInfo.username in ['system:serviceaccount:blockstor-system:blockstor-apiserver',
+          'system:serviceaccount:blockstor-system:blockstor-controller']
       message: spec.lostRequest.requester must be your own username, as `kubectl auth whoami` tells it (docs/storage-pool-lost.md)
+    - expression: >-
+        request.userInfo.username == 'system:serviceaccount:blockstor-system:blockstor-controller' ||
+        (has(object.status) && has(object.status.lostRequest)
+          ? (oldObject != null && has(oldObject.status) && has(oldObject.status.lostRequest) &&
+             oldObject.status.lostRequest == object.status.lostRequest)
+          : !(oldObject != null && has(oldObject.status) && has(oldObject.status.lostRequest)))
+      message: status.lostRequest is the blockstor controller's answer and is written only by it (docs/storage-pool-lost.md)
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
