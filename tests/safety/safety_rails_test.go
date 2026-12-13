@@ -62,6 +62,8 @@ func allowedFinalizerStripFiles() map[string]string {
 		"pkg/satellite/controllers/resource_shared.go": "shared-pool replica: own finalizer only, after the attacher " +
 			"reports nothing mapped and the node in no attach.nodes (D36)",
 		"pkg/store/k8s/abandon.go": "operator-invoked node lost/delete --force: drops the gone node's satellite keys by name",
+		"internal/controller/shared_snapshot_classify.go": "a snapshot of a qcow2 shared pool, before any per-node " +
+			"work started: drops by name the keys of the nodes it unlists, whose satellites ignore it from then on (S47)",
 	}
 }
 
