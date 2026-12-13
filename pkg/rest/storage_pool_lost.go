@@ -41,14 +41,15 @@ func (s *Server) registerStoragePoolLost(mux *http.ServeMux) {
 func (s *Server) handleStoragePoolLost(w http.ResponseWriter, r *http.Request) {
 	node, pool := r.PathValue("node"), r.PathValue("pool")
 
-	answer, err := poollost.Request(r.Context(), s.Store, node, pool, requester(r), s.LostAnswerWait)
+	answer, sp, err := poollost.Request(r.Context(), s.Store, node, pool, requester(r), s.LostAnswerWait)
 	if err != nil {
 		writeStoreError(w, err)
 
 		return
 	}
 
-	entry, refused := poollost.APICallRc(node, pool, answer)
+	// The object refs name the pool as the store spells it.
+	entry, refused := poollost.APICallRc(sp.NodeName, sp.StoragePoolName, answer)
 
 	status := http.StatusOK
 	if refused {

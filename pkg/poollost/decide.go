@@ -30,6 +30,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -41,6 +42,7 @@ import (
 
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
+	"github.com/cozystack/blockstor/pkg/naming"
 	"github.com/cozystack/blockstor/pkg/store"
 	"github.com/cozystack/blockstor/pkg/store/k8s"
 )
@@ -86,6 +88,74 @@ type Decider struct {
 	// RequestTTL is how old a request may be when it is decided; zero
 	// means DefaultRequestTTL.
 	RequestTTL time.Duration
+
+	// locks serializes the decisions that probe the same pools: one per
+	// shared space, one per local pool. A probe request carries one
+	// token per pool, and a second decision would overwrite the first's.
+	locks sync.Map
+}
+
+// Answer decides the pending request of the pool node/pool, if it has
+// one, and records the answer in the pool's status.
+func (d *Decider) Answer(ctx context.Context, node, poolName string) error {
+	pool, err := d.Store.StoragePools().Get(ctx, node, poolName)
+	if err != nil {
+		return errors.Wrapf(err, "read storage pool %s/%s", node, poolName)
+	}
+
+	return d.AnswerPool(ctx, &pool)
+}
+
+// AnswerPool decides the pending request of pool, as the caller read it
+// (the controller reads it past its cache), and records the answer.
+func (d *Decider) AnswerPool(ctx context.Context, pool *apiv1.StoragePool) error {
+	answers, ok := d.Store.StoragePools().(store.PoolLostAnswers)
+	if !ok {
+		return ErrNoProbes
+	}
+
+	if !Pending(pool) {
+		return nil
+	}
+
+	unlock := d.lock(lockKey(pool))
+	defer unlock()
+
+	req := *pool.LostRequest
+
+	answer, err := d.decide(ctx, pool, &req)
+	if err != nil {
+		// Stopping is no answer: the request is decided on the next start.
+		if ctx.Err() != nil {
+			return err
+		}
+
+		answer = failedAnswer(pool, err)
+	}
+
+	answer.Requester, answer.At, answer.DecidedAt = req.Requester, req.At, time.Now().UTC()
+
+	return errors.Wrapf(answers.SetPoolLostAnswer(ctx, pool.NodeName, pool.StoragePoolName, answer),
+		"record the answer to the lost request of %s/%s", pool.NodeName, pool.StoragePoolName)
+}
+
+// lockKey names what a decision on pool probes.
+func lockKey(pool *apiv1.StoragePool) string {
+	if apiv1.IsSharedPoolKind(pool.ProviderKind) && pool.SharedSpaceID != "" {
+		return "space/" + pool.SharedSpaceID
+	}
+
+	return "pool/" + naming.Key(pool.NodeName) + "/" + naming.Key(pool.StoragePoolName)
+}
+
+// lock holds the decisions on key until the returned func is called.
+func (d *Decider) lock(key string) func() {
+	mu, _ := d.locks.LoadOrStore(key, &sync.Mutex{})
+	m := mu.(*sync.Mutex) //nolint:forcetypeassert // the map holds nothing else
+
+	m.Lock()
+
+	return m.Unlock
 }
 
 // refusal is one reason a request is refused.
@@ -125,55 +195,25 @@ func Pending(pool *apiv1.StoragePool) bool {
 	return pool.LostRequest != nil && !pool.LostAnswer.Answers(pool.LostRequest)
 }
 
-// Answer decides the pending request of the pool node/pool, if it has
-// one, and records the answer in the pool's status.
-func (d *Decider) Answer(ctx context.Context, node, poolName string) error {
-	answers, ok := d.Store.StoragePools().(store.PoolLostAnswers)
-	if !ok {
-		return ErrNoProbes
-	}
-
-	pool, err := d.Store.StoragePools().Get(ctx, node, poolName)
-	if err != nil {
-		return errors.Wrapf(err, "read storage pool %s/%s", node, poolName)
-	}
-
-	if !Pending(&pool) {
-		return nil
-	}
-
-	req := *pool.LostRequest
-
-	answer, err := d.decide(ctx, &pool, &req)
-	if err != nil {
-		return err
-	}
-
-	answer.Requester, answer.At, answer.DecidedAt = req.Requester, req.At, time.Now().UTC()
-
-	return errors.Wrapf(answers.SetPoolLostAnswer(ctx, node, poolName, answer),
-		"record the answer to the lost request of %s/%s", node, poolName)
-}
-
 // decide answers a request on pool: it marks the pool's storage, or a
 // shared pool's whole space, lost after checking fresh probe answers,
 // and deletes nothing (docs/storage-pool-lost.md 4.1). An error is one
 // of the store's, after which the request stays pending.
 func (d *Decider) decide(ctx context.Context, pool *apiv1.StoragePool, req *apiv1.StorageLostRequest) (*apiv1.StorageLostAnswer, error) {
-	refused := d.expired(req)
-	if refused != nil {
-		return refusedAnswer(pool, refused), nil
-	}
-
 	if apiv1.IsSharedPoolKind(pool.ProviderKind) {
 		return d.decideSpace(ctx, pool, req)
 	}
 
+	// A pool lost already is answered so whatever the request's age.
 	if pool.Lost != nil {
 		return AlreadyLost(pool), nil
 	}
 
-	refused = d.checkNodeOnline(ctx, pool.NodeName)
+	refused := d.expired(req)
+	if refused == nil {
+		refused = d.checkNodeOnline(ctx, pool.NodeName)
+	}
+
 	if refused != nil {
 		return refusedAnswer(pool, refused), nil
 	}
@@ -199,23 +239,45 @@ func (d *Decider) decide(ctx context.Context, pool *apiv1.StoragePool, req *apiv
 	return d.declared(ctx, []apiv1.StoragePool{*pool}, ""), nil
 }
 
+// failedAnswer is the answer to a request whose decision failed on the
+// cluster state, as the REST call answered a store error with 500 at
+// once rather than leaving the caller to wait out its time.
+func failedAnswer(pool *apiv1.StoragePool, err error) *apiv1.StorageLostAnswer {
+	return &apiv1.StorageLostAnswer{
+		Result: apiv1.StorageLostFailed,
+		Message: "storage pool " + pool.StoragePoolName + " on node " + pool.NodeName +
+			": the lost request could not be decided: " + err.Error(),
+		Cause:      "reading or writing the cluster state failed while the request was decided",
+		Correction: "call again; a step already recorded is kept and the decision goes on from it",
+	}
+}
+
 // expired refuses a request older than RequestTTL: one left behind by a
 // door that stopped waiting, or written while the controller did not
-// run, may no longer be what the operator wants.
+// run, may no longer be what the operator wants. The age counts from
+// when the API server took the request, so neither a writer's clock
+// that is behind nor an at in the future changes it; a store that
+// cannot tell falls back to the request's at.
 func (d *Decider) expired(req *apiv1.StorageLostRequest) *refusal {
 	ttl := d.RequestTTL
 	if ttl <= 0 {
 		ttl = DefaultRequestTTL
 	}
 
-	age := time.Since(req.At)
+	written := req.WrittenAt
+	if written.IsZero() {
+		written = req.At
+	}
+
+	age := time.Since(written)
 	if age <= ttl {
 		return nil
 	}
 
 	return &refusal{
 		message: "the request of " + req.Requester + " made at " + req.At.UTC().Format(time.RFC3339) +
-			" expired: it is " + age.Truncate(time.Second).String() + " old, and a request is decided only within " + ttl.String(),
+			" expired: it was written " + age.Truncate(time.Second).String() + " ago, and a request is decided only within " +
+			ttl.String(),
 		cause:      "a request that waited this long may no longer be what was asked for; nothing was probed or recorded",
 		correction: "write the request again (call `sp lost` again, or set spec.lostRequest with a current at)",
 	}

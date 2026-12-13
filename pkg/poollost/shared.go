@@ -51,8 +51,15 @@ func (d *Decider) decideSpace(ctx context.Context, pool *apiv1.StoragePool, req 
 		return nil, err
 	}
 
+	// A space lost already is finished and answered so whatever the
+	// request's age: an earlier decision may have left pools unmarked.
 	if space.Spec.Lost != nil {
 		return finishSpaceLost(ctx, d.Store, &space, pools, pool)
+	}
+
+	refused := d.expired(req)
+	if refused != nil {
+		return refusedAnswer(pool, refused), nil
 	}
 
 	online, refused := d.spaceMembers(ctx, shared, &space, pools)

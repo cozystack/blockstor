@@ -196,17 +196,18 @@ func TestAnswerRefusesAndRecordsNothing(t *testing.T) {
 	}
 }
 
-// 3: a request older than the TTL when the controller first decides it
+// 3: a request written longer than the TTL ago when the controller first decides it
 // is refused as expired, before any probe, and records nothing.
 func TestAnswerRefusesAnExpiredRequest(t *testing.T) {
 	t.Parallel()
 
 	st := lostStore(t, true, goneProbe)
 	events := &countingEvents{}
-	d := &Decider{Store: st, Events: events, ProbeWait: time.Second}
-	at := time.Now().UTC().Add(-3 * time.Minute).Truncate(time.Second)
+	d := &Decider{Store: st, Events: events, ProbeWait: time.Second, RequestTTL: 50 * time.Millisecond}
+	at := time.Now().UTC().Truncate(time.Second)
 
 	writeRequest(t, st, "alice", at)
+	time.Sleep(100 * time.Millisecond)
 
 	if err := d.Answer(t.Context(), "n1", "lvm"); err != nil {
 		t.Fatal(err)
@@ -220,7 +221,7 @@ func TestAnswerRefusesAnExpiredRequest(t *testing.T) {
 	answer := sp.LostAnswer
 	if answer == nil || answer.Result != apiv1.StorageLostRefused || !answer.At.Equal(at) ||
 		!strings.HasPrefix(answer.Message, "storage pool lvm on node n1 is not declared lost: the request of alice made at ") ||
-		!strings.Contains(answer.Message, "expired") || !strings.Contains(answer.Message, "within 2m0s") ||
+		!strings.Contains(answer.Message, "expired") || !strings.Contains(answer.Message, "within 50ms") ||
 		answer.Cause == "" || !strings.Contains(answer.Correction, "write the request again") {
 		t.Fatalf("answer %+v", answer)
 	}
@@ -255,7 +256,7 @@ func TestRequestSaysTheControllerHasNotAnswered(t *testing.T) {
 
 	st := lostStore(t, true, goneProbe)
 
-	answer, err := Request(t.Context(), st, "n1", "lvm", "alice", 300*time.Millisecond)
+	answer, _, err := Request(t.Context(), st, "n1", "lvm", "alice", 300*time.Millisecond)
 	if err != nil {
 		t.Fatal(err)
 	}

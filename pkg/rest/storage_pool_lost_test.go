@@ -604,3 +604,16 @@ func TestSPLostRecordsTheRequesterHintAsUnverified(t *testing.T) {
 		t.Fatalf("with a certificate: %q", got)
 	}
 }
+
+// The answer names the pool as the store spells it, as every other
+// answer of the REST layer does, whatever case the caller typed.
+func TestSPLostNamesThePoolAsTheStoreSpellsIt(t *testing.T) {
+	t.Parallel()
+
+	f := newLostFixture(t, true, gone)
+
+	code, rcs := f.call(t, http.MethodDelete, "N1", "LVM")
+	if code != http.StatusOK || rcs[0].ObjRefs["Node"] != "n1" || rcs[0].ObjRefs["StorPool"] != "lvm" {
+		t.Fatalf("answer %d %+v", code, rcs)
+	}
+}

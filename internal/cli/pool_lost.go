@@ -64,12 +64,12 @@ func storagePoolLost(ctx context.Context, run *runContext) error {
 		return fmt.Errorf("learn who you are from the Kubernetes API: %w", err)
 	}
 
-	answer, err := poollost.Request(ctx, run.Store, node, pool, requester, run.LostWait)
+	answer, sp, err := poollost.Request(ctx, run.Store, node, pool, requester, run.LostWait)
 	if err != nil {
 		return fmt.Errorf("storage-pool lost %s %s: %w", node, pool, err)
 	}
 
-	rc, refused := poollost.APICallRc(node, pool, answer)
+	rc, refused := poollost.APICallRc(sp.NodeName, sp.StoragePoolName, answer)
 
 	err = writeAPICallRcs(run.Out, run.Flags.Machine, []apiv1.APICallRc{rc})
 	if err != nil {
