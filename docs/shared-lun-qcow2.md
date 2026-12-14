@@ -990,6 +990,8 @@ Rows for `docs/cli-parity-known-deltas.md`:
 
 What LINSTOR itself answers for these on a shared `LVM_THIN` pool has not been compared against an oracle; the rows say "not compared" where that matters, as phase 1's do.
 
+The snapshot answers above, `supports_snapshots`, `CreateSnapshot` and the refusal of `s c`, `rd clone` and a restore, are this phase's alone. Phase 3 (`docs/shared-lun-snapshots.md`) lifts them: a `SHARED_LVM_QCOW2` pool reports `supports_snapshots: true`, CSI `CreateSnapshot` takes a snapshot of the volume, and `s c`, `rd clone` and a restore from a snapshot are served, with the answers and known deltas of its 13.1 and 13.2 in their place.
+
 ## 12. What happens when
 
 | Event | Effect | Recovery |
