@@ -157,6 +157,8 @@ allowVolumeExpansion: true
 - `placementCount` is the number of replicas with data. Blockstor adds a tiebreaker when that number is even.
 - `resourceGroup` uses a [resource group](../resources/#resourcegroup) as the policy. Without it, `linstor-csi` does not use `DfltRscGrp`: it creates a resource group named `sc-<uuid>` from the StorageClass parameters and puts the volumes there.
 
+For volumes on a SAN LUN that several nodes see, without DRBD, the class needs `layerList: storage` and an `allowRemoteVolumeAccess` that names the shared space; see [Shared-LUN storage](../shared-lun/setup/#3-storageclass).
+
 `storagePool` and `placementCount` are covered by blockstor's own tests. `resourceGroup` and the other `linstor.csi.linbit.com/*` parameters are passed through to the API unchanged; test the ones you rely on in your cluster first.
 
 ## A first PVC

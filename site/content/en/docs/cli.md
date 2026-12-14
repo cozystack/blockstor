@@ -45,6 +45,18 @@ blockstor storage-pool create lvmthin worker-2 data my_vg/my_thinpool
 blockstor storage-pool list
 ```
 
+A pool on a SAN LUN that several nodes see registers each node to a volume group you created once on the LUN. `shared-lvm` makes thick volumes, `shared-lvm-qcow2` qcow2 volumes; see [Shared-LUN storage](../shared-lun/setup/):
+
+```sh
+blockstor storage-pool create shared-lvm worker-1 san san_a --shared-space san-a
+```
+
+When a pool's storage is gone for good, declare it lost so that its replicas can be deleted. See [Operations](../operations/#declaring-a-pools-storage-lost):
+
+```sh
+blockstor storage-pool lost worker-1 data
+```
+
 Take a node out of service. `evacuate` moves its replicas to other nodes; `restore` brings it back:
 
 ```sh

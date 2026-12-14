@@ -26,6 +26,8 @@ It is also a fit if you already run LINSTOR on Kubernetes. Blockstor can take ov
 - Snapshot shipping between nodes of the same cluster, for clones and new replicas.
 - Online volume resize.
 - Creating storage pools from raw disks.
+- [Shared-LUN pools](../shared-lun/): one LVM volume group on a SAN LUN that several nodes see, without DRBD. Thick volumes, and thin qcow2 volumes served by `qemu-storage-daemon` over VDUSE, with live migration of KubeVirt VMs and snapshots and clones of qcow2 volumes.
+- Declaring a pool's storage lost, so the replicas of a failed disk or a deleted LUN can be deleted. See [Operations](../operations/#declaring-a-pools-storage-lost).
 - The LINSTOR-compatible REST API over mutual TLS.
 
 ## What is not implemented
@@ -41,8 +43,6 @@ The API answers these with `501 Not Implemented`:
 ## On the roadmap
 
 - Bring-your-own-key encryption, with Secret references in the spec.
-- Shared-LUN provisioning: thick LVM plus thin qcow2 on LVM.
-- A VDUSE backend through `qemu-storage-daemon`, for shared-SAN Kubernetes.
 
 ## Components
 

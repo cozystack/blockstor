@@ -24,6 +24,8 @@ Each volume is built from layers. The bottom layer allocates space on the node, 
 
 These four are the only orders blockstor accepts. Other orders, such as LUKS on top of DRBD, are refused when the definition is created.
 
+A volume in a [shared-LUN pool](../shared-lun/) takes `STORAGE` only. DRBD over the one copy on the LUN would replicate nothing, and LUKS on shared pools is not supported yet.
+
 ## Choosing the stack
 
 A definition's stack is decided once and then read only from the definition's own `spec.layerStack`. If neither the definition nor its resource group sets a stack, it is `DRBD`, `STORAGE`.
