@@ -37,6 +37,7 @@ What works today:
 - [x] [VDUSE backend](https://blog.deckhouse.io/lvm-qcow-csi-driver-shared-san-kubernetes-81455201590e) via `qemu-storage-daemon`, which serves the qcow2 volumes of a shared LUN ([`docs/shared-lun-qcow2.md`](docs/shared-lun-qcow2.md))
 - [x] Declaring a pool's storage lost (`blockstor storage-pool lost`), so the replicas of a failed disk or a deleted LUN can be deleted ([`docs/storage-pool-lost.md`](docs/storage-pool-lost.md))
 - [x] LINSTOR-compatible REST API for the whole client ecosystem, served over mTLS
+- [x] **Migration from LINSTOR** (`linstor-migrate`): take over an existing LINSTOR cluster in place, adopting its volumes and DRBD metadata without copying or resyncing data ([`docs/linstor-migration.md`](docs/linstor-migration.md))
 
 Not implemented — the API answers these with `501 Not Implemented`:
 
@@ -49,7 +50,6 @@ Not implemented — the API answers these with `501 Not Implemented`:
 On the roadmap:
 
 - [ ] **Bring-your-own-key encryption** — operator-managed Secret references in the spec, instead of a controller-owned passphrase bag
-- [ ] **Migration tool from LINSTOR** — adopt an existing LINSTOR cluster's resources into blockstor in place
 
 ## Getting started
 
