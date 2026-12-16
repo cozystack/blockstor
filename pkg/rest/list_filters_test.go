@@ -162,6 +162,41 @@ func TestNodesListHonoursNameAndPropsFilters(t *testing.T) {
 	}
 }
 
+func TestNodeCSIHostnameTopology(t *testing.T) {
+	st := store.NewInMemory()
+	ctx := t.Context()
+	const property = "Aux/topology/linbit.com/hostname"
+
+	for _, node := range []apiv1.Node{
+		{Name: "worker-1", Type: apiv1.NodeTypeSatellite},
+		{Name: "worker-2", Type: apiv1.NodeTypeSatellite, Props: map[string]string{property: "configured"}},
+	} {
+		if err := st.Nodes().Create(ctx, &node); err != nil {
+			t.Fatalf("seed %s: %v", node.Name, err)
+		}
+	}
+
+	base, stop := startServerWithStore(t, st)
+	defer stop()
+
+	for name, want := range map[string]string{"worker-1": "worker-1", "worker-2": "configured"} {
+		node := fetchNodeForF2(t, base, name)
+		if got := node.Props[property]; got != want {
+			t.Errorf("node %s: hostname property = %q, want %q", name, got, want)
+		}
+	}
+
+	c := newClient(t, base)
+	nodes, err := c.Nodes.GetAll(ctx, &lapi.ListOpts{Prop: []string{property + "=worker-1"}})
+	if err != nil {
+		t.Fatalf("filter by CSI hostname: %v", err)
+	}
+
+	if len(nodes) != 1 || nodes[0].Name != "worker-1" {
+		t.Fatalf("filter by CSI hostname: got %v, want only worker-1", nodes)
+	}
+}
+
 // TestListsHonourPropsFilter covers the other list endpoints that take a
 // `props` filter: resource definitions, resource groups, the storage pool
 // view and a node's storage pools (the last one since REST 1.28).
