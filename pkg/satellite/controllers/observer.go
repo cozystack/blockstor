@@ -67,9 +67,10 @@ func normalizeSuspended(raw string) string {
 // this package (rather than `pkg/satellite`) so the gRPC proto
 // dependency stays local to the apply chain.
 type observation struct {
-	ResourceName string
-	InUse        bool
-	DrbdState    string
+	ResourceName          string
+	probeMissingDiskState bool
+	InUse                 bool
+	DrbdState             string
 	// Role mirrors the kernel-reported DRBD role from the events2
 	// resource-frame `role:` field — Primary/Secondary/Unknown.
 	// Carried alongside InUse (which is the bool collapsed form of
@@ -151,7 +152,10 @@ type volumeObservation struct {
 	// frame's report: the cache takes it only while it holds no disk
 	// state for the volume.
 	DiskStateIfUnknown bool
-	CurrentUUID        string
+	// diskStateNeedsRefresh marks an intermediate state sampled from
+	// the kernel while its device event was missing.
+	diskStateNeedsRefresh bool
+	CurrentUUID           string
 	// BackingDev is the lower-disk path from the events2 `device`
 	// frame's `backing_dev:` field. Used by the observer to read the
 	// on-disk current-UUID via drbdmeta get-gi when events2 doesn't
@@ -859,6 +863,9 @@ type ObserverRunnable struct {
 	// the full per-resource snapshot.
 	volMu    sync.Mutex
 	volCache map[string]map[int32]volumeObservation
+	// volumePruneVersion invalidates a kernel sample that raced a deletion
+	// or a new events2 dump. It is guarded by volMu.
+	volumePruneVersion uint64
 
 	// resourceCache holds the latest observed resource-kind fields
 	// (InUse, DrbdState) keyed by resource name. Same SSA-merge
@@ -1346,6 +1353,7 @@ func (o *ObserverRunnable) forgetObserved() {
 
 	o.volMu.Lock()
 	o.volCache = nil
+	o.volumePruneVersion++
 	o.volMu.Unlock()
 
 	o.connMu.Lock()
@@ -1521,7 +1529,10 @@ func (o *ObserverRunnable) resyncOnce(ctx context.Context) {
 
 	for _, name := range o.cachedResourceNames() {
 		probe := o.giMayMove(name)
-		o.markPending(name, func(entry *pendingWrite) { entry.probeGI = entry.probeGI || probe })
+		o.markPending(name, func(entry *pendingWrite) {
+			entry.probeGI = entry.probeGI || probe
+			entry.probeMissingDiskState = true
+		})
 	}
 
 	o.flush(ctx, drbd.NewAdm(o.Exec))
@@ -1773,6 +1784,8 @@ type pendingWrite struct {
 	// disk: a frame changed a volume, or a resync or a new stream asks
 	// for it. Without it the write carries the GI last read.
 	probeGI bool
+	// probeMissingDiskState checks for gaps in the events2 device view on resync.
+	probeMissingDiskState bool
 	// detachFailed answers a device frame that reported disk:Failed.
 	detachFailed bool
 	// kernelLoaded is the KernelLoaded value the last resource frame
@@ -1867,6 +1880,7 @@ func (o *ObserverRunnable) ingest(ctx context.Context, ev *observation) {
 func (o *ObserverRunnable) forgetResource(name string) {
 	o.volMu.Lock()
 	delete(o.volCache, name)
+	o.volumePruneVersion++
 	o.volMu.Unlock()
 
 	o.connMu.Lock()
@@ -2033,6 +2047,8 @@ func (o *ObserverRunnable) writeResource(ctx context.Context, adm *drbd.Adm, nam
 	if owed.probeGI {
 		o.backfillCurrentGI(ctx, adm, &view)
 	}
+
+	view.probeMissingDiskState = owed.probeMissingDiskState
 
 	err := o.writeStatus(ctx, &view)
 
@@ -2591,6 +2607,7 @@ func (o *ObserverRunnable) mergeVolumes(ev *observation) {
 	for i := range ev.Volumes {
 		incoming := &ev.Volumes[i]
 		if incoming.Removed {
+			o.volumePruneVersion++
 			// `destroy device` — evict the volume so the snapshot
 			// stops carrying it. Only counts as a change when the
 			// entry was actually present (a destroy for an already-
@@ -2687,6 +2704,8 @@ func (o *ObserverRunnable) pruneVolumeCacheToDesired(ev *observation, res *block
 
 	for volNum := range cache {
 		if !desired[volNum] {
+			o.volumePruneVersion++
+
 			delete(cache, volNum)
 
 			changed = true
@@ -2841,15 +2860,16 @@ func mergeOutOfSyncInto(merged, incoming *volumeObservation) bool {
 // is only a guess (DiskStateIfUnknown) and a frame already reported
 // one, and reports whether the merged state changed.
 func mergeDiskStateInto(merged, incoming *volumeObservation) bool {
-	if incoming.DiskState == "" || merged.DiskState == incoming.DiskState {
+	if incoming.DiskState == "" || (incoming.DiskStateIfUnknown && merged.DiskState != "") {
 		return false
 	}
 
-	if incoming.DiskStateIfUnknown && merged.DiskState != "" {
+	if merged.DiskState == incoming.DiskState && merged.diskStateNeedsRefresh == incoming.diskStateNeedsRefresh {
 		return false
 	}
 
 	merged.DiskState = incoming.DiskState
+	merged.diskStateNeedsRefresh = incoming.diskStateNeedsRefresh
 
 	return true
 }
@@ -3179,6 +3199,10 @@ func (o *ObserverRunnable) writeStatus(ctx context.Context, ev *observation) err
 		// prune actually evicted an entry, so a converged replica does
 		// not thrash the apiserver.
 		o.pruneVolumeCacheToDesired(ev, &lookup)
+
+		if ev.probeMissingDiskState {
+			o.refreshMissingDiskStates(ctx, ev.ResourceName, &lookup)
+		}
 	}
 
 	o.completeFromCache(ev)
