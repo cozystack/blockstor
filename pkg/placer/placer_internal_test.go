@@ -442,3 +442,15 @@ func TestTopologyTupleAndSeen(t *testing.T) {
 		}
 	}
 }
+
+// QN5: a qcow2 pool is governed by the oversubscription ratios exactly
+// like LVM_THIN; the thick shared pool is not.
+func TestSharedQcow2IsThinForOversubscription(t *testing.T) {
+	if !isThinForOversub(apiv1.StoragePoolKindSharedLVMQcow2) || !isThinForOversub(apiv1.StoragePoolKindLVMThin) {
+		t.Fatal("SHARED_LVM_QCOW2 must honour the oversubscription ratios like LVM_THIN")
+	}
+
+	if isThinForOversub(apiv1.StoragePoolKindSharedLVM) {
+		t.Fatal("the thick shared pool is not oversubscribed")
+	}
+}

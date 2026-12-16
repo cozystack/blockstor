@@ -73,8 +73,8 @@ var storageProviders = map[string]storageProvider{ //nolint:gochecknoglobals // 
 	// The shared-LUN kinds (docs/shared-lun.md 4.3, the native door).
 	// Both name the bare volume group; a shared thin pool has no thin
 	// pool LV.
-	"shared-lvm":      {kind: apiv1.StoragePoolKindSharedLVM, backingKey: propLvmVG},
-	"shared-lvm-thin": {kind: apiv1.StoragePoolKindSharedLVMThin, backingKey: propLvmVG},
+	"shared-lvm":       {kind: apiv1.StoragePoolKindSharedLVM, backingKey: propLvmVG},
+	"shared-lvm-qcow2": {kind: apiv1.StoragePoolKindSharedLVMQcow2, backingKey: propLvmVG},
 }
 
 // storagePoolCreate implements `storage-pool create <provider> <node>
@@ -402,7 +402,7 @@ func checkPoolTarget(
 
 	switch provider.kind {
 	case apiv1.StoragePoolKindLVM, apiv1.StoragePoolKindLVMThin,
-		apiv1.StoragePoolKindSharedLVM, apiv1.StoragePoolKindSharedLVMThin:
+		apiv1.StoragePoolKindSharedLVM, apiv1.StoragePoolKindSharedLVMQcow2:
 		prop = nodePropDiscoveredVGs
 	case apiv1.StoragePoolKindZFS, apiv1.StoragePoolKindZFSThin:
 		prop = nodePropDiscoveredZPools

@@ -96,7 +96,7 @@ spec:
                 type: object
               providerKind:
                 description: |-
-                  providerKind is the storage backend. SHARED_LVM and SHARED_LVM_THIN
+                  providerKind is the storage backend. SHARED_LVM and SHARED_LVM_QCOW2
                   are an LVM volume group on a LUN several nodes see (thick LVs and
                   qcow2-on-LV respectively); LINSTOR clients see them as LVM and
                   LVM_THIN with shared_space set.
@@ -109,7 +109,7 @@ spec:
                 - FILE_THIN
                 - DISKLESS
                 - SHARED_LVM
-                - SHARED_LVM_THIN
+                - SHARED_LVM_QCOW2
                 type: string
               sharedSpaceID:
                 description: |-
@@ -121,7 +121,7 @@ spec:
                   On the old kinds (LVM, LVM_THIN, ...) it is an anti-affinity label:
                   the autoplacer never puts two replicas of a definition on pools of
                   one group, so a 2-replica RD never lands twice on the same LUN.
-                  On SHARED_LVM and SHARED_LVM_THIN it is required, immutable, and
+                  On SHARED_LVM and SHARED_LVM_QCOW2 it is required, immutable, and
                   names the SharedSpace; there the autoplacer keeps every attachment
                   of a definition in that one space.
                   Empty string = local pool (default).
@@ -132,18 +132,18 @@ spec:
             - providerKind
             type: object
             x-kubernetes-validations:
-            - message: 'providerKind SHARED_LVM and SHARED_LVM_THIN require sharedSpaceID:
+            - message: 'providerKind SHARED_LVM and SHARED_LVM_QCOW2 require sharedSpaceID:
                 the name of a SharedSpace, at most 63 lowercase alphanumeric characters,
                 ''-'' or ''.'''
-              rule: '!(self.providerKind in [''SHARED_LVM'', ''SHARED_LVM_THIN''])
+              rule: '!(self.providerKind in [''SHARED_LVM'', ''SHARED_LVM_QCOW2''])
                 || (has(self.sharedSpaceID) && self.sharedSpaceID.size() <= 63 &&
                 self.sharedSpaceID.matches(''^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$''))'
-            - message: providerKind cannot change to or from SHARED_LVM or SHARED_LVM_THIN
+            - message: providerKind cannot change to or from SHARED_LVM or SHARED_LVM_QCOW2
               rule: self.providerKind == oldSelf.providerKind || !(self.providerKind
-                in ['SHARED_LVM', 'SHARED_LVM_THIN'] || oldSelf.providerKind in ['SHARED_LVM',
-                'SHARED_LVM_THIN'])
+                in ['SHARED_LVM', 'SHARED_LVM_QCOW2'] || oldSelf.providerKind in ['SHARED_LVM',
+                'SHARED_LVM_QCOW2'])
             - message: sharedSpaceID is immutable on a shared pool
-              rule: '!(oldSelf.providerKind in [''SHARED_LVM'', ''SHARED_LVM_THIN''])
+              rule: '!(oldSelf.providerKind in [''SHARED_LVM'', ''SHARED_LVM_QCOW2''])
                 || (has(self.sharedSpaceID) && has(oldSelf.sharedSpaceID) && self.sharedSpaceID
                 == oldSelf.sharedSpaceID)'
           status:

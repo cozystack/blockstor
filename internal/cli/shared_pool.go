@@ -26,7 +26,7 @@ import (
 	"github.com/cozystack/blockstor/pkg/store"
 )
 
-// createSharedPool is `storage-pool create shared-lvm|shared-lvm-thin`
+// createSharedPool is `storage-pool create shared-lvm|shared-lvm-qcow2`
 // (docs/shared-lun.md 4.3): the same door as REST `sp create`. The volume
 // group is checked against what the node reports only when the space is
 // new and the node is to adopt it.

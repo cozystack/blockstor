@@ -17,7 +17,7 @@
 #   2. Refusals before anything is placed: `ps cdp` with a shared space
 #      (400, with the commands to use, nothing created), a plain `ps cdp`
 #      on the LUN (refused, the volume group untouched), the qcow2 kind
-#      (`SHARED_LVM_THIN`) on `sp c`, DRBD over the shared pool.
+#      (`SHARED_LVM_QCOW2`) on `sp c`, DRBD over the shared pool.
 #   3. rd c / vd c / r c node1: one row, INACTIVE (D32), a SharedVolume
 #      that becomes Ready; nothing is mapped anywhere.
 #   4. make-available node1: the LV is mapped on node1 only; the row shows
@@ -224,8 +224,8 @@ wait_until 120 "three rows, one free space manager name, one capacity, kind LVM 
 # ---- 2. refusals before placement ----------------------------------------
 echo "== 2. refusals"
 
-expect_rest 400 "not served" POST "/v1/nodes/${N2}/storage-pools" \
-    "{\"storage_pool_name\":\"${POOL}-thin\",\"provider_kind\":\"SHARED_LVM_THIN\",\"shared_space\":\"${SPACE}\",\"props\":{\"StorDriver/LvmVg\":\"${VG}\"}}"
+expect_rest 400 "requires a shared space" POST "/v1/nodes/${N2}/storage-pools" \
+    "{\"storage_pool_name\":\"${POOL}-thin\",\"provider_kind\":\"SHARED_LVM_QCOW2\",\"props\":{\"StorDriver/LvmVg\":\"${VG}\"}}"
 
 # D55: ps cdp never makes a shared pool; the answer names the commands.
 expect_rest 400 "storage-pool create shared-lvm" POST "/v1/physical-storage/${N2}" \

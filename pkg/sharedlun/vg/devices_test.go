@@ -25,6 +25,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/cozystack/blockstor/pkg/qsd/hostdev"
 	"github.com/cozystack/blockstor/pkg/sharedlun/vg"
 	"github.com/cozystack/blockstor/pkg/storage"
 )
@@ -140,6 +141,11 @@ func TestScanReadsOnlyCandidateDevices(t *testing.T) {
 	// A VDUSE export, which is a vd disk on the vdpa bus.
 	entry("vdc", "../../devices/virtual/vduse/bs-pvc-1/vdpa0/virtio3/block/vdc", "-")
 	entry("vde", "../../devices/virtual/vduse/bs-pvc-2/bs-pvc-2/virtio5/block/vde", "-")
+	// Their partitions, and those of a disk under the VDUSE prefix.
+	entry("vdc1", "../../devices/virtual/vduse/bs-pvc-1/vdpa0/virtio3/block/vdc/vdc1", "-")
+	entry("vde12", "../../devices/virtual/vduse/bs-pvc-2/bs-pvc-2/virtio5/block/vde/vde12", "-")
+	entry("vdf", "../../devices/virtual/vduse/"+hostdev.VDUSEPrefix+"pvc-3/vdpa2/virtio6/block/vdf", "-")
+	entry("vdf2", "../../devices/virtual/vduse/"+hostdev.VDUSEPrefix+"pvc-3/vdpa2/virtio6/block/vdf/vdf2", "-")
 	// A disk of a vDPA device in hardware, which is a consumer's too.
 	entry("vdd", "../../devices/pci0000:00/0000:00:06.0/vdpa1/virtio4/block/vdd", "-")
 	entry("loop0", "../../devices/virtual/block/loop0", "-")

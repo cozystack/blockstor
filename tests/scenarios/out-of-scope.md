@@ -124,7 +124,7 @@ why, here's the workaround," not "we'll add it in a sprint."
 - **What:** `linstor sp create lvm --shared-space <id> --external-locking` for shared VGs across multiple nodes via sanlock / lvmlockd.
 - **Status:** no longer out of scope; designed in `docs/shared-lun.md`, without sanlock or lvmlockd. The earlier note here, a 501 `unsupported in blockstor` answer to `--shared-space`, never matched the code: the create path accepted `shared_space` and stored it as an anti-affinity label.
 - **What the API does now:**
-  - The shared pools are the kinds `SHARED_LVM` and `SHARED_LVM_THIN`, created through `blockstor storage-pool create shared-lvm|shared-lvm-thin ... --shared-space <id>`, `kubectl`, or a REST create naming the kind. LINSTOR clients see them as `LVM` / `LVM_THIN` with `shared_space`. Whether `LVM` plus `shared_space` on the create call maps to them is open (`docs/shared-lun.md` N1); until then it keeps creating an `LVM` pool with an anti-affinity label.
+  - The shared pools are the kinds `SHARED_LVM` and `SHARED_LVM_QCOW2`, created through `blockstor storage-pool create shared-lvm|shared-lvm-qcow2 ... --shared-space <id>`, `kubectl`, or a REST create naming the kind. LINSTOR clients see them as `LVM` / `LVM_THIN` with `shared_space`. Whether `LVM` plus `shared_space` on the create call maps to them is open (`docs/shared-lun.md` N1); until then it keeps creating an `LVM` pool with an anti-affinity label.
   - `external_locking: true` is refused with 400 on create and modify (D6): blockstor arbitrates shared storage itself and has no external-lock mode. The wire always shows `false`.
   - `SharedSpaceID` on `apiv1.StoragePool` and the CRD stays as is.
 - **Sources:** day2-storage-pool-shared.md

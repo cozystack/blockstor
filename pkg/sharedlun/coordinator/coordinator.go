@@ -100,6 +100,10 @@ type Config struct {
 	Keep int
 	// Timings are D10's.
 	Timings Timings
+	// Images formats the qcow2 image of a new thin volume, in the
+	// blockstor-qsd pod of this node (7.1); nil means thin volumes are
+	// not created here.
+	Images Images
 	// Log is the coordinator's logger.
 	Log logr.Logger
 	// Reservations opens the LUN's device for its persistent
@@ -110,6 +114,11 @@ type Config struct {
 	Reader client.Reader
 	// Events records the preempts on the SharedSpace; nil records none.
 	Events events.EventRecorder
+}
+
+// Images formats qcow2 images (pkg/qsd/client).
+type Images interface {
+	Format(ctx context.Context, path string, virtualBytes int64) error
 }
 
 // Coordinator is one term of one node as coordinator of one space: it
@@ -496,13 +505,15 @@ func (c *Coordinator) pass(ctx context.Context) error {
 	// The probe of D47 runs here, on the existing VG's device, the first
 	// time; afterwards a coordinator whose own key is not registered
 	// cannot write on a space with reservations, and one that was fenced
-	// stops (9.5).
+	// stops (9.5). The space counts as enforced on the spec too: a status
+	// that lost Enabled must not let the pass write (m14 of the holistic
+	// review r1).
 	err = c.reservations(ctx, &space, devs)
 	if err != nil {
 		c.setCondition(ctx, crdv1alpha1.SharedSpaceConditionCoordinatorReady, metav1.ConditionFalse,
 			"Reservations", err.Error())
 
-		if errors.Is(err, ErrFencedSelf) || space.Status.Reservations.State == crdv1alpha1.SharedSpaceReservationsEnabled {
+		if errors.Is(err, ErrFencedSelf) || attach.Enforced(&space) {
 			return fmt.Errorf("persistent reservations of %s: %w", space.Name, err)
 		}
 
@@ -519,9 +530,9 @@ func (c *Coordinator) pass(ctx context.Context) error {
 	c.setCondition(ctx, crdv1alpha1.SharedSpaceConditionCoordinatorReady, metav1.ConditionTrue,
 		"Coordinating", c.cfg.Node+" coordinates this space")
 
-	err = c.reconcileVolumes(ctx, &space, devs)
+	open, err := c.reconcileVolumes(ctx, &space, devs)
 
-	return errors.Join(err, c.capacity(ctx, &space, devs))
+	return errors.Join(err, c.capacity(ctx, &space, devs, open))
 }
 
 // spaceDevices resolves the space's devices, or none.
@@ -542,18 +553,38 @@ func (c *Coordinator) spaceDevices(ctx context.Context) []string {
 }
 
 // capacity writes the volume group's size and free space into the space:
-// the number the placer reads for every pool of it (4.4).
-func (c *Coordinator) capacity(ctx context.Context, space *crdv1alpha1.SharedSpace, devs []string) error {
+// the number the placer reads for every pool of it (4.4). openKib is
+// what the growth requests of the space's qcow2 volumes still lack after
+// this pass; more of it than the VG has free is GrowthStarved (10).
+func (c *Coordinator) capacity(ctx context.Context, space *crdv1alpha1.SharedSpace, devs []string, openKib int64) error {
 	info, err := c.cfg.LVM.ReadVG(ctx, space.Spec.VGName, devs)
 	if err != nil {
 		return fmt.Errorf("read volume group %s: %w", space.Spec.VGName, err)
 	}
 
-	if space.Status.TotalCapacity == info.SizeKib && space.Status.FreeCapacity == info.FreeKib {
+	starved := metav1.Condition{
+		Type: crdv1alpha1.SharedSpaceConditionGrowthStarved, Status: metav1.ConditionFalse, Reason: "Enough",
+		Message: "the volume group has room for every open growth request",
+	}
+	if openKib > info.FreeKib {
+		starved.Status, starved.Reason = metav1.ConditionTrue, "FreeBelowRequests"
+		starved.Message = fmt.Sprintf("qcow2 volumes ask for %d KiB more, the volume group has %d KiB free",
+			openKib, info.FreeKib)
+	}
+
+	if cur := meta.FindStatusCondition(space.Status.Conditions, starved.Type); cur != nil &&
+		cur.Status == starved.Status && cur.Reason == starved.Reason && cur.Message == starved.Message &&
+		space.Status.TotalCapacity == info.SizeKib && space.Status.FreeCapacity == info.FreeKib {
 		return nil
 	}
 
 	return c.updateSpace(ctx, func(fresh *crdv1alpha1.SharedSpace) bool {
+		changed := meta.SetStatusCondition(&fresh.Status.Conditions, starved)
+		if fresh.Status.TotalCapacity == info.SizeKib && fresh.Status.FreeCapacity == info.FreeKib &&
+			fresh.Status.ExtentSizeKib == info.ExtentSizeKib {
+			return changed
+		}
+
 		fresh.Status.TotalCapacity = info.SizeKib
 		fresh.Status.FreeCapacity = info.FreeKib
 		fresh.Status.ExtentSizeKib = info.ExtentSizeKib

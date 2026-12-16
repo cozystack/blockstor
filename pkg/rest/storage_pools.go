@@ -569,7 +569,7 @@ func isKnownStoragePoolKind(kind string) bool {
 		apiv1.StoragePoolKindFileThin,
 		apiv1.StoragePoolKindDiskless,
 		apiv1.StoragePoolKindSharedLVM,
-		apiv1.StoragePoolKindSharedLVMThin:
+		apiv1.StoragePoolKindSharedLVMQcow2:
 		return true
 	default:
 		return false
@@ -966,7 +966,7 @@ func expandStorPoolNameAlias(body *apiv1.StoragePool) {
 	}
 
 	switch body.ProviderKind {
-	case apiv1.StoragePoolKindLVM, apiv1.StoragePoolKindSharedLVM, apiv1.StoragePoolKindSharedLVMThin:
+	case apiv1.StoragePoolKindLVM, apiv1.StoragePoolKindSharedLVM, apiv1.StoragePoolKindSharedLVMQcow2:
 		// A shared thin pool names the bare VG: its thin volumes are
 		// qcow2 images on plain LVs, there is no thin pool LV.
 		setPropIfEmpty(body.Props, propLvmVG, alias)
@@ -1058,7 +1058,7 @@ const (
 func refuseUnknownBackingStorage(nodeObj *apiv1.Node, body *apiv1.StoragePool) (string, bool) {
 	switch body.ProviderKind {
 	case apiv1.StoragePoolKindLVM, apiv1.StoragePoolKindLVMThin,
-		apiv1.StoragePoolKindSharedLVM, apiv1.StoragePoolKindSharedLVMThin:
+		apiv1.StoragePoolKindSharedLVM, apiv1.StoragePoolKindSharedLVMQcow2:
 		return checkAdvertised(nodeObj, nodePropDiscoveredVGs,
 			body.Props[propLvmVG], "VG", body.ProviderKind)
 	case apiv1.StoragePoolKindZFS:

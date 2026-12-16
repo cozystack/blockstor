@@ -23,6 +23,8 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+
+	"github.com/cozystack/blockstor/pkg/uevent"
 )
 
 // ScanOnceForTest is the test-only entry point that drives one
@@ -42,6 +44,11 @@ func ScanOnceForTest(ctx context.Context, p *PhysicalDeviceDiscoveryRunnable, lo
 // loop's error-logging path.
 func DiscoveryTickForTest(ctx context.Context, d *DiscoveredStorageRunnable, logger logr.Logger) error {
 	return d.tick(ctx, logger)
+}
+
+// OwnEventsForTest exposes the uevent filter of the discovery loop.
+func OwnEventsForTest(ctx context.Context, sysRoot string, in <-chan uevent.Event) <-chan uevent.Event {
+	return ownEvents(ctx, sysRoot, in)
 }
 
 // SetHeartbeatAfterForTest replaces the heartbeat's wait between stamps,

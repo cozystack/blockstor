@@ -208,7 +208,7 @@ func run() int {
 		Logger:       logger,
 		RESTConfig:   restCfg,
 		ManagerFactory: mgrFactory(ready, logger, ueventListener, controllerNamespace, streamTLS,
-			opts.resourceWorkers, opts.workarounds),
+			opts.resourceWorkers, opts.workarounds, opts.qsdStateDir),
 		HealthProbeBindAddress: probeAddr,
 		StreamTLS:              streamTLS,
 		OnCacheSynced: func() {
@@ -256,7 +256,7 @@ func loadRESTConfig() (*rest.Config, error) {
 func mgrFactory(
 	ready *readyState, logger *slog.Logger, ueventListener controllers.UeventNotifier,
 	controllerNamespace string, streamTLS stream.TLSFiles, resourceWorkers int,
-	workarounds controllers.WorkaroundsConfig,
+	workarounds controllers.WorkaroundsConfig, qsdStateDir string,
 ) satellite.ManagerFactory {
 	return func(restCfg *rest.Config, nodeName, probeAddr string, rec *satellite.Reconciler) (manager.Manager, error) {
 		mgr, err := controllers.NewManager(restCfg, &controllers.Config{
@@ -278,6 +278,9 @@ func mgrFactory(
 			// The DRBD workarounds the LINSTOR-mode plunger sidecar
 			// runs, on by default; see drbd_workarounds.go.
 			Workarounds: workarounds,
+			// The blockstor-qsd pod of the node; empty: qcow2 volumes are
+			// not served here.
+			QSDStateDir: qsdStateDir,
 		})
 		if err != nil {
 			return nil, err //nolint:wrapcheck // controllers.NewManager already wraps

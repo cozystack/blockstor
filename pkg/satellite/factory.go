@@ -42,8 +42,8 @@ const (
 	ProviderKindFileThin = "FILE_THIN"
 	ProviderKindDiskless = "DISKLESS"
 
-	ProviderKindSharedLVM     = "SHARED_LVM"
-	ProviderKindSharedLVMThin = "SHARED_LVM_THIN"
+	ProviderKindSharedLVM      = "SHARED_LVM"
+	ProviderKindSharedLVMQcow2 = "SHARED_LVM_QCOW2"
 )
 
 // Upstream LINSTOR property keys used to configure each provider
@@ -65,7 +65,7 @@ const (
 func ServedProviderKinds() []string {
 	return []string{
 		ProviderKindLVM, ProviderKindLVMThin, ProviderKindZFS, ProviderKindZFSThin,
-		ProviderKindFile, ProviderKindFileThin, ProviderKindSharedLVM, ProviderKindSharedLVMThin,
+		ProviderKindFile, ProviderKindFileThin, ProviderKindSharedLVM, ProviderKindSharedLVMQcow2,
 		ProviderKindDiskless,
 	}
 }
@@ -95,7 +95,7 @@ func NewProviderFromKind(kind string, props map[string]string, exec storage.Exec
 		return newFile(props, exec, false)
 	case ProviderKindFileThin:
 		return newFile(props, exec, true)
-	case ProviderKindSharedLVM, ProviderKindSharedLVMThin:
+	case ProviderKindSharedLVM, ProviderKindSharedLVMQcow2:
 		// The shared-LUN kinds never get an LVM provider that can
 		// create or remove an LV: on a shared VG the LV is the only
 		// copy, owned by the space, and the satellite's delete and

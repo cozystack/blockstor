@@ -207,7 +207,15 @@ func TestARemovalWaitsWhileReferenced(t *testing.T) {
 	volume := sharedVolumeNaming("n1")
 	volume.Spec.Attach = blockstoriov1alpha1.SharedVolumeAttach{}
 
-	for name, ref := range map[string]client.Object{"pool": teardownPool("n1"), "volume": volume} {
+	// A qcow2 pool and a qcow2 volume name the space as raw ones do.
+	qcow2Pool := teardownPool("n1")
+	qcow2Pool.Spec.ProviderKind = apiv1.StoragePoolKindSharedLVMQcow2
+	qcow2Volume := volume.DeepCopy()
+	qcow2Volume.Spec.Format = blockstoriov1alpha1.SharedVolumeFormatQcow2
+
+	for name, ref := range map[string]client.Object{
+		"pool": teardownPool("n1"), "volume": volume, "qcow2 pool": qcow2Pool, "qcow2 volume": qcow2Volume,
+	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
