@@ -41,6 +41,15 @@ const StoragePoolAnnotationAttachedKNames = "blockstor.org/attached-knames"
 // LINSTOR storage pools are keyed by (node_name, pool_name); a single CRD
 // instance represents one pool on one satellite. The metadata.name is the
 // LINSTOR pool name, and spec.nodeName names the satellite hosting it.
+//
+// The two shared kinds (docs/shared-lun.md, D2) name a SharedSpace in
+// sharedSpaceID. A pool cannot be turned into a shared one or back, and
+// the space a shared pool belongs to cannot change: what a pool of these
+// kinds does with its volumes depends on both.
+//
+// +kubebuilder:validation:XValidation:rule="!(self.providerKind in ['SHARED_LVM', 'SHARED_LVM_THIN']) || (has(self.sharedSpaceID) && self.sharedSpaceID.size() <= 63 && self.sharedSpaceID.matches('^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$'))",message="providerKind SHARED_LVM and SHARED_LVM_THIN require sharedSpaceID: the name of a SharedSpace, at most 63 lowercase alphanumeric characters, '-' or '.'"
+// +kubebuilder:validation:XValidation:rule="self.providerKind == oldSelf.providerKind || !(self.providerKind in ['SHARED_LVM', 'SHARED_LVM_THIN'] || oldSelf.providerKind in ['SHARED_LVM', 'SHARED_LVM_THIN'])",message="providerKind cannot change to or from SHARED_LVM or SHARED_LVM_THIN"
+// +kubebuilder:validation:XValidation:rule="!(oldSelf.providerKind in ['SHARED_LVM', 'SHARED_LVM_THIN']) || (has(self.sharedSpaceID) && has(oldSelf.sharedSpaceID) && self.sharedSpaceID == oldSelf.sharedSpaceID)",message="sharedSpaceID is immutable on a shared pool"
 type StoragePoolSpec struct {
 	// nodeName is the name of the satellite hosting this pool. Same as the
 	// LINSTOR Node CRD's metadata.name.
@@ -53,16 +62,24 @@ type StoragePoolSpec struct {
 	// +required
 	PoolName string `json:"poolName"`
 
-	// providerKind is the storage backend.
-	// +kubebuilder:validation:Enum=LVM;LVM_THIN;ZFS;ZFS_THIN;FILE;FILE_THIN;DISKLESS
+	// providerKind is the storage backend. SHARED_LVM and SHARED_LVM_THIN
+	// are an LVM volume group on a LUN several nodes see (thick LVs and
+	// qcow2-on-LV respectively); LINSTOR clients see them as LVM and
+	// LVM_THIN with shared_space set.
+	// +kubebuilder:validation:Enum=LVM;LVM_THIN;ZFS;ZFS_THIN;FILE;FILE_THIN;DISKLESS;SHARED_LVM;SHARED_LVM_THIN
 	ProviderKind string `json:"providerKind"`
 
 	// sharedSpaceId groups pools that physically share the same backing
 	// LUN (e.g. an EXOS / NetApp / Ceph-RBD-as-shared-disk slice attached
 	// to multiple satellites). Pools in the same group contribute their
-	// free capacity once to cluster totals instead of summing, and the
-	// autoplacer treats them as anti-affine for replica placement so a
-	// 2-replica RD never lands twice on the same physical LUN.
+	// free capacity once to cluster totals instead of summing.
+	//
+	// On the old kinds (LVM, LVM_THIN, ...) it is an anti-affinity label:
+	// the autoplacer never puts two replicas of a definition on pools of
+	// one group, so a 2-replica RD never lands twice on the same LUN.
+	// On SHARED_LVM and SHARED_LVM_THIN it is required, immutable, and
+	// names the SharedSpace; there the autoplacer keeps every attachment
+	// of a definition in that one space.
 	// Empty string = local pool (default).
 	// +optional
 	SharedSpaceID string `json:"sharedSpaceID,omitempty"`

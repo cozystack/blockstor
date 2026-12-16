@@ -76,9 +76,9 @@ func TestBUG048SteadyStateDiskfulReconcileIssuesNoMetadataProbeOrSelfHeal(t *tes
 	// resize): the converged steady-state shape `vd s` settles into and that
 	// the reconcile loop revisits on every Status/event tick.
 	for _, vn := range []string{"00000", "00001"} {
-		fx.Expect(fmt.Sprintf("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/%s_%s", rd, vn),
+		fx.Expect(fmt.Sprintf("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/%s_%s", rd, vn),
 			storage.FakeResponse{Stdout: []byte(rd + "_" + vn + "\n")})
-		fx.Expect(fmt.Sprintf("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/%s_%s", rd, vn),
+		fx.Expect(fmt.Sprintf("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/%s_%s", rd, vn),
 			storage.FakeResponse{Stdout: []byte(fmt.Sprintf("/dev/vg/%s_%s|1048576\n", rd, vn))})
 	}
 
@@ -155,9 +155,9 @@ func TestBUG048ResizeInFlightIssuesNoMetadataProbeOrSelfHeal(t *testing.T) {
 	// applyStorageIfDiskful grows them and pins resized=true → the reconcile
 	// issues `drbdadm resize` (the in-flight resize the deadlock needs).
 	for _, vn := range []string{"00000", "00001"} {
-		fx.Expect(fmt.Sprintf("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/%s_%s", rd, vn),
+		fx.Expect(fmt.Sprintf("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/%s_%s", rd, vn),
 			storage.FakeResponse{Stdout: []byte(rd + "_" + vn + "\n")})
-		fx.Expect(fmt.Sprintf("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/%s_%s", rd, vn),
+		fx.Expect(fmt.Sprintf("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/%s_%s", rd, vn),
 			storage.FakeResponse{Stdout: []byte(fmt.Sprintf("/dev/vg/%s_%s|1048576\n", rd, vn))})
 	}
 
@@ -231,9 +231,9 @@ func TestBUG048LateAddStillRunsMetadataPassForUnattachedVolume(t *testing.T) {
 	fx := storage.NewFakeExec()
 
 	for _, vn := range []string{"00000", "00001"} {
-		fx.Expect(fmt.Sprintf("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/%s_%s", rd, vn),
+		fx.Expect(fmt.Sprintf("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/%s_%s", rd, vn),
 			storage.FakeResponse{Stdout: []byte(rd + "_" + vn + "\n")})
-		fx.Expect(fmt.Sprintf("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/%s_%s", rd, vn),
+		fx.Expect(fmt.Sprintf("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/%s_%s", rd, vn),
 			storage.FakeResponse{Stdout: []byte(fmt.Sprintf("/dev/vg/%s_%s|1048576\n", rd, vn))})
 	}
 

@@ -84,6 +84,7 @@ func (s *Server) handleVolumesPerResourceList(w http.ResponseWriter, r *http.Req
 	// here, on the volumes' own props.
 	propFilter := propsQuery(r)
 	listed := ensureVolumesForView(res.Volumes, s.placeholderPool(r.Context(), &res), s.definitionVolumeSizes(r.Context(), rdName))
+	s.providerKinds().stamp(r.Context(), &res, listed)
 	vols := make([]apiv1.Volume, 0, len(listed))
 
 	for i := range listed {
@@ -123,6 +124,7 @@ func (s *Server) handleVolumesPerResourceGet(w http.ResponseWriter, r *http.Requ
 	s.forgetStaleReplica(r.Context(), &res)
 
 	if vol, ok := s.awaitReportedVolume(r.Context(), &res, vlmNr); ok {
+		vol.ProviderKind = s.providerKinds().kindOf(r.Context(), &res, &vol)
 		writeJSON(w, http.StatusOK, vol)
 
 		return
@@ -133,6 +135,7 @@ func (s *Server) handleVolumesPerResourceGet(w http.ResponseWriter, r *http.Requ
 	// attach then reports "could not determine device path" and
 	// retries, instead of failing on a volume that does exist.
 	if vol, ok := placeholderVolume(&res, vlmNr, s.placeholderPool(r.Context(), &res), s.definitionVolumeSizes(r.Context(), rdName)); ok {
+		vol.ProviderKind = s.providerKinds().kindOf(r.Context(), &res, &vol)
 		writeJSON(w, http.StatusOK, vol)
 
 		return

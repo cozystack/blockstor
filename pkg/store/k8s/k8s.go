@@ -48,6 +48,8 @@ const (
 // Store is a controller-runtime-client-backed store.
 type Store struct {
 	c ctrlclient.Client
+	// apiReader is the manager's direct reader, or nil.
+	apiReader ctrlclient.Reader
 
 	nodes                  *nodes
 	storagePools           *storagePools
@@ -92,7 +94,7 @@ func New(c ctrlclient.Client) *Store {
 // was tried: the create flow's read-back resolved uncached while the
 // cached List still under-reported).
 func NewWithAPIReader(c ctrlclient.Client, apiReader ctrlclient.Reader) *Store {
-	s := &Store{c: c}
+	s := &Store{c: c, apiReader: apiReader}
 	s.nodes = &nodes{c: c, apiReader: apiReader}
 	s.storagePools = &storagePools{c: c, apiReader: apiReader}
 	s.resourceGroups = &resourceGroups{c: c}

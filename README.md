@@ -33,6 +33,7 @@ What works today:
 - [x] Intra-cluster snapshot shipping (`zfs send`/`recv`, `thin-send-recv`) for clone / add-replica
 - [x] Online volume resize
 - [x] Device-pool creation from physical disks (`physical-storage create-device-pool`)
+- [x] **Shared-LUN pools** — thick LVM on a LUN that several nodes see, attachable on any of them without DRBD, with live migration of RWX block volumes ([`docs/shared-lun.md`](docs/shared-lun.md))
 - [x] LINSTOR-compatible REST API for the whole client ecosystem, served over mTLS
 
 Not implemented — the API answers these with `501 Not Implemented`:
@@ -47,7 +48,7 @@ On the roadmap:
 
 - [ ] **Bring-your-own-key encryption** — operator-managed Secret references in the spec, instead of a controller-owned passphrase bag
 - [ ] **Migration tool from LINSTOR** — adopt an existing LINSTOR cluster's resources into blockstor in place
-- [ ] [Shared-LUN provisioning](https://github.com/oVirt/vdsm/blob/master/doc/thin-provisioning.md) — thick LVM plus thin qcow2-on-LVM, no filesystem layer
+- [ ] [Thin volumes on shared LUNs](https://github.com/oVirt/vdsm/blob/master/doc/thin-provisioning.md) — qcow2-on-LVM on the shared-LUN pools, no filesystem layer
 - [ ] [VDUSE backend](https://blog.deckhouse.io/lvm-qcow-csi-driver-shared-san-kubernetes-81455201590e) via `qemu-storage-daemon`, for shared-SAN Kubernetes
 
 ## Getting started

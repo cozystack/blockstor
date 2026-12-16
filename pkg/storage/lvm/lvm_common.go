@@ -20,6 +20,8 @@ package lvm
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -78,10 +80,79 @@ const (
 //     warnings at best, corrupt metadata at worst;
 //   - try to inspect ZFS-managed block devices (zvols).
 //
+// `use_devicesfile=0` keeps a host's LVM devices file, which lists
+// the host's own PVs, from hiding or adding devices: the satellite
+// decides what is scanned with the filter alone.
+//
 // Phase 10.5+ : every shell-out via `Exec.Run("lvX", …)` MUST
 // include `--config ConfigFilter` as its first arg. The
-// `Args(...)` helper enforces this.
-const ConfigFilter = `devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] }`
+// `Args(...)` helper enforces this, and adds to the filter the loop
+// devices kubelet attached for block volumes (configFilter).
+const ConfigFilter = "devices { filter=[" + filterRejects + "] use_devicesfile=0 }"
+
+// filterRejects are the patterns every filter rejects.
+const filterRejects = `'r|^/dev/drbd|','r|^/dev/zd|'`
+
+// sysBlock is where the kernel lists block devices.
+const sysBlock = "/sys/block"
+
+// kubeletVolumeDevices is in the backing file of every loop device
+// kubelet attaches for a block volume
+// (/var/lib/kubelet/plugins/kubernetes.io/csi/volumeDevices/...).
+const kubeletVolumeDevices = "/volumeDevices/"
+
+// configFilter is ConfigFilter with a reject for each loop device of
+// sysBlockDir that kubelet attached for a block volume. Such a device
+// shows the guest's data: its LVM metadata would give the host
+// duplicate or foreign VGs, and a scan of one whose volume has no
+// server behind it hangs in D, holding LVM's global lock. Other loop
+// devices, the files of loop-backed pools, stay scanned. Only sysfs
+// is read, so the kubelet path need not be visible here.
+func configFilter(sysBlockDir string) string {
+	loops := kubeletLoops(sysBlockDir)
+	if len(loops) == 0 {
+		return ConfigFilter
+	}
+
+	rejects := make([]string, 0, len(loops)+1)
+	for _, loop := range loops {
+		rejects = append(rejects, "'r|^/dev/"+loop+"$|'")
+	}
+
+	rejects = append(rejects, filterRejects)
+
+	return "devices { filter=[" + strings.Join(rejects, ",") + "] use_devicesfile=0 }"
+}
+
+// kubeletLoops are the loop devices of sysBlockDir whose backing file
+// is a kubelet block volume. A device that cannot be read is left out:
+// a loop with no backing file has nothing to scan.
+func kubeletLoops(sysBlockDir string) []string {
+	entries, err := os.ReadDir(sysBlockDir)
+	if err != nil {
+		return nil
+	}
+
+	var loops []string
+
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasPrefix(name, "loop") {
+			continue
+		}
+
+		backing, err := os.ReadFile(filepath.Join(sysBlockDir, name, "loop", "backing_file"))
+		if err != nil {
+			continue
+		}
+
+		if strings.Contains(string(backing), kubeletVolumeDevices) {
+			loops = append(loops, name)
+		}
+	}
+
+	return loops
+}
 
 // activationUdevless is the udev-less activation section appended to
 // the SAME `--config` string the device filter lives in, for write
@@ -106,11 +177,7 @@ const activationUdevless = `activation { udev_sync=0 udev_rules=0 }`
 // filter in one place keeps every LVM invocation in lock-step
 // with upstream's defensive scan-rejection rules.
 func Args(extra ...string) []string {
-	out := make([]string, 0, 2+len(extra))
-	out = append(out, "--config", ConfigFilter)
-	out = append(out, extra...)
-
-	return out
+	return argsIn(sysBlock, "", extra...)
 }
 
 // ArgsUdevless is Args for write commands (lvcreate, lvextend) that
@@ -120,8 +187,14 @@ func Args(extra ...string) []string {
 // forbids a repeated `--config`, so callers MUST NOT add their own
 // second `--config activation{…}` on top of this (Bug 305).
 func ArgsUdevless(extra ...string) []string {
+	return argsIn(sysBlock, " "+activationUdevless, extra...)
+}
+
+// argsIn is Args with the loop devices of sysBlockDir, the filter
+// followed by sections in the one `--config`.
+func argsIn(sysBlockDir, sections string, extra ...string) []string {
 	out := make([]string, 0, 2+len(extra))
-	out = append(out, "--config", ConfigFilter+" "+activationUdevless)
+	out = append(out, "--config", configFilter(sysBlockDir)+sections)
 	out = append(out, extra...)
 
 	return out

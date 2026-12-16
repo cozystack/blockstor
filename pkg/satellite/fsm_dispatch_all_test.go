@@ -317,9 +317,9 @@ func TestFsmShadowAgreeCountIncrementsPerAction(t *testing.T) {
 
 	// Storage probes for applyStorage: LV absent on the first pass
 	// (drives lvcreate) then sized for the .res renderer.
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-dispatch-lifecycle_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-dispatch-lifecycle_00000",
 		storage.FakeResponse{Stdout: []byte("pvc-dispatch-lifecycle_00000\n")})
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-dispatch-lifecycle_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-dispatch-lifecycle_00000",
 		storage.FakeResponse{Stdout: []byte("/dev/vg/pvc-dispatch-lifecycle_00000|1048576\n")})
 
 	thin := lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "tp"}, fx)

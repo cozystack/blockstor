@@ -50,6 +50,7 @@ import (
 // Well-known state cells shared across views.
 const (
 	stateOk       = "Ok"
+	stateWarning  = "Warning"
 	stateDeleting = "DELETING"
 	stateUnknown  = "Unknown"
 	stateCreated  = "Created"

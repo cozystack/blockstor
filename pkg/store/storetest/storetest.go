@@ -1689,8 +1689,48 @@ func RunStoragePoolStore(t *testing.T, newStore Factory) {
 	t.Run("SharedSpaceIDRoundTrip", func(t *testing.T) {
 		testSPSharedSpaceIDRoundTrip(t, newStore)
 	})
+	// The shared-LUN kinds (docs/shared-lun.md D2) keep their real kind
+	// and space id through the store; only the REST wire maps them to
+	// LVM / LVM_THIN. A store that flattened the kind would make every
+	// guard that asks apiv1.IsSharedPoolKind see an ordinary LVM pool.
+	t.Run("SharedKindRoundTrip", func(t *testing.T) {
+		testSPSharedKindRoundTrip(t, newStore)
+	})
 	t.Run("CreateNilArg", func(t *testing.T) { testSPCreateNilArg(t, newStore) })
 	t.Run("UpdateNilArg", func(t *testing.T) { testSPUpdateNilArg(t, newStore) })
+}
+
+func testSPSharedKindRoundTrip(t *testing.T, newStore Factory) {
+	t.Helper()
+
+	s := newStore(t).StoragePools()
+	ctx := t.Context()
+
+	for pool, kind := range map[string]string{
+		"san":      apiv1.StoragePoolKindSharedLVM,
+		"san-thin": apiv1.StoragePoolKindSharedLVMThin,
+	} {
+		err := s.Create(ctx, &apiv1.StoragePool{
+			StoragePoolName: pool,
+			NodeName:        "n1",
+			ProviderKind:    kind,
+			SharedSpaceID:   "san-a",
+			Props:           map[string]string{"StorDriver/LvmVg": "san_a"},
+		})
+		if err != nil {
+			t.Fatalf("Create %s: %v", kind, err)
+		}
+
+		got, err := s.Get(ctx, "n1", pool)
+		if err != nil {
+			t.Fatalf("Get %s: %v", kind, err)
+		}
+
+		if got.ProviderKind != kind || got.SharedSpaceID != "san-a" || got.FreeSpaceMgrName != "san-a" {
+			t.Errorf("%s round-trip: kind %q space %q free_space_mgr_name %q",
+				kind, got.ProviderKind, got.SharedSpaceID, got.FreeSpaceMgrName)
+		}
+	}
 }
 
 func testSPCreateNilArg(t *testing.T, newStore Factory) {

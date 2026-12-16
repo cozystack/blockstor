@@ -8,6 +8,8 @@ resources:
 - bases/blockstor.org_resourcedefinitions.yaml
 - bases/blockstor.org_resources.yaml
 - bases/blockstor.org_snapshots.yaml
+- bases/blockstor.org_sharedspaces.yaml
+- bases/blockstor.org_sharedvolumes.yaml
 # +kubebuilder:scaffold:crdkustomizeresource
 
 patches:

@@ -1,0 +1,59 @@
+vars: {
+  d2-config: {
+    layout-engine: elk
+    theme-id: 0
+  }
+}
+direction: down
+grid-rows: 2
+horizontal-gap: 80
+vertical-gap: 90
+
+classes: {
+  api: {style: {fill: "#eef3fb"; stroke: "#3b6fb6"}}
+  node: {style: {fill: "#f4f8ee"; stroke: "#5b8a2d"}}
+  proc: {style: {fill: "#ffffff"; stroke: "#5b8a2d"}}
+  dev: {style: {fill: "#fff7e6"; stroke: "#b9770e"}}
+  san: {style: {fill: "#fbeeee"; stroke: "#a33"}}
+}
+
+a: "Node A: coordinator, volume attached" {
+  class: node
+  sat: "satellite\nholds the Lease: lvcreate / lvextend / lvremove\nits own attachments: lvchange -ay / -an / --refresh" {class: proc}
+  dm: "/dev/<vg>/<rd>_00000 (the LV itself)" {class: dev}
+  sat -> dm: map
+}
+
+b: "Node B: attachment only" {
+  class: node
+  sat: "satellite\nnever writes VG metadata\nlvchange -ay / -an / --refresh only" {class: proc}
+  dm: "/dev/<vg>/<rd>_00000\nmapped only while B is in attach.nodes" {class: dev}
+  sat -> dm: map
+}
+
+kube: "Kubernetes API" {
+  class: api
+  objs: |md
+    **SharedSpace**: VG identity, capacity, coordinator status\
+    **Lease** blockstor-shared-ID: who is the coordinator\
+    **SharedVolume** per LV: size, and spec.attach:\
+    which nodes may map it, the epoch\
+    **Resource** per node: the wire row and the node's report,\
+    which names the epoch it answers
+  |
+}
+
+lun: "Shared LUN\none PV, one VG, autoactivation off" {
+  class: san
+  shape: cylinder
+}
+
+legend: |md
+  blue: watch and status through the API; green: volume data from every attached node,\
+  VG metadata writes from the coordinator only
+| {near: bottom-center}
+
+kube -> a: {style.stroke: "#3b6fb6"}
+kube -> b: {style.stroke: "#3b6fb6"}
+a -> lun: {style.stroke: "#5b8a2d"}
+b -> lun: {style.stroke: "#5b8a2d"}

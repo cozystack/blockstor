@@ -237,7 +237,22 @@ func inEverySpelling[T any](
 // A store whose objects carry satellite finalizers releases them here (see
 // ReplicaAbandoner), since nothing else ever would, and drops the node's hold
 // on the Snapshots it is listed on.
+//
+// `node lost` and a forced node delete are also the operator's fence
+// evidence (docs/shared-lun.md 9.2): the node's role in the shared spaces
+// is overruled first. The shared volumes stay (D12).
 func CascadeOrphansForLostNode(ctx context.Context, st Store, node string) error {
+	err := ForgetSharedNode(ctx, st, node)
+	if err != nil {
+		return err
+	}
+
+	return cascadeOrphans(ctx, st, node)
+}
+
+// cascadeOrphans is CascadeOrphansForLostNode's delete of the node's
+// objects.
+func cascadeOrphans(ctx context.Context, st Store, node string) error {
 	spellings, err := NodeSpellings(ctx, st, node)
 	if err != nil {
 		return err

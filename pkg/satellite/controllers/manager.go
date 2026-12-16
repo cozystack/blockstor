@@ -245,6 +245,8 @@ func ensureWiredDefaults(cfg *Config) {
 	if cfg.Incarnation == "" {
 		cfg.Incarnation = string(uuid.NewUUID())
 	}
+
+	wireSharedDefaults(cfg)
 }
 
 // addBackgroundRunnables wires the per-pod background loops
@@ -315,6 +317,11 @@ func addBackgroundRunnables(mgr manager.Manager, cfg *Config) error {
 	}).RegisterWithManager(mgr)
 	if err != nil {
 		return errors.Wrap(err, "register DiscoveredStorageRunnable")
+	}
+
+	err = addSharedRunnables(mgr, cfg)
+	if err != nil {
+		return err
 	}
 
 	return registerMetadataCreatedBackfill(mgr, cfg)

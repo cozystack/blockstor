@@ -96,13 +96,10 @@ func SameLayerSet(have, want []string) bool {
 // non-replicated LayerStack — N independent local volumes diverge
 // silently on the first write).
 //
-// TODO(shared-lun): when shared-LUN active-active support lands
-// (likely thin LVM with lvmlockd-cooperative active-on-one + deactivate-
-// others), the multi-place gate in pkg/rest/autoplace.go can extend
-// past this helper to permit multi-place with an explicit
-// `--shared-lun` flag. Replication-via-shared-storage is a different
-// kind of "replication layer"; we keep the predicate narrow to DRBD
-// until the shared-LUN code path actually exists.
+// A shared-LUN pool (IsSharedPoolKind) is not a replication layer and
+// does not make this true: it holds one copy of the data, has no quorum,
+// and the callers above are right to skip it. Whether a pool is shared
+// is a property of its kind, asked through IsSharedPoolKind.
 func ContainsReplicationLayer(stack []string) bool {
 	return LayerInStack(stack, LayerKindDRBD)
 }

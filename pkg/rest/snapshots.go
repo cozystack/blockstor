@@ -30,6 +30,7 @@ import (
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/naming"
 	"github.com/cozystack/blockstor/pkg/store"
+	"github.com/cozystack/blockstor/pkg/validate"
 )
 
 // registerSnapshots wires snapshot endpoints. Three different paths land
@@ -833,6 +834,22 @@ func (s *Server) refuseSnapshotOnNonSnapshotPool(w http.ResponseWriter, r *http.
 		// create would fail downstream anyway and the operator should
 		// see why.
 		writeStoreError(w, err)
+
+		return false
+	}
+
+	sharedErr := s.sharedSnapshotRefusal(r.Context(), rd)
+	if errors.Is(sharedErr, validate.ErrSharedSnapshot) {
+		writeJSON(w, http.StatusBadRequest, []apiv1.APICallRc{{
+			RetCode: apiCallRcError | apiCallRcFailSnapshotsNotSupported,
+			Message: "snapshot of resource definition '" + rd + "' refused: " + sharedErr.Error(),
+		}})
+
+		return false
+	}
+
+	if sharedErr != nil {
+		writeStoreError(w, sharedErr)
 
 		return false
 	}

@@ -30,6 +30,7 @@ import (
 
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/naming"
+	"github.com/cozystack/blockstor/pkg/placer"
 	"github.com/cozystack/blockstor/pkg/store"
 
 	"github.com/cozystack/blockstor/internal/cli/command"
@@ -149,6 +150,11 @@ func resourceDefinitionClone(ctx context.Context, run *runContext) error {
 		if flag == apiv1.ResourceFlagDelete || flag == apiv1.ResourceFlagDeleting {
 			return fmt.Errorf("clone of %s refused: %w", srcName, errSourceBeingDeleted)
 		}
+	}
+
+	err = refuseSharedSnapshot(ctx, run, srcName)
+	if err != nil {
+		return fmt.Errorf("clone of %s: %w", srcName, err)
 	}
 
 	err = checkClonePreconditions(ctx, run, &src, target)
@@ -304,6 +310,20 @@ func resourceGroupQuerySizeInfo(ctx context.Context, run *runContext) error {
 		return err
 	}
 
+	// Pools sharing a space id hold one replica on the local kinds and
+	// all of them on the shared kinds; see placer.DedupSpaces.
+	pools, err = placer.SharedSpaceCapacity(ctx, run.Store, pools, "")
+	if err != nil {
+		return fmt.Errorf("read shared space capacity: %w", err)
+	}
+
+	nodeProps, err := placer.NodeProps(ctx, run.Store)
+	if err != nil {
+		return fmt.Errorf("read node props: %w", err)
+	}
+
+	pools = placer.DedupSpaces(pools, max(int(group.SelectFilter.PlaceCount), 1), nodeProps)
+
 	maxKib := maxVolumeSizeKib(pools, int(group.SelectFilter.PlaceCount))
 
 	if run.Flags.Machine {
@@ -365,6 +385,9 @@ func candidatePools(ctx context.Context, run *runContext, group *apiv1.ResourceG
 		case pool.PoolMissing:
 			continue
 		case !matchesAny(wanted, pool.StoragePoolName):
+			continue
+		// The placer takes a shared pool only when the group names it.
+		case apiv1.IsSharedPoolKind(pool.ProviderKind) && !placer.FilterNamesPool(&group.SelectFilter, pool):
 			continue
 		case seen[naming.Key(pool.NodeName)]:
 			continue

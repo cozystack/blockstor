@@ -37,7 +37,6 @@ import (
 	"time"
 
 	"github.com/cockroachdb/errors"
-	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -180,6 +179,17 @@ type Server struct {
 	// only applies while ResourceReadyWait is set. Zero skips it; the
 	// binaries set DefaultResourceDeployWait.
 	ResourceDeployWait time.Duration
+
+	// SharedAttachWait bounds how long a make-available on a shared pool
+	// waits for the node's device (docs/shared-lun.md 8.1). Zero means
+	// DefaultSharedAttachWait.
+	SharedAttachWait time.Duration
+
+	// SharedProbeWait bounds how long a `ps cdp` with a shared space
+	// waits for the probe of persistent reservations, so its answer can
+	// carry the result (docs/shared-lun.md D48). Zero skips the wait;
+	// the binaries set DefaultSharedProbeWait.
+	SharedProbeWait time.Duration
 
 	// idleTimeout overrides restIdleTimeout so a test can watch idle
 	// connections being closed without waiting two minutes. Zero is
@@ -498,7 +508,7 @@ func (s *Server) buildMux() *http.ServeMux {
 	// upstream LINSTOR's "single REST port" contract — operators don't
 	// have to teach Prometheus a second endpoint per replica.
 	mux.Handle("GET /metrics", promhttp.HandlerFor(
-		prometheus.DefaultGatherer,
+		s.metricsGatherer(),
 		promhttp.HandlerOpts{},
 	))
 	s.registerNodes(mux)
