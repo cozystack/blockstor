@@ -710,7 +710,10 @@ func (r *SnapshotReconciler) stampSnapshotPerNodeFailed(
 	var lastConflict error
 
 	for attempt := range snapshotStatusUpdateRetries {
-		_ = attempt
+		pauseErr := waitSnapshotStatusRetry(ctx, attempt)
+		if pauseErr != nil {
+			return pauseErr
+		}
 
 		var current blockstoriov1alpha1.Snapshot
 
@@ -778,7 +781,10 @@ func (r *SnapshotReconciler) upsertPerNodeStatusField(
 	var lastConflict error
 
 	for attempt := range snapshotStatusUpdateRetries {
-		_ = attempt
+		pauseErr := waitSnapshotStatusRetry(ctx, attempt)
+		if pauseErr != nil {
+			return pauseErr
+		}
 
 		var current blockstoriov1alpha1.Snapshot
 
@@ -912,10 +918,8 @@ func collapseNodeStatus(
 //
 // Concurrent satellites race against each other on the same Status
 // subresource — the optimistic-lock conflict is retried up to
-// snapshotStatusUpdateRetries times against a fresh fetch, which
-// converges in well under a second on a 3-node stand. After the
-// retry budget the caller's outer reconcile rate-limiter backs off
-// and we try again on the next pass.
+// snapshotStatusUpdateRetries times. The outer reconcile rate limiter
+// backs off before the next pass when that budget is exhausted.
 //
 // The same write records pool, the pool the copy was taken in. Written
 // apart from Ready, the record would miss whenever the source replica went
@@ -930,7 +934,10 @@ func (r *SnapshotReconciler) stampSnapshotPerNodeReady(
 	var lastConflict error
 
 	for attempt := range snapshotStatusUpdateRetries {
-		_ = attempt
+		pauseErr := waitSnapshotStatusRetry(ctx, attempt)
+		if pauseErr != nil {
+			return pauseErr
+		}
 
 		var current blockstoriov1alpha1.Snapshot
 
@@ -973,12 +980,8 @@ func (r *SnapshotReconciler) stampSnapshotPerNodeReady(
 	return errors.Wrap(lastConflict, "Status.NodeStatus update conflicted out of retries")
 }
 
-// snapshotStatusUpdateRetries bounds the optimistic-lock retry
-// loop in stampSnapshotPerNodeReady. Three retries cover the
-// 3-node stand's worst case (every other satellite writes
-// between our fetch and our update); beyond that we yield to the
-// outer reconcile rate limiter rather than hot-spinning.
-const snapshotStatusUpdateRetries = 5
+// snapshotStatusUpdateRetries includes the first immediate attempt.
+const snapshotStatusUpdateRetries = 8
 
 // perNodeStatusReady reports whether the NodeStatus slice already
 // carries our entry with Ready=true and a non-zero CreateTimestamp.
@@ -1198,7 +1201,12 @@ func (r *SnapshotReconciler) stampSnapshotDeleteFailure(
 
 	var lastConflict error
 
-	for range snapshotStatusUpdateRetries {
+	for attempt := range snapshotStatusUpdateRetries {
+		pauseErr := waitSnapshotStatusRetry(ctx, attempt)
+		if pauseErr != nil {
+			return pauseErr
+		}
+
 		var current blockstoriov1alpha1.Snapshot
 
 		err := r.Get(ctx, key, &current)
