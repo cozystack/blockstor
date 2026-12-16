@@ -115,6 +115,23 @@ func TestResourceDefinitionFlagsReadTheirOwnEnum(t *testing.T) {
 	}
 }
 
+func TestCloningDefinitionIsSkipped(t *testing.T) {
+	t.Parallel()
+
+	res := convertFlagDump(t, func(d *Dump) {
+		d.ResourceDefinitions[0].ResourceFlags = 4
+		d.VolumeDefinitions[0].VlmFlags = 32
+	})
+
+	if len(res.ResourceDefinitions) != 0 || len(res.Resources) != 0 {
+		t.Errorf("incomplete clone was imported: %d definitions, %d replicas", len(res.ResourceDefinitions), len(res.Resources))
+	}
+
+	if !hasWarning(res, "resource definition pvc-f: marked CLONING") {
+		t.Errorf("missing reason in conversion report: %v", res.Warnings)
+	}
+}
+
 // Bit 0 of a replica row is CLEAN, not DELETE: a clean replica converts.
 func TestReplicaCleanBitIsNotDelete(t *testing.T) {
 	t.Parallel()

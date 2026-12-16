@@ -97,6 +97,10 @@ const (
 	// RESTORE_TARGET, a definition being restored from a snapshot or
 	// backup, which is live.
 	rscDfnFlagDelete int64 = 1 << 0
+
+	// rscDfnFlagCloning is the persisted ResourceDefinition flag for a
+	// clone still being copied, as recorded in LINSTOR 1.33 dumps.
+	rscDfnFlagCloning int64 = 1 << 2
 )
 
 // blockstor flag string vocabulary (matches pkg/rest/flags_validation.go
