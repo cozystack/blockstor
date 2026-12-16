@@ -39,10 +39,15 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=lib.sh
 source "$SCRIPT_DIR/lib.sh"
 
+# The CI lanes run every script under tests/e2e/ and set neither
+# variable: skip there instead of failing on the missing input.
+[ -n "${STORAGECLASS:-}" ] || skip "STORAGECLASS not set (run by hand on a stand with KubeVirt, CDI and a shared qcow2 StorageClass)"
+[ -n "${VOLUMESNAPSHOTCLASS:-}" ] || skip "VOLUMESNAPSHOTCLASS not set"
+
 require_workers 2
 
-SC=${STORAGECLASS:?STORAGECLASS required}
-VSC=${VOLUMESNAPSHOTCLASS:?VOLUMESNAPSHOTCLASS required}
+SC=$STORAGECLASS
+VSC=$VOLUMESNAPSHOTCLASS
 IMAGE_URL=${IMAGE_URL:-https://download.fedoraproject.org/pub/fedora/linux/releases/41/Cloud/x86_64/images/Fedora-Cloud-Base-Generic-41-1.4.x86_64.qcow2}
 CLONES=${CLONES:-50}
 DISK_SIZE=${DISK_SIZE:-10Gi}
