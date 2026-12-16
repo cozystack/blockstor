@@ -28,6 +28,7 @@ import (
 
 	"github.com/cockroachdb/errors"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -125,9 +126,15 @@ func (r *SnapshotReconciler) ReconcilePass(ctx context.Context, req ctrl.Request
 
 	mine := snapshotNodeFinalizer(r.Config.NodeName)
 	if !slices.Contains(snap.Finalizers, mine) {
-		snap.Finalizers = append(snap.Finalizers, mine)
+		err := r.updateSnapshotFinalizers(ctx, &snap, func(current *blockstoriov1alpha1.Snapshot) bool {
+			if !current.DeletionTimestamp.IsZero() || slices.Contains(current.Finalizers, mine) {
+				return false
+			}
 
-		err := r.Update(ctx, &snap)
+			current.Finalizers = append(current.Finalizers, mine)
+
+			return true
+		})
 		if err != nil {
 			return ctrl.Result{}, errors.Wrap(err, "add snapshot finalizer")
 		}
@@ -714,7 +721,7 @@ func (r *SnapshotReconciler) stampSnapshotPerNodeFailed(
 
 		var current blockstoriov1alpha1.Snapshot
 
-		err := r.Get(ctx, key, &current)
+		err := r.snapshotStatusReader(lastConflict).Get(ctx, key, &current)
 		if err != nil {
 			if apierrors.IsNotFound(err) {
 				return nil
@@ -782,7 +789,7 @@ func (r *SnapshotReconciler) upsertPerNodeStatusField(
 
 		var current blockstoriov1alpha1.Snapshot
 
-		err := r.Get(ctx, key, &current)
+		err := r.snapshotStatusReader(lastConflict).Get(ctx, key, &current)
 		if err != nil {
 			if apierrors.IsNotFound(err) {
 				return nil
@@ -934,7 +941,7 @@ func (r *SnapshotReconciler) stampSnapshotPerNodeReady(
 
 		var current blockstoriov1alpha1.Snapshot
 
-		err := r.Get(ctx, key, &current)
+		err := r.snapshotStatusReader(lastConflict).Get(ctx, key, &current)
 		if err != nil {
 			if apierrors.IsNotFound(err) {
 				// Snapshot vanished mid-reconcile — nothing to stamp.
@@ -1127,7 +1134,7 @@ func (r *SnapshotReconciler) handleDelete(ctx context.Context, snap *blockstorio
 		return ctrl.Result{Requeue: true}, nil
 	}
 
-	return ctrl.Result{}, r.releaseSnapshotFinalizers(ctx, snap, holdsOwn && holdsShared)
+	return ctrl.Result{}, r.releaseSnapshotFinalizers(ctx, snap)
 }
 
 // releaseSnapshotFinalizers drops this node's finalizers from a snapshot
@@ -1137,24 +1144,67 @@ func (r *SnapshotReconciler) handleDelete(ctx context.Context, snap *blockstorio
 // shared one, and its next pass would read that as a node that never
 // stamped its own and release the shared one too, before an older
 // satellite in the list had deleted its copy.
-func (r *SnapshotReconciler) releaseSnapshotFinalizers(
-	ctx context.Context, snap *blockstoriov1alpha1.Snapshot, holdsBoth bool,
-) error {
-	if holdsBoth && !finalizers.OthersHoldTheirOwn(snap.Spec.Nodes, snap.Finalizers, r.Config.NodeName) {
-		return nil
-	}
-
+func (r *SnapshotReconciler) releaseSnapshotFinalizers(ctx context.Context, snap *blockstoriov1alpha1.Snapshot) error {
 	mine := snapshotNodeFinalizer(r.Config.NodeName)
-	snap.Finalizers = slices.DeleteFunc(snap.Finalizers, func(f string) bool {
-		return f == mine || f == SatelliteSnapshotFinalizer
-	})
 
-	err := r.Update(ctx, snap)
-	if err != nil {
-		return errors.Wrap(err, "strip snapshot finalizer")
+	return errors.Wrap(r.updateSnapshotFinalizers(ctx, snap, func(current *blockstoriov1alpha1.Snapshot) bool {
+		holdsOwn := slices.Contains(current.Finalizers, mine)
+		holdsShared := slices.Contains(current.Finalizers, SatelliteSnapshotFinalizer)
+
+		if !holdsOwn && !holdsShared {
+			return false
+		}
+
+		if holdsOwn && holdsShared && !finalizers.OthersHoldTheirOwn(current.Spec.Nodes, current.Finalizers, r.Config.NodeName) {
+			return false
+		}
+
+		current.Finalizers = slices.DeleteFunc(current.Finalizers, func(f string) bool {
+			return f == mine || f == SatelliteSnapshotFinalizer
+		})
+
+		return true
+	}), "strip snapshot finalizer")
+}
+
+func (r *SnapshotReconciler) snapshotAPIReader() client.Reader {
+	if r.Config.APIReader != nil {
+		return r.Config.APIReader
 	}
 
-	return nil
+	return r.Client
+}
+
+// updateSnapshotFinalizers rechecks finalizer ownership on each write.
+// Cached reads keep the normal suspend path free of an extra API round trip.
+// A conflict means the cache may still hold the losing resource version.
+func (r *SnapshotReconciler) snapshotStatusReader(lastConflict error) client.Reader {
+	if lastConflict != nil {
+		return r.snapshotAPIReader()
+	}
+
+	return r.Client
+}
+
+func (r *SnapshotReconciler) updateSnapshotFinalizers(
+	ctx context.Context, snap *blockstoriov1alpha1.Snapshot, mutate func(*blockstoriov1alpha1.Snapshot) bool,
+) error {
+	key := client.ObjectKeyFromObject(snap)
+
+	return errors.Wrap(retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var current blockstoriov1alpha1.Snapshot
+
+		err := r.snapshotAPIReader().Get(ctx, key, &current)
+		if err != nil {
+			return errors.Wrap(client.IgnoreNotFound(err), "read Snapshot before updating finalizers")
+		}
+
+		if current.UID != snap.UID || !mutate(&current) {
+			return nil
+		}
+
+		return errors.Wrap(client.IgnoreNotFound(r.Update(ctx, &current)), "update Snapshot finalizers")
+	}), "retry Snapshot finalizer update")
 }
 
 // diskfulPools names this node's pools that can hold a snapshot, so a
@@ -1201,7 +1251,7 @@ func (r *SnapshotReconciler) stampSnapshotDeleteFailure(
 	for range snapshotStatusUpdateRetries {
 		var current blockstoriov1alpha1.Snapshot
 
-		err := r.Get(ctx, key, &current)
+		err := r.snapshotStatusReader(lastConflict).Get(ctx, key, &current)
 		if err != nil {
 			if apierrors.IsNotFound(err) {
 				return nil
@@ -1269,10 +1319,7 @@ func snapshotNodePredicate(nodeName string) predicate.Predicate {
 // after that, before the take, is the gap this closes. The replica is read
 // past the cache, as the store read it for the copy.
 func (r *SnapshotReconciler) unrecordedLUKSKey(ctx context.Context, snap *blockstoriov1alpha1.Snapshot, vols []int32) (string, error) {
-	reader := r.Config.APIReader
-	if reader == nil {
-		reader = r.Client
-	}
+	reader := r.snapshotAPIReader()
 
 	name, err := replicaCRName(ctx, reader, snap.Spec.ResourceDefinitionName, r.Config.NodeName)
 	if err != nil {
