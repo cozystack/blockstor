@@ -91,6 +91,11 @@ type Server struct {
 	// rely on.
 	SnapshotTakeWait time.Duration
 
+	// LostAnswerWait bounds how long `sp lost` waits for the
+	// controller's answer to its request; zero means
+	// poollost.DefaultAnswerWait.
+	LostAnswerWait time.Duration
+
 	// StateReader reads the ControllerConfig and the Secrets the
 	// encryption state of the resource view is derived from. The view is
 	// polled, by linstor-csi among others, so production wires a
@@ -513,6 +518,7 @@ func (s *Server) buildMux() *http.ServeMux {
 	))
 	s.registerNodes(mux)
 	s.registerStoragePools(mux)
+	s.registerStoragePoolLost(mux)
 	s.registerResourceGroups(mux)
 	s.registerResourceDefinitions(mux)
 	s.registerRDTruncate(mux)

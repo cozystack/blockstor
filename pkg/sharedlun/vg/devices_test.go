@@ -20,6 +20,7 @@ package vg_test
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -290,5 +291,40 @@ func TestResolveRechecksTheCache(t *testing.T) {
 	devs, err := devices.Resolve(t.Context(), []string{"pv-a"})
 	if err != nil || !slices.Equal(devs, []string{"/dev/sdc"}) {
 		t.Fatalf("got %v, %v", devs, err)
+	}
+}
+
+// Scenario S2 on the stand: a LUN that stopped answering fails its I/O
+// once the transport gives up, and the kernel answers ENXIO, not EIO: an
+// sd device that went transport-offline refuses the open. A fresh scan
+// for `sp lost` takes either as a device whose label is not read, neither
+// a PV found nor a read that hangs, so the two decide the same way.
+func TestAFreshScanTakesENXIOAsEIO(t *testing.T) {
+	t.Parallel()
+
+	for name, failure := range map[string]string{
+		"EIO":   "blkid: error: /dev/sdg: Input/output error",
+		"ENXIO": "blkid: error: /dev/sdg: No such device or address",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			fx := storage.NewFakeExec()
+			label(fx, "sdb", "pv-other")
+			fx.Responses["blkid -p -o export /dev/sdg"] = storage.FakeResponse{
+				Err: fmt.Errorf("%s: %w", failure, storage.FakeExitError{Code: 2}),
+			}
+
+			devices := &vg.SysfsDevices{Exec: fx, SysBlock: sysBlock(t, map[string]string{"sdb": "", "sdg": ""})}
+
+			found, stuck, err := devices.ScanFresh(t.Context())
+			if err != nil || len(stuck) != 0 {
+				t.Fatalf("scan: stuck %v, err %v", stuck, err)
+			}
+
+			if len(found) != 1 || !slices.Equal(found["pv-other"], []string{"/dev/sdb"}) {
+				t.Fatalf("found %v", found)
+			}
+		})
 	}
 }

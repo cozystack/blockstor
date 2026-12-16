@@ -32,6 +32,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlmgr "sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -253,7 +254,18 @@ func (r *SharedVolumeReconciler) ReconcileSharedVolume(ctx context.Context, req 
 	}
 
 	if !meta.IsStatusConditionTrue(vol.Status.Conditions, coordinator.SharedVolumeConditionRemoved) {
-		return reconcile.Result{}, nil
+		lost, released, err := r.lostRelease(ctx, &vol)
+
+		switch {
+		case err != nil:
+			return reconcile.Result{}, err
+		case !lost:
+			return reconcile.Result{}, nil
+		case !released:
+			return reconcile.Result{RequeueAfter: lostVolumeRecheck}, nil
+		}
+
+		logf.FromContext(ctx).Info("releasing a volume of a lost space without removing its LV", "volume", vol.Name)
 	}
 
 	controllerutil.RemoveFinalizer(&vol, blockstoriov1alpha1.SharedVolumeFinalizer)

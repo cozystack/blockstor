@@ -27,6 +27,7 @@ import (
 	"io"
 	"os"
 	"sort"
+	"time"
 
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -72,6 +73,15 @@ type App struct {
 	// in a Secret — need it, so it may be nil and those commands then
 	// say why they cannot run rather than failing obscurely.
 	KubeFor func(ctx context.Context) (ctrlclient.Client, string, error)
+
+	// WhoAmI tells the caller's Kubernetes username, which a request
+	// to declare a pool's storage lost names. nil leaves `sp lost`
+	// unable to run.
+	WhoAmI func(ctx context.Context) (string, error)
+
+	// LostWait bounds the wait for the controller's answer to such a
+	// request; zero means poollost.DefaultAnswerWait.
+	LostWait time.Duration
 }
 
 // handler runs one command.
@@ -89,6 +99,13 @@ type runContext struct {
 	// Kube is nil unless the invocation was wired with cluster
 	// access beyond the CRD surface.
 	Kube func(ctx context.Context) (ctrlclient.Client, string, error)
+
+	// WhoAmI is nil unless the invocation was wired with a way to learn
+	// the caller's Kubernetes username.
+	WhoAmI func(ctx context.Context) (string, error)
+
+	// LostWait bounds the wait for the answer to a lost request.
+	LostWait time.Duration
 }
 
 // Run executes argv and returns the process exit code.
@@ -199,13 +216,15 @@ func (a *App) dispatch(ctx context.Context, cmd command.Command, run handler, fl
 	a.noteIgnoredFlags(flags)
 
 	err = run(ctx, &runContext{
-		Store: backend,
-		Out:   a.Out,
-		Err:   a.Err,
-		In:    a.In,
-		Flags: flags,
-		Color: color.New(color.EnabledFor(mode, a.tty())),
-		Kube:  a.KubeFor,
+		Store:    backend,
+		Out:      a.Out,
+		Err:      a.Err,
+		In:       a.In,
+		Flags:    flags,
+		Color:    color.New(color.EnabledFor(mode, a.tty())),
+		Kube:     a.KubeFor,
+		WhoAmI:   a.WhoAmI,
+		LostWait: a.LostWait,
 	})
 	if err != nil {
 		return a.fail(err)

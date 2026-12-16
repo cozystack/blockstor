@@ -198,7 +198,52 @@ func (r *FenceReconciler) tearDown(ctx context.Context, space *blockstoriov1alph
 			r.setTeardown(ctx, space.Name, false, metav1.ConditionUnknown, teardownReasonTearingDown, msg)
 	}
 
+	leftovers, err := r.lostLeftovers(ctx, space)
+	if err != nil {
+		return reconcile.Result{}, false, err
+	}
+
+	if len(leftovers) > 0 {
+		msg := "the space was declared lost; waiting until no node has devices of it, still on " +
+			strings.Join(leftovers, ", ")
+
+		return reconcile.Result{RequeueAfter: teardownRecheck}, false,
+			r.setTeardown(ctx, space.Name, false, metav1.ConditionUnknown, teardownReasonTearingDown, msg)
+	}
+
 	return reconcile.Result{}, false, r.finishTeardown(ctx, space, waiting)
+}
+
+// lostLeftovers names the nodes that still report devices of a space
+// declared lost (docs/storage-pool-lost.md 4.2). Its object goes only
+// once there are none: the refusal of a new space with its volume group
+// name reads them from it. A node that no longer exists has none; the
+// doors read the leftovers the same way.
+func (r *FenceReconciler) lostLeftovers(ctx context.Context, space *blockstoriov1alpha1.SharedSpace) ([]string, error) {
+	if space.Spec.Lost == nil {
+		return nil, nil
+	}
+
+	var nodes []string
+
+	for _, left := range space.Status.LostLeftovers {
+		var bn blockstoriov1alpha1.Node
+
+		err := r.Get(ctx, ctrl.ObjectKey{Name: naming.Key(left.Node)}, &bn)
+		if apierrors.IsNotFound(err) {
+			continue
+		}
+
+		if err != nil {
+			return nil, fmt.Errorf("read the Node %s: %w", left.Node, err)
+		}
+
+		nodes = append(nodes, left.Node)
+	}
+
+	sort.Strings(nodes)
+
+	return nodes, nil
 }
 
 // waitingMember is a member whose teardown report is not done, with

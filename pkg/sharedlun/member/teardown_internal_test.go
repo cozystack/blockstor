@@ -347,6 +347,41 @@ func TestTeardownClearsTheQsdPodsStateOfTheSpace(t *testing.T) {
 	}
 }
 
+// D61 with `sp lost` (docs/storage-pool-lost.md 4.2): a member of a lost
+// space sends nothing to its LUN when it is removed, neither a
+// reservation command nor a stop of a qcow2 daemon; it removes its
+// metadata copies and reports done, its keys staying on the LUN.
+func TestTeardownOfALostSpaceSendsNothingToTheLUN(t *testing.T) {
+	t.Parallel()
+
+	w := newTeardownWorld(t, func(s *crdv1alpha1.SharedSpace, _ *reservation.FakeTarget) {
+		s.Spec.Lost = &crdv1alpha1.StorageLost{At: metav1.Now(), Pool: "node-a/san"}
+	})
+	registerAll(t, w.target)
+
+	pod := &fakeThinState{}
+	w.runner.ThinState = pod
+	sent := len(w.target.Log)
+
+	w.runner.teardown(t.Context(), "san-a")
+
+	if got := w.target.Log[sent:]; len(got) != 0 {
+		t.Fatalf("commands went to a lost space's LUN: %v", got)
+	}
+
+	if len(pod.vgs) != 0 {
+		t.Fatalf("the qsd pod was asked to stop the volumes of a lost space: %v", pod.vgs)
+	}
+
+	if _, ok := w.target.Registered(node); !ok || !w.target.Reserved() {
+		t.Fatal("the keys and the reservation of a lost space stay")
+	}
+
+	if got := w.report(t); !got.Done || got.Reason != "" || !w.recordsGone(t) {
+		t.Fatalf("want done with the records gone, got %+v, records gone %v", got, w.recordsGone(t))
+	}
+}
+
 // D61: the janitor removes the metadata copies of a space that is gone,
 // as left on a node that was offline during the removal, and keeps those
 // of a space that exists.

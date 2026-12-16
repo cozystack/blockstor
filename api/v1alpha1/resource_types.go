@@ -43,6 +43,11 @@ import (
 // Condition is absent.
 const ConditionMetadataCreated = "MetadataCreated"
 
+// ConditionStorageLost is True on a replica whose storage pool was
+// declared lost (docs/storage-pool-lost.md 4.1): the satellite runs
+// nothing on it and the replica waits for its deletion.
+const ConditionStorageLost = "StorageLost"
+
 // Reasons of a true ConditionMetadataCreated. They tell a replica whose
 // metadata this satellite created apart from one whose metadata was
 // already on the volume, such as a replica adopted from LINSTOR, where

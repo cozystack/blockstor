@@ -40,6 +40,7 @@ import (
 	blockstoriov1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	"github.com/cozystack/blockstor/internal/controller"
 	"github.com/cozystack/blockstor/pkg/passphrase"
+	"github.com/cozystack/blockstor/pkg/poollost"
 	"github.com/cozystack/blockstor/pkg/rest"
 	storek8s "github.com/cozystack/blockstor/pkg/store/k8s"
 )
@@ -223,7 +224,7 @@ func wireReconcilers(mgr manager.Manager, store *storek8s.Store) error {
 		return err
 	}
 
-	err = wireStoragePoolReconciler(mgr)
+	err = wireStoragePoolReconciler(mgr, store)
 	if err != nil {
 		return err
 	}
@@ -287,13 +288,25 @@ func wireNodeReconcilers(mgr manager.Manager, store *storek8s.Store) error {
 	return nil
 }
 
-func wireStoragePoolReconciler(mgr manager.Manager) error {
+func wireStoragePoolReconciler(mgr manager.Manager, store *storek8s.Store) error {
 	err := (&controller.StoragePoolReconciler{
 		Client: mgr.GetClient(),
 		Scheme: mgr.GetScheme(),
+		Store:  store,
 	}).SetupWithManager(mgr)
 	if err != nil {
 		return fmt.Errorf("storagepool: %w", err)
+	}
+
+	err = (&controller.StoragePoolLostReconciler{
+		Client:    mgr.GetClient(),
+		APIReader: mgr.GetAPIReader(),
+		Decider: &poollost.Decider{
+			Store: store, Client: mgr.GetClient(), Events: mgr.GetEventRecorder("blockstor-controller"),
+		},
+	}).SetupWithManager(mgr)
+	if err != nil {
+		return fmt.Errorf("storagepool-lost: %w", err)
 	}
 
 	return nil
