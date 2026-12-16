@@ -572,6 +572,37 @@ var ErrAdoptedLeftoverRollingBack = errors.New("the attempt that created it is r
 // client's retry claims it again. A definition deleted and recreated under the
 // name before the patch is marked the same way, for the same reason.
 func ClaimAdoptedLeftover(ctx context.Context, st Store, rdName string, snap *apiv1.Snapshot) error {
+	return claimLeftover(ctx, st, rdName, snap, false)
+}
+
+var errFinishedLeftoverAlreadyAdopted = errors.New("finished leftover already carries an adoption mark")
+
+// ClaimFinishedLeftover protects a completed clone or restore from a
+// concurrent rollback. Replays can reuse a mark that is still present on
+// the live definition, without writing a fresh token on every request.
+func ClaimFinishedLeftover(ctx context.Context, st Store, rdName string) error {
+	err := claimLeftover(ctx, st, rdName, nil, true)
+	if !errors.Is(err, errFinishedLeftoverAlreadyAdopted) {
+		return err
+	}
+
+	current, err := st.ResourceDefinitions().GetUncached(ctx, rdName)
+	if err != nil {
+		return fmt.Errorf("verify adoption of %q: %w", rdName, err)
+	}
+
+	if current.Props[RollbackAbandonedProp] != "" {
+		return fmt.Errorf("%q cannot be adopted: %w", rdName, ErrAdoptedLeftoverRollingBack)
+	}
+
+	if current.Props[RestoreAdoptedProp] != "" {
+		return nil
+	}
+
+	return claimLeftover(ctx, st, rdName, nil, false)
+}
+
+func claimLeftover(ctx context.Context, st Store, rdName string, snap *apiv1.Snapshot, reuseMark bool) error {
 	token := newAdoptionToken()
 
 	err := st.ResourceDefinitions().PatchResourceDefinitionSpec(ctx, rdName,
@@ -588,6 +619,10 @@ func ClaimAdoptedLeftover(ctx context.Context, st Store, rdName string, snap *ap
 				return ErrAdoptedLeftoverRollingBack
 			}
 
+			if reuseMark && rd.Props[RestoreAdoptedProp] != "" {
+				return errFinishedLeftoverAlreadyAdopted
+			}
+
 			if rd.Props == nil {
 				rd.Props = map[string]string{}
 			}
@@ -600,6 +635,10 @@ func ClaimAdoptedLeftover(ctx context.Context, st Store, rdName string, snap *ap
 
 			return nil
 		})
+	if errors.Is(err, errFinishedLeftoverAlreadyAdopted) {
+		return errFinishedLeftoverAlreadyAdopted
+	}
+
 	if errors.Is(err, ErrAdoptedLeftoverRollingBack) {
 		return fmt.Errorf("%q cannot be adopted: %w", rdName, ErrAdoptedLeftoverRollingBack)
 	}
