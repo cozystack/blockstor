@@ -35,7 +35,8 @@ import (
 )
 
 type resourceGroups struct {
-	c ctrlclient.Client
+	c         ctrlclient.Client
+	apiReader ctrlclient.Reader
 }
 
 func (s *resourceGroups) List(ctx context.Context) ([]apiv1.ResourceGroup, error) {
@@ -57,9 +58,21 @@ func (s *resourceGroups) List(ctx context.Context) ([]apiv1.ResourceGroup, error
 }
 
 func (s *resourceGroups) Get(ctx context.Context, name string) (apiv1.ResourceGroup, error) {
+	return readResourceGroup(ctx, s.c, name)
+}
+
+func (s *resourceGroups) GetUncached(ctx context.Context, name string) (apiv1.ResourceGroup, error) {
+	if s.apiReader == nil {
+		return s.Get(ctx, name)
+	}
+
+	return readResourceGroup(ctx, s.apiReader, name)
+}
+
+func readResourceGroup(ctx context.Context, reader ctrlclient.Reader, name string) (apiv1.ResourceGroup, error) {
 	var crd crdv1alpha1.ResourceGroup
 
-	err := s.c.Get(ctx, types.NamespacedName{Name: Name(name)}, &crd)
+	err := reader.Get(ctx, types.NamespacedName{Name: Name(name)}, &crd)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
 			return apiv1.ResourceGroup{}, errors.Wrapf(store.ErrNotFound, "resource group %q", name)

@@ -60,6 +60,10 @@ func (s *inMemoryResourceGroups) Get(_ context.Context, name string) (apiv1.Reso
 	return rg, nil
 }
 
+func (s *inMemoryResourceGroups) GetUncached(ctx context.Context, name string) (apiv1.ResourceGroup, error) {
+	return s.Get(ctx, name)
+}
+
 func (s *inMemoryResourceGroups) Create(_ context.Context, rg *apiv1.ResourceGroup) error {
 	if rg == nil {
 		return errors.New("nil ResourceGroup")
