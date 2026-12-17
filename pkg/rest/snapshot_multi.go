@@ -146,7 +146,8 @@ func (s *Server) handleSnapshotCreateMulti(w http.ResponseWriter, r *http.Reques
 
 	// Answer once the takes are over, as LINSTOR does: linstor-csi caches
 	// the view it reads right after this call.
-	failures := takeFailureRcs(created, s.waitSnapshotsSettled(r.Context(), created))
+	refs := refsOf(created)
+	failures := takeFailureRcs(refs, s.waitSnapshotsSettled(r.Context(), refs))
 
 	writeSnapshotCreateAnswer(w, results, failures)
 }
@@ -188,37 +189,54 @@ func (s *Server) prepareMulti(ctx context.Context, entries []multiSnapshotCreate
 	return snaps, refused
 }
 
+// writtenSnapshot is a snapshot a batch wrote, or may have written, and
+// the owner that names it for the undo.
+type writtenSnapshot struct {
+	snapshotRef
+
+	owner store.SnapshotOwner
+}
+
+// refsOf is the snapshots of written, in order.
+func refsOf(written []writtenSnapshot) []snapshotRef {
+	refs := make([]snapshotRef, 0, len(written))
+	for i := range written {
+		refs = append(refs, written[i].snapshotRef)
+	}
+
+	return refs
+}
+
 // createMulti writes the checked snapshots of a batch. A write refused
 // by the store, a snapshot created meanwhile under the same name or a
 // store error, deletes the snapshots this batch already wrote, so the
 // batch still leaves none.
 func (s *Server) createMulti(ctx context.Context, entries []multiSnapshotCreateEntry, snaps []apiv1.Snapshot,
-) ([]snapshotRef, []apiv1.APICallRc) {
-	created := make([]snapshotRef, 0, len(snaps))
+) ([]writtenSnapshot, []apiv1.APICallRc) {
+	written := make([]writtenSnapshot, 0, len(snaps))
 
 	for i := range snaps {
 		ref := snapshotRef{rd: snaps[i].ResourceName, name: snaps[i].Name}
 
 		err := s.Store.Snapshots().Create(ctx, &snaps[i])
 		if err == nil {
-			created = append(created, ref)
+			written = append(written, writtenSnapshot{ref, store.SnapshotOwner{UID: snaps[i].UUID, GroupID: snaps[i].GroupID}})
 
 			continue
 		}
 
 		// A write whose answer was lost (a timeout, a dropped connection,
-		// a cancelled request) may have landed. The name was free when the
-		// batch was checked, and a snapshot created by anyone else first
-		// would have refused this write as existing, so what stands under
-		// it now is this batch's and goes with the rest.
+		// a cancelled request) may have landed, and goes with the rest.
+		// Its UID is unknown: the undo takes it by the batch's group id,
+		// which nobody else writes.
 		if !snapshotWriteRefused(err) {
-			created = append(created, ref)
+			written = append(written, writtenSnapshot{ref, store.SnapshotOwner{GroupID: snaps[i].GroupID}})
 		}
 
-		return nil, append([]apiv1.APICallRc{multiSnapshotEntryErr(&entries[i], err)}, s.undoMulti(ctx, created)...)
+		return nil, append([]apiv1.APICallRc{multiSnapshotEntryErr(&entries[i], err)}, s.undoMulti(ctx, written)...)
 	}
 
-	return created, nil
+	return written, nil
 }
 
 // undoMulti deletes the snapshots a refused batch wrote and answers the
@@ -226,15 +244,32 @@ func (s *Server) createMulti(ctx context.Context, entries []multiSnapshotCreateE
 // caller that went away mid-batch is when the undo is needed most, and on
 // its context every delete would fail and leave the snapshot the retry is
 // then refused over.
-func (s *Server) undoMulti(ctx context.Context, created []snapshotRef) []apiv1.APICallRc {
+//
+// It deletes a snapshot only while it is the one the batch wrote: one
+// deleted and created again under the name by another request since, or
+// one another request took the name with before a write whose answer was
+// lost, stays. A write whose answer was lost and that carries nothing
+// that would tell it from another request's is left, and answered.
+func (s *Server) undoMulti(ctx context.Context, written []writtenSnapshot) []apiv1.APICallRc {
 	ctx, cancel := detachedCompensation(ctx)
 	defer cancel()
 
 	var failed []apiv1.APICallRc
 
-	for _, ref := range created {
-		err := s.Store.Snapshots().Delete(ctx, ref.rd, ref.name)
-		if err != nil && !errors.Is(err, store.ErrNotFound) {
+	for i := range written {
+		ref, owner := written[i].snapshotRef, written[i].owner
+		if owner == (store.SnapshotOwner{}) {
+			failed = append(failed, apiv1.APICallRc{
+				RetCode: apiCallRcError,
+				Message: ref.rd + "/" + ref.name + ": undo of the batch: the write's answer was lost and the " +
+					"snapshot cannot be told from one another request wrote; it was left in place",
+			})
+
+			continue
+		}
+
+		err := s.Store.Snapshots().DeleteOwned(ctx, ref.rd, ref.name, owner)
+		if err != nil && !errors.Is(err, store.ErrNotFound) && !errors.Is(err, store.ErrNotOwned) {
 			failed = append(failed, apiv1.APICallRc{
 				RetCode: apiCallRcError,
 				Message: ref.rd + "/" + ref.name + ": undo of the batch: " + scrubImplDetails(err.Error()),

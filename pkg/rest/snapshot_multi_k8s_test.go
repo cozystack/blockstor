@@ -20,12 +20,15 @@ package rest
 
 import (
 	"context"
+	"crypto/rand"
+	"fmt"
 	"net/http"
 	"slices"
 	"testing"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -50,6 +53,11 @@ func postMultiOverAPIServer(t *testing.T, rds []string, failRD string, hook snap
 
 	cli := interceptor.NewClient(base, interceptor.Funcs{
 		Create: func(ctx context.Context, c ctrlclient.WithWatch, obj ctrlclient.Object, opts ...ctrlclient.CreateOption) error {
+			// The fake gives an object no UID; the API server does.
+			if obj.GetUID() == "" {
+				obj.SetUID(types.UID(rand.Text()))
+			}
+
 			if snap, ok := obj.(*crdv1alpha1.Snapshot); ok && snap.Spec.ResourceDefinitionName == failRD {
 				return hook(ctx, c, snap)
 			}
@@ -135,6 +143,45 @@ func TestSnapshotCreateMultiKeepsASnapshotCreatedMeanwhile(t *testing.T) {
 
 	if !slices.Equal(left, []string{"pvc-b/s1"}) {
 		t.Fatalf("want only the other request's snapshot left, got %v", left)
+	}
+}
+
+// A snapshot of the batch deleted and created again under its name by
+// another request before the batch is refused is the other request's, and
+// the undo leaves it.
+func TestSnapshotCreateMultiKeepsASnapshotReplacedBeforeTheUndo(t *testing.T) {
+	t.Parallel()
+
+	replace := func(ctx context.Context, c ctrlclient.WithWatch, _ *crdv1alpha1.Snapshot) error {
+		var written crdv1alpha1.SnapshotList
+		if err := c.List(ctx, &written); err != nil || len(written.Items) != 1 {
+			return fmt.Errorf("want the batch's first snapshot alone, got %d: %w", len(written.Items), err)
+		}
+
+		theirs := written.Items[0].DeepCopy()
+		if err := c.Delete(ctx, &written.Items[0]); err != nil {
+			return err //nolint:wrapcheck // the fake API server's own answer
+		}
+
+		// Even a replacement that carries the batch's group id is not the
+		// snapshot the batch wrote.
+		theirs.ResourceVersion = ""
+		theirs.UID = ""
+
+		if err := c.Create(ctx, theirs); err != nil {
+			return err //nolint:wrapcheck // the fake API server's own answer
+		}
+
+		return apierrors.NewTimeoutError("refused", 1)
+	}
+
+	left := postMultiOverAPIServer(t, []string{"pvc-a", "pvc-b"}, "pvc-b", replace, `{"snapshots":[
+		{"resource_name":"pvc-a","name":"s1"},
+		{"resource_name":"pvc-b","name":"s1"}
+	]}`)
+
+	if !slices.Equal(left, []string{"pvc-a/s1"}) {
+		t.Fatalf("want the other request's snapshot left, got %v", left)
 	}
 }
 

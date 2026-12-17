@@ -337,12 +337,12 @@ type contextBoundSnapshots struct {
 	refusingSnapshotWrites
 }
 
-func (c contextBoundSnapshots) Delete(ctx context.Context, rdName, snapName string) error {
+func (c contextBoundSnapshots) DeleteOwned(ctx context.Context, rdName, snapName string, owner store.SnapshotOwner) error {
 	if err := ctx.Err(); err != nil {
 		return err //nolint:wrapcheck // the API client's own answer
 	}
 
-	return c.SnapshotStore.Delete(ctx, rdName, snapName) //nolint:wrapcheck // the store's own answer
+	return c.SnapshotStore.DeleteOwned(ctx, rdName, snapName, owner) //nolint:wrapcheck // the store's own answer
 }
 
 type contextBoundSnapshotsStore struct {
@@ -368,7 +368,10 @@ func TestSnapshotCreateMultiUndoOutlivesTheRequest(t *testing.T) {
 	}
 
 	entries := []multiSnapshotCreateEntry{{ResourceName: "pvc-a", Name: "s1"}, {ResourceName: "pvc-b", Name: "s1"}}
-	snaps := []apiv1.Snapshot{{ResourceName: "pvc-a", Name: "s1"}, {ResourceName: "pvc-b", Name: "s1"}}
+	snaps := []apiv1.Snapshot{
+		{ResourceName: "pvc-a", Name: "s1", GroupID: "batch"},
+		{ResourceName: "pvc-b", Name: "s1", GroupID: "batch"},
+	}
 
 	gone, cancel := context.WithCancel(ctx)
 	cancel()
@@ -382,5 +385,25 @@ func TestSnapshotCreateMultiUndoOutlivesTheRequest(t *testing.T) {
 
 	if _, err := st.Snapshots().Get(ctx, "pvc-a", "s1"); err == nil {
 		t.Error("the batch left the snapshot it wrote once its caller had gone")
+	}
+}
+
+// A write whose answer was lost and that carries nothing to tell it from
+// another request's snapshot is left in place, and the undo says so.
+func TestSnapshotUndoLeavesASnapshotItCannotTellApart(t *testing.T) {
+	st := store.NewInMemory()
+	ctx := context.Background()
+
+	if err := st.Snapshots().Create(ctx, &apiv1.Snapshot{ResourceName: "pvc-a", Name: "s1"}); err != nil {
+		t.Fatal(err)
+	}
+
+	failed := (&Server{Store: st}).undoMulti(ctx, []writtenSnapshot{{snapshotRef: snapshotRef{rd: "pvc-a", name: "s1"}}})
+	if len(failed) != 1 || !strings.Contains(failed[0].Message, "pvc-a/s1") {
+		t.Fatalf("want the snapshot left answered, got %#v", failed)
+	}
+
+	if _, err := st.Snapshots().Get(ctx, "pvc-a", "s1"); err != nil {
+		t.Errorf("a snapshot the undo could not tell apart was deleted: %v", err)
 	}
 }
