@@ -27,6 +27,7 @@ import (
 	"strings"
 
 	"github.com/cockroachdb/errors"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/naming"
@@ -205,6 +206,15 @@ func (s *Server) createMulti(ctx context.Context, entries []multiSnapshotCreateE
 			continue
 		}
 
+		// A write whose answer was lost (a timeout, a dropped connection,
+		// a cancelled request) may have landed. The name was free when the
+		// batch was checked, and a snapshot created by anyone else first
+		// would have refused this write as existing, so what stands under
+		// it now is this batch's and goes with the rest.
+		if !snapshotWriteRefused(err) {
+			created = append(created, ref)
+		}
+
 		return nil, append([]apiv1.APICallRc{multiSnapshotEntryErr(&entries[i], err)}, s.undoMulti(ctx, created)...)
 	}
 
@@ -233,6 +243,26 @@ func (s *Server) undoMulti(ctx context.Context, created []snapshotRef) []apiv1.A
 	}
 
 	return failed
+}
+
+// snapshotWriteRefused reports whether a snapshot create was answered with
+// a refusal, so nothing of it was written: the name taken, or the API
+// server turning the request down (4xx). A timeout, a throttle, a server
+// error or a transport failure leaves the outcome unknown.
+func snapshotWriteRefused(err error) bool {
+	if errors.Is(err, store.ErrAlreadyExists) {
+		return true
+	}
+
+	var status apierrors.APIStatus
+	if !errors.As(err, &status) {
+		return false
+	}
+
+	code := status.Status().Code
+
+	return code >= http.StatusBadRequest && code < http.StatusInternalServerError &&
+		code != http.StatusRequestTimeout && code != http.StatusTooManyRequests
 }
 
 // clampInt32 narrows a non-negative count to int32, saturating at
