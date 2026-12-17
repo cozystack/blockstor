@@ -20,6 +20,7 @@ package store
 
 import (
 	"context"
+	"crypto/rand"
 	"maps"
 	"sort"
 	"sync"
@@ -41,6 +42,11 @@ func snapshotKey(rd, snap string) snapKey { return snapKey(naming.Key(rd + "." +
 type inMemorySnapshots struct {
 	mu sync.RWMutex
 	m  map[snapKey]apiv1.Snapshot
+
+	// uids is the identity Create gave each snapshot, the UID the API
+	// server gives a CR. Kept beside the rows, so what Get answers stays
+	// what was written.
+	uids map[snapKey]string
 }
 
 func (s *inMemorySnapshots) List(_ context.Context) ([]apiv1.Snapshot, error) {
@@ -106,12 +112,19 @@ func (s *inMemorySnapshots) Create(_ context.Context, snap *apiv1.Snapshot) erro
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	k := snapshotKey(snap.ResourceName, snap.Name)
-	if _, exists := s.m[k]; exists {
+	key := snapshotKey(snap.ResourceName, snap.Name)
+	if _, exists := s.m[key]; exists {
 		return errors.Wrapf(ErrAlreadyExists, "snapshot %q on resource definition %q", snap.Name, snap.ResourceName)
 	}
 
-	s.m[k] = *snap
+	s.m[key] = *snap
+
+	if s.uids == nil {
+		s.uids = map[snapKey]string{}
+	}
+
+	s.uids[key] = rand.Text()
+	snap.UUID = s.uids[key]
 
 	return nil
 }
@@ -177,16 +190,40 @@ func (s *inMemorySnapshots) PatchSnapshotProps(
 	return nil
 }
 
+// DeleteOwned is Delete of the snapshot owner names; the lock makes the
+// check and the delete one.
+func (s *inMemorySnapshots) DeleteOwned(_ context.Context, rdName, snapName string, owner SnapshotOwner) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	key := snapshotKey(rdName, snapName)
+
+	snap, exists := s.m[key]
+	if !exists {
+		return errors.Wrapf(ErrNotFound, "snapshot %q on resource definition %q", snapName, rdName)
+	}
+
+	if !owner.Owns(s.uids[key], snap.GroupID) {
+		return errors.Wrapf(ErrNotOwned, "snapshot %q on resource definition %q", snapName, rdName)
+	}
+
+	delete(s.m, key)
+	delete(s.uids, key)
+
+	return nil
+}
+
 func (s *inMemorySnapshots) Delete(_ context.Context, rdName, snapName string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	k := snapshotKey(rdName, snapName)
-	if _, exists := s.m[k]; !exists {
+	key := snapshotKey(rdName, snapName)
+	if _, exists := s.m[key]; !exists {
 		return errors.Wrapf(ErrNotFound, "snapshot %q on resource definition %q", snapName, rdName)
 	}
 
-	delete(s.m, k)
+	delete(s.m, key)
+	delete(s.uids, key)
 
 	return nil
 }
