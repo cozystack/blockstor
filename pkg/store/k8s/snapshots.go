@@ -180,6 +180,8 @@ func (s *snapshots) Create(ctx context.Context, in *apiv1.Snapshot) error {
 		return errors.Wrapf(err, "create Snapshot %s/%s", in.ResourceName, in.Name)
 	}
 
+	in.UUID = string(crd.UID)
+
 	return nil
 }
 
@@ -323,6 +325,50 @@ func (s *snapshots) Delete(ctx context.Context, rdName, snapName string) error {
 	}
 
 	return nil
+}
+
+// DeleteOwned reads the snapshot past the cache, refuses one owner does not
+// name, and deletes the one it read under its UID and resourceVersion. A
+// snapshot replaced in between, or changed by its satellite, fails the
+// precondition, and the check runs again on a fresh read.
+func (s *snapshots) DeleteOwned(ctx context.Context, rdName, snapName string, owner store.SnapshotOwner) error {
+	reader := ctrlclient.Reader(s.c)
+	if s.apiReader != nil {
+		reader = s.apiReader
+	}
+
+	key := types.NamespacedName{Name: snapshotCRDName(rdName, snapName)}
+
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var crd crdv1alpha1.Snapshot
+
+		err := reader.Get(ctx, key, &crd)
+		if apierrors.IsNotFound(err) {
+			return errors.Wrapf(store.ErrNotFound, "snapshot %q on RD %q", snapName, rdName)
+		}
+
+		if err != nil {
+			return errors.Wrapf(err, "get Snapshot %s/%s", rdName, snapName)
+		}
+
+		if !owner.Owns(string(crd.UID), crd.Spec.GroupID) {
+			return errors.Wrapf(store.ErrNotOwned, "snapshot %q on RD %q", snapName, rdName)
+		}
+
+		uid, version := crd.UID, crd.ResourceVersion
+
+		err = s.c.Delete(ctx, &crd, ctrlclient.Preconditions{UID: &uid, ResourceVersion: &version})
+		if apierrors.IsNotFound(err) {
+			return errors.Wrapf(store.ErrNotFound, "snapshot %q on RD %q", snapName, rdName)
+		}
+
+		return err //nolint:wrapcheck // a conflict is retried as it is, the rest wrapped below
+	})
+	if errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrNotOwned) {
+		return err //nolint:wrapcheck // already wrapped inside, the sentinel kept
+	}
+
+	return errors.Wrapf(err, "delete Snapshot %s/%s", rdName, snapName)
 }
 
 // listByDefinitionThrough lists the definition's snapshots under every

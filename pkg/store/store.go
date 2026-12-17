@@ -41,6 +41,9 @@ var (
 	// ErrChanged is returned when a write guarded by the version of an
 	// object as it was read finds it changed since.
 	ErrChanged = errors.New("object changed since it was read")
+	// ErrNotOwned is returned by SnapshotStore.DeleteOwned when the
+	// snapshot under the name is not the one the owner names.
+	ErrNotOwned = errors.New("snapshot is not the one the caller wrote")
 )
 
 // NodeStore persists Node objects. Create/Update take pointers so callers
@@ -376,6 +379,25 @@ type VolumeDefinitionStore interface {
 	PatchVolumeDefinitionSpec(ctx context.Context, rdName string, volumeNumber int32, mutate func(*apiv1.VolumeDefinition) error) error
 }
 
+// SnapshotOwner names one snapshot for SnapshotStore.DeleteOwned: by the
+// UID Create gave it (apiv1.Snapshot.UUID, which Create fills in), or, for
+// a write whose answer was lost, by the group id it was written with.
+type SnapshotOwner struct {
+	UID     string
+	GroupID string
+}
+
+// Owns reports whether a snapshot with that UID and group id is the one o
+// names. The UID decides when o has one; a group id only when it has not,
+// and an owner with neither names no snapshot.
+func (o SnapshotOwner) Owns(uid, groupID string) bool {
+	if o.UID != "" {
+		return uid == o.UID
+	}
+
+	return o.GroupID != "" && groupID == o.GroupID
+}
+
 // SnapshotStore persists Snapshot objects. The composite key is
 // (resource definition, snapshot name).
 // Update follows the annotation contract documented on
@@ -396,9 +418,18 @@ type SnapshotStore interface {
 	// pagination regression the store's constructor records.
 	ListByDefinitionUncached(ctx context.Context, rdName string) ([]apiv1.Snapshot, error)
 	Get(ctx context.Context, rdName, snapName string) (apiv1.Snapshot, error)
+	// Create writes snap and fills in snap.UUID with the identity the
+	// store gave it.
 	Create(ctx context.Context, snap *apiv1.Snapshot) error
 	Update(ctx context.Context, snap *apiv1.Snapshot) error
 	Delete(ctx context.Context, rdName, snapName string) error
+
+	// DeleteOwned deletes the snapshot only while it is the one owner
+	// names, and answers ErrNotOwned over any other one under that name.
+	// The check and the delete are one: a snapshot deleted and created
+	// again under the name by somebody else in between is not deleted.
+	// A refused multi-snapshot batch undoes what it wrote with it.
+	DeleteOwned(ctx context.Context, rdName, snapName string, owner SnapshotOwner) error
 
 	// PatchSnapshotProps runs mutate on the props of the snapshot as the
 	// API server holds it now and writes them back only if nobody changed

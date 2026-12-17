@@ -453,7 +453,7 @@ func (s *Server) handleSnapshotCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.answerSnapshotCreate(w, r, rd, snap.Name, notes...)
+	s.answerSnapshotCreate(w, r, rd, snap.Name, snap.UUID, notes...)
 }
 
 // answerSnapshotCreate answers a single snapshot create once the
@@ -461,7 +461,9 @@ func (s *Server) handleSnapshotCreate(w http.ResponseWriter, r *http.Request) {
 // the same answer point as the multi create, and LINSTOR's.
 //
 // notes follow the answer's first entry.
-func (s *Server) answerSnapshotCreate(w http.ResponseWriter, r *http.Request, rd, name string, notes ...apiv1.APICallRc) {
+func (s *Server) answerSnapshotCreate(
+	w http.ResponseWriter, r *http.Request, rd, name, uid string, notes ...apiv1.APICallRc,
+) {
 	s.waitForSnapshotCreateVisible(r.Context(), rd, name)
 
 	refs := []snapshotRef{{rd: rd, name: name}}
@@ -471,7 +473,7 @@ func (s *Server) answerSnapshotCreate(w http.ResponseWriter, r *http.Request, rd
 	// write is answered as the door answered its own check, and leaves
 	// nothing (S47).
 	if refusal, ok := sharedRefusal(refs, outcomes); ok {
-		s.dropRefused(r.Context(), refs)
+		s.dropRefused(r.Context(), []writtenSnapshot{{refs[0], store.SnapshotOwner{UID: uid}}})
 		answerSharedRefusal(w, rd, "snapshot of resource definition '"+rd+"'", refusal)
 
 		return

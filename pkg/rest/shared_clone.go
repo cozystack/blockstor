@@ -9,6 +9,7 @@ import (
 
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/naming"
+	"github.com/cozystack/blockstor/pkg/store"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
@@ -95,7 +96,7 @@ func (s *Server) materializeSharedClone(
 	ref := snapshotRef{rd: src.Name, name: snap.Name}
 	outcomes := s.waitSnapshotsSettled(ctx, []snapshotRef{ref})
 
-	if s.answerRefusedClone(ctx, w, src, req, ref, outcomes) {
+	if s.answerRefusedClone(ctx, w, src, req, writtenSnapshot{ref, store.SnapshotOwner{UID: snap.UUID}}, outcomes) {
 		return
 	}
 
@@ -151,14 +152,14 @@ func (s *Server) materializeSharedClone(
 // answered its own check, after deleting the snapshot; false when it was
 // not refused.
 func (s *Server) answerRefusedClone(ctx context.Context, w http.ResponseWriter, src *apiv1.ResourceDefinition,
-	req *rdCloneRequest, ref snapshotRef, outcomes map[snapshotRef]takeOutcome,
+	req *rdCloneRequest, written writtenSnapshot, outcomes map[snapshotRef]takeOutcome,
 ) bool {
-	outcome, refused := sharedRefusal([]snapshotRef{ref}, outcomes)
+	outcome, refused := sharedRefusal([]snapshotRef{written.snapshotRef}, outcomes)
 	if !refused {
 		return false
 	}
 
-	s.dropRefused(ctx, []snapshotRef{ref})
+	s.dropRefused(ctx, []writtenSnapshot{written})
 
 	message := "clone of resource definition '" + src.Name + "' refused: " + outcome.reason
 

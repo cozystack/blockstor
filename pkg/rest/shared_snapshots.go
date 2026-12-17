@@ -202,8 +202,8 @@ func answerSharedRefusal(w http.ResponseWriter, rd, what string, outcome takeOut
 
 // dropRefused deletes the snapshots of a refused request: a refused
 // create leaves nothing, as when the door checked it itself.
-func (s *Server) dropRefused(ctx context.Context, refs []snapshotRef) []apiv1.APICallRc {
-	return s.undoMulti(ctx, refs)
+func (s *Server) dropRefused(ctx context.Context, written []writtenSnapshot) []apiv1.APICallRc {
+	return s.undoMulti(ctx, written)
 }
 
 // sharedQcow2Entries returns the definitions of the entries of a batch

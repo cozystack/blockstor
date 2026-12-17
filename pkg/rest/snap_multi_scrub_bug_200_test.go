@@ -119,6 +119,10 @@ func (s *errInjectingSnapshots) Update(ctx context.Context, snap *apiv1.Snapshot
 	return s.inner.Update(ctx, snap) //nolint:wrapcheck // test helper
 }
 
+func (s *errInjectingSnapshots) DeleteOwned(ctx context.Context, rdName, snapName string, owner store.SnapshotOwner) error {
+	return s.inner.DeleteOwned(ctx, rdName, snapName, owner) //nolint:wrapcheck // test helper
+}
+
 func (s *errInjectingSnapshots) Delete(
 	ctx context.Context, rdName, snapName string,
 ) error {
