@@ -196,29 +196,43 @@ func (s *Server) createMulti(ctx context.Context, entries []multiSnapshotCreateE
 	created := make([]snapshotRef, 0, len(snaps))
 
 	for i := range snaps {
+		ref := snapshotRef{rd: snaps[i].ResourceName, name: snaps[i].Name}
+
 		err := s.Store.Snapshots().Create(ctx, &snaps[i])
 		if err == nil {
-			created = append(created, snapshotRef{rd: snaps[i].ResourceName, name: snaps[i].Name})
+			created = append(created, ref)
 
 			continue
 		}
 
-		refused := []apiv1.APICallRc{multiSnapshotEntryErr(&entries[i], err)}
-
-		for _, ref := range created {
-			undoErr := s.Store.Snapshots().Delete(ctx, ref.rd, ref.name)
-			if undoErr != nil && !errors.Is(undoErr, store.ErrNotFound) {
-				refused = append(refused, apiv1.APICallRc{
-					RetCode: apiCallRcError,
-					Message: ref.rd + "/" + ref.name + ": undo of the batch: " + scrubImplDetails(undoErr.Error()),
-				})
-			}
-		}
-
-		return nil, refused
+		return nil, append([]apiv1.APICallRc{multiSnapshotEntryErr(&entries[i], err)}, s.undoMulti(ctx, created)...)
 	}
 
 	return created, nil
+}
+
+// undoMulti deletes the snapshots a refused batch wrote and answers the
+// ones it could not. It runs on a context the request cannot cancel: a
+// caller that went away mid-batch is when the undo is needed most, and on
+// its context every delete would fail and leave the snapshot the retry is
+// then refused over.
+func (s *Server) undoMulti(ctx context.Context, created []snapshotRef) []apiv1.APICallRc {
+	ctx, cancel := detachedCompensation(ctx)
+	defer cancel()
+
+	var failed []apiv1.APICallRc
+
+	for _, ref := range created {
+		err := s.Store.Snapshots().Delete(ctx, ref.rd, ref.name)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			failed = append(failed, apiv1.APICallRc{
+				RetCode: apiCallRcError,
+				Message: ref.rd + "/" + ref.name + ": undo of the batch: " + scrubImplDetails(err.Error()),
+			})
+		}
+	}
+
+	return failed
 }
 
 // clampInt32 narrows a non-negative count to int32, saturating at

@@ -329,3 +329,58 @@ func TestSnapshotCreateMultiChecksNamesBeforeWriting(t *testing.T) {
 		})
 	}
 }
+
+// contextBoundSnapshots refuses the create of one snapshot, as
+// refusingSnapshotWrites does, and fails a delete on a context that has
+// ended, as the API client does.
+type contextBoundSnapshots struct {
+	refusingSnapshotWrites
+}
+
+func (c contextBoundSnapshots) Delete(ctx context.Context, rdName, snapName string) error {
+	if err := ctx.Err(); err != nil {
+		return err //nolint:wrapcheck // the API client's own answer
+	}
+
+	return c.SnapshotStore.Delete(ctx, rdName, snapName) //nolint:wrapcheck // the store's own answer
+}
+
+type contextBoundSnapshotsStore struct {
+	*store.InMemory
+
+	fail string
+}
+
+func (c contextBoundSnapshotsStore) Snapshots() store.SnapshotStore {
+	return contextBoundSnapshots{refusingSnapshotWrites{SnapshotStore: c.InMemory.Snapshots(), fail: c.fail}}
+}
+
+// A batch whose caller went away before a write was refused still deletes
+// what it wrote: the undo does not run on the request's context.
+func TestSnapshotCreateMultiUndoOutlivesTheRequest(t *testing.T) {
+	st := store.NewInMemory()
+	ctx := context.Background()
+
+	for _, rd := range []string{"pvc-a", "pvc-b"} {
+		if err := st.ResourceDefinitions().Create(ctx, &apiv1.ResourceDefinition{Name: rd}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	entries := []multiSnapshotCreateEntry{{ResourceName: "pvc-a", Name: "s1"}, {ResourceName: "pvc-b", Name: "s1"}}
+	snaps := []apiv1.Snapshot{{ResourceName: "pvc-a", Name: "s1"}, {ResourceName: "pvc-b", Name: "s1"}}
+
+	gone, cancel := context.WithCancel(ctx)
+	cancel()
+
+	s := &Server{Store: contextBoundSnapshotsStore{InMemory: st, fail: "pvc-b"}}
+
+	created, refused := s.createMulti(gone, entries, snaps)
+	if created != nil || len(refused) != 1 {
+		t.Fatalf("want the refused write alone, got %v %#v", created, refused)
+	}
+
+	if _, err := st.Snapshots().Get(ctx, "pvc-a", "s1"); err == nil {
+		t.Error("the batch left the snapshot it wrote once its caller had gone")
+	}
+}
