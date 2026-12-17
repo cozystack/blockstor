@@ -32,6 +32,7 @@ import (
 
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
+	"github.com/cozystack/blockstor/pkg/naming"
 	"github.com/cozystack/blockstor/pkg/store/k8s"
 )
 
@@ -134,6 +135,26 @@ func TestSnapshotCreateMultiKeepsASnapshotCreatedMeanwhile(t *testing.T) {
 
 	if !slices.Equal(left, []string{"pvc-b/s1"}) {
 		t.Fatalf("want only the other request's snapshot left, got %v", left)
+	}
+}
+
+// A batch that names a definition by its CR name undoes the snapshot the
+// store wrote under the registered spelling, not under the name it was
+// given.
+func TestSnapshotCreateMultiUndoesUnderTheRegisteredSpelling(t *testing.T) {
+	t.Parallel()
+
+	refuse := func(context.Context, ctrlclient.WithWatch, *crdv1alpha1.Snapshot) error {
+		return apierrors.NewTimeoutError("refused", 1)
+	}
+
+	left := postMultiOverAPIServer(t, []string{"Foo_Bar", "pvc-b"}, "pvc-b", refuse, `{"snapshots":[
+		{"resource_name":"`+naming.Key("Foo_Bar")+`","name":"s1"},
+		{"resource_name":"pvc-b","name":"s1"}
+	]}`)
+
+	if len(left) != 0 {
+		t.Fatalf("the refused batch left %v", left)
 	}
 }
 

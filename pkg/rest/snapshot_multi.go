@@ -165,7 +165,7 @@ func (s *Server) prepareMulti(ctx context.Context, entries []multiSnapshotCreate
 	for i := range entries {
 		snap, refusal := s.prepareOneFromMulti(ctx, &entries[i], groupID, groupSize)
 		if refusal == nil {
-			ref := snapshotRef{rd: naming.Key(entries[i].ResourceName), name: naming.Key(entries[i].Name)}
+			ref := snapshotRef{rd: naming.Key(snap.ResourceName), name: naming.Key(snap.Name)}
 			if seen[ref] {
 				refusal = &apiv1.APICallRc{
 					RetCode: apiCallRcError | apiCallRcFailExistsSnapshotDfn,
@@ -329,7 +329,16 @@ func (s *Server) prepareOneFromMulti(
 		GroupSize:         groupSize,
 	}
 
-	err := s.hydrateSnapshotFromRD(ctx, &snap, entry.ResourceName)
+	// The snapshot goes under the spelling the definition was registered
+	// with, whatever spelling the entry names it by: the store writes it
+	// there, and the batch's own reads, its undo and its wait for the take
+	// have to address it where it is.
+	rd, err := getRDWithCacheRetry(ctx, s.Store, entry.ResourceName)
+	if err == nil {
+		snap.ResourceName = rd.Name
+		err = s.hydrateSnapshotFromRD(ctx, &snap, rd.Name)
+	}
+
 	if err != nil {
 		rc := multiSnapshotEntryErr(entry, err)
 
@@ -351,7 +360,7 @@ func (s *Server) prepareOneFromMulti(
 
 	// A snapshot of that name refuses the entry before anything of the
 	// batch is written; one created meanwhile is caught by the write.
-	_, err = s.Store.Snapshots().Get(ctx, entry.ResourceName, entry.Name)
+	_, err = s.Store.Snapshots().Get(ctx, snap.ResourceName, snap.Name)
 	if err == nil {
 		return apiv1.Snapshot{}, &apiv1.APICallRc{
 			RetCode: apiCallRcError | apiCallRcFailExistsSnapshotDfn,
