@@ -19,12 +19,10 @@ limitations under the License.
 package rest
 
 import (
-	"context"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
 
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
@@ -105,33 +103,6 @@ func TestPeerBumpSkipsTheRemovedNodeInAnotherSpelling(t *testing.T) {
 
 	if _, bumped := removed.Annotations[apiv1.PeerChangedAnnotation]; bumped {
 		t.Error("the row of the removed node-1 was bumped as a sibling")
-	}
-}
-
-// The removed replica itself is never waited on for an acknowledgment: with
-// only that replica left the wait returns at once.
-func TestPeerDeleteWaitSkipsTheRemovedNodeInAnotherSpelling(t *testing.T) {
-	t.Parallel()
-
-	st := store.NewInMemory()
-	ctx := t.Context()
-
-	if err := st.Nodes().Create(ctx, &apiv1.Node{Name: "Node-1"}); err != nil {
-		t.Fatalf("seed node: %v", err)
-	}
-
-	if err := st.Resources().Create(ctx, &apiv1.Resource{Name: "pvc-mix", NodeName: "Node-1"}); err != nil {
-		t.Fatalf("seed replica: %v", err)
-	}
-
-	waitCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
-
-	start := time.Now()
-	(&Server{Store: st}).waitForPeerDeletionAcks(waitCtx, "pvc-mix", "node-1")
-
-	if took := time.Since(start); took > time.Second {
-		t.Errorf("waited %v for the removed replica's own acknowledgment", took)
 	}
 }
 
@@ -372,38 +343,6 @@ func TestResourceConnectionPathsKeepOneEntryPerPairInAnySpelling(t *testing.T) {
 
 	if err != nil || len(paths) != 2 || paths[0].NodeAAddress != "10.0.0.1" || paths[1].NodeAAddress != "10.0.1.1" {
 		t.Errorf("paths node-1/beta = %+v, %v; want p1 and p2 with node-1's address first", paths, err)
-	}
-}
-
-// A sibling acknowledges forgetting a peer under the peer's key: the wait
-// for Node-1 finds the acknowledgment stamped for node-1.
-func TestPeerDeleteWaitFindsTheAcknowledgmentUnderTheRemovedNodesKey(t *testing.T) {
-	t.Parallel()
-
-	st := store.NewInMemory()
-	ctx := t.Context()
-
-	for _, node := range []string{"Node-1", "node-2"} {
-		if err := st.Nodes().Create(ctx, &apiv1.Node{Name: node}); err != nil {
-			t.Fatalf("seed node %s: %v", node, err)
-		}
-	}
-
-	if err := st.Resources().Create(ctx, &apiv1.Resource{
-		Name: "pvc-mix", NodeName: "node-2",
-		Annotations: map[string]string{peerForgetAckAnnotationPrefix + naming.Key("Node-1"): "2026-11-04T00:00:00Z"},
-	}); err != nil {
-		t.Fatalf("seed sibling: %v", err)
-	}
-
-	waitCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
-
-	start := time.Now()
-	(&Server{Store: st}).waitForPeerDeletionAcks(waitCtx, "pvc-mix", "Node-1")
-
-	if took := time.Since(start); took > time.Second {
-		t.Errorf("waited %v for an acknowledgment the sibling already stamped", took)
 	}
 }
 

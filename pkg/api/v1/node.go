@@ -188,17 +188,9 @@ const (
 	ResourceFlagDiskless   = "DISKLESS"
 	ResourceFlagInactive   = "INACTIVE"
 	ResourceFlagTieBreaker = "TIE_BREAKER"
-	// ResourceFlagDeleting (Bug 342 v10) marks a peer Resource that
-	// the REST `r d <node>` handler has stamped for deletion but has
-	// not yet physically removed from the store. Siblings observe
-	// the flag via the existing peer-Resource read path; the satellite
-	// FSM treats it as the trigger for ActionForgetPeer
-	// (del-peer + forget-peer). The REST handler waits for every
-	// online sibling to stamp a peer-forget ACK annotation (the
-	// implicit ACK) before calling the physical Resources().Delete —
-	// matches upstream LINSTOR's 2-phase
-	// delete-then-notify-then-prune handshake without copying GPL
-	// code.
+	// ResourceFlagDeleting is the internal DELETING token. Placement,
+	// reconciliation and CLI views treat a replica carrying it as
+	// pending deletion.
 	ResourceFlagDeleting = "DELETING"
 
 	// ResourceFlagDelete is the upstream-canonical LINSTOR flag token
@@ -212,9 +204,7 @@ const (
 	// surfaces this flag on the wire when DeletionTimestamp is set so
 	// `linstor rd l` / `linstor r l` render the State column as
 	// `DELETING` — matching upstream's CLI display word for the DELETE
-	// flag. Distinct from ResourceFlagDeleting above, which is a
-	// blockstor-internal peer-forget handshake token that never reaches
-	// the wire.
+	// flag. ResourceFlagDeleting above is the internal token.
 	ResourceFlagDelete = "DELETE"
 )
 

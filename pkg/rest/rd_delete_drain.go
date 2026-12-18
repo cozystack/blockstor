@@ -22,6 +22,7 @@ import (
 	"context"
 	"time"
 
+	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/store"
 )
 
@@ -99,4 +100,15 @@ func (s *Server) replicasLeftOnOnlineNodes(ctx context.Context, name string) boo
 	}
 
 	return false
+}
+
+// isNodeOnline treats an unknown node as online. Only an explicit
+// OFFLINE status counts as offline.
+func isNodeOnline(ctx context.Context, nodes store.NodeStore, nodeName string) bool {
+	node, err := nodes.Get(ctx, nodeName)
+	if err != nil {
+		return true
+	}
+
+	return node.ConnectionStatus != apiv1.NodeTypeOffline
 }
