@@ -151,9 +151,17 @@ func effectiveOversubRatios(pool *apiv1.StoragePool, ctrlProps map[string]string
 // The multiplication is in float64 to dodge int64 overflow at the
 // boundary; we clamp to math.MaxInt64 before casting back.
 func poolMaxVolumeKib(pool *apiv1.StoragePool, ctrlProps map[string]string) int64 {
+	return poolMaxVolumeWithExistingKib(pool, ctrlProps, 0)
+}
+
+// Space already provisioned on this replica doesn't need to fit in the
+// remaining free space. The total-capacity gate still covers the full size.
+func poolMaxVolumeWithExistingKib(pool *apiv1.StoragePool, ctrlProps map[string]string, existingKib int64) int64 {
 	freeRatio, totalRatio := effectiveOversubRatios(pool, ctrlProps)
 
 	freeCap := scaleClamp(pool.FreeCapacity, freeRatio)
+	freeCap = min(freeCap, math.MaxInt64-existingKib) + existingKib
+
 	totalCap := scaleClamp(pool.TotalCapacity, totalRatio)
 
 	// If TotalCapacity is zero (pool not yet reporting / synthetic
