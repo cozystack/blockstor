@@ -705,13 +705,13 @@ func finishRestoreLeftover(
 
 // answerFinishedLeftover reports a finished leftover of this restore as
 // restored, after taking the adoption mark the way the REST replay does
-// (store.ClaimAdoptedLeftover with no snapshot, recording nothing). The mark is
+// (store.ClaimFinishedLeftover). The mark is
 // what tells the attempt that created the definition, if it is still rolling
 // back, that somebody was told it is done; without it that rollback deletes
 // the definition this run just vouched for. A creator already rolling back
 // refuses the claim, and the run then reports the restore as not done.
 func answerFinishedLeftover(ctx context.Context, run *runContext, rdName, fromResource, fromSnapshot string) error {
-	err := store.ClaimAdoptedLeftover(ctx, run.Store, rdName, nil)
+	err := store.ClaimFinishedLeftover(ctx, run.Store, rdName)
 	if err != nil {
 		return fmt.Errorf("restore into %s: %w", rdName, err)
 	}

@@ -336,12 +336,12 @@ func (s *Server) standDownAt(ctx context.Context, rdName string, step rollbackSt
 // answer; a creator already rolling back is refused the way the gate refuses
 // it, and a mark that cannot be written is a retryable 500.
 func (s *Server) finishedLeftoverRefusal(ctx context.Context, door, rdName string) (int, *apiv1.APICallRc) {
-	err := s.claimAdoptedLeftover(ctx, rdName, nil)
+	err := store.ClaimFinishedLeftover(ctx, s.Store, rdName)
 	if err == nil {
 		return 0, nil
 	}
 
-	if errors.Is(err, errAdoptedLeftoverRollingBack) {
+	if errors.Is(err, store.ErrAdoptedLeftoverRollingBack) {
 		if status, refusal := s.abandonedRollbackRefusal(ctx, door, rdName); refusal != nil {
 			return status, refusal
 		}

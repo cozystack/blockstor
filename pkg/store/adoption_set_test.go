@@ -230,6 +230,31 @@ func TestRepeatedClaimsAllAnswer(t *testing.T) {
 	}
 }
 
+func TestFinishedLeftoverReplaysKeepTheirAdoptionMark(t *testing.T) {
+	t.Parallel()
+
+	const name = "pvc-finished-replay"
+	backend := store.NewInMemory()
+	seedClaimTarget(t, backend, name, nil)
+
+	if err := store.ClaimFinishedLeftover(t.Context(), backend, name); err != nil {
+		t.Fatalf("first claim: %v", err)
+	}
+
+	mark := claimTargetProps(t, backend, name)[store.RestoreAdoptedProp]
+	if mark == "" {
+		t.Fatal("first claim did not write the mark")
+	}
+
+	if err := store.ClaimFinishedLeftover(t.Context(), backend, name); err != nil {
+		t.Fatalf("replayed claim: %v", err)
+	}
+
+	if got := claimTargetProps(t, backend, name)[store.RestoreAdoptedProp]; got != mark {
+		t.Errorf("replay rewrote the adoption mark from %q to %q", mark, got)
+	}
+}
+
 // A claim whose write landed and still answered an error is accepted: its own
 // token is there to read back.
 func TestAClaimWhoseWriteLandsAndErrsIsAccepted(t *testing.T) {
