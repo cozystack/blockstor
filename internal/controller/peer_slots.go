@@ -26,6 +26,7 @@ import (
 
 	cerrors "github.com/cockroachdb/errors"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -37,6 +38,7 @@ import (
 	"github.com/cozystack/blockstor/pkg/drbd"
 	"github.com/cozystack/blockstor/pkg/naming"
 	"github.com/cozystack/blockstor/pkg/store"
+	"github.com/cozystack/blockstor/pkg/store/k8s"
 )
 
 // errAwaitingPeerSlots holds back the identities of a new replica of a
@@ -199,16 +201,20 @@ func (r *ResourceReconciler) peerSlotsToStamp(
 // restored replica the snapshot replica's count (RscDrbdLayerHelper,
 // v1.33.2).
 //
-// A replica's count never changes, so the live source replica's count
-// is the one its snapshot holds; the superblock's own read comes first,
-// as it is the truth for a replica an older satellite created. With no
-// such replica left, the replica gets its definition's count.
+// Read the count captured with the local snapshot. Older snapshots have
+// no record, so use the source replica if it survives or the definition's
+// count otherwise.
 func (r *ResourceReconciler) restoredReplicaPeerSlots(
 	ctx context.Context, target *blockstoriov1alpha1.Resource, rd *blockstoriov1alpha1.ResourceDefinition,
 ) (*int32, error) {
-	source, _, restored := strings.Cut(rd.Spec.Props[store.RestoreFromSnapshotProp], ":")
+	source, snapshotName, restored := strings.Cut(rd.Spec.Props[store.RestoreFromSnapshotProp], ":")
 	if !restored || source == "" || !replicaKeepsDisk(target) {
 		return nil, nil //nolint:nilnil // not a restored replica with a disk
+	}
+
+	slots, err := r.snapshotReplicaPeerSlots(ctx, source, snapshotName, target.Spec.NodeName)
+	if err != nil || slots != nil {
+		return slots, err
 	}
 
 	replicas, err := r.cachedResources(ctx)
@@ -231,6 +237,29 @@ func (r *ResourceReconciler) restoredReplicaPeerSlots(
 	}
 
 	return nil, nil //nolint:nilnil // no source replica left on the node
+}
+
+func (r *ResourceReconciler) snapshotReplicaPeerSlots(ctx context.Context, source, name, node string) (*int32, error) {
+	var snapshot blockstoriov1alpha1.Snapshot
+
+	key := client.ObjectKey{Name: k8s.SnapshotCRName(source, name)}
+
+	err := r.apiReader().Get(ctx, key, &snapshot)
+	if apierrors.IsNotFound(err) {
+		return nil, nil //nolint:nilnil // historical snapshot without a record
+	}
+
+	if err != nil {
+		return nil, cerrors.Wrapf(err, "read the peer slots from Snapshot %s", key.Name)
+	}
+
+	for _, entry := range snapshot.Status.NodeStatus {
+		if slots, ok := drbd.PeerSlotCount(int(entry.PeerSlots)); ok && naming.Same(entry.NodeName, node) {
+			return &slots, nil
+		}
+	}
+
+	return nil, nil //nolint:nilnil // this node has no recorded count
 }
 
 // recordDefinitionPeerSlots records on a definition that records no

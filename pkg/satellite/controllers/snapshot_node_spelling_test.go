@@ -203,7 +203,7 @@ func TestTheReadyStampFoldsAnAliasBehindAReadyEntry(t *testing.T) {
 		WithStatusSubresource(&blockstoriov1alpha1.Snapshot{}).WithObjects(snap).Build()
 	r := &SnapshotReconciler{Client: cli, Config: Config{NodeName: "Node-1"}}
 
-	if err := r.stampSnapshotPerNodeReady(t.Context(), snap, 9, ""); err != nil {
+	if err := r.stampSnapshotPerNodeReady(t.Context(), snap, takenCopy{createdAt: 9}); err != nil {
 		t.Fatalf("stamp: %v", err)
 	}
 
@@ -214,5 +214,25 @@ func TestTheReadyStampFoldsAnAliasBehindAReadyEntry(t *testing.T) {
 
 	if len(got.Status.NodeStatus) != 1 || !got.Status.NodeStatus[0].Ready {
 		t.Errorf("status %+v; want one ready entry for the node", got.Status.NodeStatus)
+	}
+}
+
+func TestSnapshotDoesNotRecordUnobservedPeerSlots(t *testing.T) {
+	t.Parallel()
+
+	slots := int32(7)
+	source := &blockstoriov1alpha1.Resource{
+		ObjectMeta: metav1.ObjectMeta{Name: "source.n1"},
+		Spec:       blockstoriov1alpha1.ResourceSpec{ResourceDefinitionName: "source", NodeName: "n1", PeerSlots: &slots},
+	}
+	cli := fake.NewClientBuilder().WithScheme(crNameScheme(t)).WithObjects(source).Build()
+	r := SnapshotReconciler{Client: cli, Config: Config{NodeName: "n1"}}
+	snap := &blockstoriov1alpha1.Snapshot{
+		Spec: blockstoriov1alpha1.SnapshotSpec{ResourceDefinitionName: "source"},
+	}
+
+	got, err := r.snapshotSourcePeerSlots(t.Context(), snap)
+	if err != nil || got != 0 {
+		t.Errorf("peer slots = %d, %v; want no record before the superblock is read", got, err)
 	}
 }

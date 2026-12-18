@@ -35,6 +35,7 @@ import (
 	blockstoriov1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	controllerpkg "github.com/cozystack/blockstor/internal/controller"
 	"github.com/cozystack/blockstor/pkg/store"
+	"github.com/cozystack/blockstor/pkg/store/k8s"
 )
 
 // stampedPeerSlots reconciles one replica of a definition with the given
@@ -450,15 +451,21 @@ func TestRestoredReplicaGetsItsSourceReplicasPeerSlots(t *testing.T) {
 	seven, fifteen := int32(7), int32(15)
 
 	cases := []struct {
-		name     string
-		node     string
-		recorded *int32
-		read     *int32
-		want     string
+		name          string
+		source        string
+		node          string
+		recorded      *int32
+		read          *int32
+		snapshot      int32
+		sourceDeleted bool
+		want          string
 	}{
-		{"source replica on the node", "n1", &seven, nil, "7"},
-		{"its superblock read holds more", "n1", &seven, &fifteen, "15"},
-		{"no source replica on the node", "n2", &seven, nil, "15"},
+		{"source replica on the node", "src", "n1", &seven, nil, 0, false, "7"},
+		{"its superblock read holds more", "src", "n1", &seven, &fifteen, 0, false, "15"},
+		{"no source replica on the node", "src", "n2", &seven, nil, 0, false, "15"},
+		{"snapshot outlives the source replica", "src", "n1", nil, nil, 7, true, "7"},
+		{"snapshot count takes priority", "src", "n1", &fifteen, &fifteen, 7, false, "7"},
+		{"registered name with an underscore", "My_Vol", "n1", nil, nil, 7, true, "7"},
 	}
 
 	for _, tc := range cases {
@@ -473,7 +480,7 @@ func TestRestoredReplicaGetsItsSourceReplicasPeerSlots(t *testing.T) {
 				ObjectMeta: metav1.ObjectMeta{Name: "restored"},
 				Spec: blockstoriov1alpha1.ResourceDefinitionSpec{
 					PeerSlots: &fifteen,
-					Props:     map[string]string{store.RestoreFromSnapshotProp: "src:snap1"},
+					Props:     map[string]string{store.RestoreFromSnapshotProp: tc.source + ":snap1"},
 					VolumeDefinitions: []blockstoriov1alpha1.ResourceDefinitionVolume{
 						{VolumeNumber: 0, SizeKib: 1024, DRBDMinor: &minor},
 					},
@@ -488,9 +495,20 @@ func TestRestoredReplicaGetsItsSourceReplicasPeerSlots(t *testing.T) {
 				Spec:       blockstoriov1alpha1.ResourceSpec{ResourceDefinitionName: "restored", NodeName: tc.node},
 			}
 
+			snapshot := &blockstoriov1alpha1.Snapshot{
+				ObjectMeta: metav1.ObjectMeta{Name: k8s.SnapshotCRName(tc.source, "snap1")},
+				Status: blockstoriov1alpha1.SnapshotStatus{
+					NodeStatus: []blockstoriov1alpha1.SnapshotPerNodeStatus{{NodeName: "n1", PeerSlots: tc.snapshot}},
+				},
+			}
+			objects := []client.Object{restored, target, snapshot}
+			if !tc.sourceDeleted {
+				objects = append(objects, source)
+			}
+
 			cli := fake.NewClientBuilder().WithScheme(scheme).
 				WithStatusSubresource(&blockstoriov1alpha1.Resource{}, &blockstoriov1alpha1.ResourceDefinition{}).
-				WithObjects(restored, source, target).
+				WithObjects(objects...).
 				Build()
 
 			reconcileToSteadyState(t, ctx, &controllerpkg.ResourceReconciler{Client: cli, Scheme: scheme}, target.Name)

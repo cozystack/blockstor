@@ -38,6 +38,7 @@ import (
 
 	blockstoriov1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	"github.com/cozystack/blockstor/pkg/conflict"
+	"github.com/cozystack/blockstor/pkg/drbd"
 	"github.com/cozystack/blockstor/pkg/finalizers"
 	"github.com/cozystack/blockstor/pkg/naming"
 	"github.com/cozystack/blockstor/pkg/satellite"
@@ -571,6 +572,7 @@ const (
 type takenCopy struct {
 	createdAt int64
 	pool      string
+	peerSlots int32
 }
 
 // takeVerdict invokes provider.CreateSnapshot via the satellite
@@ -600,13 +602,18 @@ func (r *SnapshotReconciler) takeVerdict(
 		}
 	}
 
+	peerSlots, err := r.snapshotSourcePeerSlots(ctx, snap)
+	if err != nil {
+		return takeTransient, takenCopy{}, err
+	}
+
 	resp, err := r.Config.Apply.CreateSnapshot(ctx, req)
 	if err != nil {
 		return takeTransient, takenCopy{}, errors.Wrap(err, "CreateSnapshot")
 	}
 
 	if resp.GetOk() {
-		return takeOK, takenCopy{createdAt: resp.CreateTimestampUnix, pool: resp.GetStoragePool()}, nil
+		return takeOK, takenCopy{createdAt: resp.CreateTimestampUnix, pool: resp.GetStoragePool(), peerSlots: peerSlots}, nil
 	}
 
 	log.FromContext(ctx).Info("CreateSnapshot per-snapshot failure",
@@ -660,6 +667,33 @@ func perNodeStatusSuspendIOAcked(entries []blockstoriov1alpha1.SnapshotPerNodeSt
 	}
 
 	return false
+}
+
+// snapshotSourcePeerSlots uses the satellite cache so a take inside a
+// suspend window does not wait on an additional API round trip.
+func (r *SnapshotReconciler) snapshotSourcePeerSlots(ctx context.Context, snap *blockstoriov1alpha1.Snapshot) (int32, error) {
+	name, err := replicaCRName(ctx, r.Client, snap.Spec.ResourceDefinitionName, r.Config.NodeName)
+	if err != nil {
+		return 0, err
+	}
+
+	var source blockstoriov1alpha1.Resource
+
+	err = r.Get(ctx, client.ObjectKey{Name: name}, &source)
+	if err != nil {
+		return 0, errors.Wrap(client.IgnoreNotFound(err), "read the snapshot source's replica")
+	}
+
+	// Only the observed superblock can outlive the source as proof.
+	// Leave the field empty until it has been read.
+	recorded := source.Status.MetadataPeerSlots
+	if recorded == nil {
+		return 0, nil
+	}
+
+	slots, _ := drbd.PeerSlotCount(int(*recorded))
+
+	return slots, nil
 }
 
 // stampSnapshotPerNodeSuspendAcked upserts our node's entry in
@@ -909,6 +943,10 @@ func collapseNodeStatus(
 				kept.StoragePool = entry.StoragePool
 			}
 
+			if kept.PeerSlots == 0 {
+				kept.PeerSlots = entry.PeerSlots
+			}
+
 			folded = true
 		}
 	}
@@ -934,7 +972,7 @@ func collapseNodeStatus(
 // as soon as its VolumeSnapshot is ready), and every restore of the copy
 // would then be refused.
 func (r *SnapshotReconciler) stampSnapshotPerNodeReady(
-	ctx context.Context, snap *blockstoriov1alpha1.Snapshot, createTimestamp int64, pool string,
+	ctx context.Context, snap *blockstoriov1alpha1.Snapshot, taken takenCopy,
 ) error {
 	key := client.ObjectKeyFromObject(snap)
 
@@ -966,8 +1004,21 @@ func (r *SnapshotReconciler) stampSnapshotPerNodeReady(
 		}
 
 		current.Status.NodeStatus = upsertPerNodeStatus(
-			current.Status.NodeStatus, r.Config.NodeName, createTimestamp)
-		recordPoolOnEntry(current.Status.NodeStatus, r.Config.NodeName, pool)
+			current.Status.NodeStatus, r.Config.NodeName, taken.createdAt)
+		recordPoolOnEntry(current.Status.NodeStatus, r.Config.NodeName, taken.pool)
+
+		if taken.peerSlots > 0 {
+			upsertPerNodeStatusInPlace(&current.Status.NodeStatus, r.Config.NodeName,
+				func(entry *blockstoriov1alpha1.SnapshotPerNodeStatus) bool {
+					if entry.PeerSlots != 0 {
+						return false
+					}
+
+					entry.PeerSlots = taken.peerSlots
+
+					return true
+				})
+		}
 
 		err = r.Status().Update(ctx, &current)
 		if err == nil {
