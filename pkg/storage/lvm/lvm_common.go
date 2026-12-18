@@ -155,8 +155,7 @@ const RestoreIncompleteTag = "blockstor-restore-incomplete"
 // completion sentinel (Bug 257). Used by the idempotent-skip path of
 // Thick.RestoreVolumeFromSnapshot and Thin.RecvSnapshot to decide
 // between "previous run completed, skip" and "previous run crashed,
-// re-run the dd step". Errors from `lvs` are folded into false — the
-// caller's subsequent op surfaces the real cause if the LV is gone.
+// re-run the dd step". If lvs fails, the caller cannot certify the copy.
 //
 // Bug 259 fix: `lvs -o lv_tags` emits a comma-separated list of bare
 // tag names (e.g. `blockstor-restore-incomplete,linstor_other_tag`),
@@ -164,13 +163,7 @@ const RestoreIncompleteTag = "blockstor-restore-incomplete"
 // whole-token to avoid substring false-positives (e.g. a sibling tag
 // `blockstor-restore-incomplete-v2` would have matched a bare
 // `strings.Contains` check).
-func lvHasRestoreIncompleteTag(ctx context.Context, ex storage.Exec, vg, lvName string) bool {
-	return lvHasTag(ctx, ex, vg, lvName, RestoreIncompleteTag)
-}
-
-// lvHasTag reports whether the named LV carries tag, matching whole
-// tokens of the comma-separated `lv_tags` list. Errors fold into false.
-func lvHasTag(ctx context.Context, ex storage.Exec, vg, lvName, tag string) bool {
+func lvHasRestoreIncompleteTag(ctx context.Context, ex storage.Exec, vg, lvName string) (bool, error) {
 	ctx, cancel := withProbeTimeout(ctx)
 	defer cancel()
 
@@ -179,16 +172,16 @@ func lvHasTag(ctx context.Context, ex storage.Exec, vg, lvName, tag string) bool
 			"-o", "lv_tags",
 			vg+"/"+lvName)...)
 	if err != nil {
-		return false
+		return false, errors.Wrapf(err, "read restore tag of %s/%s", vg, lvName)
 	}
 
 	for got := range strings.SplitSeq(strings.TrimSpace(string(out)), ",") {
-		if strings.TrimSpace(got) == tag {
-			return true
+		if strings.TrimSpace(got) == RestoreIncompleteTag {
+			return true, nil
 		}
 	}
 
-	return false
+	return false, nil
 }
 
 // volumeStatusViaLVS runs `lvs <vg>/<lv>` and parses the resulting

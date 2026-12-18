@@ -19,6 +19,7 @@ limitations under the License.
 package lvm_test
 
 import (
+	"context"
 	"slices"
 	"strings"
 	"testing"
@@ -267,6 +268,80 @@ func TestThickRestoreIdempotentSkipWithoutTagIsNoop(t *testing.T) {
 		if strings.HasPrefix(line, "lvchange ") && strings.Contains(line, "--deltag") {
 			t.Errorf("clean-state idempotent skip must NOT issue deltag "+
 				"(sentinel was never set); got %q", line)
+		}
+	}
+}
+
+func TestRestoreRetriesAfterIncompleteTagReadFails(t *testing.T) {
+	t.Parallel()
+
+	target := storage.Volume{ResourceName: "pvc-2", SizeKib: 1024 * 1024}
+	source := storage.Snapshot{ResourceName: "pvc-1", SnapshotName: "snap-1"}
+	for _, tc := range []struct {
+		name    string
+		restore func(context.Context, *storage.FakeExec) error
+	}{
+		{
+			name: "thick local restore",
+			restore: func(ctx context.Context, fx *storage.FakeExec) error {
+				return lvm.NewThick(lvm.ThickConfig{VolumeGroup: "vg"}, fx).RestoreVolumeFromSnapshot(ctx, target, source)
+			},
+		},
+		{
+			name: "thin receive",
+			restore: func(ctx context.Context, fx *storage.FakeExec) error {
+				return lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "pool"}, fx).
+					RecvSnapshot(ctx, target, source, strings.NewReader("snapshot data"))
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			fx := storage.NewFakeExec()
+			prefix := "lvs --config " + lvm.ConfigFilter + " --noheadings -o "
+			fx.Expect(prefix+"lv_name vg/pvc-2_00000", storage.FakeResponse{Stdout: []byte("pvc-2_00000\n")})
+			fx.Expect(prefix+"lv_name vg/pvc-1_snap-1_00000", storage.FakeResponse{Stdout: []byte("pvc-1_snap-1_00000\n")})
+			fx.ExpectSequence(prefix+"lv_tags vg/pvc-2_00000",
+				storage.FakeResponse{Err: context.DeadlineExceeded},
+				storage.FakeResponse{Stdout: []byte(lvm.RestoreIncompleteTag + "\n")},
+			)
+
+			if err := tc.restore(t.Context(), fx); !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("restore after metadata read failed = %v, want deadline error", err)
+			}
+			if lines := fx.CommandLines(); len(lines) != 2 {
+				t.Fatalf("restore touched storage after metadata read failed: %v", lines)
+			}
+
+			if err := tc.restore(t.Context(), fx); err != nil {
+				t.Fatalf("retry restore: %v", err)
+			}
+			lines := fx.CommandLines()
+			if !strings.HasPrefix(lines[len(lines)-2], "dd ") ||
+				!strings.Contains(lines[len(lines)-1], "--deltag "+lvm.RestoreIncompleteTag) {
+				t.Fatalf("retry did not finish the copy before clearing the tag: %v", lines)
+			}
+		})
+	}
+}
+
+func TestThinLocalRestoreChecksPriorReceive(t *testing.T) {
+	t.Parallel()
+
+	fx := storage.NewFakeExec()
+	prefix := "lvs --config " + lvm.ConfigFilter + " --noheadings -o "
+	fx.Expect(prefix+"lv_name vg/pvc-2_00000", storage.FakeResponse{Stdout: []byte("pvc-2_00000\n")})
+	fx.ExpectSequence(prefix+"lv_tags vg/pvc-2_00000",
+		storage.FakeResponse{Err: context.DeadlineExceeded},
+		storage.FakeResponse{Stdout: []byte(lvm.RestoreIncompleteTag + "\n")},
+		storage.FakeResponse{},
+	)
+	thin := lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "pool"}, fx)
+	for _, want := range []error{context.DeadlineExceeded, storage.ErrSnapshotReceiveIncomplete, nil} {
+		err := thin.RestoreVolumeFromSnapshot(t.Context(), storage.Volume{ResourceName: "pvc-2"}, storage.Snapshot{})
+		if !errors.Is(err, want) {
+			t.Fatalf("restore over existing thin LV = %v, want %v", err, want)
 		}
 	}
 }

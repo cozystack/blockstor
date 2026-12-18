@@ -2479,7 +2479,9 @@ func (r *Reconciler) materializeVolume(ctx context.Context, provider storage.Pro
 		SnapshotName: snapName,
 		PoolName:     vol.GetStoragePool(),
 	})
-	if !errors.Is(err, storage.ErrNotFound) {
+
+	resumeReceive := errors.Is(err, storage.ErrSnapshotReceiveIncomplete)
+	if !resumeReceive && !errors.Is(err, storage.ErrNotFound) {
 		if err == nil {
 			// Local clone succeeded: this replica holds the snapshot's
 			// data. Clear any stale blank-fallback marker so the
@@ -2493,46 +2495,39 @@ func (r *Reconciler) materializeVolume(ctx context.Context, provider storage.Pro
 		return err //nolint:wrapcheck // caller wraps
 	}
 
-	// Local snapshot missing. Try the cross-node fetcher; if that
-	// also doesn't pan out we fall through to a blank CreateVolume
-	// so DRBD has something to resync into.
+	// Try the cross-node fetcher for a missing local snapshot or an
+	// unfinished receive. Only a fresh restore can create a blank target.
 	if r.cfg.CrossNodeFetcher == nil {
-		// Bug 038 defense-in-depth: the per-node `@snap` materialises
-		// ASYNCHRONOUSLY (SnapshotReconciler), so a node-local restore
-		// replica reconciling a beat early sees ErrNotFound here. A
-		// blank CreateVolume would be TERMINAL — datasetExists then
-		// short-circuits the real clone forever and the Bug 397 guard
-		// SyncTargets every replica into an all-empty deadlock. REQUEUE
-		// a bounded number of times to let the local snapshot land
-		// before conceding to the blank fallback. The REST-side
-		// snapshot-readiness gate makes this window vanishingly small in
-		// practice; the budget bounds it for the residual race and for a
-		// genuinely cross-node / ship-only replica (snapshot never
-		// local), which exhausts the budget and degrades to the pre-fix
-		// DRBD-resync blank fallback below.
-		volNum := vol.GetVolumeNumber()
-		if r.bumpRestoreSnapshotMissing(rdName, volNum) <= restoreSnapshotMissingBudget {
-			return errors.Wrapf(storage.ErrNotFound,
-				"snapshot %s for %s/%d not yet materialised on this node; requeueing",
-				src, rdName, volNum)
+		if resumeReceive {
+			return err //nolint:wrapcheck // preserve the unfinished receive for a later attempt
 		}
 
-		// Budget exhausted: the snapshot is not coming locally. Bug 397:
-		// blank fallback — this replica did NOT receive the snapshot
-		// data. Mark it so resolveVolumeSeed refuses the day0 skip and
-		// DRBD SyncTargets the real restored peer.
-		r.clearRestoreSnapshotMissing(rdName, volNum)
-		r.recordRestoreBlankFallback(rdName, volNum, true)
-
-		return provider.CreateVolume(ctx, target) //nolint:wrapcheck // caller wraps
+		return r.restoreWithoutFetcher(ctx, provider, target, src)
 	}
 
-	err = r.crossNodeClone(ctx, provider, target, rdName, srcRD, snapName, vol.GetVolumeNumber())
+	err = r.crossNodeClone(ctx, provider, target, srcRD, snapName, resumeReceive)
 	if err == nil {
-		r.recordRestoreClonedHere(rdName, vol.GetVolumeNumber(), !onDisk)
+		// Resuming an incomplete receive always copies snapshot data.
+		r.recordRestoreClonedHere(rdName, vol.GetVolumeNumber(), resumeReceive || !onDisk)
 	}
 
 	return err
+}
+
+// A local snapshot can land after the restore first reconciles (Bug 038).
+// Give it a bounded number of retries before allocating a DRBD sync target.
+func (r *Reconciler) restoreWithoutFetcher(ctx context.Context, provider storage.Provider, target storage.Volume, source string) error {
+	if r.bumpRestoreSnapshotMissing(target.ResourceName, target.VolumeNumber) <= restoreSnapshotMissingBudget {
+		return errors.Wrapf(storage.ErrNotFound,
+			"snapshot %s for %s/%d not yet materialised on this node; requeueing",
+			source, target.ResourceName, target.VolumeNumber)
+	}
+
+	// This replica holds no snapshot data, so it must sync from a real copy.
+	r.clearRestoreSnapshotMissing(target.ResourceName, target.VolumeNumber)
+	r.recordRestoreBlankFallback(target.ResourceName, target.VolumeNumber, true)
+
+	return provider.CreateVolume(ctx, target) //nolint:wrapcheck // caller wraps
 }
 
 // restoreTargetOnDisk reports whether the volume a restore is about to
@@ -2635,25 +2630,29 @@ func (r *Reconciler) crossNodeClone(
 	ctx context.Context,
 	provider storage.Provider,
 	target storage.Volume,
-	rdName, srcRD, snapName string,
-	volNum int32,
+	srcRD, snapName string,
+	resumeReceive bool,
 ) error {
 	shipper, ok := provider.(storage.SnapshotShipper)
 	if !ok {
+		if resumeReceive {
+			return errors.Wrapf(storage.ErrSnapshotReceiveIncomplete, "provider %s cannot resume the receive", provider.Kind())
+		}
+
 		// Provider can't receive a shipped snapshot — blank fallback.
-		r.recordRestoreBlankFallback(rdName, volNum, true)
+		r.recordRestoreBlankFallback(target.ResourceName, target.VolumeNumber, true)
 
 		return provider.CreateVolume(ctx, target) //nolint:wrapcheck // caller wraps
 	}
 
-	body, peer, err := r.cfg.CrossNodeFetcher.Fetch(ctx, srcRD, snapName, volNum)
+	body, peer, err := r.cfg.CrossNodeFetcher.Fetch(ctx, srcRD, snapName, target.VolumeNumber)
 	if err != nil {
-		if errors.Is(err, storage.ErrNotFound) {
+		if !resumeReceive && errors.Is(err, storage.ErrNotFound) {
 			// No peer has the snapshot — DRBD resync is the last
 			// resort. Bug 397: blank fallback, this replica holds NO
 			// snapshot data, so resolveVolumeSeed must refuse the day0
 			// skip and let DRBD SyncTarget the real restored peer.
-			r.recordRestoreBlankFallback(rdName, volNum, true)
+			r.recordRestoreBlankFallback(target.ResourceName, target.VolumeNumber, true)
 
 			return provider.CreateVolume(ctx, target) //nolint:wrapcheck // caller wraps
 		}
@@ -2670,7 +2669,7 @@ func (r *Reconciler) crossNodeClone(
 
 	// Cross-node recv succeeded: this replica holds the snapshot's data.
 	// Clear any stale marker so the all-clone fast-path skip is preserved.
-	r.recordRestoreBlankFallback(rdName, volNum, false)
+	r.recordRestoreBlankFallback(target.ResourceName, target.VolumeNumber, false)
 
 	return nil
 }
