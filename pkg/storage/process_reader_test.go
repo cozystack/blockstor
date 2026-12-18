@@ -34,19 +34,19 @@ func TestProcessReaderSurfacesSenderExitError(t *testing.T) {
 		t.Skip("requires a POSIX shell")
 	}
 
-	cmd := exec.CommandContext(t.Context(), "sh", "-c", "printf partial; exit 7")
-	stdout, err := cmd.StdoutPipe()
+	const diagnostic = "sender I/O error"
+
+	stderr := diagnostic + strings.Repeat("x", maxProcessStderr) + "discarded suffix"
+	cmd := exec.CommandContext(t.Context(), "sh", "-c", `printf partial; printf '%s' "$1" >&2; exit 7`, "snapshot-sender", stderr)
+
+	reader, err := StartProcessReader(cmd)
 	if err != nil {
-		t.Fatalf("StdoutPipe: %v", err)
-	}
-	if err := cmd.Start(); err != nil {
-		t.Fatalf("Start: %v", err)
+		t.Fatalf("StartProcessReader: %v", err)
 	}
 
-	r := NewProcessReader(cmd, stdout)
-	defer r.Close()
+	defer reader.Close()
 
-	data, err := io.ReadAll(r)
+	data, err := io.ReadAll(reader)
 	if err == nil {
 		t.Fatal("expected the child's exit error, got clean EOF")
 	}
@@ -58,6 +58,10 @@ func TestProcessReaderSurfacesSenderExitError(t *testing.T) {
 	if !strings.Contains(err.Error(), "snapshot sender process failed") {
 		t.Fatalf("error %q does not identify the sender failure", err)
 	}
+
+	if !strings.Contains(err.Error(), diagnostic) || strings.Contains(err.Error(), "discarded suffix") {
+		t.Fatal("sender failure did not report the bounded stderr prefix")
+	}
 }
 
 // TestProcessReaderCleanEOFOnSuccess proves a successful child still
@@ -67,19 +71,16 @@ func TestProcessReaderCleanEOFOnSuccess(t *testing.T) {
 		t.Skip("requires a POSIX shell")
 	}
 
-	cmd := exec.CommandContext(t.Context(), "sh", "-c", "printf ok")
-	stdout, err := cmd.StdoutPipe()
+	cmd := exec.CommandContext(t.Context(), "sh", "-c", "printf ok; printf warning >&2")
+
+	reader, err := StartProcessReader(cmd)
 	if err != nil {
-		t.Fatalf("StdoutPipe: %v", err)
-	}
-	if err := cmd.Start(); err != nil {
-		t.Fatalf("Start: %v", err)
+		t.Fatalf("StartProcessReader: %v", err)
 	}
 
-	r := NewProcessReader(cmd, stdout)
-	defer r.Close()
+	defer reader.Close()
 
-	data, err := io.ReadAll(r)
+	data, err := io.ReadAll(reader)
 	if err != nil {
 		t.Fatalf("ReadAll: %v", err)
 	}

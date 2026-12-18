@@ -407,17 +407,12 @@ func (p *Provider) SendSnapshot(ctx context.Context, snap storage.Snapshot) (io.
 
 	cmd := exec.CommandContext(ctx, "zfs", argv...)
 
-	stdout, err := cmd.StdoutPipe()
+	reader, err := storage.StartProcessReader(cmd)
 	if err != nil {
-		return nil, errors.Wrapf(err, "stdout pipe %s", srcDS)
+		return nil, errors.Wrapf(err, "zfs send %s", srcDS)
 	}
 
-	err = cmd.Start()
-	if err != nil {
-		return nil, errors.Wrapf(err, "start zfs send %s", srcDS)
-	}
-
-	return storage.NewProcessReader(cmd, stdout), nil
+	return reader, nil
 }
 
 // SendSnapshotArgs returns the argv (excluding the leading "zfs"

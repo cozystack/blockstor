@@ -308,17 +308,12 @@ func (t *Thin) SendSnapshot(ctx context.Context, snap storage.Snapshot) (io.Read
 
 	cmd := exec.CommandContext(ctx, "dd", "if="+devPath, "bs=1M", "status=none") //nolint:gosec // VG / LV names come from operator-owned StoragePool CRDs
 
-	stdout, err := cmd.StdoutPipe()
+	reader, err := storage.StartProcessReader(cmd)
 	if err != nil {
-		return nil, errors.Wrapf(err, "stdout pipe %s", devPath)
+		return nil, errors.Wrapf(err, "dd snapshot %s", devPath)
 	}
 
-	err = cmd.Start()
-	if err != nil {
-		return nil, errors.Wrapf(err, "start dd %s", devPath)
-	}
-
-	return storage.NewProcessReader(cmd, stdout), nil
+	return reader, nil
 }
 
 // RecvSnapshot allocates a fresh thin LV the size of the target and
