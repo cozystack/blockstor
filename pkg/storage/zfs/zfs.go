@@ -417,7 +417,7 @@ func (p *Provider) SendSnapshot(ctx context.Context, snap storage.Snapshot) (io.
 		return nil, errors.Wrapf(err, "start zfs send %s", srcDS)
 	}
 
-	return &zfsSendReader{cmd: cmd, stdout: stdout}, nil
+	return storage.NewProcessReader(cmd, stdout), nil
 }
 
 // SendSnapshotArgs returns the argv (excluding the leading "zfs"
@@ -438,33 +438,6 @@ func (p *Provider) SendSnapshotArgs(ctx context.Context, snap storage.Snapshot) 
 	}
 
 	return []string{"send", "-p", srcDS}, nil
-}
-
-// zfsSendReader bundles the zfs-send process with its stdout pipe
-// so Close terminates both. Reading hits EOF when zfs send exits;
-// the caller still has to Close to reap the process.
-type zfsSendReader struct {
-	cmd    *exec.Cmd
-	stdout io.ReadCloser
-}
-
-// Read forwards to the underlying stdout pipe.
-func (r *zfsSendReader) Read(p []byte) (int, error) {
-	return r.stdout.Read(p) //nolint:wrapcheck // io contract preserves err shape
-}
-
-// Close kills the running zfs-send process (no-op if it already
-// exited) and reaps it.
-func (r *zfsSendReader) Close() error {
-	_ = r.stdout.Close()
-
-	if r.cmd.Process != nil {
-		_ = r.cmd.Process.Kill()
-	}
-
-	_ = r.cmd.Wait()
-
-	return nil
 }
 
 // RecvSnapshot reads the stream produced by a peer satellite's

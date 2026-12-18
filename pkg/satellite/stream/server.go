@@ -89,6 +89,23 @@ func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if volNum < 0 {
+		http.Error(w, "vol must be non-negative", http.StatusBadRequest)
+
+		return
+	}
+
+	// Provider snapshot identities are currently volume-0 only
+	// (`<rd>_00000@<snap>` / `<rd>_<snap>_00000`). Serving a non-zero
+	// volume request from that identity would silently ship the wrong
+	// volume. Reject explicitly until multi-volume snapshot shipping is
+	// implemented end to end.
+	if volNum != 0 {
+		http.Error(w, "multi-volume snapshot shipping is not implemented", http.StatusNotImplemented)
+
+		return
+	}
+
 	provider, err := s.pools.ProviderForResource(rd)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusNotFound)
@@ -107,12 +124,9 @@ func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 	body, err := shipper.SendSnapshot(r.Context(), storage.Snapshot{
 		ResourceName: rd,
 		SnapshotName: snapName,
-		// VolumeNumber is encoded in the URL but Snapshot.VolumeNumber
-		// doesn't exist on the type — provider implementations key
-		// off ResourceName + SnapshotName + (volume from layout
-		// elsewhere). Passing volNum here is reserved for future
-		// per-volume backends; the parsed value is asserted to be a
-		// valid int above.
+		// Snapshot.VolumeNumber does not exist yet; provider snapshot
+		// identities are volume-0 only. Non-zero volume requests are
+		// rejected above until multi-volume shipping is implemented.
 	})
 	if err != nil {
 		if stderrors.Is(err, storage.ErrNotFound) {
@@ -128,6 +142,14 @@ func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 
 	defer closeQuietly(body)
 
+	streamSnapshot(w, body)
+
+	// volNum is reserved for per-volume backends; today's providers
+	// key snapshots off (rd, snap) alone.
+	_ = volNum
+}
+
+func streamSnapshot(w http.ResponseWriter, body io.Reader) {
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.WriteHeader(http.StatusOK)
 
@@ -135,13 +157,14 @@ func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 	// receiver consumes via io.Copy on the response body — context
 	// cancellation on either side propagates through the underlying
 	// process (RealExec passes its context to exec.CommandContext).
-	// A late io.Copy error after headers are already on the wire
-	// can't be reported; the receiver detects a short read.
-	_, _ = io.Copy(w, body)
-
-	// volNum is reserved for per-volume backends; today's providers
-	// key snapshots off (rd, snap) alone.
-	_ = volNum
+	// Once headers are on the wire a late copy error cannot be reported
+	// as an HTTP status. Abort the response so the receiver sees a
+	// broken stream, not a cleanly terminated chunked body that could
+	// be mistaken for a complete snapshot.
+	_, err := io.Copy(w, body)
+	if err != nil {
+		panic(http.ErrAbortHandler)
+	}
 }
 
 // closeQuietly closes c, swallowing the error. Used after a copy
