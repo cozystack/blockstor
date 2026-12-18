@@ -49,6 +49,13 @@ func markClonedHere(rec *Reconciler) {
 	rec.recordRestoreClonedHere("pvc-restored", 0, true)
 }
 
+func (r *Reconciler) isRestoreBlankFallback(rdName string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	return r.restoreBlankFallback[restoreSeedKey(rdName, 0)]
+}
+
 func restoredVolume() *intent.DesiredVolume {
 	return &intent.DesiredVolume{
 		VolumeNumber:   0,
@@ -175,7 +182,7 @@ func TestRestoreBlankFallbackStaysRecorded(t *testing.T) {
 	rec.recordRestoreBlankFallback("pvc-restored", 0, true)
 	markClonedHere(rec)
 
-	if !rec.isRestoreBlankFallback("pvc-restored", 0) || rec.isRestoredFromSnapshot("pvc-restored", 0) {
+	if !rec.isRestoreBlankFallback("pvc-restored") || rec.isRestoredFromSnapshot("pvc-restored", 0) {
 		t.Error("a blank fallback read as restored from the snapshot after a later pass")
 	}
 }
@@ -255,7 +262,7 @@ func TestDeleteResourceForgetsTheRestoreRecord(t *testing.T) {
 		t.Fatalf("materializeVolume: %v", err)
 	}
 
-	if rec.isRestoreBlankFallback("pvc-restored", 0) || !rec.isRestoredFromSnapshot("pvc-restored", 0) {
+	if rec.isRestoreBlankFallback("pvc-restored") || !rec.isRestoredFromSnapshot("pvc-restored", 0) {
 		t.Error("the clone of a re-created definition still carries the deleted volume's restore record")
 	}
 }
@@ -276,7 +283,7 @@ func TestDisklessToggleForgetsTheRestoreRecord(t *testing.T) {
 		t.Fatalf("reclaimVolumesForDiskless: %v", err)
 	}
 
-	if rec.isRestoreBlankFallback("pvc-restored", 0) {
+	if rec.isRestoreBlankFallback("pvc-restored") {
 		t.Error("the deleted volume's blank fallback is still recorded")
 	}
 }
