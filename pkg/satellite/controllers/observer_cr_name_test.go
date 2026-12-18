@@ -20,6 +20,7 @@ package controllers
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
@@ -31,7 +32,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	blockstoriov1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/naming"
+	"github.com/cozystack/blockstor/pkg/store"
 	"github.com/cozystack/blockstor/pkg/store/k8s"
 )
 
@@ -182,16 +185,30 @@ func TestTheSnapshotFetcherFindsAHashedDefinitionsSnapshot(t *testing.T) {
 	rd := &blockstoriov1alpha1.ResourceDefinition{ObjectMeta: metav1.ObjectMeta{Name: naming.Key("My_Res")}}
 	k8s.SetOriginalName(&rd.ObjectMeta, "My_Res")
 
-	snap := &blockstoriov1alpha1.Snapshot{
-		ObjectMeta: metav1.ObjectMeta{Name: k8s.SnapshotCRName("My_Res", "snap-1")},
-		Spec:       blockstoriov1alpha1.SnapshotSpec{ResourceDefinitionName: rd.Name, SnapshotName: "snap-1"},
-	}
+	for label, key := range map[string]string{
+		"canonical": k8s.SnapshotCRName("My_Res", "snap-1"),
+		"pre-CEL":   k8s.Name("My_Res.snap-1"),
+	} {
+		t.Run(label, func(t *testing.T) {
+			t.Parallel()
 
-	cli := fake.NewClientBuilder().WithScheme(crNameScheme(t)).WithObjects(rd, snap).Build()
+			snap := &blockstoriov1alpha1.Snapshot{
+				ObjectMeta: metav1.ObjectMeta{Name: key},
+				Spec:       blockstoriov1alpha1.SnapshotSpec{ResourceDefinitionName: rd.Name, SnapshotName: "snap-1"},
+			}
 
-	_, _, err := (&SnapshotFetcher{Client: cli, NodeName: "n1"}).Fetch(context.Background(), rd.Name, "snap-1", 0)
-	if err == nil || !strings.Contains(err.Error(), "empty Spec.Nodes") {
-		t.Errorf("fetch = %v; want it to reach the snapshot, which names no peers", err)
+			cli := fake.NewClientBuilder().WithScheme(crNameScheme(t)).WithObjects(rd.DeepCopy(), snap).Build()
+			_, _, err := (&SnapshotFetcher{Client: cli, NodeName: "n1"}).Fetch(t.Context(), rd.Name, "snap-1", 0)
+			if err == nil || !strings.Contains(err.Error(), "empty Spec.Nodes") {
+				t.Errorf("fetch = %v; want it to reach the snapshot, which names no peers", err)
+			}
+
+			snapshots := k8s.New(cli).Snapshots()
+			err = snapshots.Create(t.Context(), &apiv1.Snapshot{ResourceName: "My_Res", Name: "snap-1"})
+			if !errors.Is(err, store.ErrAlreadyExists) {
+				t.Errorf("create duplicate = %v, want ErrAlreadyExists", err)
+			}
+		})
 	}
 }
 

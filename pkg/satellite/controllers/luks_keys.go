@@ -119,17 +119,14 @@ func (k *LUKSKeys) SnapshotCandidates(ctx context.Context, vol satellite.LUKSVol
 		return nil, errors.Wrapf(luks.ErrLUKSKeyMissing, "restore source %q is not <definition>:<snapshot>", vol.SourceSnapshot)
 	}
 
-	name, err := snapshotCRName(ctx, k.Reader, srcRD, snapName)
-	if err != nil {
-		return nil, err
-	}
-
 	var snap blockstoriov1alpha1.Snapshot
 
-	err = k.Reader.Get(ctx, client.ObjectKey{Name: name}, &snap)
+	err := readNamedSnapshot(ctx, k.Reader, srcRD, snapName, &snap)
 	if err != nil {
-		return nil, errors.Wrapf(err, "get snapshot %s for its LUKS passwords", name)
+		return nil, errors.Wrap(err, "get snapshot for its LUKS passwords")
 	}
+
+	name := snap.Name
 
 	master, err := k.masterKey(ctx)
 	if err != nil {

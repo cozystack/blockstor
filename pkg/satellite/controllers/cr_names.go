@@ -59,14 +59,15 @@ func replicaCRName(ctx context.Context, reader client.Reader, rdName, node strin
 	return k8s.ResourceCRName(rd, node), nil
 }
 
-// snapshotCRName names the Snapshot CR snap of rdName.
-func snapshotCRName(ctx context.Context, reader client.Reader, rdName, snap string) (string, error) {
+// readNamedSnapshot resolves the registered parent spelling before the
+// shared snapshot lookup, including names created before CEL admission.
+func readNamedSnapshot(ctx context.Context, reader client.Reader, rdName, snap string, out *blockstoriov1alpha1.Snapshot) error {
 	rd, err := registeredRDName(ctx, reader, rdName)
 	if err != nil {
-		return "", err
+		return err
 	}
 
-	return k8s.SnapshotCRName(rd, snap), nil
+	return errors.Wrapf(k8s.ReadSnapshot(ctx, reader, rd, snap, out), "read Snapshot %s/%s", rd, snap)
 }
 
 // registeredRDName is the spelling rdName's definition was registered
