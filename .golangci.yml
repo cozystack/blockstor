@@ -422,17 +422,6 @@ linters:
           - unconvert
           - nolintlint
         path: pkg/drbd/devnode(_test)?\.go
-      # peer_delete_sync.go contains Bug 342 v10 plumbing (per-peer
-      # forget-peer ACK annotations) that's staged on the satellite side
-      # but not yet called from the REST handler. The unused-code is
-      # intentional and reviewed; remove the exclusion when the v10
-      # wire-up lands.
-      - linters:
-          - unused
-          - funlen
-          - wrapcheck
-          - varnamelen
-        path: pkg/rest/peer_delete_sync\.go
       # kv_store.go's KV PUT body shape contains LINSTOR-wire field
       # names (override_props / delete_props / delete_namespaces) that
       # appear both in the field-name allow-list and the corresponding
