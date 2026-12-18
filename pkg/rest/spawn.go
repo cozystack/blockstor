@@ -158,14 +158,11 @@ func (s *Server) spawnCreate(w http.ResponseWriter, r *http.Request, rgName stri
 		return
 	}
 
-	err := s.Store.ResourceDefinitions().Create(r.Context(), &rd)
-	if err != nil {
-		writeStoreError(w, err)
-
+	if !s.createSpawnDefinition(w, r, &rd, rg.UUID) {
 		return
 	}
 
-	err = s.spawnVolumeDefinitions(r.Context(), rd.Name, rg, req.VolumeSizes)
+	err := s.spawnVolumeDefinitions(r.Context(), rd.Name, rg, req.VolumeSizes)
 	if err != nil {
 		rollbackSpawn(r.Context(), s.Store, rd.Name)
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -215,6 +212,35 @@ func (s *Server) spawnCreate(w http.ResponseWriter, r *http.Request, rgName stri
 		RetCode: maskInfo,
 		Message: "resource definition spawned: " + rd.Name,
 	}}, notReady...))
+}
+
+// The group delete checks for children after its write. Check the original
+// parent after this write as well, so a group that was deleted before the
+// definition became visible cannot leave a stranded definition behind.
+func (s *Server) createSpawnDefinition(w http.ResponseWriter, r *http.Request, rd *apiv1.ResourceDefinition, groupUUID string) bool {
+	ctx := r.Context()
+
+	err := s.Store.ResourceDefinitions().Create(ctx, rd)
+	if err != nil {
+		writeStoreError(w, err)
+
+		return false
+	}
+
+	current, err := s.Store.ResourceGroups().GetUncached(ctx, rd.ResourceGroupName)
+	if err == nil && (groupUUID == "" || current.UUID == groupUUID) {
+		return true
+	}
+
+	rollbackSpawn(ctx, s.Store, rd.Name)
+
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		writeStoreError(w, err)
+	} else {
+		writeError(w, http.StatusNotFound, "resource group '"+rd.ResourceGroupName+"' was deleted during spawn; retry with an existing group")
+	}
+
+	return false
 }
 
 // refuseSpawnBeyondPeerSlots answers a spawn whose placement the peer

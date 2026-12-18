@@ -155,6 +155,8 @@ type StoragePoolStore interface {
 type ResourceGroupStore interface {
 	List(ctx context.Context) ([]apiv1.ResourceGroup, error)
 	Get(ctx context.Context, name string) (apiv1.ResourceGroup, error)
+	// GetUncached checks the current group identity independently of informer lag.
+	GetUncached(ctx context.Context, name string) (apiv1.ResourceGroup, error)
 	Create(ctx context.Context, rg *apiv1.ResourceGroup) error
 	Update(ctx context.Context, rg *apiv1.ResourceGroup) error
 	Delete(ctx context.Context, name string) error

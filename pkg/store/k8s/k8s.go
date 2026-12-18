@@ -95,7 +95,7 @@ func NewWithAPIReader(c ctrlclient.Client, apiReader ctrlclient.Reader) *Store {
 	s := &Store{c: c}
 	s.nodes = &nodes{c: c, apiReader: apiReader}
 	s.storagePools = &storagePools{c: c, apiReader: apiReader}
-	s.resourceGroups = &resourceGroups{c: c}
+	s.resourceGroups = &resourceGroups{c: c, apiReader: apiReader}
 	rs := &resources{c: c, apiReader: apiReader}
 	s.resourceDefinitions = &resourceDefinitions{c: c, apiReader: apiReader, replicas: rs}
 	rs.rds = s.resourceDefinitions
