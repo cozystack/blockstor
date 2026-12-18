@@ -404,6 +404,67 @@ func TestRenderMultiPathConnection(t *testing.T) {
 	}
 }
 
+func TestBuildRendersIPv6Addresses(t *testing.T) {
+	t.Parallel()
+
+	resource := drbd.Resource{
+		Name: "pvc-ipv6",
+		Hosts: []drbd.Host{
+			{NodeName: "n1", Address: "2001:db8::1", Port: 7000, NodeID: 0, IsLocal: true},
+			{NodeName: "n2", Address: "[2001:db8::2]", Port: 7001, NodeID: 1},
+		},
+	}
+	for _, tc := range []struct {
+		name        string
+		connections []drbd.ResourceConnection
+		want        []string
+	}{
+		{
+			name: "default path",
+			want: []string{
+				"host n1 address ipv6 [2001:db8::1]:7000;",
+				"host n2 address ipv6 [2001:db8::2]:7001;",
+			},
+		},
+		{
+			name: "explicit paths",
+			connections: []drbd.ResourceConnection{{
+				NodeA: "n1", NodeB: "n2",
+				Paths: []drbd.ResourcePath{
+					{Name: "first", AddressA: "2001:db8:1::1", AddressB: "2001:db8:1::2"},
+					{Name: "second", AddressA: "2001:db8:2::1", AddressB: "2001:db8:2::2"},
+				},
+			}},
+			want: []string{
+				"host n1 address ipv6 [2001:db8:1::1]:7000;",
+				"host n2 address ipv6 [2001:db8:1::2]:7001;",
+				"host n1 address ipv6 [2001:db8:2::1]:7000;",
+				"host n2 address ipv6 [2001:db8:2::2]:7001;",
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			withConnections := resource
+			withConnections.Connections = tc.connections
+			got, err := drbd.Build(withConnections)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			for _, want := range append(tc.want,
+				"on n1 {\n    address ipv6 [2001:db8::1]:7000;",
+				"on n2 {\n    address ipv6 [2001:db8::2]:7001;",
+			) {
+				if !strings.Contains(got, want) {
+					t.Errorf("missing %q in:\n%s", want, got)
+				}
+			}
+		})
+	}
+}
+
 // TestMultiPathDefaultPathCoexistence pins scenario 3.8 (UG9 §"How
 // adding a new DRBD path affects the default path", lines 2233-2255):
 // when a resource-connection carries one or more explicit `path { … }`

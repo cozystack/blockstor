@@ -573,7 +573,7 @@ func TestPeerAddressPrefersKubeInternalNIC(t *testing.T) {
 // satellite pod IP, which under CNI networking is a pod-CIDR address
 // that doesn't route cross-node).
 //
-// Three cases pin the contract on the dispatcher side:
+// The dispatcher cases pin host address selection and endpoint parsing:
 //
 //   - hostNetwork true, host IP published under `k8s-internal`:
 //     dispatcher picks the host IP regardless of any leftover
@@ -616,6 +616,7 @@ func TestHostNetworkSatelliteUsesNodeIPNotPodIP(t *testing.T) {
 	cases := []struct {
 		name        string
 		n2Ifaces    []blockstoriov1alpha1.NodeNetInterface
+		n2Endpoint  string
 		wantPeerAdr string
 		comment     string
 	}{
@@ -653,6 +654,24 @@ func TestHostNetworkSatelliteUsesNodeIPNotPodIP(t *testing.T) {
 			},
 			wantPeerAdr: n2PodIP,
 			comment:     "pre-switch (container network) carries pod-CIDR through",
+		},
+		{
+			name:        "bare-ipv6-interface",
+			n2Ifaces:    []blockstoriov1alpha1.NodeNetInterface{{Name: "default", Address: "2001:db8::2"}},
+			wantPeerAdr: "2001:db8::2",
+			comment:     "a bare IPv6 interface address has no port to strip",
+		},
+		{
+			name:        "ipv6-endpoint-with-port",
+			n2Endpoint:  "[2001:db8::2]:7000",
+			wantPeerAdr: "2001:db8::2",
+			comment:     "an IPv6 endpoint supplies only its host to DRBD",
+		},
+		{
+			name:        "ipv4-endpoint-with-port",
+			n2Endpoint:  n2HostIP + ":7000",
+			wantPeerAdr: n2HostIP,
+			comment:     "an IPv4 endpoint still supplies only its host",
 		},
 	}
 
@@ -700,8 +719,9 @@ func TestHostNetworkSatelliteUsesNodeIPNotPodIP(t *testing.T) {
 				{
 					ObjectMeta: metav1.ObjectMeta{Name: "n2"},
 					Spec: blockstoriov1alpha1.NodeSpec{
-						Type:          "Satellite",
-						NetInterfaces: tc.n2Ifaces,
+						Type:              "Satellite",
+						NetInterfaces:     tc.n2Ifaces,
+						SatelliteEndpoint: tc.n2Endpoint,
 					},
 				},
 			}

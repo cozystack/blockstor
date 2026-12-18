@@ -153,8 +153,7 @@ type Host struct {
 	// header drbd uses for routing.
 	NodeName string
 
-	// Address is the IP address drbd binds to. We don't currently
-	// support IPv6 with a different syntax — that lands when needed.
+	// Address is the IPv4 or IPv6 address DRBD binds to.
 	Address string
 
 	// Port is the TCP port for replication; identical across all
@@ -561,9 +560,17 @@ func writeNamedBlock(b *strings.Builder, name string, opts map[string]string) {
 // path is reported as `none`.
 const peerDiskPlaceholder = "/dev/drbd/this/is/not/used"
 
+func formatDRBDAddress(address string, port int) string {
+	if strings.Contains(address, ":") {
+		return fmt.Sprintf("ipv6 [%s]:%d", strings.Trim(address, "[]"), port)
+	}
+
+	return fmt.Sprintf("%s:%d", address, port)
+}
+
 func writeOnBlock(b *strings.Builder, host *Host, vols []Volume) {
 	fmt.Fprintf(b, "  on %s {\n", host.NodeName)
-	fmt.Fprintf(b, "    address %s:%d;\n", host.Address, host.Port)
+	fmt.Fprintf(b, "    address %s;\n", formatDRBDAddress(host.Address, host.Port))
 	fmt.Fprintf(b, "    node-id %d;\n", host.NodeID)
 
 	for _, vol := range vols {
@@ -661,8 +668,8 @@ func writeOneConnection(b *strings.Builder, hostA, hostB *Host, conns []Resource
 	if paths := conn.Paths; len(paths) > 0 {
 		writePathBlocks(b, hostA, hostB, paths)
 	} else {
-		fmt.Fprintf(b, "    host %s address %s:%d;\n", hostA.NodeName, hostA.Address, hostA.Port)
-		fmt.Fprintf(b, "    host %s address %s:%d;\n", hostB.NodeName, hostB.Address, hostB.Port)
+		fmt.Fprintf(b, "    host %s address %s;\n", hostA.NodeName, formatDRBDAddress(hostA.Address, hostA.Port))
+		fmt.Fprintf(b, "    host %s address %s;\n", hostB.NodeName, formatDRBDAddress(hostB.Address, hostB.Port))
 	}
 
 	if len(conn.Net) > 0 {
@@ -738,8 +745,8 @@ func swapPathSides(paths []ResourcePath) []ResourcePath {
 func writePathBlocks(b *strings.Builder, hostA, hostB *Host, paths []ResourcePath) {
 	for _, p := range paths {
 		b.WriteString("    path {\n")
-		fmt.Fprintf(b, "      host %s address %s:%d;\n", hostA.NodeName, p.AddressA, hostA.Port)
-		fmt.Fprintf(b, "      host %s address %s:%d;\n", hostB.NodeName, p.AddressB, hostB.Port)
+		fmt.Fprintf(b, "      host %s address %s;\n", hostA.NodeName, formatDRBDAddress(p.AddressA, hostA.Port))
+		fmt.Fprintf(b, "      host %s address %s;\n", hostB.NodeName, formatDRBDAddress(p.AddressB, hostB.Port))
 		b.WriteString("    }\n")
 	}
 }
