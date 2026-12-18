@@ -33,7 +33,7 @@ import (
 // the resource → pool mapping, CreateSnapshot dispatches `lvcreate -s`.
 func TestCreateSnapshotDispatchesToProvider(t *testing.T) {
 	fx := storage.NewFakeExec()
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-1_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-1_00000",
 		storage.FakeResponse{Stdout: []byte("")})
 
 	thin := lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "tp"}, fx)
@@ -65,7 +65,7 @@ func TestCreateSnapshotDispatchesToProvider(t *testing.T) {
 		t.Fatalf("expected ok; got %s", resp.GetMessage())
 	}
 
-	want := "lvcreate --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --snapshot --name pvc-1_snap-1_00000 vg/pvc-1_00000"
+	want := "lvcreate --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --snapshot --name pvc-1_snap-1_00000 vg/pvc-1_00000"
 	if !slices.Contains(fx.CommandLines(), want) {
 		t.Errorf("expected %q; got %v", want, fx.CommandLines())
 	}
@@ -101,11 +101,11 @@ func TestCreateSnapshotUnknownResource(t *testing.T) {
 // pool mapping.
 func TestDeleteSnapshotDispatchesToProvider(t *testing.T) {
 	fx := storage.NewFakeExec()
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-1_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-1_00000",
 		storage.FakeResponse{Stdout: []byte("")})
 	// Bug 212 added an `lvExists` pre-check before lvremove. Stub it
 	// so the snapshot is reported as present and lvremove still fires.
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-1_snap-1_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-1_snap-1_00000",
 		storage.FakeResponse{Stdout: []byte("pvc-1_snap-1_00000\n")})
 
 	thin := lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "tp"}, fx)
@@ -137,7 +137,7 @@ func TestDeleteSnapshotDispatchesToProvider(t *testing.T) {
 		t.Errorf("expected ok; got %s", resp.GetMessage())
 	}
 
-	want := "lvremove --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --force vg/pvc-1_snap-1_00000"
+	want := "lvremove --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --force vg/pvc-1_snap-1_00000"
 	if !slices.Contains(fx.CommandLines(), want) {
 		t.Errorf("expected %q; got %v", want, fx.CommandLines())
 	}
@@ -156,10 +156,10 @@ func TestDeleteSnapshotDispatchesToProvider(t *testing.T) {
 func TestCreateSnapshotProviderErrorReturnsOkFalse(t *testing.T) {
 	fx := storage.NewFakeExec()
 	// Apply path: lvs returns empty so CreateVolume runs.
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-1_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-1_00000",
 		storage.FakeResponse{Stdout: []byte("")})
 	// Snapshot path: lvcreate -s fails.
-	fx.Expect("lvcreate --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --snapshot --name pvc-1_snap-fail_00000 vg/pvc-1_00000",
+	fx.Expect("lvcreate --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --snapshot --name pvc-1_snap-fail_00000 vg/pvc-1_00000",
 		storage.FakeResponse{Err: errSnapshotProviderFailed})
 
 	thin := lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "tp"}, fx)
@@ -200,15 +200,15 @@ func TestCreateSnapshotProviderErrorReturnsOkFalse(t *testing.T) {
 // TestCreateSnapshotProviderErrorReturnsOkFalse for the delete path.
 func TestDeleteSnapshotProviderErrorReturnsOkFalse(t *testing.T) {
 	fx := storage.NewFakeExec()
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-1_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-1_00000",
 		storage.FakeResponse{Stdout: []byte("")})
 	// Bug 212: pre-check must report the snapshot LV as present so we
 	// reach the failing lvremove; otherwise the idempotent fold turns
 	// the call into a no-op and the test no longer exercises the
 	// fail-then-Ok=false path.
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-1_snap-fail_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-1_snap-fail_00000",
 		storage.FakeResponse{Stdout: []byte("pvc-1_snap-fail_00000\n")})
-	fx.Expect("lvremove --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --force vg/pvc-1_snap-fail_00000",
+	fx.Expect("lvremove --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --force vg/pvc-1_snap-fail_00000",
 		storage.FakeResponse{Err: errSnapshotProviderFailed})
 
 	thin := lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "tp"}, fx)

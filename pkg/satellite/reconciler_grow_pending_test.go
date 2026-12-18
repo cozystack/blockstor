@@ -65,9 +65,9 @@ func newGrowFixture(t *testing.T, lvKib, appliedKib int64) *growFixture {
 
 	gf := &growFixture{fx: storage.NewFakeExec(), appliedKib: appliedKib}
 
-	gf.fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/"+growPendingRD+"_00000",
+	gf.fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/"+growPendingRD+"_00000",
 		storage.FakeResponse{Stdout: []byte(growPendingRD + "_00000\n")})
-	gf.fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/"+growPendingRD+"_00000",
+	gf.fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/"+growPendingRD+"_00000",
 		storage.FakeResponse{Stdout: []byte("/dev/vg/" + growPendingRD + "_00000|" + strconv.FormatInt(lvKib, 10) + "\n")})
 
 	thin := lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "tp"}, gf.fx)
@@ -164,7 +164,7 @@ func TestApplyGrowsBackingThatHeldOnlyTheNetSize(t *testing.T) {
 
 	lines, _ := gf.pass(t)
 
-	want := "lvextend --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } activation { udev_sync=0 udev_rules=0 } --size " +
+	want := "lvextend --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } activation { udev_sync=0 udev_rules=0 } --size " +
 		strconv.FormatInt(growGrossKib(), 10) + "k vg/" + growPendingRD + "_00000"
 	if got := linesWithPrefix(lines, "lvextend "); !slices.Equal(got, []string{want}) {
 		t.Fatalf("lvextend calls: %v, want %q", got, want)

@@ -54,7 +54,7 @@ const lsblkCmdLine = "lsblk -Pb -o NAME,KNAME,PKNAME,MAJ:MIN,SIZE,FSTYPE,TYPE,MO
 // is built by `lvm.Args(...)` — pinning the literal here keeps the
 // test independent of accidental refactors that would otherwise
 // only fail at runtime.
-const pvsCmdLine = "pvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o pv_name"
+const pvsCmdLine = "pvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o pv_name"
 
 // lsblkRow returns the canonical `KEY="value" KEY="value" ...` line
 // the lsblk parser expects, for one fake device. Keeps the test
