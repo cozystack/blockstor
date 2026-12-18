@@ -424,6 +424,7 @@ func (s *Server) handleNodesList(w http.ResponseWriter, r *http.Request) {
 	filtered := make([]apiv1.Node, 0, len(nodes))
 
 	for i := range nodes {
+		setDefaultCSIHostname(&nodes[i])
 		redactSensitiveProps(nodes[i].Props)
 
 		if matchAnyName(nameFilter, nodes[i].Name) && matchProps(propFilter, nodes[i].Props) {
@@ -451,9 +452,27 @@ func (s *Server) handleNodeGet(w http.ResponseWriter, r *http.Request) {
 	// Bug 183: scrub the per-Node Props bag at the REST boundary.
 	// The Get() return is a value copy so the in-place redaction is
 	// local to this response — store cache stays un-redacted.
+	setDefaultCSIHostname(&n)
 	redactSensitiveProps(n.Props)
 
 	writeJSON(w, http.StatusOK, n)
+}
+
+// LINSTOR CSI registers this topology key even when no extra topology
+// properties were configured. Piraeus compares the node's topology keys
+// with that registration before deciding whether to recreate its CSI pod.
+const csiHostnameProperty = "Aux/topology/linbit.com/hostname"
+
+func setDefaultCSIHostname(node *apiv1.Node) {
+	if _, configured := node.Props[csiHostnameProperty]; configured {
+		return
+	}
+
+	if node.Props == nil {
+		node.Props = make(map[string]string)
+	}
+
+	node.Props[csiHostnameProperty] = node.Name
 }
 
 // handleNodeInfo serves `GET /v1/nodes/{node}/info`. Scenario 4.W08:
