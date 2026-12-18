@@ -21,6 +21,7 @@ package storage
 import (
 	"io"
 	"os/exec"
+	"strings"
 	"sync"
 
 	"github.com/cockroachdb/errors"
@@ -35,14 +36,31 @@ import (
 type ProcessReader struct {
 	cmd    *exec.Cmd
 	stdout io.ReadCloser
+	stderr processStderr
 
 	once    sync.Once
 	waitErr error
 }
 
-// NewProcessReader wraps a started command and its stdout pipe.
-func NewProcessReader(cmd *exec.Cmd, stdout io.ReadCloser) *ProcessReader {
-	return &ProcessReader{cmd: cmd, stdout: stdout}
+// StartProcessReader starts cmd, streams its stdout and captures bounded
+// diagnostics from stderr for commands without a stderr writer.
+func StartProcessReader(cmd *exec.Cmd) (*ProcessReader, error) {
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, errors.Wrap(err, "open snapshot sender stdout")
+	}
+
+	reader := &ProcessReader{cmd: cmd, stdout: stdout}
+	if cmd.Stderr == nil {
+		cmd.Stderr = &reader.stderr
+	}
+
+	err = cmd.Start()
+	if err != nil {
+		return nil, errors.Wrap(err, "start snapshot sender process")
+	}
+
+	return reader, nil
 }
 
 // Read forwards stdout. On EOF it reaps the child and returns the child's
@@ -54,6 +72,11 @@ func (r *ProcessReader) Read(p []byte) (int, error) {
 		r.wait()
 
 		if r.waitErr != nil {
+			message := strings.TrimSpace(string(r.stderr.data[:r.stderr.used]))
+			if message != "" {
+				return n, errors.Wrapf(r.waitErr, "snapshot sender process failed: %s", message)
+			}
+
 			return n, errors.Wrap(r.waitErr, "snapshot sender process failed")
 		}
 	}
@@ -79,4 +102,18 @@ func (r *ProcessReader) wait() {
 	r.once.Do(func() {
 		r.waitErr = r.cmd.Wait()
 	})
+}
+
+const maxProcessStderr = 4096
+
+// processStderr drains all writes and retains only the prefix.
+type processStderr struct {
+	data [maxProcessStderr]byte
+	used int
+}
+
+func (s *processStderr) Write(p []byte) (int, error) {
+	s.used += copy(s.data[s.used:], p)
+
+	return len(p), nil
 }
