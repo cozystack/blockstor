@@ -124,6 +124,8 @@ func WriteReport(w io.Writer, res *Result) error {
 		fmt.Fprintf(&buf, "warning: %s\n", warning)
 	}
 
+	writeOrphanSnapshots(&buf, res.orphanSnapshots)
+
 	_, err := w.Write(buf.Bytes())
 	if err != nil {
 		return fmt.Errorf("write report: %w", err)

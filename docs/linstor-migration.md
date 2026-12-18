@@ -86,6 +86,8 @@ Peer authentication is carried as LINSTOR ran it. LINSTOR 1.33 writes `cram-hmac
    # every migrated Snapshot's <zpool>/<rd>_00000@<snap> must appear here
    ```
 
+   The report's **orphan snapshots** section lists successful snapshots that Blockstor skips because their parent definitions have no live volumes. It shows the recorded nodes and ZFS snapshot paths when the dump can identify them. Check each node with `zfs list -t snapshot -o name,used,refer` to confirm the path and see how much space it uses. Verify that the snapshot is no longer needed, including any Kubernetes VolumeSnapshotContent, clones and holds. Remove unneeded snapshots through LINSTOR before the final dump and regenerate the manifests. After cutover, storage cleanup for these snapshots is manual. Verify the exact snapshot and its dependencies on the owning node before removing it.
+
 6. **Rehearse on staging first.** Do a full dry-run adoption of a COPY of the pools (or a representative subset) on a non-production cluster: apply the manifests, confirm every StoragePool registers a provider (no `provider requires … in props` errors in the satellite log), every Resource reaches `UpToDate` with `out-of-sync=0` (adopted, not resynced), and no new empty zvols appear. Only after a clean staging rehearsal proceed to production.
 
 7. **Have the LINSTOR master passphrase at hand, and keep the passphrase Secret.** LINSTOR gives each LUKS replica a password of its own and keeps it in its database, encrypted under its master key; the master passphrase, the value of `MASTER_PASSPHRASE` in the Secret piraeus reads (`linstorPassphraseSecret`), opens that key. The converter needs the passphrase in a file, byte for byte, with no newline the Secret does not have:
