@@ -37,6 +37,9 @@ var (
 	// ErrNotFound — the named volume/snapshot/pool does not exist on
 	// this node.
 	ErrNotFound = errors.New("storage object not found")
+	// ErrSnapshotReceiveIncomplete asks the caller to resume a prior
+	// snapshot transfer before exposing the existing target.
+	ErrSnapshotReceiveIncomplete = errors.New("snapshot receive is incomplete")
 	// ErrAlreadyExists — Create called on an object that already exists.
 	ErrAlreadyExists = errors.New("storage object already exists")
 	// ErrTerminal — the provider has determined the operation cannot
