@@ -1173,7 +1173,7 @@ func (r *SnapshotReconciler) reportTake(
 	ctx context.Context, snap *blockstoriov1alpha1.Snapshot, verdict takeOutcome, taken takenCopy,
 ) error {
 	if verdict == takeOK {
-		return r.stampSnapshotPerNodeReady(ctx, snap, taken.createdAt, taken.pool)
+		return r.stampSnapshotPerNodeReady(ctx, snap, taken)
 	}
 
 	return r.stampSnapshotPerNodeFailed(ctx, snap)
