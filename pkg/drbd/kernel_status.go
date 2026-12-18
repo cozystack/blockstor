@@ -100,27 +100,12 @@ func (b *yesNo) UnmarshalJSON(raw []byte) error {
 // reads it on every pass and again while it holds a resource, so a
 // wedged dump would otherwise stop the loop and that resource's applies.
 func (a *Adm) KernelStatus(ctx context.Context) ([]KernelResource, error) {
-	out, err := a.status(ctx, "--json")
-	if err != nil {
-		if isResourceNotLoadedErr(err, out) {
-			return nil, nil
-		}
+	return a.kernelStatus(ctx, "--json")
+}
 
-		return nil, errors.Wrap(err, "drbdsetup status --json")
-	}
-
-	var resources []KernelResource
-
-	if len(bytes.TrimSpace(out)) == 0 {
-		return nil, nil
-	}
-
-	err = json.Unmarshal(out, &resources)
-	if err != nil {
-		return nil, errors.Wrap(err, "parse drbdsetup status --json")
-	}
-
-	return resources, nil
+// KernelResourceStatus reads the same kernel view, scoped to one resource.
+func (a *Adm) KernelResourceStatus(ctx context.Context, name string) ([]KernelResource, error) {
+	return a.kernelStatus(ctx, name, "--json")
 }
 
 // DisconnectPeer drops this node's connection to peer for resource,
@@ -404,4 +389,28 @@ func (r *KernelResource) peerUpToDateExcept(volume int32, skip string) bool {
 // unused reports whether no local volume of the resource is open.
 func (r *KernelResource) unused() bool {
 	return !slices.ContainsFunc(r.Devices, func(d KernelDevice) bool { return bool(d.Open) })
+}
+
+func (a *Adm) kernelStatus(ctx context.Context, args ...string) ([]KernelResource, error) {
+	out, err := a.status(ctx, args...)
+	if err != nil {
+		if isResourceNotLoadedErr(err, out) {
+			return nil, nil
+		}
+
+		return nil, errors.Wrap(err, "drbdsetup status --json")
+	}
+
+	var resources []KernelResource
+
+	if len(bytes.TrimSpace(out)) == 0 {
+		return nil, nil
+	}
+
+	err = json.Unmarshal(out, &resources)
+	if err != nil {
+		return nil, errors.Wrap(err, "parse drbdsetup status --json")
+	}
+
+	return resources, nil
 }

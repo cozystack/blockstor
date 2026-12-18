@@ -24,7 +24,11 @@ import (
 
 	"github.com/cockroachdb/errors"
 
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	blockstoriov1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	"github.com/cozystack/blockstor/pkg/drbd"
+	"github.com/cozystack/blockstor/pkg/storage"
 )
 
 const (
@@ -110,5 +114,48 @@ func TestObserverPublishesTheDeviceSizeAfterAResize(t *testing.T) {
 
 	if got := getStatusReplica(t, cli, name).Volumes[0].DeviceSizeKib; got != sizeTestGrown {
 		t.Fatalf("published deviceSizeKib %d once sysfs cannot read the minor, want the last %d", got, sizeTestGrown)
+	}
+}
+
+// An online-added device can be missing from events2 while the existing
+// device and the resource remain visible. Rediscover only the missing state.
+func TestObserverResyncFillsMissingDiskState(t *testing.T) {
+	cli := startStatusEnvtest(t)
+	name := createStatusReplica(t, cli)
+	ctx := t.Context()
+
+	var replica blockstoriov1alpha1.Resource
+	if err := cli.Get(ctx, client.ObjectKey{Name: name}, &replica); err != nil {
+		t.Fatalf("read replica: %v", err)
+	}
+
+	replica.Annotations = map[string]string{blockstoriov1alpha1.ResourceAnnotationVolumeNumbers: "0,1"}
+	if err := cli.Update(ctx, &replica); err != nil {
+		t.Fatalf("declare two applied volumes: %v", err)
+	}
+
+	exec := statusTestExec()
+	exec.ExpectSequence("drbdsetup status "+statusTestRD+" --json",
+		storage.FakeResponse{Stdout: []byte(`[{"name":"` + statusTestRD + `","devices":[{"volume":0,"disk-state":"Inconsistent"},{"volume":1,"disk-state":"Inconsistent"}]}]`)},
+		storage.FakeResponse{Stdout: []byte(`[{"name":"` + statusTestRD + `","devices":[{"volume":0,"disk-state":"Inconsistent"},{"volume":1,"disk-state":"UpToDate"}]}]`)},
+	)
+	observer := &ObserverRunnable{Client: cli, Exec: exec, NodeName: statusTestNode}
+	observer.handleObservation(ctx, drbd.NewAdm(exec), deviceUpToDate())
+	observer.resyncOnce(ctx)
+	observer.resyncOnce(ctx)
+
+	got := getStatusReplica(t, cli, name)
+	for _, number := range []int32{0, 1} {
+		var state string
+
+		for _, volume := range got.Volumes {
+			if volume.VolumeNumber == number {
+				state = volume.DiskState
+			}
+		}
+
+		if state != "UpToDate" {
+			t.Errorf("volume %d disk state = %q, want UpToDate", number, state)
+		}
 	}
 }
