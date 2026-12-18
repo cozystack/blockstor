@@ -169,6 +169,10 @@ func poolMissingReport(node, pool string) apiv1.APICallRc {
 }
 
 // Create inserts a new pool. Conflict on (node, name).
+func (s *inMemoryStoragePools) GetUncached(ctx context.Context, node, pool string) (apiv1.StoragePool, error) {
+	return s.Get(ctx, node, pool)
+}
+
 func (s *inMemoryStoragePools) Create(_ context.Context, sp *apiv1.StoragePool) error {
 	if sp == nil {
 		return errors.New("nil StoragePool")

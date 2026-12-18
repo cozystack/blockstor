@@ -21,6 +21,7 @@ package placer_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -2888,6 +2889,37 @@ func TestPlaceWeightedScoringMinRscCount(t *testing.T) {
 	}
 }
 
+// stalePoolHealthStore simulates an informer that has not seen PoolMissing.
+type stalePoolHealthStore struct {
+	store.Store
+}
+
+func (s stalePoolHealthStore) StoragePools() store.StoragePoolStore {
+	return stalePoolHealthList{StoragePoolStore: s.Store.StoragePools()}
+}
+
+type stalePoolHealthList struct {
+	store.StoragePoolStore
+}
+
+func (s stalePoolHealthList) List(ctx context.Context) ([]apiv1.StoragePool, error) {
+	pools, err := s.StoragePoolStore.List(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list cached pools: %w", err)
+	}
+
+	for i := range pools {
+		if pools[i].PoolMissing {
+			pools[i].PoolMissing = false
+			pools[i].FreeCapacity = 2000
+			pools[i].TotalCapacity = 2000
+			pools[i].Reports = nil
+		}
+	}
+
+	return pools, nil
+}
+
 // TestPlaceSkipsPoolMissing pins Bug 50 placer behaviour: a pool
 // the satellite has flagged with PoolMissing=true MUST NOT receive
 // a replica. With 3 nodes — one of them flagged as missing —
@@ -2906,7 +2938,7 @@ func TestPlaceSkipsPoolMissing(t *testing.T) {
 	st := store.NewInMemory()
 	ctx := t.Context()
 
-	for _, name := range []string{"n1", "n2", "n3-missing"} {
+	for _, name := range []string{"n1", "n2", "n0-missing"} {
 		if err := st.Nodes().Create(ctx, &apiv1.Node{Name: name, Type: apiv1.NodeTypeSatellite}); err != nil {
 			t.Fatalf("seed node %s: %v", name, err)
 		}
@@ -2925,7 +2957,7 @@ func TestPlaceSkipsPoolMissing(t *testing.T) {
 	}
 
 	if err := st.StoragePools().Create(ctx, &apiv1.StoragePool{
-		NodeName:        "n3-missing",
+		NodeName:        "n0-missing",
 		StoragePoolName: "pool",
 		ProviderKind:    apiv1.StoragePoolKindLVMThin,
 		FreeCapacity:    0,
@@ -2935,7 +2967,7 @@ func TestPlaceSkipsPoolMissing(t *testing.T) {
 		t.Fatalf("seed missing pool: %v", err)
 	}
 
-	placed, want, err := placer.New(st).Place(ctx, "pvc-1",
+	placed, want, err := placer.New(stalePoolHealthStore{Store: st}).Place(ctx, "pvc-1",
 		&apiv1.AutoSelectFilter{PlaceCount: 2})
 	if err != nil {
 		t.Fatalf("Place: %v", err)
@@ -2947,7 +2979,7 @@ func TestPlaceSkipsPoolMissing(t *testing.T) {
 
 	got, _ := st.Resources().ListByDefinition(ctx, "pvc-1")
 	for _, r := range got {
-		if r.NodeName == "n3-missing" {
+		if r.NodeName == "n0-missing" {
 			t.Errorf("missing-pool node received a replica: %+v", r)
 		}
 	}

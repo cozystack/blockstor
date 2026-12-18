@@ -127,6 +127,13 @@ func settledGroupStore(tb testing.TB, definitions int, short bool) (store.Store,
 		if err := seed.Nodes().SetConnectionStatus(ctx, n, apiv1.NodeTypeOnline); err != nil {
 			tb.Fatalf("set node %q online: %v", n, err)
 		}
+
+		if short {
+			pool := apiv1.StoragePool{NodeName: n, StoragePoolName: "pool", ProviderKind: apiv1.StoragePoolKindLVMThin}
+			if err := seed.StoragePools().Create(ctx, &pool); err != nil {
+				tb.Fatalf("seed pool on node %q: %v", n, err)
+			}
+		}
 	}
 
 	if err := seed.ResourceGroups().Create(ctx, &apiv1.ResourceGroup{
@@ -229,15 +236,20 @@ func TestScheduledRebalanceStillConfirmsADefinitionItPlacesOn(t *testing.T) {
 
 	scheduledPass(t, st)
 
-	gets, _ := reads.counts()
-	if gets == 0 {
-		t.Fatal("the short definition was not read past the cache before the placer ran")
+	confirmedDefinition, confirmedPool := false, false
+	for _, get := range reads.gets {
+		switch get {
+		case "*v1alpha1.ResourceDefinition pvc-short":
+			confirmedDefinition = true
+		case "*v1alpha1.StoragePool pool.n3":
+			confirmedPool = true
+		default:
+			t.Errorf("unexpected uncached read during placement: %s", get)
+		}
 	}
 
-	for _, get := range reads.gets {
-		if get != "*v1alpha1.ResourceDefinition pvc-short" {
-			t.Errorf("uncached read of something other than the short definition: %s", get)
-		}
+	if !confirmedDefinition || !confirmedPool {
+		t.Errorf("want fresh reads of the short definition and the selected pool, got %v", reads.gets)
 	}
 
 	for _, list := range reads.lists {

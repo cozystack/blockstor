@@ -160,25 +160,11 @@ func (s *storagePools) ListByNode(ctx context.Context, node string) ([]apiv1.Sto
 // with Spec.NodeName=worker-3 + Spec.PoolName=zfs-thin) are reachable.
 // See Bug 55.
 func (s *storagePools) Get(ctx context.Context, node, pool string) (apiv1.StoragePool, error) {
-	name, err := s.resolveCRDName(ctx, node, pool)
-	if err != nil {
-		return apiv1.StoragePool{}, err
-	}
+	return s.getThrough(ctx, s.c, node, pool)
+}
 
-	var crd crdv1alpha1.StoragePool
-
-	err = s.c.Get(ctx, types.NamespacedName{Name: name}, &crd)
-	if err != nil {
-		if apierrors.IsNotFound(err) {
-			// Race: matched in resolveCRDName, deleted before
-			// we re-fetched. Treat as not-found.
-			return apiv1.StoragePool{}, errors.Wrapf(store.ErrNotFound, "storage pool %q on node %q", pool, node)
-		}
-
-		return apiv1.StoragePool{}, errors.Wrapf(err, "get StoragePool %s/%s", node, pool)
-	}
-
-	return crdToWireStoragePool(&crd), nil
+func (s *storagePools) GetUncached(ctx context.Context, node, pool string) (apiv1.StoragePool, error) {
+	return s.getThrough(ctx, s.nodeScopedReader(), node, pool)
 }
 
 // Create persists a new StoragePool CRD.
@@ -563,6 +549,32 @@ func (s *storagePools) listByNodeExhaustively(ctx context.Context, node string) 
 	})
 
 	return out, nil
+}
+
+func (s *storagePools) getThrough(ctx context.Context, reader ctrlclient.Reader, node, pool string) (apiv1.StoragePool, error) {
+	name, err := s.resolveCRDName(ctx, node, pool)
+	if err != nil {
+		return apiv1.StoragePool{}, err
+	}
+
+	var crd crdv1alpha1.StoragePool
+
+	err = reader.Get(ctx, types.NamespacedName{Name: name}, &crd)
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			// Race: matched in resolveCRDName, deleted before
+			// we re-fetched. Treat as not-found.
+			return apiv1.StoragePool{}, errors.Wrapf(store.ErrNotFound, "storage pool %q on node %q", pool, node)
+		}
+
+		return apiv1.StoragePool{}, errors.Wrapf(err, "get StoragePool %s/%s", node, pool)
+	}
+
+	if !poolIs(&crd, node, pool) {
+		return apiv1.StoragePool{}, errors.Wrapf(store.ErrNotFound, "storage pool %q on node %q", pool, node)
+	}
+
+	return crdToWireStoragePool(&crd), nil
 }
 
 // nodeScopedReader mirrors the Resource store's; see the comment there.
