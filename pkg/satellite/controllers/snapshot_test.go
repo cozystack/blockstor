@@ -31,6 +31,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	blockstoriov1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	"github.com/cozystack/blockstor/pkg/satellite"
@@ -142,6 +143,64 @@ func TestSnapshotReconcileAddsFinalizer(t *testing.T) {
 
 	if !slices.Contains(got.Finalizers, controllers.SnapshotNodeFinalizer("n1")) {
 		t.Errorf("the node's snapshot finalizer missing after Reconcile: %v", got.Finalizers)
+	}
+}
+
+func TestSnapshotFinalizerRetriesWithCurrentResourceVersion(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	snap := &blockstoriov1alpha1.Snapshot{
+		ObjectMeta: metav1.ObjectMeta{Name: "pvc-1.snap-1"},
+		Spec:       blockstoriov1alpha1.SnapshotSpec{Nodes: []string{"n1", "n2"}},
+	}
+	reader := fake.NewClientBuilder().WithScheme(newSnapshotScheme(t)).WithObjects(snap).Build()
+	key := client.ObjectKeyFromObject(snap)
+
+	var stale blockstoriov1alpha1.Snapshot
+	if err := reader.Get(ctx, key, &stale); err != nil {
+		t.Fatalf("get stale Snapshot: %v", err)
+	}
+
+	other := controllers.SnapshotNodeFinalizer("n2")
+	injected := false
+	cached := interceptor.NewClient(reader, interceptor.Funcs{
+		Get: func(_ context.Context, _ client.WithWatch, _ client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
+			stale.DeepCopyInto(obj.(*blockstoriov1alpha1.Snapshot))
+
+			return nil
+		},
+		Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			if !injected {
+				injected = true
+				competing := stale.DeepCopy()
+				competing.Finalizers = append(competing.Finalizers, other)
+
+				if err := c.Update(ctx, competing); err != nil {
+					t.Fatalf("write competing finalizer: %v", err)
+				}
+			}
+
+			return c.Update(ctx, obj, opts...)
+		},
+	})
+	reconciler := &controllers.SnapshotReconciler{
+		Client: cached,
+		Config: controllers.Config{NodeName: "n1", APIReader: reader},
+	}
+
+	if _, err := reconciler.ReconcilePass(ctx, ctrl.Request{NamespacedName: key}); err != nil {
+		t.Fatalf("add finalizer after conflict: %v", err)
+	}
+
+	var got blockstoriov1alpha1.Snapshot
+	if err := reader.Get(ctx, key, &got); err != nil {
+		t.Fatalf("get Snapshot: %v", err)
+	}
+
+	mine := controllers.SnapshotNodeFinalizer("n1")
+	if !slices.Contains(got.Finalizers, mine) || !slices.Contains(got.Finalizers, other) {
+		t.Fatalf("finalizers = %v, want both %q and %q", got.Finalizers, mine, other)
 	}
 }
 
