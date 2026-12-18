@@ -1395,6 +1395,12 @@ func (c *converter) rdConvertible(row *ResourceDefinitionRow, dsp string) bool {
 		return false
 	}
 
+	if row.ResourceFlags&rscDfnFlagCloning != 0 {
+		c.warnf("resource definition %s: marked CLONING in the source cluster — skipped with its replicas; finish or remove the clone in LINSTOR and take a new dump", dsp)
+
+		return false
+	}
+
 	if row.ResourceFlags != 0 {
 		c.warnf("resource definition %s: unhandled flags bitmask %d dropped", dsp, row.ResourceFlags)
 	}
