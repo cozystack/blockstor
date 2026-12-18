@@ -2381,7 +2381,7 @@ func (c *converter) convertSnapshots() []crdv1alpha1.Snapshot {
 func (c *converter) buildSnapshot(row *ResourceDefinitionRow, rdDsp, snapDsp, name string, nodes []string) crdv1alpha1.Snapshot {
 	snap := crdv1alpha1.Snapshot{
 		TypeMeta:   typeMeta("Snapshot"),
-		ObjectMeta: objectMeta(name),
+		ObjectMeta: metav1.ObjectMeta{Name: k8sstore.SnapshotCRName(rdDsp, snapDsp)},
 		Spec: crdv1alpha1.SnapshotSpec{
 			ResourceDefinitionName: k8sstore.Name(rdDsp),
 			SnapshotName:           snapDsp,

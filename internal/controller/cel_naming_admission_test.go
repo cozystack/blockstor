@@ -29,6 +29,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	blockstoriov1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
+	k8sstore "github.com/cozystack/blockstor/pkg/store/k8s"
 )
 
 // These tests pin the CRD-level CEL validation that enforces the
@@ -206,6 +208,26 @@ var _ = Describe("CEL naming-convention validation", func() {
 			}
 
 			Expect(k8sClient.Create(ctx, sn)).To(Succeed())
+		})
+
+		It("admits a store-created snapshot addressed by a hashed definition's registered name", func() {
+			const rdName = "CEL_registered-parent"
+			const snapName = "snap1"
+			rdKey := k8sstore.Name(rdName)
+			Expect(rdKey).NotTo(Equal(strings.ToLower(rdName)))
+			key := rdKey + "." + snapName
+			defer cleanupSnapshot(key)
+
+			snapshots := k8sstore.New(k8sClient).Snapshots()
+			Expect(snapshots.Create(ctx, &apiv1.Snapshot{Name: snapName, ResourceName: rdName})).To(Succeed())
+
+			var stored blockstoriov1alpha1.Snapshot
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Name: key}, &stored)).To(Succeed())
+			Expect(stored.Spec.ResourceDefinitionName).To(Equal(rdKey))
+
+			found, err := snapshots.Get(ctx, rdName, snapName)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(found.ResourceName).To(Equal(rdName))
 		})
 
 		It("rejects a name that doesn't match <rd>.<snap>", func() {

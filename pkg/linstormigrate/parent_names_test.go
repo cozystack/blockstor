@@ -36,18 +36,18 @@ func TestAdoptedChildrenStoreTheirParentsUnderCRNames(t *testing.T) {
 			{NodeName: "NODE-MIX", NodeDspName: "Node-Mix", NodeType: 2, UUID: "n-a"},
 		},
 		ResourceDefinitions: []ResourceDefinitionRow{
-			{ResourceName: "PVC-MIX", ResourceDspName: "Pvc-Mix", LayerStack: `["DRBD","STORAGE"]`, UUID: "rd-mix"},
+			{ResourceName: "PVC_MIX", ResourceDspName: "Pvc_Mix", LayerStack: `["DRBD","STORAGE"]`, UUID: "rd-mix"},
 			{
-				ResourceName: "PVC-MIX", ResourceDspName: "Pvc-Mix", SnapshotName: "SNAP", SnapshotDspName: "snap",
+				ResourceName: "PVC_MIX", ResourceDspName: "Pvc_Mix", SnapshotName: "SNAP", SnapshotDspName: "snap",
 				ResourceFlags: snapDfnFlagSuccessful, UUID: "sd-mix",
 			},
 		},
 		VolumeDefinitions: []VolumeDefinitionRow{
-			{ResourceName: "PVC-MIX", VlmNr: 0, VlmSize: 1048576, UUID: "vd-mix"},
+			{ResourceName: "PVC_MIX", VlmNr: 0, VlmSize: 1048576, UUID: "vd-mix"},
 		},
 		Resources: []ResourceRow{
-			{NodeName: "NODE-MIX", ResourceName: "PVC-MIX", UUID: "r-mix"},
-			{NodeName: "NODE-MIX", ResourceName: "PVC-MIX", SnapshotName: "SNAP", UUID: "s-mix"},
+			{NodeName: "NODE-MIX", ResourceName: "PVC_MIX", UUID: "r-mix"},
+			{NodeName: "NODE-MIX", ResourceName: "PVC_MIX", SnapshotName: "SNAP", UUID: "s-mix"},
 		},
 	}
 
@@ -61,13 +61,13 @@ func TestAdoptedChildrenStoreTheirParentsUnderCRNames(t *testing.T) {
 	}
 
 	r := res.Resources[0]
-	if r.Spec.ResourceDefinitionName != "pvc-mix" || r.Spec.NodeName != "node-mix" {
-		t.Errorf("replica spec stores %q on %q, want the CR names pvc-mix on node-mix",
+	if r.Spec.ResourceDefinitionName != k8sstore.Name("Pvc_Mix") || r.Spec.NodeName != "node-mix" {
+		t.Errorf("replica spec stores %q on %q, want the canonical CR names",
 			r.Spec.ResourceDefinitionName, r.Spec.NodeName)
 	}
 
-	if got := r.Annotations[k8sstore.AnnotationLinstorRDName]; got != "Pvc-Mix" {
-		t.Errorf("replica keeps definition spelling %q, want Pvc-Mix", got)
+	if got := r.Annotations[k8sstore.AnnotationLinstorRDName]; got != "Pvc_Mix" {
+		t.Errorf("replica keeps definition spelling %q, want Pvc_Mix", got)
 	}
 
 	if got := r.Annotations[k8sstore.AnnotationLinstorNodeName]; got != "Node-Mix" {
@@ -75,12 +75,16 @@ func TestAdoptedChildrenStoreTheirParentsUnderCRNames(t *testing.T) {
 	}
 
 	s := res.Snapshots[0]
-	if s.Spec.ResourceDefinitionName != "pvc-mix" {
-		t.Errorf("snapshot spec stores %q, want the CR name pvc-mix", s.Spec.ResourceDefinitionName)
+	if s.Spec.ResourceDefinitionName != k8sstore.Name("Pvc_Mix") {
+		t.Errorf("snapshot spec stores %q, want the canonical parent name", s.Spec.ResourceDefinitionName)
 	}
 
-	if got := s.Annotations[k8sstore.AnnotationLinstorRDName]; got != "Pvc-Mix" {
-		t.Errorf("snapshot keeps definition spelling %q, want Pvc-Mix", got)
+	if want := s.Spec.ResourceDefinitionName + "." + s.Spec.SnapshotName; s.Name != want {
+		t.Errorf("snapshot CR name = %q, want %q for CEL admission", s.Name, want)
+	}
+
+	if got := s.Annotations[k8sstore.AnnotationLinstorRDName]; got != "Pvc_Mix" {
+		t.Errorf("snapshot keeps definition spelling %q, want Pvc_Mix", got)
 	}
 }
 

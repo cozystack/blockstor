@@ -49,6 +49,9 @@ const LabelSnapshot = "blockstor.org/snapshot-name"
 // b351 single-Snapshot orchestrator path stays unchanged.
 const LabelSnapshotGroupID = "blockstor.org/snapshot-group-id"
 
+// LabelAutoSnapshot identifies snapshots taken by the automatic scheduler.
+const LabelAutoSnapshot = "blockstor.org/auto-snapshot"
+
 type snapshots struct {
 	c ctrlclient.Client
 
@@ -59,7 +62,35 @@ type snapshots struct {
 }
 
 func snapshotCRDName(rdName, snapName string) string {
-	return Name(rdName + "." + snapName)
+	return Name(Name(rdName) + "." + snapName)
+}
+
+// ReadSnapshot resolves the canonical key and, for snapshots created
+// before the CRD's CEL naming rule, the old hash of both registered names.
+func ReadSnapshot(ctx context.Context, reader ctrlclient.Reader, rdName, snapName string, out *crdv1alpha1.Snapshot) error {
+	key := snapshotCRDName(rdName, snapName)
+
+	err := reader.Get(ctx, types.NamespacedName{Name: key}, out)
+	if !apierrors.IsNotFound(err) {
+		return err //nolint:wrapcheck // callers translate and add operation context
+	}
+
+	legacyKey := Name(rdName + "." + snapName)
+	if legacyKey == key {
+		return err //nolint:wrapcheck // preserve the original NotFound
+	}
+
+	legacyErr := reader.Get(ctx, types.NamespacedName{Name: legacyKey}, out)
+	if legacyErr != nil {
+		return legacyErr //nolint:wrapcheck // callers translate and add operation context
+	}
+
+	if !naming.Same(out.Spec.ResourceDefinitionName, rdName) ||
+		!naming.Same(out.Spec.SnapshotName, snapName) {
+		return err //nolint:wrapcheck // the legacy name belongs to another object
+	}
+
+	return nil
 }
 
 func (s *snapshots) List(ctx context.Context) ([]apiv1.Snapshot, error) {
@@ -130,7 +161,7 @@ func (s *snapshots) ListByDefinitionUncached(ctx context.Context, rdName string)
 func (s *snapshots) Get(ctx context.Context, rdName, snapName string) (apiv1.Snapshot, error) {
 	var crd crdv1alpha1.Snapshot
 
-	err := s.c.Get(ctx, types.NamespacedName{Name: snapshotCRDName(rdName, snapName)}, &crd)
+	err := ReadSnapshot(ctx, s.c, rdName, snapName, &crd)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
 			return apiv1.Snapshot{}, errors.Wrapf(store.ErrNotFound, "snapshot %q on RD %q", snapName, rdName)
@@ -156,9 +187,13 @@ func (s *snapshots) Create(ctx context.Context, in *apiv1.Snapshot) error {
 		return err
 	}
 
+	err = s.rejectPreCELDuplicate(ctx, rd.display, in.Name)
+	if err != nil {
+		return err
+	}
+
 	shown := *in
 	shown.ResourceName = rd.display
-
 	crd := wireToCRDSnapshot(&shown)
 	dropNameAnnotations(crd.Annotations)
 	crd.Spec.ResourceDefinitionName = rd.crName
@@ -194,9 +229,7 @@ func (s *snapshots) Update(ctx context.Context, in *apiv1.Snapshot) error {
 	return errors.Wrapf(retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		var existing crdv1alpha1.Snapshot
 
-		key := types.NamespacedName{Name: snapshotCRDName(in.ResourceName, in.Name)}
-
-		err := s.c.Get(ctx, key, &existing)
+		err := ReadSnapshot(ctx, s.c, in.ResourceName, in.Name, &existing)
 		if err != nil {
 			if apierrors.IsNotFound(err) {
 				return errors.Wrapf(store.ErrNotFound, "snapshot %q on RD %q", in.Name, in.ResourceName)
@@ -267,14 +300,12 @@ func (s *snapshots) PatchSnapshotProps(
 		reader = s.apiReader
 	}
 
-	key := types.NamespacedName{Name: snapshotCRDName(rdName, snapName)}
-
 	var mutateErr error
 
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		var crd crdv1alpha1.Snapshot
 
-		getErr := reader.Get(ctx, key, &crd)
+		getErr := ReadSnapshot(ctx, reader, rdName, snapName, &crd)
 		if apierrors.IsNotFound(getErr) {
 			return errors.Wrapf(store.ErrNotFound, "snapshot %q on RD %q", snapName, rdName)
 		}
@@ -306,9 +337,16 @@ func (s *snapshots) PatchSnapshotProps(
 }
 
 func (s *snapshots) Delete(ctx context.Context, rdName, snapName string) error {
-	crd := &crdv1alpha1.Snapshot{ObjectMeta: metav1.ObjectMeta{Name: snapshotCRDName(rdName, snapName)}}
+	crd := crdv1alpha1.Snapshot{ObjectMeta: metav1.ObjectMeta{Name: snapshotCRDName(rdName, snapName)}}
 
-	err := s.c.Delete(ctx, crd)
+	err := s.c.Delete(ctx, &crd)
+	if apierrors.IsNotFound(err) {
+		err = ReadSnapshot(ctx, s.c, rdName, snapName, &crd)
+		if err == nil {
+			err = s.c.Delete(ctx, &crd, ctrlclient.Preconditions{UID: &crd.UID})
+		}
+	}
+
 	if err != nil {
 		if apierrors.IsNotFound(err) {
 			return errors.Wrapf(store.ErrNotFound, "snapshot %q on RD %q", snapName, rdName)
@@ -445,6 +483,10 @@ func crdToWireSnapshot(
 	var vdPropsByNumber map[int32]map[string]string
 
 	if parent != nil {
+		if crd.Labels[LabelAutoSnapshot] == goStyleBoolTrue && crd.Annotations[AnnotationLinstorRDName] == "" {
+			out.ResourceName = OriginalName(&parent.ObjectMeta)
+		}
+
 		out.ResourceDefinitionProps = parent.Spec.Props
 		vdPropsByNumber = vdPropsMap(parent)
 	}
@@ -834,4 +876,27 @@ func resourceCRDsNamedAnyOf(ctx context.Context, reader ctrlclient.Reader, spell
 	}
 
 	return out, nil
+}
+
+func (s *snapshots) rejectPreCELDuplicate(ctx context.Context, rdName, snapName string) error {
+	if Name(rdName+"."+snapName) == snapshotCRDName(rdName, snapName) {
+		return nil
+	}
+
+	reader := s.apiReader
+	if reader == nil {
+		reader = s.c
+	}
+
+	var existing crdv1alpha1.Snapshot
+
+	err := ReadSnapshot(ctx, reader, rdName, snapName, &existing)
+	switch {
+	case apierrors.IsNotFound(err):
+		return nil
+	case err != nil:
+		return errors.Wrapf(err, "check for existing Snapshot %s/%s", rdName, snapName)
+	default:
+		return errors.Wrapf(store.ErrAlreadyExists, "snapshot %q on RD %q", snapName, rdName)
+	}
 }

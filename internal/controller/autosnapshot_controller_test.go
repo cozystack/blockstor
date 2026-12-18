@@ -33,6 +33,7 @@ import (
 
 	blockstoriov1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	controllerpkg "github.com/cozystack/blockstor/internal/controller"
+	"github.com/cozystack/blockstor/pkg/store/k8s"
 )
 
 // stubClock is a deterministic clock for the auto-snapshot tests.
@@ -40,6 +41,57 @@ import (
 // concurrency guards because every test is single-goroutined.
 type stubClock struct {
 	t time.Time
+}
+
+func TestAutoSnapshotRegisteredDefinitionName(t *testing.T) {
+	for _, preexisting := range []bool{false, true} {
+		t.Run(fmt.Sprintf("preexisting=%t", preexisting), func(t *testing.T) {
+			const rdName, snapName = "My_Res", "auto-snap-00001"
+			rd := makeRDWithAutoSnapshot(t, k8s.Name(rdName), 15, "")
+			k8s.SetOriginalName(&rd.ObjectMeta, rdName)
+			objects := withReplicas(rd)
+			wantCRName := rd.Name + "." + snapName
+
+			if preexisting {
+				objects = append(objects, &blockstoriov1alpha1.Snapshot{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: wantCRName,
+						Labels: map[string]string{
+							"blockstor.org/resource-definition": rd.Name,
+							controllerpkg.LabelAutoSnapshot:     "true",
+						},
+					},
+					Spec: blockstoriov1alpha1.SnapshotSpec{
+						ResourceDefinitionName: rd.Name, SnapshotName: snapName,
+					},
+					Status: blockstoriov1alpha1.SnapshotStatus{
+						Flags: []string{blockstoriov1alpha1.SnapshotStatusFlagSuccessful},
+					},
+				})
+			}
+
+			cli := fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(objects...).Build()
+			run := &controllerpkg.AutoSnapshotRunnable{Client: cli, Clock: &stubClock{t: time.Now()}}
+			if err := run.Tick(t.Context()); err != nil {
+				t.Fatalf("tick: %v", err)
+			}
+
+			crds := listAutoSnapshotsByRD(t, cli, rd.Name)
+			if len(crds) != 1 || crds[0].Name != wantCRName {
+				t.Fatalf("snapshot objects = %v, want only %q", crds, wantCRName)
+			}
+
+			snapshots := k8s.New(cli).Snapshots()
+			snap, err := snapshots.Get(t.Context(), rdName, snapName)
+			if err != nil || snap.ResourceName != rdName {
+				t.Fatalf("get %s/%s = %+v, %v", rdName, snapName, snap, err)
+			}
+
+			if err := snapshots.Delete(t.Context(), rdName, snapName); err != nil {
+				t.Fatalf("delete %s/%s: %v", rdName, snapName, err)
+			}
+		})
+	}
 }
 
 func (s *stubClock) Now() time.Time { return s.t }
