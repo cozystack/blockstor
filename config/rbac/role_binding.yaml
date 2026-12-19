@@ -13,3 +13,23 @@ subjects:
 - kind: ServiceAccount
   name: controller-manager
   namespace: system
+---
+# Binds the namespaced part of manager-role: the coordinators' Leases the
+# removal of a shared space deletes (D61), granted apart from leader
+# election so that a controller run without it still removes them.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  labels:
+    app.kubernetes.io/name: blockstor
+    app.kubernetes.io/managed-by: kustomize
+  name: manager-rolebinding
+  namespace: system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: manager-role
+subjects:
+- kind: ServiceAccount
+  name: controller-manager
+  namespace: system

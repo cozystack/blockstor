@@ -146,7 +146,7 @@ var registry = []Noun{
 		Name: "storage-pool", Aliases: []string{"sp"},
 		Verbs: []Verb{
 			{Name: verbList, Aliases: []string{aliasList}},
-			{Name: verbCreate, Aliases: []string{aliasCreate}, Usage: "<provider> <node> <pool> [<backing>]"},
+			{Name: verbCreate, Aliases: []string{aliasCreate}, Usage: "<provider> <node> <pool> [<backing>] [--shared-space <id>]"},
 			{Name: verbDelete, Aliases: []string{aliasDelete}, Usage: argNodePool},
 			{Name: verbSetProp, Aliases: []string{aliasSetProp}, Usage: argNodePool + " <key> <value>"},
 			{Name: verbListProps, Aliases: []string{aliasListProps}, Usage: argNodePool},

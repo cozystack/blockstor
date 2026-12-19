@@ -90,9 +90,9 @@ func expectThinBacking(fx *storage.FakeExec, rd string) string {
 	lv := rd + "_00000"
 	device := "/dev/vg/" + lv
 
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/"+lv,
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/"+lv,
 		storage.FakeResponse{Stdout: []byte(lv + "\n")})
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/"+lv,
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/"+lv,
 		storage.FakeResponse{Stdout: []byte(device + "|1048576\n")})
 
 	return device

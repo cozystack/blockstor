@@ -129,6 +129,17 @@ func (r *AutoDiskfulReconciler) ReconcilePass(ctx context.Context, req ctrl.Requ
 		return ctrl.Result{}, err
 	}
 
+	// A definition in a shared pool has no disk to add: its replicas
+	// attach the space's one copy (docs/shared-lun.md 10.3).
+	shared, err := definitionInSharedPool(ctx, r.Store, rd.Name)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+
+	if shared {
+		return ctrl.Result{}, r.stripDeadlineIfPresent(ctx, &rd)
+	}
+
 	disabled, err := r.disabledNodeSet(ctx)
 	if err != nil {
 		return ctrl.Result{}, err
@@ -331,26 +342,10 @@ func (r *AutoDiskfulReconciler) promoteOne(ctx context.Context, rd *apiv1.Resour
 
 // firstAvailablePool mirrors the helper on ResourceReconciler but
 // scoped to the cluster-store path (the controller uses the same
-// in-memory + K8s-backed Store). Skips diskless-provider pools.
+// in-memory + K8s-backed Store). Skips diskless-provider pools and
+// pools of a shared kind.
 func (r *AutoDiskfulReconciler) firstAvailablePool(ctx context.Context, nodeName string) (string, error) {
-	pools, err := r.Store.StoragePools().List(ctx)
-	if err != nil {
-		return "", err
-	}
-
-	for i := range pools {
-		if !naming.Same(pools[i].NodeName, nodeName) {
-			continue
-		}
-
-		if pools[i].ProviderKind == apiv1.StoragePoolKindDiskless {
-			continue
-		}
-
-		return pools[i].StoragePoolName, nil
-	}
-
-	return "", nil
+	return promotionPool(ctx, r.Store, nodeName)
 }
 
 // stampDeadline writes the deadline annotation back through the K8s

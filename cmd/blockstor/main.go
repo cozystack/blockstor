@@ -52,6 +52,7 @@ import (
 	"k8s.io/client-go/tools/clientcmd"
 
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/store"
 	storek8s "github.com/cozystack/blockstor/pkg/store/k8s"
 
@@ -77,6 +78,14 @@ func main() {
 		DestWriter:  os.Stderr,
 	}
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&logOpts)))
+
+	// The native pool commands write the shared-space node property; its
+	// namespace comes from the same variable the servers default to.
+	err := apiv1.SetSharedSpaceTopologyNamespace(apiv1.SharedSpaceTopologyNamespaceDefault())
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
 
 	app := &cli.App{
 		Out:      os.Stdout,

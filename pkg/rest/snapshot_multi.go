@@ -29,6 +29,7 @@ import (
 	"github.com/cockroachdb/errors"
 
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
+	"github.com/cozystack/blockstor/pkg/validate"
 )
 
 // registerSnapshotMulti wires `POST /v1/actions/snapshot/multi`. The
@@ -210,6 +211,18 @@ func (s *Server) createOneFromMulti(
 	err := s.hydrateSnapshotFromRD(ctx, &snap, entry.ResourceName)
 	if err != nil {
 		return multiSnapshotEntryErr(entry, err)
+	}
+
+	sharedErr := s.sharedSnapshotRefusal(ctx, entry.ResourceName)
+	if errors.Is(sharedErr, validate.ErrSharedSnapshot) {
+		return apiv1.APICallRc{
+			RetCode: apiCallRcError | apiCallRcFailSnapshotsNotSupported,
+			Message: entry.ResourceName + "/" + entry.Name + ": " + sharedErr.Error(),
+		}
+	}
+
+	if sharedErr != nil {
+		return multiSnapshotEntryErr(entry, sharedErr)
 	}
 
 	// Fail-fast offline pre-check, same contract as the per-RD create

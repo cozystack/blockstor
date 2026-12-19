@@ -1366,6 +1366,13 @@ func (s *Server) deleteDefinitionData(ctx context.Context, name string) ([]apiv1
 		return nil, err
 	}
 
+	// docs/shared-lun.md D12: the definition's deletion removes its
+	// shared volumes; before the definition goes, so a retry finds it.
+	err = store.DeleteSharedVolumes(ctx, s.Store, name, -1)
+	if err != nil {
+		return nil, err //nolint:wrapcheck // names what failed
+	}
+
 	err = s.Store.ResourceDefinitions().Delete(ctx, name)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {

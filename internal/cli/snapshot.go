@@ -84,6 +84,11 @@ func snapshotCreateMultiple(ctx context.Context, run *runContext) error {
 		if err != nil {
 			return fmt.Errorf("get resource definition %s: %w", pair.resource, err)
 		}
+
+		err = refuseSharedSnapshot(ctx, run, pair.resource)
+		if err != nil {
+			return err
+		}
 	}
 
 	groupID := uuid.NewString()

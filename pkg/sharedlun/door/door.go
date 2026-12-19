@@ -1,0 +1,414 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/*
+Copyright 2026 Cozystack contributors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+// Package door is where make-available, unmake-available, resource
+// activate and resource deactivate on a definition in a shared pool meet
+// the attach gate (docs/shared-lun.md 6.1, 8.1). The REST server and the
+// native CLI both call it, so every door that can grant a mapping leads
+// to the same rules and the same write.
+package door
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"sort"
+	"strings"
+
+	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
+	"github.com/cozystack/blockstor/pkg/naming"
+	"github.com/cozystack/blockstor/pkg/sharedlun/attach"
+	"github.com/cozystack/blockstor/pkg/store"
+	"github.com/cozystack/blockstor/pkg/validate"
+)
+
+// Errors of a door that has nothing to do with the gate's rules.
+var (
+	// ErrNotShared: the definition is not in a shared pool; the caller
+	// takes its usual path.
+	ErrNotShared = errors.New("the definition is not in a shared pool")
+	// ErrNoPool: the node has no pool of the definition's shared space,
+	// or is not a member of it yet (D26). No replica is created.
+	ErrNoPool = errors.New("the node has no usable pool of the shared space")
+	// ErrNoSharedStore: the store keeps no shared objects.
+	ErrNoSharedStore = errors.New("the store keeps no shared-LUN objects")
+)
+
+// Definition is what a door reads about a definition in a shared pool.
+type Definition struct {
+	Name string
+	// Pool is a pool of the definition: its kind and space.
+	Pool     apiv1.StoragePool
+	Replicas []apiv1.Resource
+	Pools    []apiv1.StoragePool
+	// Volumes are the definition's SharedVolumes, by volume number.
+	Volumes []crdv1alpha1.SharedVolume
+}
+
+// Load reads rdName. It answers ErrNotShared when the definition has no
+// replica in a shared pool and the pool its replica on node would get is
+// not a shared one either.
+func Load(ctx context.Context, st store.Store, rdName, node string) (Definition, error) {
+	out := Definition{Name: rdName}
+
+	replicas, err := st.Resources().ListByDefinition(ctx, rdName)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return out, fmt.Errorf("list resources of %s: %w", rdName, err)
+	}
+
+	pools, err := st.StoragePools().List(ctx)
+	if err != nil {
+		return out, fmt.Errorf("list storage pools: %w", err)
+	}
+
+	out.Replicas, out.Pools = replicas, pools
+
+	pool, ok := validate.DefinitionSharedPool(replicas, pools)
+	if !ok {
+		rd, rdErr := st.ResourceDefinitions().Get(ctx, rdName)
+		if rdErr == nil {
+			pool, ok = validate.PoolNamed(pools, node, rd.Props[apiv1.KeyStorPoolName])
+			ok = ok && apiv1.IsSharedPoolKind(pool.ProviderKind)
+		}
+	}
+
+	if !ok {
+		return out, ErrNotShared
+	}
+
+	out.Pool = pool
+
+	shared, isShared := st.(store.SharedStore)
+	if !isShared {
+		return out, ErrNoSharedStore
+	}
+
+	vols, err := shared.SharedVolumes().List(ctx)
+	if err != nil {
+		return out, fmt.Errorf("list shared volumes: %w", err)
+	}
+
+	for i := range vols {
+		if naming.Same(vols[i].Spec.ResourceDefinition, rdName) {
+			out.Volumes = append(out.Volumes, vols[i])
+		}
+	}
+
+	sort.Slice(out.Volumes, func(i, j int) bool { return out.Volumes[i].Spec.VolumeNumber < out.Volumes[j].Spec.VolumeNumber })
+
+	return out, nil
+}
+
+// NodePool returns node's pool of the definition's space and kind; it is
+// refused when there is none or the node is not a member of the space
+// yet (D26).
+func (d *Definition) NodePool(ctx context.Context, st store.Store, node string) (apiv1.StoragePool, error) {
+	for i := range d.Pools {
+		pool := &d.Pools[i]
+		if !naming.Same(pool.NodeName, node) || pool.SharedSpaceID != d.Pool.SharedSpaceID ||
+			pool.ProviderKind != d.Pool.ProviderKind {
+			continue
+		}
+
+		n, err := st.Nodes().Get(ctx, node)
+		if err != nil {
+			return apiv1.StoragePool{}, fmt.Errorf("get node %s: %w", node, err)
+		}
+
+		err = validate.SharedNodeInSpace(pool, n.Props)
+		if err != nil {
+			return apiv1.StoragePool{}, fmt.Errorf("%w: %w", ErrNoPool, err)
+		}
+
+		return *pool, nil
+	}
+
+	return apiv1.StoragePool{}, fmt.Errorf("%w: node %s has no %s pool of shared space %s", ErrNoPool, node,
+		d.Pool.ProviderKind, d.Pool.SharedSpaceID)
+}
+
+// Replica returns the definition's replica on node.
+func (d *Definition) Replica(node string) (apiv1.Resource, bool) {
+	for i := range d.Replicas {
+		if naming.Same(d.Replicas[i].NodeName, node) {
+			return d.Replicas[i], true
+		}
+	}
+
+	return apiv1.Resource{}, false
+}
+
+// Reports builds the gate's reports for vol: every replica of the
+// definition, and every node the attach value names without one.
+func Reports(ctx context.Context, st store.Store, replicas []apiv1.Resource, vol *crdv1alpha1.SharedVolume) attach.Reports {
+	out := attach.Reports{}
+	nodes := map[string]*apiv1.Node{}
+	unconfirmed := mayStillWrite(ctx, st, vol)
+
+	lookup := func(name string) (*apiv1.Node, bool) {
+		key := naming.Key(name)
+		if n, ok := nodes[key]; ok {
+			return n, n != nil
+		}
+
+		n, err := st.Nodes().Get(ctx, name)
+		if err != nil {
+			nodes[key] = nil
+
+			// Only a positive "not found" says the Node is gone.
+			return nil, !errors.Is(err, store.ErrNotFound)
+		}
+
+		nodes[key] = &n
+
+		return &n, true
+	}
+
+	for i := range replicas {
+		res := &replicas[i]
+		n, exists := lookup(res.NodeName)
+		out[res.NodeName] = attach.Report{
+			Node: res.NodeName, Present: true, NodeExists: exists,
+			Online:      n != nil && strings.EqualFold(n.ConnectionStatus, apiv1.NodeTypeOnline),
+			Deleting:    slices.Contains(res.Flags, apiv1.ResourceFlagDelete),
+			InUse:       res.State.InUse != nil && *res.State.InUse,
+			Shared:      SharedStatus(res, vol.Spec.VolumeNumber),
+			Unconfirmed: unconfirmed(res.NodeName),
+		}
+	}
+
+	names := attach.Holders(&vol.Spec.Attach)
+	for _, f := range vol.Spec.Attach.Fenced {
+		names = append(names, f.Node)
+	}
+
+	for _, name := range names {
+		if _, ok := out.Lookup(name); ok {
+			continue
+		}
+
+		n, exists := lookup(name)
+		out[name] = attach.Report{
+			Node: name, NodeExists: exists,
+			Online:      n != nil && strings.EqualFold(n.ConnectionStatus, apiv1.NodeTypeOnline),
+			Unconfirmed: unconfirmed(name),
+		}
+	}
+
+	return out
+}
+
+// registered is the gate of D50 for the space of the definition's volumes.
+func registered(ctx context.Context, shared store.SharedStore, spaceID, node string) error {
+	space, err := shared.SharedSpaces().Get(ctx, spaceID)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil
+	}
+
+	if err != nil {
+		return fmt.Errorf("get shared space %s: %w", spaceID, err)
+	}
+
+	return attach.Registered(&space, node) //nolint:wrapcheck // the gate's refusal is the answer
+}
+
+// mayStillWrite answers, for the volume's space, whether a node may still
+// write to the LUN (attach.MayStillWrite). A space that cannot be read
+// counts every node as one that may.
+func mayStillWrite(ctx context.Context, st store.Store, vol *crdv1alpha1.SharedVolume) func(string) bool {
+	shared, ok := st.(store.SharedStore)
+	if !ok {
+		return func(string) bool { return false }
+	}
+
+	space, err := shared.SharedSpaces().Get(ctx, vol.Spec.SharedSpaceID)
+	if errors.Is(err, store.ErrNotFound) {
+		return func(string) bool { return false }
+	}
+
+	if err != nil {
+		return func(string) bool { return true }
+	}
+
+	return func(node string) bool { return attach.MayStillWrite(&space, node) }
+}
+
+// SharedStatus converts a replica's report about volume vn back to the
+// CRD's shape; nil when it has written none.
+func SharedStatus(res *apiv1.Resource, vn int32) *crdv1alpha1.ResourceSharedStatus {
+	for i := range res.Shared {
+		report := &res.Shared[i]
+		if report.VolumeNumber != vn {
+			continue
+		}
+
+		return &crdv1alpha1.ResourceSharedStatus{
+			VolumeNumber: report.VolumeNumber, ObservedEpoch: report.ObservedEpoch,
+			State: crdv1alpha1.ResourceSharedState(report.State), ReleasedEpoch: report.ReleasedEpoch,
+			ImageOpenEpoch: report.ImageOpenEpoch, ForwardStoppedEpoch: report.ForwardStoppedEpoch,
+			RefreshedSizeKib: report.RefreshedSizeKib, RequestedPhysicalSizeKib: report.RequestedPhysicalSizeKib,
+			ForwardEndpoint: report.ForwardEndpoint,
+		}
+	}
+
+	return nil
+}
+
+// Granted is the attach epoch a make-available wrote, or found, per
+// volume number: the node's device is ready once it reports Active under
+// it.
+type Granted map[int32]int64
+
+// Activate is make-available and resource activate on node (8.1): the
+// node gets a replica with its pool of the space when it has none, born
+// inactive (D32), then every volume of the definition gets the gate's
+// write. It stops at the first refusal; the volumes written before it
+// stay written, each safe on its own (6.1).
+func Activate(ctx context.Context, st store.Store, rdName, node string, opts attach.Options) (Granted, bool, error) {
+	def, err := Load(ctx, st, rdName, node)
+	if err != nil {
+		return nil, false, err
+	}
+
+	for i := range def.Volumes {
+		if def.Volumes[i].Spec.Format == crdv1alpha1.SharedVolumeFormatQcow2 {
+			return nil, false, fmt.Errorf("shared volume %s: %w", def.Volumes[i].Name, validate.ErrSharedQcow2NotServed)
+		}
+	}
+
+	created, err := ensureReplica(ctx, st, &def, node)
+	if err != nil {
+		return nil, false, err
+	}
+
+	if len(def.Volumes) == 0 {
+		return nil, created, fmt.Errorf("%w: definition %s has no shared volume yet", attach.ErrNotReady, rdName)
+	}
+
+	vols, _ := st.(store.SharedStore)
+	granted := Granted{}
+
+	err = registered(ctx, vols, def.Volumes[0].Spec.SharedSpaceID, node)
+	if err != nil {
+		return nil, created, err
+	}
+
+	for i := range def.Volumes {
+		vol := &def.Volumes[i]
+		reports := Reports(ctx, st, def.Replicas, vol)
+
+		written, err := vols.SharedVolumes().UpdateAttach(ctx, vol.Name,
+			func(fresh *crdv1alpha1.SharedVolume) (crdv1alpha1.SharedVolumeAttach, bool, error) {
+				change, err := attach.MakeAvailable(fresh, node, reports, opts)
+
+				return change.Attach, change.Changed, err //nolint:wrapcheck // the gate's refusal is the answer
+			})
+		if err != nil {
+			return granted, created, fmt.Errorf("shared volume %s: %w", vol.Name, err)
+		}
+
+		granted[vol.Spec.VolumeNumber] = written.Spec.Attach.Epoch
+	}
+
+	return granted, created, nil
+}
+
+// ensureReplica creates node's replica with its pool of the space when it
+// has none, and reports whether it did.
+func ensureReplica(ctx context.Context, st store.Store, def *Definition, node string) (bool, error) {
+	if res, ok := def.Replica(node); ok {
+		if slices.Contains(res.Flags, apiv1.ResourceFlagDelete) {
+			return false, fmt.Errorf("%w: the replica of %s on %s is being deleted", attach.ErrStillReleasing, def.Name, node)
+		}
+
+		return false, nil
+	}
+
+	pool, err := def.NodePool(ctx, st, node)
+	if err != nil {
+		return false, err
+	}
+
+	err = validate.SharedPoolKindServed(pool.ProviderKind)
+	if err != nil {
+		return false, fmt.Errorf("pool %s on %s: %w", pool.StoragePoolName, node, err)
+	}
+
+	res := apiv1.Resource{
+		Name: def.Name, NodeName: node,
+		Props: map[string]string{apiv1.KeyStorPoolName: pool.StoragePoolName},
+		Flags: []string{apiv1.ResourceFlagInactive},
+	}
+
+	err = st.Resources().Create(ctx, &res)
+	if err != nil && !errors.Is(err, store.ErrAlreadyExists) {
+		return false, fmt.Errorf("create the attachment of %s on %s: %w", def.Name, node, err)
+	}
+
+	def.Replicas = append(def.Replicas, res)
+
+	return err == nil, nil
+}
+
+// Deactivate is unmake-available and resource deactivate on node (8.1):
+// the node leaves attach.nodes of every volume for releasing. The replica
+// stays (D13).
+func Deactivate(ctx context.Context, st store.Store, rdName, node string) error {
+	def, err := Load(ctx, st, rdName, node)
+	if err != nil {
+		return err
+	}
+
+	vols, _ := st.(store.SharedStore)
+
+	for i := range def.Volumes {
+		vol := &def.Volumes[i]
+		reports := Reports(ctx, st, def.Replicas, vol)
+
+		_, err = vols.SharedVolumes().UpdateAttach(ctx, vol.Name,
+			func(fresh *crdv1alpha1.SharedVolume) (crdv1alpha1.SharedVolumeAttach, bool, error) {
+				change, err := attach.UnmakeAvailable(fresh, node, reports)
+
+				return change.Attach, change.Changed, err //nolint:wrapcheck // the gate's refusal is the answer
+			})
+		if err != nil {
+			return fmt.Errorf("shared volume %s: %w", vol.Name, err)
+		}
+	}
+
+	return nil
+}
+
+// Ready reports whether res, the replica a make-available granted,
+// reports every granted volume Active under its epoch with a device path.
+func Ready(res *apiv1.Resource, granted Granted) bool {
+	for vn, epoch := range granted {
+		report := SharedStatus(res, vn)
+		if report == nil || report.ObservedEpoch < epoch || report.State != crdv1alpha1.ResourceSharedStateActive {
+			return false
+		}
+
+		if !slices.ContainsFunc(res.Volumes, func(v apiv1.Volume) bool { return v.VolumeNumber == vn && v.DevicePath != "" }) {
+			return false
+		}
+	}
+
+	return true
+}

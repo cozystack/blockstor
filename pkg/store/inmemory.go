@@ -26,6 +26,7 @@ import (
 
 	"github.com/cockroachdb/errors"
 
+	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/naming"
 )
@@ -43,6 +44,8 @@ type InMemory struct {
 	physicalDevices        *inMemoryPhysicalDevices
 	controllerProps        *inMemoryControllerProps
 	storagePoolDefinitions *inMemoryStoragePoolDefinitions
+	sharedSpaces           *inMemorySharedSpaces
+	sharedVolumes          *inMemorySharedVolumes
 }
 
 // NewInMemory constructs an InMemory store with empty per-resource maps.
@@ -62,6 +65,8 @@ func NewInMemory() *InMemory {
 		physicalDevices:        &inMemoryPhysicalDevices{m: map[string]apiv1.PhysicalDevice{}},
 		controllerProps:        &inMemoryControllerProps{props: map[string]string{}},
 		storagePoolDefinitions: &inMemoryStoragePoolDefinitions{m: map[string]StoragePoolDefinition{}},
+		sharedSpaces:           &inMemorySharedSpaces{m: map[string]crdv1alpha1.SharedSpace{}},
+		sharedVolumes:          &inMemorySharedVolumes{m: map[string]crdv1alpha1.SharedVolume{}},
 	}
 }
 

@@ -127,7 +127,7 @@ func rdInUseRefusal(rdName, node string) apiv1.APICallRc {
 	return apiv1.APICallRc{
 		RetCode: apiCallRcError | apiCallRcFailInUse,
 		Message: fmt.Sprintf("Resource '%s' on node '%s' is still in use.", rdName, node),
-		Cause:   "Resource is mounted/in use.",
+		Cause:   causeInUse,
 		Correc:  fmt.Sprintf("Un-mount resource '%s' on the node '%s'.", rdName, node),
 		ObjRefs: map[string]string{objRefRscDfn: rdName, objRefNode: node},
 	}
@@ -168,6 +168,13 @@ func (s *Server) truncateReplicas(ctx context.Context, rdName string, replicas [
 	err := s.cascadeDeleteResources(ctx, rdName)
 	if err != nil {
 		return nil, err
+	}
+
+	// docs/shared-lun.md D12: truncate is an explicit delete of every
+	// replica, and takes the shared volumes with it.
+	err = store.DeleteSharedVolumes(ctx, s.Store, rdName, -1)
+	if err != nil {
+		return nil, err //nolint:wrapcheck // names what failed
 	}
 
 	for i := range ordered {

@@ -52,6 +52,9 @@ import "strings"
 //     for such a replica was never observed, and upstream LINSTOR
 //     reports the same replica's usage as unknown. Left in place, the
 //     Usage column read `Unused` for a volume a pod may be writing to.
+//     A replica in a shared pool is the exception: its satellite reads
+//     the open count of the device it maps and reports it
+//     (docs/shared-lun.md 6.1), so its InUse is observed and stays.
 func ApplyLayerStack(r *Resource, stack []string) {
 	if r == nil || len(stack) == 0 {
 		return
@@ -59,7 +62,7 @@ func ApplyLayerStack(r *Resource, stack []string) {
 
 	r.LayerObject = rebuildLayerObject(r.LayerObject, stack)
 
-	if strings.EqualFold(stack[0], LayerKindStorage) {
+	if strings.EqualFold(stack[0], LayerKindStorage) && len(r.Shared) == 0 {
 		r.State.InUse = nil
 	}
 }

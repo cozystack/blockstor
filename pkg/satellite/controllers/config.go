@@ -27,6 +27,8 @@ import (
 
 	"github.com/cozystack/blockstor/pkg/satellite"
 	"github.com/cozystack/blockstor/pkg/satellite/stream"
+	"github.com/cozystack/blockstor/pkg/sharedlun/member"
+	"github.com/cozystack/blockstor/pkg/sharedlun/vg"
 	"github.com/cozystack/blockstor/pkg/storage"
 )
 
@@ -156,6 +158,18 @@ type Config struct {
 	// (drbd_workarounds.go). The zero value turns them all off;
 	// cmd/satellite wires DefaultWorkaroundsConfig adjusted by its flags.
 	Workarounds WorkaroundsConfig
+
+	// SharedLVM runs the LVM commands on shared volume groups
+	// (docs/shared-lun.md). Production wires vg.Commands over Exec.
+	SharedLVM vg.LVM
+
+	// SharedDevices finds a shared space's PVs on this node. Production
+	// wires vg.SysfsDevices over Exec.
+	SharedDevices member.Devices
+
+	// SharedCheckWait bounds the pool pass's check of a shared pool
+	// (member.PoolChecks); zero means member.CheckPoolWait. Tests set it.
+	SharedCheckWait time.Duration
 }
 
 // DefaultResourceWorkers is how many local Resources the satellite applies

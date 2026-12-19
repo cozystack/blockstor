@@ -724,6 +724,7 @@ func crdToWireResource(crd *crdv1alpha1.Resource) apiv1.Resource {
 		ToggleDiskCancel:     crd.Spec.ToggleDiskCancel,
 		SatelliteIncarnation: crd.Status.SatelliteIncarnation,
 		KernelSlotDestroyed:  kernelSlotDeparted(&crd.Status),
+		Shared:               sharedFromStatus(crd.Status.Shared),
 		Volumes: volumesWithReplicationStates(
 			volumesFromStatus(crd.Status.Volumes),
 			crd.Status.Connections,
@@ -1430,4 +1431,25 @@ func (s *resources) dropConnectionProps(ctx context.Context, rdName, node string
 	}
 
 	return nil
+}
+
+// sharedFromStatus mirrors Status.Shared for the attach gate.
+func sharedFromStatus(in []crdv1alpha1.ResourceSharedStatus) []apiv1.SharedAttachment {
+	if len(in) == 0 {
+		return nil
+	}
+
+	out := make([]apiv1.SharedAttachment, 0, len(in))
+
+	for i := range in {
+		st := &in[i]
+		out = append(out, apiv1.SharedAttachment{
+			VolumeNumber: st.VolumeNumber, ObservedEpoch: st.ObservedEpoch, State: string(st.State),
+			ReleasedEpoch: st.ReleasedEpoch, ImageOpenEpoch: st.ImageOpenEpoch,
+			ForwardStoppedEpoch: st.ForwardStoppedEpoch, RefreshedSizeKib: st.RefreshedSizeKib,
+			RequestedPhysicalSizeKib: st.RequestedPhysicalSizeKib, ForwardEndpoint: st.ForwardEndpoint,
+		})
+	}
+
+	return out
 }

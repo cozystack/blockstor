@@ -25,6 +25,7 @@ import (
 
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/naming"
+	"github.com/cozystack/blockstor/pkg/placer"
 )
 
 // registerQuerySizeInfo wires `linstor query-size-info` and the
@@ -129,10 +130,22 @@ func (s *Server) computeSizeInfo(ctx context.Context, filter *apiv1.AutoSelectFi
 		return querySizeInfoResponse{}, err
 	}
 
+	// docs/shared-lun.md 4.4: what the placer places by, the space's own
+	// capacity on the shared rows and member nodes only.
+	pools, err = placer.SharedSpaceCapacity(ctx, s.Store, pools, "")
+	if err != nil {
+		return querySizeInfoResponse{}, err //nolint:wrapcheck // bubbled to handler
+	}
+
+	nodeProps, err := placer.NodeProps(ctx, s.Store)
+	if err != nil {
+		return querySizeInfoResponse{}, err //nolint:wrapcheck // bubbled to handler
+	}
+
 	candidates, totalCapacity, availableSum := collectCandidates(pools, disabled, filter)
 
 	replicas := replicaCount(filter)
-	deduped := dedupShared(candidates)
+	deduped := placer.DedupSpaces(candidates, replicas, nodeProps)
 	ctrlProps := s.readCtrlPropsOrEmpty(ctx)
 	maxVolKib := worstMaxVolOfTopN(deduped, replicas, ctrlProps)
 	spawn := nextSpawnResult(deduped, replicas, ctrlProps)
@@ -185,6 +198,11 @@ func collectCandidates(pools []apiv1.StoragePool, disabled map[string]struct{}, 
 		}
 
 		if filter != nil && filter.StoragePool != "" && !naming.Same(pool.StoragePoolName, filter.StoragePool) {
+			continue
+		}
+
+		// The placer takes a shared pool only when the filter names it.
+		if apiv1.IsSharedPoolKind(pool.ProviderKind) && !placer.FilterNamesPool(filter, &pool) {
 			continue
 		}
 
@@ -290,30 +308,6 @@ func unsatisfiableReason(filter *apiv1.AutoSelectFilter, pools []apiv1.StoragePo
 	}
 
 	return ""
-}
-
-// dedupShared collapses pools that share a backing LUN to a single
-// representative. The placer's anti-affinity already prevents 2 of N
-// replicas from landing on the same SharedSpaceID; the n-th-largest
-// computation must reflect that, otherwise it would overcount the
-// shared LUN as N independent pools.
-func dedupShared(pools []apiv1.StoragePool) []apiv1.StoragePool {
-	out := make([]apiv1.StoragePool, 0, len(pools))
-	seen := map[string]struct{}{}
-
-	for i := range pools {
-		if pools[i].SharedSpaceID != "" {
-			if _, dup := seen[pools[i].SharedSpaceID]; dup {
-				continue
-			}
-
-			seen[pools[i].SharedSpaceID] = struct{}{}
-		}
-
-		out = append(out, pools[i])
-	}
-
-	return out
 }
 
 // worstMaxVolOfTopN sorts pools by their per-pool MaxVolumeSize

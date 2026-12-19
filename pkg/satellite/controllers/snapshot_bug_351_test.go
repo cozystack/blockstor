@@ -186,9 +186,9 @@ func TestSnapshotReconcileBug351TakeSnapshotAfterAck(t *testing.T) {
 
 	fx := storage.NewFakeExec()
 	// Provider.CreateSnapshot path: lvs seed (none) + lvcreate.
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-1_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-1_00000",
 		storage.FakeResponse{Stdout: []byte("")})
-	fx.Expect("lvcreate --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --snapshot --name pvc-1_snap-1_00000 vg/pvc-1_00000",
+	fx.Expect("lvcreate --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --snapshot --name pvc-1_snap-1_00000 vg/pvc-1_00000",
 		storage.FakeResponse{Stdout: []byte("")})
 
 	rec := seedThinResource(t, fx, "pvc-1", "thin1")
@@ -209,7 +209,7 @@ func TestSnapshotReconcileBug351TakeSnapshotAfterAck(t *testing.T) {
 		t.Fatalf("Reconcile: %v", err)
 	}
 
-	wantCmd := "lvcreate --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --snapshot --name pvc-1_snap-1_00000 vg/pvc-1_00000"
+	wantCmd := "lvcreate --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --snapshot --name pvc-1_snap-1_00000 vg/pvc-1_00000"
 	if !slices.Contains(fx.CommandLines(), wantCmd) {
 		t.Errorf("provider.CreateSnapshot did not fire in Phase 2: %v", fx.CommandLines())
 	}

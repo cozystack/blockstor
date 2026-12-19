@@ -407,11 +407,95 @@ type LUKSKey struct {
 	Origin LUKSKeyOrigin `json:"origin"`
 }
 
+// ResourceSharedState is a node's attachment state of a shared volume.
+// +kubebuilder:validation:Enum=Inactive;Activating;Active;Deactivating
+type ResourceSharedState string
+
+const (
+	// ResourceSharedStateInactive: nothing of the volume is mapped here.
+	ResourceSharedStateInactive ResourceSharedState = "Inactive"
+	// ResourceSharedStateActivating: the node recorded its intent to map
+	// and may already have mapped.
+	ResourceSharedStateActivating ResourceSharedState = "Activating"
+	// ResourceSharedStateActive: the volume is mapped and served here.
+	ResourceSharedStateActive ResourceSharedState = "Active"
+	// ResourceSharedStateDeactivating: the node is letting go.
+	ResourceSharedStateDeactivating ResourceSharedState = "Deactivating"
+)
+
+// ResourceSharedStatus is a node's confirmation about its attachment of a
+// volume in a shared pool. It never shows less than the truth: intent is
+// written before the act, release after it.
+type ResourceSharedStatus struct {
+	// volumeNumber is the volume of the definition the report is about;
+	// each volume is its own SharedVolume and its own LV.
+	// +kubebuilder:validation:Minimum=0
+	// +required
+	VolumeNumber int32 `json:"volumeNumber"`
+
+	// observedEpoch is the attach epoch this report was made under.
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	ObservedEpoch int64 `json:"observedEpoch,omitempty"`
+
+	// state is the attachment state on this node.
+	// +optional
+	State ResourceSharedState `json:"state,omitempty"`
+
+	// releasedEpoch is the highest epoch at which this node finished
+	// letting go.
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	ReleasedEpoch int64 `json:"releasedEpoch,omitempty"`
+
+	// imageOpenEpoch is, for qcow2, the epoch under which this node's
+	// storage daemon has the image open; absent when it has not.
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	ImageOpenEpoch *int64 `json:"imageOpenEpoch,omitempty"`
+
+	// forwardStoppedEpoch is, for a qcow2 second consumer, the epoch at
+	// which its forwarding daemon has exited.
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	ForwardStoppedEpoch int64 `json:"forwardStoppedEpoch,omitempty"`
+
+	// refreshedSizeKib is the LV size this node's mapping reflects.
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	RefreshedSizeKib int64 `json:"refreshedSizeKib,omitempty"`
+
+	// requestedPhysicalSizeKib is, for the qcow2 writer, its growth
+	// request.
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	RequestedPhysicalSizeKib int64 `json:"requestedPhysicalSizeKib,omitempty"`
+
+	// forwardEndpoint is, for the qcow2 writer, the address a migration
+	// target reads and writes through.
+	// +kubebuilder:validation:MaxLength=512
+	// +optional
+	ForwardEndpoint string `json:"forwardEndpoint,omitempty"`
+}
+
 // ResourceStatus is the observed state of a placed resource.
 type ResourceStatus struct {
 	// inUse is whether DRBD reports the resource as primary anywhere.
+	// On a pool of a shared kind it is whether the node's device has a
+	// non-zero open count.
 	// +optional
 	InUse bool `json:"inUse,omitempty"`
+
+	// shared is the node's report about its attachment of each volume in
+	// a pool of a shared kind (SHARED_LVM, SHARED_LVM_THIN), one entry per
+	// volume number. Each epoch in an entry names the epoch of that
+	// volume's SharedVolume.spec.attach the report answers; a report for
+	// an older epoch confirms nothing (docs/shared-lun.md, 6.1).
+	// +listType=map
+	// +listMapKey=volumeNumber
+	// +kubebuilder:validation:MaxItems=128
+	// +optional
+	Shared []ResourceSharedStatus `json:"shared,omitempty"`
 
 	// drbdState is the current resource-level DRBD state reported by
 	// `drbdsetup events2` — `UpToDate`, `Outdated`, `Connected`,

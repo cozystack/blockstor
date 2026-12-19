@@ -78,7 +78,7 @@ func TestApplyRefusesSeedWhenSkipInitialSyncUnstamped(t *testing.T) {
 	fx := storage.NewFakeExec()
 	// Storage provisioning is allowed to run (idempotent); only the DRBD
 	// burn is deferred. lvs returns empty (fresh create).
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-skipgate_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-skipgate_00000",
 		storage.FakeResponse{Stdout: []byte("")})
 
 	thin := lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "tp"}, fx)
@@ -139,11 +139,11 @@ func TestApplyRefusesSeedWhenSkipInitialSyncUnstamped(t *testing.T) {
 func TestApplyElectsWinnerOnceSkipInitialSyncStampedTrue(t *testing.T) {
 	dir := t.TempDir()
 	fx := storage.NewFakeExec()
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-skipgate_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-skipgate_00000",
 		storage.FakeResponse{Stdout: []byte("")})
 	// VolumeStatus reports the LV path after CreateVolume so the
 	// reconciler picks up the device for drbdmeta seeding.
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-skipgate_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-skipgate_00000",
 		storage.FakeResponse{Stdout: []byte("/dev/vg/pvc-skipgate_00000|1048576\n")})
 
 	thin := lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "tp"}, fx)

@@ -114,7 +114,7 @@ const (
 // uses — kept inline rather than imported because Args() is package-
 // private and pulling it in via a helper export would widen the
 // public API just for this test.
-const drvReplacementLvsCmd = "lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } " +
+const drvReplacementLvsCmd = "lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } " +
 	"--noheadings --separator | -o lv_size,data_percent,lv_attr --units k --nosuffix " +
 	drvReplacementVG + "/" + drvReplacementThin
 

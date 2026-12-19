@@ -20,6 +20,7 @@ package v1
 
 import (
 	"maps"
+	"slices"
 	"strings"
 
 	"github.com/google/uuid"
@@ -48,6 +49,18 @@ type Node struct {
 	// the node (CRD `Status.SatelliteIncarnation`). Not on the wire;
 	// see Resource.SatelliteIncarnation.
 	SatelliteIncarnation string `json:"-"`
+
+	// ServedProviders lists the pool kinds the node's satellite reported
+	// it serves (CRD `Status.StorageProviders`). Not on the wire: a pool
+	// of a shared kind is created only on a node that lists it
+	// (docs/shared-lun.md 11).
+	ServedProviders []string `json:"-"`
+}
+
+// SatelliteServes reports whether the node's satellite registered support
+// for kind.
+func (n *Node) SatelliteServes(kind string) bool {
+	return slices.Contains(n.ServedProviders, kind)
 }
 
 // NodeModify is the upstream payload for `linstor n set-property` /

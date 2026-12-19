@@ -138,6 +138,16 @@ type NodeStatus struct {
 	// +optional
 	SatelliteIncarnation string `json:"satelliteIncarnation,omitempty"`
 
+	// storageProviders lists the storage pool kinds this node's satellite
+	// serves. A pool of a kind a node does not list is not created on it,
+	// so a shared pool waits for its satellite to be upgraded
+	// (docs/shared-lun.md 11). Written by the satellite heartbeat.
+	// +kubebuilder:validation:MaxItems=32
+	// +kubebuilder:validation:items:MaxLength=32
+	// +listType=set
+	// +optional
+	StorageProviders []string `json:"storageProviders,omitempty"`
+
 	// conditions represents the current state of the Node resource.
 	// The well-known `Ready` condition (status=True when the satellite
 	// is healthy, Unknown when its heartbeat is stale, False when the

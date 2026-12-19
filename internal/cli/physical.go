@@ -27,6 +27,7 @@ import (
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/naming"
 	"github.com/cozystack/blockstor/pkg/store"
+	"github.com/cozystack/blockstor/pkg/validate"
 
 	"github.com/cozystack/blockstor/internal/cli/command"
 )
@@ -75,6 +76,20 @@ func physicalStorageCreateDevicePool(ctx context.Context, run *runContext) error
 	devices := run.Flags.Positionals[2:]
 
 	poolName := run.Flags.Values["pool-name"]
+
+	// docs/shared-lun.md 4.3, D55: a shared pool is never a device pool;
+	// `sp create --shared-space` registers it on a volume group the
+	// operator made on the LUN.
+	if apiv1.IsSharedPoolKind(provider.kind) || run.Flags.Values["shared-space"] != "" {
+		device := ""
+		if len(devices) == 1 {
+			device = devices[0]
+		}
+
+		return fmt.Errorf("%w: %w", command.ErrUsage,
+			validate.SharedDevicePoolRefusal(poolName, device, run.Flags.Values["shared-space"]))
+	}
+
 	if poolName == "" {
 		return fmt.Errorf("%w: create-device-pool needs --pool-name", command.ErrUsage)
 	}

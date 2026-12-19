@@ -51,7 +51,12 @@ var handlers = map[string]handler{
 
 	"storage-pool list": listing("storage pools",
 		func(ctx context.Context, st store.Store) ([]apiv1.StoragePool, error) {
-			return st.StoragePools().List(ctx)
+			pools, err := st.StoragePools().List(ctx)
+			if err == nil {
+				store.DecorateSharedPools(ctx, st, pools)
+			}
+
+			return pools, err //nolint:wrapcheck // wrapped by listing
 		},
 		func(pool *apiv1.StoragePool, flags *flagSet) bool {
 			return matches(flags.Nodes, pool.NodeName) &&

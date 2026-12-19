@@ -493,6 +493,25 @@ func (r *ResourceReconciler) runApply(ctx context.Context, target *blockstoriov1
 	return ctrl.Result{}, nil
 }
 
+// autoDiskfulExempt reports whether target stays diskless whatever the
+// deficit:
+//
+//   - a tiebreaker witness is chosen for its network presence, not
+//     local storage; promoting it would defeat the quorum semantic;
+//   - a definition in a shared pool has no disk to add: its replicas
+//     attach the space's one copy (docs/shared-lun.md 10.3).
+func (r *ResourceReconciler) autoDiskfulExempt(
+	ctx context.Context,
+	target *blockstoriov1alpha1.Resource,
+	peers []blockstoriov1alpha1.Resource,
+) (bool, error) {
+	if slices.Contains(target.Spec.Flags, apiv1.ResourceFlagTieBreaker) {
+		return true, nil
+	}
+
+	return peersInSharedPool(ctx, r.Store, append([]blockstoriov1alpha1.Resource{*target}, peers...))
+}
+
 // maybeAutoDiskful flips a DISKLESS-but-actively-used replica to
 // diskful when the hosting node has a usable storage pool. The
 // satellite reconciler picks up the spec change on the next pass
@@ -520,11 +539,9 @@ func (r *ResourceReconciler) maybeAutoDiskful(
 		return false, nil
 	}
 
-	if slices.Contains(target.Spec.Flags, apiv1.ResourceFlagTieBreaker) {
-		// Tiebreaker witnesses must stay diskless — they're chosen
-		// for the network presence, not local storage. Promoting a
-		// tiebreaker would defeat the quorum semantic.
-		return false, nil
+	exempt, err := r.autoDiskfulExempt(ctx, target, peers)
+	if err != nil || exempt {
+		return false, err
 	}
 
 	// A diskless replica in use during a live migration is the
@@ -668,24 +685,7 @@ func (r *ResourceReconciler) hasDiskfulDeficit(
 // destination for the freshly-attached LV. We don't try to be
 // clever: production clusters typically have one pool per node.
 func (r *ResourceReconciler) firstAvailablePool(ctx context.Context, nodeName string) (string, error) {
-	pools, err := r.Store.StoragePools().List(ctx)
-	if err != nil {
-		return "", err
-	}
-
-	for i := range pools {
-		if !naming.Same(pools[i].NodeName, nodeName) {
-			continue
-		}
-
-		if pools[i].ProviderKind == apiv1.StoragePoolKindDiskless {
-			continue
-		}
-
-		return pools[i].StoragePoolName, nil
-	}
-
-	return "", nil
+	return promotionPool(ctx, r.Store, nodeName)
 }
 
 // stripLegacyFinalizer removes the pre-Phase-10.6 controller-
