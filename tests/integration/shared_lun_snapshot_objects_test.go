@@ -141,10 +141,13 @@ func TestSharedSnapshotObjectsAreTheAPI(t *testing.T) {
 		t.Fatalf("refused snapshot not failed: %+v", snap.Status)
 	}
 
-	code, body := sharedRequest(t, http.MethodGet, stack.RestURL+"/v1/resource-definitions/pvc-objr/snapshots/s1", "")
-	if code != http.StatusOK || !strings.Contains(body, "FAILED") {
-		t.Fatalf("refused snapshot over REST: %d %s", code, body)
-	}
+	// REST reads through the apiserver's informer cache, which may trail
+	// the controller's status write by a moment.
+	harness.Eventually(t, objectsFlowTimeout, func() bool {
+		code, body := sharedRequest(t, http.MethodGet, stack.RestURL+"/v1/resource-definitions/pvc-objr/snapshots/s1", "")
+
+		return code == http.StatusOK && strings.Contains(body, "FAILED")
+	}, "the refused snapshot reported FAILED over REST")
 
 	err := cli.Create(ctx, &blockstoriov1alpha1.ResourceDefinition{
 		ObjectMeta: metav1.ObjectMeta{Name: "pvc-objback"},
