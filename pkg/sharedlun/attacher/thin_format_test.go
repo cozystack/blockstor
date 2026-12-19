@@ -28,6 +28,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	"github.com/cozystack/blockstor/pkg/qsd/supervisor"
+	"github.com/cozystack/blockstor/pkg/sharedlun/take"
 	"github.com/cozystack/blockstor/pkg/sharedlun/thin"
 	"github.com/cozystack/blockstor/pkg/store"
 )
@@ -74,6 +76,27 @@ func restored(t *testing.T, e *env) {
 	rd.Spec.Props = map[string]string{store.RestoreFromSnapshotProp: "pvc-src:snap-1"}
 
 	err = e.cli.Update(t.Context(), &rd)
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// restoredOverLayer labels the volume as a restore or a clone creates it
+// over a frozen layer (take.Restore), with the definition's restore
+// marker already taken off: the label alone says what the volume holds.
+func restoredOverLayer(t *testing.T, e *env) {
+	t.Helper()
+
+	var vol crdv1alpha1.SharedVolume
+
+	err := e.cli.Get(t.Context(), client.ObjectKey{Name: volKey}, &vol)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	vol.Labels = map[string]string{take.LabelRestoredFrom: "layer-1"}
+
+	err = e.cli.Update(t.Context(), &vol)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -172,7 +195,10 @@ func TestSyncThinNeverFormatsABlockVolume(t *testing.T) {
 // device that is served, closed and read as empty. A second node, a
 // definition formatted on another node, a restored definition, a device
 // that carries a filesystem, one the probe cannot read, one that is
-// open, and one no image daemon serves are never formatted.
+// open, one no image daemon serves, and one whose daemon's graph the pod
+// has not confirmed are never formatted. A volume a restore or a clone
+// created over a frozen layer is never formatted, also once its
+// definition's restore marker is gone.
 func TestSyncThinNeverFormatsTwice(t *testing.T) {
 	t.Parallel()
 
@@ -200,6 +226,19 @@ func TestSyncThinNeverFormatsTwice(t *testing.T) {
 			setup: func(t *testing.T, e *env, _ *fakeThin) {
 				t.Helper()
 				restored(t, e)
+			},
+		},
+		"restored or cloned over a layer, marker taken off": {
+			attach: alone, probe: empty,
+			setup: func(t *testing.T, e *env, _ *fakeThin) {
+				t.Helper()
+				restoredOverLayer(t, e)
+			},
+		},
+		"graph not confirmed": {
+			attach: alone, probe: empty,
+			setup: func(_ *testing.T, _ *env, fake *fakeThin) {
+				fake.graph = &supervisor.Graph{Top: device}
 			},
 		},
 		"device carries a filesystem": {attach: alone, probe: formatted},
@@ -252,23 +291,5 @@ func TestSyncNeverFormatsARestoredVolume(t *testing.T) {
 
 	if got := sh.mkfs(); len(got) != 0 {
 		t.Fatalf("formatted a restored volume: %v", got)
-	}
-}
-
-func setAttach(t *testing.T, e *env, cur crdv1alpha1.SharedVolumeAttach) {
-	t.Helper()
-
-	var vol crdv1alpha1.SharedVolume
-
-	err := e.cli.Get(t.Context(), client.ObjectKey{Name: volKey}, &vol)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	vol.Spec.Attach = cur
-
-	err = e.cli.Update(t.Context(), &vol)
-	if err != nil {
-		t.Fatal(err)
 	}
 }

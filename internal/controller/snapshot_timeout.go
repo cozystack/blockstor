@@ -217,6 +217,15 @@ func (r *SnapshotReconciler) stampGroupFailed(
 func (r *SnapshotReconciler) stampSnapshotFailure(
 	ctx context.Context, snap *blockstoriov1alpha1.Snapshot, flag, reason string,
 ) error {
+	return r.stampSnapshotOutcome(ctx, snap, flag, blockstoriov1alpha1.SnapshotReasonAborted, reason)
+}
+
+// stampSnapshotOutcome is stampSnapshotFailure with the condition's
+// reason given: a refusal of a shared take before its first write
+// carries the kind of refusal there (S47), which a door answers by.
+func (r *SnapshotReconciler) stampSnapshotOutcome(
+	ctx context.Context, snap *blockstoriov1alpha1.Snapshot, flag, condReason, reason string,
+) error {
 	key := client.ObjectKeyFromObject(snap)
 
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
@@ -236,7 +245,7 @@ func (r *SnapshotReconciler) stampSnapshotFailure(
 		}
 
 		current.Status.Flags = append(current.Status.Flags, flag)
-		upsertSnapshotAbortCondition(&current, reason)
+		upsertSnapshotAbortCondition(&current, condReason, reason)
 
 		return r.Status().Update(ctx, &current)
 	})
@@ -294,11 +303,11 @@ func isSnapshotOutcomeFlag(flag string) bool {
 // SnapshotComplete=False Condition carrying the abort reason. Uses
 // meta.SetStatusCondition's idempotence: re-stamping the same
 // Status+Reason+Message leaves LastTransitionTime untouched.
-func upsertSnapshotAbortCondition(snap *blockstoriov1alpha1.Snapshot, reason string) {
+func upsertSnapshotAbortCondition(snap *blockstoriov1alpha1.Snapshot, condReason, reason string) {
 	cond := metav1.Condition{
 		Type:    blockstoriov1alpha1.SnapshotStatusConditionType,
 		Status:  metav1.ConditionFalse,
-		Reason:  "Aborted",
+		Reason:  condReason,
 		Message: reason,
 	}
 

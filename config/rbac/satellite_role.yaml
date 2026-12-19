@@ -53,6 +53,7 @@ rules:
   resources:
   - sharedspaces
   - sharedvolumes
+  - sharedlayers
   verbs:
   - get
   - list
@@ -67,6 +68,7 @@ rules:
   - physicaldevices/status
   - sharedspaces/status
   - sharedvolumes/status
+  - sharedlayers/status
   verbs:
   - get
   - update

@@ -634,13 +634,24 @@ func (s *Satellite) desiredPoolStatus(pool *blockstoriov1alpha1.StoragePool) blo
 
 	missing := s.isPoolMissing(pool.Spec.NodeName, pool.Spec.PoolName)
 
-	return blockstoriov1alpha1.StoragePoolStatus{
+	status := blockstoriov1alpha1.StoragePoolStatus{
 		FreeCapacity:      free,
 		TotalCapacity:     total,
 		SupportsSnapshots: providerSupportsSnapshots(pool.Spec.ProviderKind),
-		PoolMissing:       missing,
+		PoolMissing:       missing || pool.Spec.Lost != nil,
 		StaticTraits:      map[string]string{"kind": pool.Spec.ProviderKind},
+		Probe:             pool.Status.Probe,
 	}
+
+	// A probe request is answered as the real satellite answers it
+	// (docs/storage-pool-lost.md 4.4): the backing is there unless the
+	// test made the pool missing; a lost pool is not probed again.
+	token := pool.Annotations[blockstoriov1alpha1.AnnotationProbeRequested]
+	if token != "" && pool.Spec.Lost == nil && (pool.Status.Probe == nil || pool.Status.Probe.Token != token) {
+		status.Probe = &blockstoriov1alpha1.PoolProbe{Token: token, ObservedAt: metav1.Now(), BackingPresent: !missing}
+	}
+
+	return status
 }
 
 // desiredDrbdState returns the configured override for this
@@ -728,5 +739,14 @@ func poolStatusEqual(actual, want blockstoriov1alpha1.StoragePoolStatus) bool {
 	return actual.FreeCapacity == want.FreeCapacity &&
 		actual.TotalCapacity == want.TotalCapacity &&
 		actual.PoolMissing == want.PoolMissing &&
-		actual.SupportsSnapshots == want.SupportsSnapshots
+		actual.SupportsSnapshots == want.SupportsSnapshots &&
+		probeToken(actual.Probe) == probeToken(want.Probe)
+}
+
+func probeToken(probe *blockstoriov1alpha1.PoolProbe) string {
+	if probe == nil {
+		return ""
+	}
+
+	return probe.Token
 }

@@ -69,8 +69,9 @@ func sharedRequest(t *testing.T, method, url, body string) (int, string) {
 // The shared-pool refusals of docs/shared-lun.md 10.3 against the
 // Kubernetes-backed store: a pool of a shared kind reads as LVM_THIN on
 // the wire, and toggle-disk, a make-available on a node outside the
-// space, snapshots and a diskless replica are refused on a definition in
-// it.
+// space and a diskless replica are refused on a definition in it. A
+// snapshot of it is a shared snapshot (docs/shared-lun-snapshots.md
+// S32): labelled with its space, with no nodes and no suspend.
 func TestSharedPoolGuardsK8sStore(t *testing.T) {
 	stack := harness.StartStack(t)
 	harness.SeedThreeNodeCluster(t, stack)
@@ -138,7 +139,6 @@ func TestSharedPoolGuardsK8sStore(t *testing.T) {
 			http.MethodPost, "/v1/resource-definitions/pvc-shared/resources/" + harness.NodeWorker3 + "/make-available", "{}",
 			"has no SHARED_LVM_QCOW2 pool of shared space san-a",
 		},
-		{http.MethodPost, "/v1/resource-definitions/pvc-shared/snapshots", `{"name":"s1"}`, "shared pools have no snapshots"},
 		{
 			http.MethodPost, "/v1/resource-definitions/pvc-shared/resources",
 			`{"resource":{"node_name":"` + harness.NodeWorker3 + `","flags":["DISKLESS"]}}`, "no diskless replicas",
@@ -168,5 +168,19 @@ func TestSharedPoolGuardsK8sStore(t *testing.T) {
 		if spec.NodeName == harness.NodeWorker3 || len(spec.Flags) != 0 {
 			t.Errorf("a refusal changed the replicas: %s on %s flags %v", spec.ResourceDefinitionName, spec.NodeName, spec.Flags)
 		}
+	}
+
+	_, body = sharedRequest(t, http.MethodPost, base+"/v1/resource-definitions/pvc-shared/snapshots", `{"name":"s1"}`)
+
+	var snaps blockstoriov1alpha1.SnapshotList
+
+	err = cli.List(ctx, &snaps)
+	if err != nil {
+		t.Fatalf("list snapshots: %v", err)
+	}
+
+	if len(snaps.Items) != 1 || snaps.Items[0].Labels[blockstoriov1alpha1.SnapshotLabelSharedSpace] != "san-a" ||
+		snaps.Items[0].Spec.SuspendIO || len(snaps.Items[0].Spec.Nodes) != 0 {
+		t.Fatalf("shared snapshot: %s; stored %+v", body, snaps.Items)
 	}
 }

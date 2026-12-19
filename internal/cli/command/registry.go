@@ -100,6 +100,7 @@ const (
 	verbListProps   = "list-properties"
 	verbCreate      = "create"
 	verbDelete      = "delete"
+	verbLost        = "lost"
 	verbSetProp     = "set-property"
 	verbDeleteProp  = "delete-property"
 	verbModify      = "modify"
@@ -130,7 +131,7 @@ var registry = []Noun{
 			{Name: verbListProps, Aliases: []string{aliasListProps}, Usage: argNode},
 			{Name: verbCreate, Aliases: []string{aliasCreate}, Usage: argName + " <address>"},
 			{Name: verbDelete, Aliases: []string{aliasDelete}, Usage: argName},
-			{Name: "lost", Usage: argNode},
+			{Name: verbLost, Usage: argNode},
 			{Name: "evacuate", Usage: argNode},
 			// `evict` is not a verb the upstream python client has; the
 			// operator harness shims it to a REST call today. Providing
@@ -148,6 +149,7 @@ var registry = []Noun{
 			{Name: verbList, Aliases: []string{aliasList}},
 			{Name: verbCreate, Aliases: []string{aliasCreate}, Usage: "<provider> <node> <pool> [<backing>] [--shared-space <id>]"},
 			{Name: verbDelete, Aliases: []string{aliasDelete}, Usage: argNodePool},
+			{Name: verbLost, Usage: argNodePool + " [--controllers <url> [--certfile <f> --keyfile <f> --cafile <f>]]"},
 			{Name: verbSetProp, Aliases: []string{aliasSetProp}, Usage: argNodePool + " <key> <value>"},
 			{Name: verbListProps, Aliases: []string{aliasListProps}, Usage: argNodePool},
 			{Name: verbDeleteProp, Aliases: []string{aliasDelProp}, Usage: argNodePool + " <key>"},

@@ -65,6 +65,31 @@ spec:
           spec:
             description: spec defines the desired state of SharedSpace
             properties:
+              lost:
+                description: |-
+                  lost records that the space's storage was declared lost with
+                  `sp lost` on one of its pools (docs/storage-pool-lost.md 4.2).
+                  Only the REST handler of that call sets it; once set it never
+                  changes.
+                properties:
+                  at:
+                    description: at is when the storage was declared lost.
+                    format: date-time
+                    type: string
+                  pool:
+                    description: |-
+                      pool is the pool the call named, as <node>/<pool>; on a shared
+                      space it tells which pool row declared the space lost.
+                    maxLength: 253
+                    type: string
+                  requester:
+                    description: requester is who made the call, as the REST layer
+                      knows it.
+                    maxLength: 253
+                    type: string
+                required:
+                - at
+                type: object
               members:
                 description: |-
                   members is the fence decision about each node that ever had a pool
@@ -257,6 +282,8 @@ spec:
               rule: '!(has(oldSelf.reservationsEnforced) && oldSelf.reservationsEnforced)
                 || (has(self.reservationsEnforced) && self.reservationsEnforced) ||
                 (has(self.reservations) && self.reservations == ''Disabled'')'
+            - message: lost is set once and never cleared or changed (docs/storage-pool-lost.md)
+              rule: '!has(oldSelf.lost) || (has(self.lost) && self.lost == oldSelf.lost)'
           status:
             description: status defines the observed state of SharedSpace
             properties:
@@ -346,6 +373,49 @@ spec:
                 description: freeCapacity is the VG free space in KiB.
                 format: int64
                 type: integer
+              lostLeftovers:
+                description: |-
+                  lostLeftovers are, on a space declared lost, the nodes that still
+                  have devices of it; a node's entry goes once it has none, or with
+                  the node. A space with the same vgName is refused while any is
+                  listed.
+                items:
+                  description: |-
+                    SharedSpaceLeftover is what a node still has of a lost space
+                    (docs/storage-pool-lost.md 4.2).
+                  properties:
+                    devices:
+                      description: |-
+                        devices are the dm UUIDs of the node's device-mapper devices of
+                        the space: LV devices (LVM-) and qcow2 consumer devices (BSQ-).
+                      items:
+                        maxLength: 128
+                        type: string
+                      maxItems: 4096
+                      type: array
+                      x-kubernetes-list-type: atomic
+                    node:
+                      description: node is the reporting node.
+                      maxLength: 253
+                      type: string
+                    vduse:
+                      description: |-
+                        vduse are the names of the VDUSE devices the node's qsd records
+                        list for the space's volumes.
+                      items:
+                        maxLength: 253
+                        type: string
+                      maxItems: 4096
+                      type: array
+                      x-kubernetes-list-type: atomic
+                  required:
+                  - node
+                  type: object
+                maxItems: 256
+                type: array
+                x-kubernetes-list-map-keys:
+                - node
+                x-kubernetes-list-type: map
               pvUUIDs:
                 description: |-
                   pvUUIDs are the UUIDs of the physical volumes of the VG. An entry,
@@ -359,6 +429,30 @@ spec:
               reservations:
                 description: reservations is the state of the LUN's persistent reservation.
                 properties:
+                  keyScan:
+                    description: |-
+                      keyScan is the coordinator's read of the LU's keys before any
+                      member registered (docs/storage-pool-lost.md 4.2): satellites
+                      register only once it is done, and the controller sets each
+                      member's keyEpoch above the highest epoch found for its prefix.
+                    properties:
+                      done:
+                        description: |-
+                          done is true once the scan is recorded. A space whose members
+                          were registered before the scan existed records it done with
+                          nothing found.
+                        type: boolean
+                      maxEpochByPrefix:
+                        additionalProperties:
+                          format: int64
+                          type: integer
+                        description: |-
+                          maxEpochByPrefix is the highest epoch of a blockstor-marked key
+                          found, by key prefix (marker and node hash, as
+                          reservation.FormatPrefix prints it).
+                        maxProperties: 256
+                        type: object
+                    type: object
                   nodes:
                     description: nodes are the member nodes' entries.
                     items:

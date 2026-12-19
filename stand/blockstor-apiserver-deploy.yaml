@@ -29,6 +29,11 @@ rules:
   - apiGroups: [blockstor.org]
     resources: ["*"]
     verbs: [get, list, watch, create, update, patch, delete]
+  # `sp lost` records a Warning Event StorageLost on each pool it
+  # declares lost (docs/storage-pool-lost.md 4.5).
+  - apiGroups: [events.k8s.io]
+    resources: [events]
+    verbs: [create, patch]
 ---
 # The encryption verbs read the passphrase Secret the ControllerConfig
 # names and the keyring Secret, and write the keyring and the generated
@@ -197,3 +202,36 @@ spec:
   selector: {app: blockstor-apiserver}
   ports:
     - {name: rest-tls, port: 3371, targetPort: 3371}
+---
+# spec.lost on a StoragePool or a SharedSpace is the record of an `sp
+# lost` call, written by the apiserver after its checks
+# (docs/storage-pool-lost.md 4.6). A CRD's CEL rule keeps it from
+# changing once set but cannot see who writes, and the satellite and
+# the controller hold update on these kinds: this policy admits setting
+# the field only from the apiserver's service account.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: blockstor-storage-lost
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [blockstor.org]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE]
+        resources: [storagepools, sharedspaces]
+  validations:
+    - expression: >-
+        !has(object.spec.lost) ||
+        (oldObject != null && has(oldObject.spec.lost)) ||
+        request.userInfo.username == 'system:serviceaccount:blockstor-system:blockstor-apiserver'
+      message: spec.lost is set only by the apiserver's `sp lost` call (docs/storage-pool-lost.md)
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: blockstor-storage-lost
+spec:
+  policyName: blockstor-storage-lost
+  validationActions: [Deny]

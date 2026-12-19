@@ -49,7 +49,10 @@ import (
 var imageMoves = promauto.With(metrics.Registry).NewCounterVec(prometheus.CounterOpts{
 	Name: "blockstor_shared_volume_image_moves_total",
 	Help: "Moves of a qcow2 volume's image from one node to the other since the controller started.",
-}, []string{"volume"})
+}, []string{metricVolume})
+
+// metricVolume is the label that names a shared volume in a metric.
+const metricVolume = "volume"
 
 // SharedAttachReconciler is the controller's part of the attach gate
 // (docs/shared-lun.md 6.1): it is the one writer that drains

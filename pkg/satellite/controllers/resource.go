@@ -423,17 +423,15 @@ func (r *ResourceReconciler) reconcileResource(ctx context.Context, req ctrl.Req
 
 	// docs/shared-lun.md 6.1: a replica of a shared pool is an
 	// attachment; the attacher alone maps and unmaps it.
-	shared, err := r.sharedPoolOf(ctx, &res)
+	pool, found, err := r.poolOf(ctx, &res)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
 
-	if !res.DeletionTimestamp.IsZero() {
-		if shared {
-			return r.deleteShared(ctx, &res)
-		}
+	shared := found && apiv1.IsSharedPoolKind(pool.Spec.ProviderKind)
 
-		return r.handleDelete(ctx, &res)
+	if !res.DeletionTimestamp.IsZero() {
+		return r.deleteReplica(ctx, &res, pool, shared)
 	}
 
 	if !hasFinalizer {
@@ -447,20 +445,50 @@ func (r *ResourceReconciler) reconcileResource(ctx context.Context, req ctrl.Req
 		return ctrl.Result{RequeueAfter: applyFailureRequeue}, nil
 	}
 
+	return r.reconcileLive(ctx, &res, pool, shared, logger)
+}
+
+// reconcileLive brings a live replica that carries the finalizer in line.
+func (r *ResourceReconciler) reconcileLive(
+	ctx context.Context, res *blockstoriov1alpha1.Resource, pool *blockstoriov1alpha1.StoragePool, shared bool, logger logr.Logger,
+) (ctrl.Result, error) {
+	// docs/storage-pool-lost.md 4.1: a live replica of a lost pool is
+	// held as it is until it is deleted.
+	if pool.Spec.Lost != nil {
+		return r.holdLostReplica(ctx, res, pool, shared)
+	}
+
 	// Bug 40: REST shim sets Spec.ToggleDiskCancel when the operator
 	// passes `?cancel=true` to PUT toggle-disk. Honour it before
 	// the normal apply path so a cancel issued mid-conversion
 	// unwinds partial state instead of racing the same apply that
 	// caused the cancel.
 	if shared {
-		return r.reconcileShared(ctx, &res)
+		return r.reconcileShared(ctx, res)
 	}
 
 	if res.Spec.ToggleDiskCancel {
-		return r.handleToggleDiskCancel(ctx, &res, logger)
+		return r.handleToggleDiskCancel(ctx, res, logger)
 	}
 
-	return r.runApply(ctx, &res, logger)
+	return r.runApply(ctx, res, logger)
+}
+
+// deleteReplica deletes a replica of a shared pool through the attacher,
+// one of a lost shared space by its teardown, and any other through the
+// satellite's delete.
+func (r *ResourceReconciler) deleteReplica(
+	ctx context.Context, res *blockstoriov1alpha1.Resource, pool *blockstoriov1alpha1.StoragePool, shared bool,
+) (ctrl.Result, error) {
+	if shared && pool.Spec.Lost != nil {
+		return r.deleteLostShared(ctx, res)
+	}
+
+	if shared {
+		return r.deleteShared(ctx, res)
+	}
+
+	return r.handleDelete(ctx, res)
 }
 
 // primaryWatchPredicate filters Resource events on the primary For

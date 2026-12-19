@@ -125,6 +125,11 @@ func (b boundedDM) Create(ctx context.Context, name, table string) error {
 	return b.change(ctx, name, "create", func(ctx context.Context) error { return b.s.DM.Create(ctx, name, table) })
 }
 
+// SetUUID is the Mapper's SetUUID under the bound.
+func (b boundedDM) SetUUID(ctx context.Context, name, uuid string) error {
+	return b.change(ctx, name, "set uuid", func(ctx context.Context) error { return b.s.DM.SetUUID(ctx, name, uuid) })
+}
+
 // Remove is the Mapper's Remove under the bound.
 func (b boundedDM) Remove(ctx context.Context, name string) error {
 	return b.change(ctx, name, "remove", func(ctx context.Context) error { return b.s.DM.Remove(ctx, name) })

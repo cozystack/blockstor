@@ -874,6 +874,30 @@ spec:
                       format: int64
                       minimum: 0
                       type: integer
+                    cut:
+                      description: |-
+                        cut is, for the qcow2 writer, the end of the cut of the volume's
+                        spec.cut (docs/shared-lun-snapshots.md S24, S44).
+                      properties:
+                        id:
+                          description: id is the cut's id, spec.cut.id.
+                          maxLength: 32
+                          pattern: ^[0-9a-f]{8,32}$
+                          type: string
+                        message:
+                          description: message says why a cut failed.
+                          maxLength: 1024
+                          type: string
+                        result:
+                          description: result is how the cut ended.
+                          enum:
+                          - Taken
+                          - Failed
+                          type: string
+                      required:
+                      - id
+                      - result
+                      type: object
                     forwardEndpoint:
                       description: |-
                         forwardEndpoint is, for the qcow2 writer, the address a migration
@@ -912,6 +936,89 @@ spec:
                       format: int64
                       minimum: 0
                       type: integer
+                    layers:
+                      description: |-
+                        layers is, for the qcow2 writer, the growth of frozen layers it
+                        writes: the base of an intermediate commit (8.2), apart from the
+                        top's.
+                      items:
+                        description: |-
+                          ResourceSharedLayerStatus is the growth of one frozen layer a writer
+                          writes.
+                        properties:
+                          allocatedKib:
+                            description: allocatedKib is how far into the LV the image
+                              has written.
+                            format: int64
+                            minimum: 0
+                            type: integer
+                          id:
+                            description: id is the layer's id.
+                            maxLength: 8
+                            pattern: ^[0-9a-f]{8}$
+                            type: string
+                          refreshedSizeKib:
+                            description: refreshedSizeKib is the LV size the node's
+                              mapping has.
+                            format: int64
+                            minimum: 0
+                            type: integer
+                          requestedPhysicalSizeKib:
+                            description: requestedPhysicalSizeKib is the writer's
+                              growth request.
+                            format: int64
+                            minimum: 0
+                            type: integer
+                        required:
+                        - id
+                        type: object
+                      maxItems: 4
+                      type: array
+                      x-kubernetes-list-map-keys:
+                      - id
+                      x-kubernetes-list-type: map
+                    merge:
+                      description: |-
+                        merge is, for the qcow2 writer, how the job of the volume's
+                        spec.merge stands in its daemon (docs/shared-lun-snapshots.md
+                        8.2). The controller changes the chains only on a report of Done
+                        for the volume's spec.merge at its current epoch.
+                      properties:
+                        into:
+                          description: into is the id of the layer whose content survives
+                            the merge.
+                          maxLength: 8
+                          pattern: ^[0-9a-f]{8}$
+                          type: string
+                        kind:
+                          description: kind is the merge's kind.
+                          enum:
+                          - stream
+                          - commit
+                          type: string
+                        layer:
+                          description: layer is the id of the layer merged away.
+                          maxLength: 8
+                          pattern: ^[0-9a-f]{8}$
+                          type: string
+                        message:
+                          description: message says why a job failed.
+                          maxLength: 1024
+                          type: string
+                        state:
+                          description: state is how the job stands.
+                          enum:
+                          - Running
+                          - Paused
+                          - Done
+                          - Failed
+                          type: string
+                      required:
+                      - into
+                      - kind
+                      - layer
+                      - state
+                      type: object
                     observedEpoch:
                       description: observedEpoch is the attach epoch this report was
                         made under.
@@ -945,6 +1052,15 @@ spec:
                       - Activating
                       - Active
                       - Deactivating
+                      type: string
+                    topID:
+                      description: |-
+                        topID is, for qcow2, the id of the top that refreshedSizeKib,
+                        requestedPhysicalSizeKib and allocatedKib were measured on; the
+                        coordinator and the controller ignore them for any other top
+                        (docs/shared-lun-snapshots.md S21). Empty for a volume without a
+                        spec.top.
+                      maxLength: 8
                       type: string
                     volumeNumber:
                       description: |-

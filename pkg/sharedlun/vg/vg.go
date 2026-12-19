@@ -98,6 +98,9 @@ type LVInfo struct {
 	// Killed is true when this node's mapping is the error target (D23's
 	// kill): the LV is active, and nothing reaches the LUN through it.
 	Killed bool
+	// ReadOnly is true when the LV's metadata has permission r
+	// (docs/shared-lun-snapshots.md S5).
+	ReadOnly bool
 }
 
 // HasTag reports whether the LV carries tag.
@@ -167,6 +170,10 @@ type Writer interface {
 	LVExtend(ctx context.Context, vgName string, devs []string, name string, sizeKib int64) error
 	// LVRemove removes the LV.
 	LVRemove(ctx context.Context, vgName string, devs []string, name string) error
+	// LVPermission sets the LV's LVM permission, r or rw
+	// (docs/shared-lun-snapshots.md S5): every later activation of an LV
+	// with permission r is read-only, on every node.
+	LVPermission(ctx context.Context, vgName string, devs []string, name string, readOnly bool) error
 }
 
 // Activator holds the commands that map and unmap an LV on this node and
@@ -174,6 +181,10 @@ type Writer interface {
 type Activator interface {
 	// LVActivate maps the LV on this node.
 	LVActivate(ctx context.Context, vgName string, devs []string, name string) error
+	// LVActivateReadOnly maps the LV read-only on this node whatever its
+	// permission, through activation/read_only_volume_list (S5): how a
+	// satellite maps every frozen layer.
+	LVActivateReadOnly(ctx context.Context, vgName string, devs []string, name string) error
 	// LVDeactivate unmaps the LV on this node.
 	LVDeactivate(ctx context.Context, vgName string, devs []string, name string) error
 	// LVRefresh reloads this node's mapping of an active LV, so it
@@ -203,6 +214,19 @@ type LVM interface {
 // devices file because it would override the filter, and the udev-less
 // activation the satellite container needs (pkg/storage/lvm).
 func Config(devs []string) string {
+	return config(devs, "")
+}
+
+// ReadOnlyConfig is Config with the LV vgName/lvName in
+// activation/read_only_volume_list: the kernel table of an activation is
+// read-only whatever the LV's permission. The list names the LV, not its
+// layer tag, so an LV the record froze is mapped read-only before the
+// coordinator wrote its tags (S27).
+func ReadOnlyConfig(devs []string, vgName, lvName string) string {
+	return config(devs, ` read_only_volume_list=["`+vgName+"/"+lvName+`"]`)
+}
+
+func config(devs []string, activation string) string {
 	accept := make([]string, 0, len(devs)+1)
 	for _, dev := range devs {
 		accept = append(accept, `"a|^`+regexp.QuoteMeta(dev)+`$|"`)
@@ -211,7 +235,7 @@ func Config(devs []string) string {
 	accept = append(accept, `"r|.*|"`)
 
 	return `devices { filter=[` + strings.Join(accept, ",") + `] hints="none" use_devicesfile=0 }` +
-		` activation { udev_sync=0 udev_rules=0 }`
+		` activation { udev_sync=0 udev_rules=0` + activation + ` }`
 }
 
 // Commands runs the LVM interface through storage.Exec.
@@ -341,14 +365,14 @@ func (c *Commands) MetadataText(ctx context.Context, vgName string, devs []strin
 // LVs implements LVM.
 func (c *Commands) LVs(ctx context.Context, vgName string, devs []string) ([]LVInfo, error) {
 	out, err := c.run(ctx, devs, "lvs", "--noheadings", "--separator", ";", "--units", "k", "--nosuffix",
-		"-o", "lv_name,lv_uuid,lv_size,lv_tags,lv_active,lv_device_open", vgName)
+		"-o", "lv_name,lv_uuid,lv_size,lv_tags,lv_active,lv_device_open,lv_permissions", vgName)
 	if err != nil {
 		return nil, err
 	}
 
 	var lvs []LVInfo
 
-	for _, row := range rows(out, 6) { //nolint:mnd // six columns
+	for _, row := range rows(out, 7) { //nolint:mnd // seven columns
 		size, err := parseKib(row[2])
 		if err != nil {
 			return nil, fmt.Errorf("lvs %s: %w", vgName, err)
@@ -361,6 +385,7 @@ func (c *Commands) LVs(ctx context.Context, vgName string, devs []string) ([]LVI
 
 		lvs = append(lvs, LVInfo{
 			Name: row[0], UUID: row[1], SizeKib: size, Tags: tags, Active: row[4] == "active", Open: row[5] == "open",
+			ReadOnly: row[6] == "read-only",
 		})
 	}
 
@@ -418,6 +443,37 @@ func (c *Commands) LVActivate(ctx context.Context, vgName string, devs []string,
 	_, err := c.run(ctx, devs, "lvchange", "--activate", "y", vgName+"/"+name)
 
 	return err
+}
+
+// LVActivateReadOnly implements LVM.
+func (c *Commands) LVActivateReadOnly(ctx context.Context, vgName string, devs []string, name string) error {
+	if len(devs) == 0 {
+		return fmt.Errorf("lvchange: %w", ErrNoDevices)
+	}
+
+	_, err := c.Exec.Run(ctx, "lvchange", "--config", ReadOnlyConfig(devs, vgName, name),
+		"--activate", "y", vgName+"/"+name)
+	if err != nil {
+		return fmt.Errorf("lvchange: %w", err)
+	}
+
+	return nil
+}
+
+// LVPermission implements LVM.
+func (c *Commands) LVPermission(ctx context.Context, vgName string, devs []string, name string, readOnly bool) error {
+	_, err := c.run(ctx, devs, "lvchange", "--permission", PermissionArg(readOnly), vgName+"/"+name)
+
+	return err
+}
+
+// PermissionArg is lvchange's spelling of an LV permission.
+func PermissionArg(readOnly bool) string {
+	if readOnly {
+		return "r"
+	}
+
+	return "rw"
 }
 
 // LVDeactivate implements LVM.

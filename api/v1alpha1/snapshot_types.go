@@ -169,6 +169,30 @@ type SnapshotSpec struct {
 	// keeps an aborted snapshot definition failed for good.
 	// +optional
 	AbortReason string `json:"abortReason,omitempty"`
+
+	// sharedLayers are, for a snapshot of volumes in a shared qcow2
+	// pool, the frozen layer each volume's snapshot names. Written by
+	// the controller when the snapshot is taken and when a merge
+	// repoints it (docs/shared-lun-snapshots.md 4.1).
+	// +kubebuilder:validation:MaxItems=128
+	// +listType=map
+	// +listMapKey=volumeNumber
+	// +optional
+	SharedLayers []SnapshotSharedLayer `json:"sharedLayers,omitempty"`
+}
+
+// SnapshotSharedLayer is the layer a snapshot names for one volume.
+type SnapshotSharedLayer struct {
+	// volumeNumber is the volume's number in the definition.
+	// +kubebuilder:validation:Minimum=0
+	// +required
+	VolumeNumber int32 `json:"volumeNumber"`
+
+	// layer is the SharedLayer's name.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=127
+	// +required
+	Layer string `json:"layer"`
 }
 
 // SnapshotLUKSKey is the wrapped password of one source replica's volume.
@@ -242,6 +266,30 @@ const AnnotationSnapshotAdoptedCreatedAt = "blockstor.org/adopted-created-at"
 // annotations; the controller trusts either copy.
 const AnnotationSnapshotAbortReason = "blockstor.org/abort-reason"
 
+// SnapshotLabelSharedSpace marks a snapshot of a definition in a shared
+// qcow2 pool with its space (docs/shared-lun-snapshots.md S32). Such a
+// snapshot has no per-node copies: it names layers on the LUN, its nodes
+// are computed when it is read (S12), and the per-node orchestration of
+// the other pools leaves it alone (C15).
+const SnapshotLabelSharedSpace = "blockstor.org/shared-space"
+
+// SnapshotAnnotationSharedTakePrefix, followed by a volume number, keys
+// the plan of that volume's take, recorded before the take's first
+// write (S33).
+const SnapshotAnnotationSharedTakePrefix = "blockstor.org/shared-take-"
+
+// SnapshotAnnotationSharedCut is the cut of a snapshot whose volumes run
+// on one node, more than one of them (S24, S44): a SharedVolumeCut in
+// JSON without its deadline, the same on every snapshot of a batch.
+const SnapshotAnnotationSharedCut = "blockstor.org/shared-cut"
+
+// SnapshotAnnotationSharedBatch is the multi-snapshot request a shared
+// snapshot belongs to when the request has more than one shared entry:
+// "<id>:<size>", the same on every one of them (S46). A snapshot of the
+// batch is SUCCESSFUL only once every snapshot of the batch names its
+// layers, and fails with any of them.
+const SnapshotAnnotationSharedBatch = "blockstor.org/shared-batch"
+
 // SnapshotStatusFlagFailed is stamped on Status.Flags by the
 // satellite reconciler when CreateSnapshot returned a terminal
 // error (e.g. parent volume missing, unknown resource, source
@@ -302,6 +350,47 @@ func IsSnapshotAbortNotUpToDate(reason string) bool {
 // human-readable abort reason (timeout vs non-UpToDate replica vs
 // satellite-unreachable) alongside the terminal Flags marker.
 const SnapshotStatusConditionType = "SnapshotComplete"
+
+// The reasons of a SnapshotComplete=False condition on a shared
+// snapshot refused before its take's first write
+// (docs/shared-lun-snapshots.md S47): each tells a door which answer
+// to give, as it gave when it checked the take itself. SnapshotReasonAborted
+// is a take that failed after it started, on any pool.
+const (
+	// SnapshotReasonInUse: a volume is missing, attached on two nodes,
+	// at a full chain a merge can shorten, or has a chain change
+	// pending; a retry may pass (FAIL_IN_USE).
+	SnapshotReasonInUse = "InUse"
+	// SnapshotReasonChainSealed: a full chain whose every layer a
+	// snapshot names; only deleting a snapshot clears it
+	// (FAIL_SNAPSHOTS_NOT_SUPPORTED).
+	SnapshotReasonChainSealed = "ChainSealed"
+	// SnapshotReasonGroupAcrossNodes: running volumes written on
+	// several nodes, a cut this phase does not serve (501).
+	SnapshotReasonGroupAcrossNodes = "GroupAcrossNodes"
+	// SnapshotReasonNotSupported: a definition in a raw shared pool,
+	// which has no snapshots (FAIL_SNAPSHOTS_NOT_SUPPORTED).
+	SnapshotReasonNotSupported = "NotSupported"
+	// SnapshotReasonMixedBatch: a group written with the generic group
+	// fields mixes definitions in a qcow2 shared pool with others, which
+	// cannot share one suspend group; every member fails (501).
+	SnapshotReasonMixedBatch = "MixedBatch"
+	// SnapshotReasonAborted: the take failed after it started.
+	SnapshotReasonAborted = "Aborted"
+)
+
+// IsSnapshotRefusalReason reports whether a SnapshotComplete reason is
+// a refusal before the take's first write, which a door answers as it
+// answered its own check, rather than a failed take.
+func IsSnapshotRefusalReason(reason string) bool {
+	switch reason {
+	case SnapshotReasonInUse, SnapshotReasonChainSealed, SnapshotReasonGroupAcrossNodes, SnapshotReasonNotSupported,
+		SnapshotReasonMixedBatch:
+		return true
+	}
+
+	return false
+}
 
 // SnapshotIOSuspendedConditionType is the Status.Conditions[] type the
 // controller-side SnapshotReconciler keeps in step with the per-node

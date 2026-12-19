@@ -38,7 +38,9 @@ func (s *Store) SharedSpaces() store.SharedSpaceStore {
 }
 
 // SharedVolumes implements store.SharedStore.
-func (s *Store) SharedVolumes() store.SharedVolumeStore { return &sharedVolumes{c: s.c} }
+func (s *Store) SharedVolumes() store.SharedVolumeStore {
+	return &sharedVolumes{c: s.c, apiReader: s.apiReader}
+}
 
 type sharedSpaces struct {
 	c ctrlclient.Client
@@ -124,7 +126,84 @@ func (s *sharedSpaces) PatchStatus(ctx context.Context, spaceID string, mutate f
 	return nil
 }
 
-type sharedVolumes struct{ c ctrlclient.Client }
+type sharedVolumes struct {
+	c ctrlclient.Client
+	// apiReader is the manager's direct reader, when the store has one;
+	// only ListDirect and GetDirect use it.
+	apiReader ctrlclient.Reader
+}
+
+// ListDirect implements store.SharedVolumeStore.
+func (s *sharedVolumes) ListDirect(ctx context.Context) ([]crdv1alpha1.SharedVolume, error) {
+	var list crdv1alpha1.SharedVolumeList
+
+	err := direct(s.c, s.apiReader).List(ctx, &list)
+	if err != nil {
+		return nil, errors.Wrap(err, "list shared volumes")
+	}
+
+	return list.Items, nil
+}
+
+// GetDirect implements store.SharedVolumeStore.
+func (s *sharedVolumes) GetDirect(ctx context.Context, name string) (crdv1alpha1.SharedVolume, error) {
+	var vol crdv1alpha1.SharedVolume
+
+	err := direct(s.c, s.apiReader).Get(ctx, ctrlclient.ObjectKey{Name: name}, &vol)
+	if err != nil {
+		return vol, sharedErr(err, "shared volume", name)
+	}
+
+	return vol, nil
+}
+
+// UpdateChain implements store.SharedVolumeStore.
+func (s *sharedVolumes) UpdateChain(ctx context.Context, name string, decide store.ChainDecision) (crdv1alpha1.SharedVolume, error) {
+	var out crdv1alpha1.SharedVolume
+
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var vol crdv1alpha1.SharedVolume
+
+		err := s.c.Get(ctx, ctrlclient.ObjectKey{Name: name}, &vol)
+		if err != nil {
+			return err //nolint:wrapcheck // wrapped below
+		}
+
+		out = vol
+
+		next, changed, err := decide(vol.DeepCopy())
+		if err != nil {
+			return &decided{err: err}
+		}
+
+		if !changed {
+			return nil
+		}
+
+		written, err := store.CheckChainWrite(&vol, &next)
+		if err != nil {
+			return &decided{err: err}
+		}
+
+		err = s.c.Update(ctx, &written)
+		if err == nil {
+			out = written
+		}
+
+		return err //nolint:wrapcheck // wrapped below
+	})
+
+	var stop *decided
+	if errors.As(err, &stop) {
+		return out, stop.err
+	}
+
+	if err != nil {
+		return out, sharedErr(err, "shared volume", name)
+	}
+
+	return out, nil
+}
 
 func (s *sharedVolumes) Get(ctx context.Context, name string) (crdv1alpha1.SharedVolume, error) {
 	var vol crdv1alpha1.SharedVolume
@@ -164,6 +243,25 @@ func (s *sharedVolumes) Delete(ctx context.Context, name string) error {
 	err := s.c.Delete(ctx, vol)
 	if err != nil {
 		return sharedErr(err, "shared volume", name)
+	}
+
+	return nil
+}
+
+// DeleteUnchanged deletes the volume under the UID and the resource
+// version of seen: a write since refuses the delete.
+func (s *sharedVolumes) DeleteUnchanged(ctx context.Context, seen *crdv1alpha1.SharedVolume) error {
+	vol := &crdv1alpha1.SharedVolume{}
+	vol.Name = seen.Name
+	uid, resourceVersion := seen.UID, seen.ResourceVersion
+
+	err := s.c.Delete(ctx, vol, ctrlclient.Preconditions{UID: &uid, ResourceVersion: &resourceVersion})
+	if apierrors.IsConflict(err) {
+		return errors.Wrapf(store.ErrChanged, "shared volume %q", seen.Name)
+	}
+
+	if err != nil {
+		return sharedErr(err, "shared volume", seen.Name)
 	}
 
 	return nil
@@ -211,12 +309,10 @@ func (s *sharedVolumes) UpdateAttach(ctx context.Context, name string, decide st
 			return nil
 		}
 
-		err = store.CheckAttachWrite(&vol, &next)
+		vol, err = store.ApplyAttach(&vol, &next)
 		if err != nil {
 			return &decided{err: err}
 		}
-
-		vol.Spec.Attach = next
 
 		err = s.c.Update(ctx, &vol)
 		if err == nil {

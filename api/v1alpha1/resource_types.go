@@ -43,6 +43,11 @@ import (
 // Condition is absent.
 const ConditionMetadataCreated = "MetadataCreated"
 
+// ConditionStorageLost is True on a replica whose storage pool was
+// declared lost (docs/storage-pool-lost.md 4.1): the satellite runs
+// nothing on it and the replica waits for its deletion.
+const ConditionStorageLost = "StorageLost"
+
 // Reasons of a true ConditionMetadataCreated. They tell a replica whose
 // metadata this satellite created apart from one whose metadata was
 // already on the volume, such as a replica adopted from LINSTOR, where
@@ -531,6 +536,141 @@ type ResourceSharedStatus struct {
 	// +kubebuilder:validation:MaxLength=512
 	// +optional
 	ForwardEndpoint string `json:"forwardEndpoint,omitempty"`
+
+	// topID is, for qcow2, the id of the top that refreshedSizeKib,
+	// requestedPhysicalSizeKib and allocatedKib were measured on; the
+	// coordinator and the controller ignore them for any other top
+	// (docs/shared-lun-snapshots.md S21). Empty for a volume without a
+	// spec.top.
+	// +kubebuilder:validation:MaxLength=8
+	// +optional
+	TopID string `json:"topID,omitempty"`
+
+	// layers is, for the qcow2 writer, the growth of frozen layers it
+	// writes: the base of an intermediate commit (8.2), apart from the
+	// top's.
+	// +kubebuilder:validation:MaxItems=4
+	// +listType=map
+	// +listMapKey=id
+	// +optional
+	Layers []ResourceSharedLayerStatus `json:"layers,omitempty"`
+
+	// cut is, for the qcow2 writer, the end of the cut of the volume's
+	// spec.cut (docs/shared-lun-snapshots.md S24, S44).
+	// +optional
+	Cut *ResourceSharedCut `json:"cut,omitempty"`
+
+	// merge is, for the qcow2 writer, how the job of the volume's
+	// spec.merge stands in its daemon (docs/shared-lun-snapshots.md
+	// 8.2). The controller changes the chains only on a report of Done
+	// for the volume's spec.merge at its current epoch.
+	// +optional
+	Merge *ResourceSharedMerge `json:"merge,omitempty"`
+}
+
+// ResourceSharedMergeState is how a merge job stands in the writer's
+// daemon.
+// +kubebuilder:validation:Enum=Running;Paused;Done;Failed
+type ResourceSharedMergeState string
+
+const (
+	// ResourceSharedMergeRunning: the job runs.
+	ResourceSharedMergeRunning ResourceSharedMergeState = "Running"
+	// ResourceSharedMergePaused: the job is paused, while the consumer's
+	// device is held for growth or until the LV it writes grew.
+	ResourceSharedMergePaused ResourceSharedMergeState = "Paused"
+	// ResourceSharedMergeDone: the job completed and the daemon's graph
+	// lacks the merged layer; the record still has it until the
+	// controller writes the result.
+	ResourceSharedMergeDone ResourceSharedMergeState = "Done"
+	// ResourceSharedMergeFailed: the job ended with an error; it is
+	// started again later, from the beginning.
+	ResourceSharedMergeFailed ResourceSharedMergeState = "Failed"
+)
+
+// ResourceSharedMerge is the writer's report of a merge job, by layer
+// ids as the volume's spec.merge names it.
+type ResourceSharedMerge struct {
+	// kind is the merge's kind.
+	// +required
+	Kind SharedVolumeMergeKind `json:"kind"`
+
+	// layer is the id of the layer merged away.
+	// +kubebuilder:validation:Pattern=`^[0-9a-f]{8}$`
+	// +kubebuilder:validation:MaxLength=8
+	// +required
+	Layer string `json:"layer"`
+
+	// into is the id of the layer whose content survives the merge.
+	// +kubebuilder:validation:Pattern=`^[0-9a-f]{8}$`
+	// +kubebuilder:validation:MaxLength=8
+	// +required
+	Into string `json:"into"`
+
+	// state is how the job stands.
+	// +required
+	State ResourceSharedMergeState `json:"state"`
+
+	// message says why a job failed.
+	// +kubebuilder:validation:MaxLength=1024
+	// +optional
+	Message string `json:"message,omitempty"`
+}
+
+// ResourceSharedCutResult is how a cut of a group snapshot ended.
+// +kubebuilder:validation:Enum=Taken;Failed
+type ResourceSharedCutResult string
+
+const (
+	// ResourceSharedCutTaken: every volume of the cut switched while all
+	// were suspended, and each reads back the recorded graph.
+	ResourceSharedCutTaken ResourceSharedCutResult = "Taken"
+	// ResourceSharedCutFailed: the cut did not run, or its deadline
+	// passed before every volume switched.
+	ResourceSharedCutFailed ResourceSharedCutResult = "Failed"
+)
+
+// ResourceSharedCut is the writer's report of a cut.
+type ResourceSharedCut struct {
+	// id is the cut's id, spec.cut.id.
+	// +kubebuilder:validation:Pattern=`^[0-9a-f]{8,32}$`
+	// +kubebuilder:validation:MaxLength=32
+	// +required
+	ID string `json:"id"`
+
+	// result is how the cut ended.
+	// +required
+	Result ResourceSharedCutResult `json:"result"`
+
+	// message says why a cut failed.
+	// +kubebuilder:validation:MaxLength=1024
+	// +optional
+	Message string `json:"message,omitempty"`
+}
+
+// ResourceSharedLayerStatus is the growth of one frozen layer a writer
+// writes.
+type ResourceSharedLayerStatus struct {
+	// id is the layer's id.
+	// +kubebuilder:validation:Pattern=`^[0-9a-f]{8}$`
+	// +kubebuilder:validation:MaxLength=8
+	// +required
+	ID string `json:"id"`
+
+	// requestedPhysicalSizeKib is the writer's growth request.
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	RequestedPhysicalSizeKib int64 `json:"requestedPhysicalSizeKib,omitempty"`
+
+	// allocatedKib is how far into the LV the image has written.
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	AllocatedKib int64 `json:"allocatedKib,omitempty"`
+
+	// refreshedSizeKib is the LV size the node's mapping has.
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	RefreshedSizeKib int64 `json:"refreshedSizeKib,omitempty"`
 }
 
 // ResourceStatus is the observed state of a placed resource.

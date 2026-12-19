@@ -27,6 +27,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	"github.com/cozystack/blockstor/pkg/naming"
+	"github.com/cozystack/blockstor/pkg/qsd/supervisor"
 	"github.com/cozystack/blockstor/pkg/sharedlun/thin"
 	"github.com/cozystack/blockstor/pkg/sharedlun/vg"
 )
@@ -63,6 +65,33 @@ type fakeThin struct {
 	// standbyErr is the pod's answer to a standby: a call that failed
 	// or timed out.
 	standbyErr error
+	// graph is what the pod says about the daemon's graph; nil for the
+	// graph of the last spec, live. oldPod makes it a pod that does not
+	// say.
+	graph  *supervisor.Graph
+	oldPod bool
+	// cut is what the pod says about the cut of the volume's switch.
+	cut *supervisor.CutStatus
+	// recordPasses is how many Purge calls still find the record.
+	recordPasses int
+	// recorded are the images of the graphs Records answers, all of
+	// them this volume's unless recordedBy names another.
+	recorded []string
+	// recordedBy is the volume, by its VDUSE name, whose graph records
+	// recorded; empty: the thin env's volume.
+	recordedBy string
+	// records are the names Records answers.
+	records []string
+	// recordsRead counts the Records calls.
+	recordsRead int
+	// layers is what the pod says about the growth of the layers the
+	// daemon writes.
+	layers []supervisor.LayerGrowth
+	// merge is what the pod says about the daemon's merge job.
+	merge *supervisor.MergeStatus
+	// allocation is what the pod reads of a frozen layer's allocation, by
+	// image; nil fails the read.
+	allocation map[string]int64
 	// unserved: the device exists but no image daemon serves it.
 	unserved bool
 }
@@ -124,7 +153,12 @@ func (f *fakeThin) Observe(context.Context, string, int32) (thin.Usage, error) {
 
 	usage := thin.Usage{
 		Requested: f.want, Allocated: f.allocated, Standby: f.standby, Waiting: f.waiting, Holder: f.holder,
+		Graph: f.graph, Cut: f.cut, Layers: f.layers, Merge: f.merge,
 		Serving: f.dev.Exists && !f.standby && !f.dev.Killed && !f.unserved,
+	}
+
+	if usage.Graph == nil && !f.oldPod && f.got != nil {
+		usage.Graph = &supervisor.Graph{Top: f.got.Image, Live: true}
 	}
 	if f.waiting {
 		usage.WaitingSince = f.waitingSince
@@ -160,6 +194,53 @@ func (f *fakeThin) Kill(context.Context, string, int32) (bool, error) {
 	}
 
 	return open, nil
+}
+
+// Purge keeps the record for recordPasses calls, as a pod that waits for
+// the consumer to close its device.
+func (f *fakeThin) Purge(context.Context, string, int32) (bool, error) {
+	f.events = append(f.events, "purge")
+
+	if f.recordPasses > 0 {
+		f.recordPasses--
+
+		return true, nil
+	}
+
+	return false, nil
+}
+
+// Records lists the volume names the pod keeps records of and the
+// images of the graphs it recorded.
+func (f *fakeThin) Records(context.Context) (thin.Records, error) {
+	f.recordsRead++
+
+	by := f.recordedBy
+	if by == "" {
+		by = thin.VDUSEName(rdName, 0)
+	}
+
+	own := map[string]bool{}
+	out := thin.Records{Volumes: f.records, Layers: map[string]bool{}, ByVolume: map[string]map[string]bool{naming.Key(by): own}}
+
+	for _, image := range f.recorded {
+		out.Layers[image] = true
+		own[image] = true
+	}
+
+	return out, nil
+}
+
+// Allocation answers the allocation set for the image, and records the
+// read.
+func (f *fakeThin) Allocation(_ context.Context, image string) (int64, error) {
+	f.events = append(f.events, "allocation "+image)
+
+	if f.allocation == nil {
+		return 0, errNoMap
+	}
+
+	return f.allocation[image], nil
 }
 
 // newThinEnv is newEnv with the volume made qcow2 and a thin data path.
@@ -201,10 +282,18 @@ func TestSyncThinActivates(t *testing.T) {
 	t.Parallel()
 
 	e, fake := newThinEnv(t, crdv1alpha1.SharedVolumeAttach{Epoch: 3, Nodes: []string{self}, WriterNode: self})
+	e.setLV(func(lv *vg.LVInfo) { lv.UUID = "lv-uu-id" })
+	e.setVolumeStatus(t, func(status *crdv1alpha1.SharedVolumeStatus) { status.LVUUID = "lv-uu-id" })
 
 	result, err := e.sync(t)
 	if err != nil {
 		t.Fatal(err)
+	}
+
+	// docs/storage-pool-lost.md 4.2: the consumer's device names the
+	// volume's own LV.
+	if fake.got == nil || fake.got.DMUUID != "BSQ-vguuid-lvuuid" {
+		t.Fatalf("consumer dm uuid %+v", fake.got)
 	}
 
 	if fake.imageOpen == nil || *fake.imageOpen != 3 {
@@ -398,7 +487,7 @@ func TestSyncThinKillsWhenFenced(t *testing.T) {
 	e.setLV(func(lv *vg.LVInfo) { lv.Active, lv.Open = true, true })
 	fake.dev = thin.Device{Exists: true, Open: true}
 
-	_, err := e.sync(t)
+	result, err := e.sync(t)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -411,19 +500,33 @@ func TestSyncThinKillsWhenFenced(t *testing.T) {
 		t.Fatalf("report %+v while the device is held", got)
 	}
 
-	// The next pass finds the killed volume still held: it is not
-	// released, so a replica being deleted keeps its finalizer.
-	result, err := e.sync(t)
-	if err != nil || result.Released {
-		t.Fatalf("killed and held: %+v %v", result, err)
+	// Review r4 MINOR 9: a replica whose killed LV is still held is not
+	// released, so its deletion waits.
+	if result.Released {
+		t.Fatal("released while the device is held")
+	}
+
+	// Review r5 MINOR 1: nor on the next pass, which finds the killed
+	// mapping still held.
+	result, err = e.sync(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if result.Released {
+		t.Fatal("released on the next pass while the device is held")
 	}
 
 	// The consumer closed the device and the pod tore the volume down.
 	fake.dev = thin.Device{}
 
 	result, err = e.sync(t)
-	if err != nil || !result.Released {
-		t.Fatalf("killed and closed: %+v %v", result, err)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !result.Released {
+		t.Fatal("not released once the device closed")
 	}
 
 	if got := sharedOf(e.replica(t, self)); got.State != crdv1alpha1.ResourceSharedStateInactive || got.ReleasedEpoch != 6 {

@@ -880,14 +880,22 @@ func snapshotCreate(ctx context.Context, run *runContext) error {
 		Nodes:        run.Flags.Positionals[:count-2],
 	}
 
-	err := refuseSharedSnapshot(ctx, run, snap.ResourceName)
+	space, err := sharedSnapshotSpace(ctx, run, snap.ResourceName)
 	if err != nil {
 		return err
 	}
 
+	asked := len(snap.Nodes) > 0
+
 	err = hydrateSnapshot(ctx, run, snap)
 	if err != nil {
 		return err
+	}
+
+	// A snapshot of a qcow2 shared pool is written like any other, with
+	// its space and no nodes; the controllers check it and take it (S47).
+	if space != "" {
+		prepareSharedCreate(run, snap, space, asked)
 	}
 
 	err = run.Store.Snapshots().Create(ctx, snap)
@@ -895,7 +903,14 @@ func snapshotCreate(ctx context.Context, run *runContext) error {
 		return fmt.Errorf("create snapshot %s of %s: %w", snap.Name, snap.ResourceName, err)
 	}
 
-	return nil
+	if space == "" {
+		return nil
+	}
+
+	// A shared snapshot is answered once its take ends, as the REST door
+	// answers it: a refusal leaves nothing and fails the command.
+	return awaitSharedCreate(ctx, run, []snapshotPair{{resource: snap.ResourceName, snapshot: snap.Name}},
+		"snapshot of resource definition '"+snap.ResourceName+"'")
 }
 
 // snapshotDelete implements `snapshot delete <rd> <snap>`,

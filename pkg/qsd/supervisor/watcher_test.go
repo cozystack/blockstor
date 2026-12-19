@@ -143,7 +143,7 @@ func newWatcher(mon *fakeMonitor, rec *recorder, lv *lvSize, clk *clock) *superv
 		Now:     clk.Now,
 		Poll:    time.Hour,
 	}
-	w.Seed(supervisor.WatchState{}, 0)
+	w.Seed(&supervisor.WatchState{}, 0)
 
 	return w
 }
@@ -276,7 +276,7 @@ func TestWatcherKeepsItsStateAcrossARestart(t *testing.T) {
 	// A new daemon polls 0; the recorded state says the device was
 	// suspended at 3 GiB + 1 MiB. It stays suspended without a new
 	// suspend call, and the request is not repeated smaller.
-	w.Seed(supervisor.WatchState{Highest: 3*gib + mib, Suspended: true, Requested: 9 * gib}, 0)
+	w.Seed(&supervisor.WatchState{Highest: 3*gib + mib, Suspended: true, Requested: 9 * gib}, 0)
 
 	if err := w.Observe(context.Background(), 0); err != nil {
 		t.Fatal(err)
@@ -293,7 +293,7 @@ func TestWatcherKeepsItsStateAcrossARestart(t *testing.T) {
 	// After a reboot only the reported allocation is left: close to the
 	// mark, it asks at once.
 	w2 := newWatcher(mon, rec, lv, clk)
-	w2.Seed(supervisor.WatchState{}, 2*gib+mib)
+	w2.Seed(&supervisor.WatchState{}, 2*gib+mib)
 
 	if err := w2.Observe(context.Background(), 0); err != nil {
 		t.Fatal(err)
@@ -389,7 +389,7 @@ func growthSteps(t *testing.T, pol supervisor.Policy, rate int64, latency, resta
 			w.Policy = pol
 
 			if len(saves) > 0 {
-				w.Seed(saves[len(saves)-1], highest)
+				w.Seed(&saves[len(saves)-1], highest)
 			}
 		}
 

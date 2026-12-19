@@ -84,11 +84,14 @@ const (
 )
 
 // takeOutcome is how the take of one snapshot ended and, for a failed
-// one, the flag and the abort reason the controller recorded.
+// one, the flag and the abort reason the controller recorded, and for a
+// shared snapshot it refused before the take's first write the kind of
+// refusal (S47).
 type takeOutcome struct {
 	end    takeEnd
 	flag   string
 	reason string
+	code   string
 }
 
 // waitSnapshotsSettled returns how each take in refs ended, once every one
@@ -198,7 +201,7 @@ func (s *Server) snapshotTakeOutcome(ctx context.Context, ref snapshotRef, seen 
 			end = takeRefused
 		}
 
-		return takeOutcome{end: end, flag: snap.Flags[i], reason: snap.AbortReason}
+		return takeOutcome{end: end, flag: snap.Flags[i], reason: snap.AbortReason, code: snap.AbortCode}
 	}
 
 	if slices.Contains(snap.Flags, apiv1.SnapshotFlagDelete) {
@@ -250,7 +253,9 @@ const snapshotNotUpToDateMessage = "Cannot take snapshot from non-UpToDate DRBD 
 
 // writeSnapshotCreateAnswer answers a create with its rcs: 201, or 500 with
 // the failure appended when a take failed, as LINSTOR's REST layer maps an
-// error entry.
+// error entry. An rc that is itself an error, an entry of a batch that was
+// refused, sets the status as it does in LINSTOR (rcErrorStatus): a client
+// that reads only the status, as golinstor does, then sees the refusal.
 func writeSnapshotCreateAnswer(w http.ResponseWriter, rcs, failures []apiv1.APICallRc) {
 	if len(failures) > 0 {
 		writeJSON(w, http.StatusInternalServerError, append(rcs, failures...))
@@ -258,7 +263,34 @@ func writeSnapshotCreateAnswer(w http.ResponseWriter, rcs, failures []apiv1.APIC
 		return
 	}
 
-	writeJSON(w, http.StatusCreated, rcs)
+	writeJSON(w, rcErrorStatus(rcs, http.StatusCreated), rcs)
+}
+
+// rcCodeBits are the bits of a return code that carry its number,
+// LINSTOR's ApiConsts.MASK_BITS_CODE.
+const rcCodeBits int64 = 0x7FFF
+
+// rcErrorStatus is the HTTP status LINSTOR's ApiCallRcRestUtils.toResponse
+// gives a list of rcs: success when none is an error; for the first error,
+// 404 for a FAIL_NOT_FOUND_* code (300-399), 403 for a FAIL_ACC_DENIED_*
+// code (400-499), 500 for any other.
+func rcErrorStatus(rcs []apiv1.APICallRc, success int) int {
+	for _, rc := range rcs {
+		if rc.RetCode&apiCallRcError != apiCallRcError {
+			continue
+		}
+
+		switch code := rc.RetCode & rcCodeBits; {
+		case code >= 300 && code <= 399:
+			return http.StatusNotFound
+		case code >= 400 && code <= 499:
+			return http.StatusForbidden
+		default:
+			return http.StatusInternalServerError
+		}
+	}
+
+	return success
 }
 
 // isFailedSnapshotFlag reports whether a served flag records a failed take.

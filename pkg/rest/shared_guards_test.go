@@ -19,12 +19,16 @@ limitations under the License.
 package rest
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/store"
 )
@@ -230,8 +234,8 @@ func TestSharedSnapshotRefused(t *testing.T) {
 		t.Fatalf("got %d %s", rec.Code, rec.Body.String())
 	}
 
-	rc := srv.createOneFromMulti(t.Context(), &multiSnapshotCreateEntry{ResourceName: "pvc-s", Name: "s1"}, "g", 1)
-	if rc.RetCode&apiCallRcError == 0 || !strings.Contains(rc.Message, "shared pools have no snapshots") {
+	_, rc := srv.prepareOneFromMulti(t.Context(), &multiSnapshotCreateEntry{ResourceName: "pvc-s", Name: "s1"}, "g", 1)
+	if rc == nil || rc.RetCode&apiCallRcError == 0 || !strings.Contains(rc.Message, "shared pools have no snapshots") {
 		t.Fatalf("multi-snapshot entry: %+v", rc)
 	}
 
@@ -312,6 +316,144 @@ func TestSharedReplicaCreateRefusals(t *testing.T) {
 
 			if after := replicaState(t, st, tc.rd); !mapsEqualFlags(after, before) {
 				t.Fatalf("replicas changed: %v -> %v", before, after)
+			}
+		})
+	}
+}
+
+// S10, review r1 M11: a replica of a restored definition, whose shared
+// volume exists before any replica, is refused in a pool of another
+// space or format, or in a local pool, and accepted in its own.
+func TestSharedReplicaOfARestoredDefinition(t *testing.T) {
+	for name, tc := range map[string]struct {
+		space  string
+		format crdv1alpha1.SharedVolumeFormat
+		body   string
+		want   int
+	}{
+		"its pool":       {"san-a", crdv1alpha1.SharedVolumeFormatRaw, `{"resource":{"node_name":"n1","props":{"StorPoolName":"san"}}}`, http.StatusCreated},
+		"another space":  {"san-b", crdv1alpha1.SharedVolumeFormatRaw, `{"resource":{"node_name":"n1","props":{"StorPoolName":"san"}}}`, http.StatusBadRequest},
+		"another format": {"san-a", crdv1alpha1.SharedVolumeFormatQcow2, `{"resource":{"node_name":"n1","props":{"StorPoolName":"san"}}}`, http.StatusBadRequest},
+		"a local pool":   {"san-a", crdv1alpha1.SharedVolumeFormatRaw, `{"resource":{"node_name":"n1","props":{"StorPoolName":"thin"}}}`, http.StatusBadRequest},
+	} {
+		t.Run(name, func(t *testing.T) {
+			st := seedSharedDefinition(t)
+			ctx := t.Context()
+
+			err := st.ResourceDefinitions().Create(ctx, &apiv1.ResourceDefinition{Name: "pvc-r", LayerStack: []string{apiv1.LayerKindStorage}})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			shared, _ := st.(store.SharedStore)
+
+			err = shared.SharedVolumes().Create(ctx, &crdv1alpha1.SharedVolume{
+				ObjectMeta: metav1.ObjectMeta{Name: store.SharedVolumeName("pvc-r", 0)},
+				Spec: crdv1alpha1.SharedVolumeSpec{
+					SharedSpaceID: tc.space, ResourceDefinition: "pvc-r", Format: tc.format, VirtualSizeKib: 1 << 20,
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			base, stop := startServerWithStore(t, st)
+			defer stop()
+
+			code, body := sharedCall(t, http.MethodPost, base+"/v1/resource-definitions/pvc-r/resources", tc.body)
+			if code != tc.want || (tc.want != http.StatusCreated && !strings.Contains(body, "one shared space and kind")) {
+				t.Fatalf("got %d %s; want %d", code, body, tc.want)
+			}
+
+			// S10, review r2 M11: the refusal is FAIL_INVLD_STOR_POOL_NAME.
+			if tc.want != http.StatusCreated {
+				wantPoolRefusal(t, body)
+			}
+
+			// Another definition does not answer for pvc-r's volume.
+			err = st.ResourceDefinitions().Create(ctx, &apiv1.ResourceDefinition{Name: "pvc-o", LayerStack: []string{apiv1.LayerKindStorage}})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			code, body = sharedCall(t, http.MethodPost, base+"/v1/resource-definitions/pvc-o/resources",
+				`{"resource":{"node_name":"n1","props":{"StorPoolName":"san"}}}`)
+			if code != http.StatusCreated {
+				t.Fatalf("another definition: %d %s", code, body)
+			}
+		})
+	}
+}
+
+// wantPoolRefusal fails unless body is one FAIL_INVLD_STOR_POOL_NAME
+// error.
+func wantPoolRefusal(t *testing.T, body string) {
+	t.Helper()
+
+	var rcs []apiv1.APICallRc
+	if err := json.Unmarshal([]byte(body), &rcs); err != nil || len(rcs) != 1 ||
+		rcs[0].RetCode != apiCallRcError|apiCallRcFailInvldStorPoolName {
+		t.Fatalf("not FAIL_INVLD_STOR_POOL_NAME: %s (%v)", body, err)
+	}
+}
+
+// S10, review r2 M11: an autoplace of a restored definition, whose
+// shared volume stands before any replica, is refused with
+// FAIL_INVLD_STOR_POOL_NAME unless its filter reaches a pool of the
+// volume's space and format.
+func TestSharedAutoplaceOfARestoredDefinition(t *testing.T) {
+	t.Parallel()
+
+	raw, qcow2 := crdv1alpha1.SharedVolumeFormatRaw, crdv1alpha1.SharedVolumeFormatQcow2
+
+	for name, tc := range map[string]struct {
+		space  string
+		format crdv1alpha1.SharedVolumeFormat
+		filter apiv1.AutoSelectFilter
+		allow  bool
+	}{
+		"its pool":             {"san-a", raw, apiv1.AutoSelectFilter{PlaceCount: 2, StoragePool: "san"}, true},
+		"its pool by kind":     {"san-a", raw, apiv1.AutoSelectFilter{PlaceCount: 2, ProviderList: []string{apiv1.StoragePoolKindSharedLVM}}, true},
+		"another space":        {"san-b", raw, apiv1.AutoSelectFilter{PlaceCount: 2, StoragePool: "san"}, false},
+		"another format":       {"san-a", qcow2, apiv1.AutoSelectFilter{PlaceCount: 2, StoragePool: "san"}, false},
+		"a local pool":         {"san-a", raw, apiv1.AutoSelectFilter{PlaceCount: 1, StoragePool: "thin"}, false},
+		"no pool named at all": {"san-a", raw, apiv1.AutoSelectFilter{PlaceCount: 1}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			st := seedSharedDefinition(t)
+			rd := apiv1.ResourceDefinition{Name: "pvc-r", LayerStack: []string{apiv1.LayerKindStorage}}
+
+			if err := st.ResourceDefinitions().Create(t.Context(), &rd); err != nil {
+				t.Fatal(err)
+			}
+
+			shared, _ := st.(store.SharedStore)
+
+			err := shared.SharedVolumes().Create(t.Context(), &crdv1alpha1.SharedVolume{
+				ObjectMeta: metav1.ObjectMeta{Name: store.SharedVolumeName("pvc-r", 0)},
+				Spec: crdv1alpha1.SharedVolumeSpec{
+					SharedSpaceID: tc.space, ResourceDefinition: "pvc-r", Format: tc.format, VirtualSizeKib: 1 << 20,
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			rec := httptest.NewRecorder()
+
+			got := (&Server{Store: st}).refuseAutoplaceMultiPlaceWithoutReplication(t.Context(), rec, &rd, &tc.filter)
+			if got != tc.allow {
+				t.Fatalf("allowed %v, want %v: %d %s", got, tc.allow, rec.Code, rec.Body.String())
+			}
+
+			if !tc.allow {
+				if rec.Code != http.StatusBadRequest {
+					t.Fatalf("got %d %s", rec.Code, rec.Body.String())
+				}
+
+				wantPoolRefusal(t, rec.Body.String())
 			}
 		})
 	}

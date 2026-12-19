@@ -36,6 +36,7 @@ import (
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/naming"
 	"github.com/cozystack/blockstor/pkg/sharedlun/attach"
+	"github.com/cozystack/blockstor/pkg/sharedlun/layer"
 	"github.com/cozystack/blockstor/pkg/store"
 	"github.com/cozystack/blockstor/pkg/validate"
 )
@@ -287,11 +288,50 @@ func SharedStatus(res *apiv1.Resource, vn int32) *crdv1alpha1.ResourceSharedStat
 			ImageOpenEpoch: report.ImageOpenEpoch, ForwardStoppedEpoch: report.ForwardStoppedEpoch,
 			RefreshedSizeKib: report.RefreshedSizeKib, RequestedPhysicalSizeKib: report.RequestedPhysicalSizeKib,
 			ForwardEndpoint: report.ForwardEndpoint, Waiting: report.Waiting,
-			Holder: crdv1alpha1.ResourceSharedHolder(report.Holder),
+			Holder: crdv1alpha1.ResourceSharedHolder(report.Holder), TopID: report.TopID,
+			Cut: sharedCut(report.Cut), Layers: sharedLayers(report.Layers), Merge: sharedMerge(report.Merge),
 		}
 	}
 
 	return nil
+}
+
+// sharedLayers is a report's layers in the CRD's terms.
+func sharedLayers(in []apiv1.SharedLayerReport) []crdv1alpha1.ResourceSharedLayerStatus {
+	if len(in) == 0 {
+		return nil
+	}
+
+	out := make([]crdv1alpha1.ResourceSharedLayerStatus, 0, len(in))
+	for _, l := range in {
+		out = append(out, crdv1alpha1.ResourceSharedLayerStatus{
+			ID: l.ID, RequestedPhysicalSizeKib: l.RequestedPhysicalSizeKib, AllocatedKib: l.AllocatedKib,
+			RefreshedSizeKib: l.RefreshedSizeKib,
+		})
+	}
+
+	return out
+}
+
+// sharedMerge is a report's merge job in the CRD's terms.
+func sharedMerge(in *apiv1.SharedMerge) *crdv1alpha1.ResourceSharedMerge {
+	if in == nil {
+		return nil
+	}
+
+	return &crdv1alpha1.ResourceSharedMerge{
+		Kind: crdv1alpha1.SharedVolumeMergeKind(in.Kind), Layer: in.Layer, Into: in.Into,
+		State: crdv1alpha1.ResourceSharedMergeState(in.State), Message: in.Message,
+	}
+}
+
+// sharedCut is the CRD's form of a report's cut.
+func sharedCut(in *apiv1.SharedCut) *crdv1alpha1.ResourceSharedCut {
+	if in == nil {
+		return nil
+	}
+
+	return &crdv1alpha1.ResourceSharedCut{ID: in.ID, Result: crdv1alpha1.ResourceSharedCutResult(in.Result), Message: in.Message}
 }
 
 // Granted is the attach epoch a make-available wrote, or found, per
@@ -346,6 +386,11 @@ func Activate(ctx context.Context, st store.Store, rdName, node string, opts att
 			return granted, created, err
 		}
 
+		err = beforeGrant(ctx, vols, vol, node, reports, volOpts, observeBy)
+		if err != nil {
+			return granted, created, err
+		}
+
 		written, err := vols.SharedVolumes().UpdateAttach(ctx, vol.Name,
 			func(fresh *crdv1alpha1.SharedVolume) (crdv1alpha1.SharedVolumeAttach, bool, error) {
 				change, err := attach.MakeAvailable(fresh, node, reports, volOpts)
@@ -360,6 +405,130 @@ func Activate(ctx context.Context, st store.Store, rdName, node string, opts att
 	}
 
 	return granted, created, nil
+}
+
+// beforeGrant is what a grant of vol on node waits for or is refused by
+// before the gate's write: no merge when the grant would leave two
+// nodes, then a chain without a layer left writable. The cancel comes
+// first: a merge's layer stays writable until the coordinator lowers it
+// after the records are gone, and is returned before a new grant (S5).
+func beforeGrant(ctx context.Context, vols store.SharedStore, vol *crdv1alpha1.SharedVolume, node string,
+	reports attach.Reports, opts attach.Options, observeBy time.Time,
+) error {
+	err := cancelForJoin(ctx, vols, vol, node, reports, opts, mergeCancelBy(observeBy))
+	if err != nil {
+		return err
+	}
+
+	return grantable(ctx, vols, vol)
+}
+
+// grantable refuses a grant of a volume whose chain holds a layer the
+// coordinator left writable outside a merge (docs/shared-lun-snapshots.md
+// S5), on a direct read of the layers.
+func grantable(ctx context.Context, vols store.SharedStore, vol *crdv1alpha1.SharedVolume) error {
+	if len(vol.Spec.Chain) == 0 {
+		return nil
+	}
+
+	layers := map[string]crdv1alpha1.SharedLayer{}
+
+	for _, entry := range vol.Spec.Chain {
+		read, err := vols.SharedLayers().GetDirect(ctx, entry.Layer)
+		if errors.Is(err, store.ErrNotFound) {
+			continue
+		}
+
+		if err != nil {
+			return fmt.Errorf("shared volume %s: read layer %s: %w", vol.Name, entry.Layer, err)
+		}
+
+		layers[entry.Layer] = read
+	}
+
+	err := layer.CheckGrant(vol.Spec.Chain, layers)
+	if err != nil {
+		return fmt.Errorf("%w: shared volume %s: %w", attach.ErrNotReady, vol.Name, err)
+	}
+
+	return firstGrantable(ctx, vols, vol)
+}
+
+// firstGrantable runs the reference check of S22 on the chain of a
+// volume whose top was never granted a writer, a restore's among them:
+// one whose check was refused, and whose take-back failed, is not
+// attached on the strength of its record alone, also after an offline
+// snapshot raised its epoch. The first grant after each offline
+// snapshot checks again, as its new top is unwritten too (review r4
+// MINOR 7): extra reads, and a layer not Ready answers ErrNotReady.
+func firstGrantable(ctx context.Context, vols store.SharedStore, vol *crdv1alpha1.SharedVolume) error {
+	if !attach.Unwritten(vol) {
+		return nil
+	}
+
+	err := layer.CheckReferences(ctx, vols, &layer.Check{Chain: vol.Spec.Chain, Volume: vol.Name})
+	if errors.Is(err, layer.ErrReferenceRefused) {
+		return fmt.Errorf("%w: shared volume %s: %w", attach.ErrNotReady, vol.Name, err)
+	}
+
+	if err != nil {
+		return fmt.Errorf("shared volume %s: %w", vol.Name, err)
+	}
+
+	return nil
+}
+
+// MergeCancelWait bounds the wait of a join for the cancel of the
+// volume's merge when the caller gives no time of its own: the writer's
+// report at the cancel's epoch, the close of the base's growth and the
+// clear of the records (docs/shared-lun-snapshots.md S25).
+const MergeCancelWait = 8 * time.Second
+
+func mergeCancelBy(observeBy time.Time) time.Time {
+	if observeBy.IsZero() {
+		return time.Now().Add(MergeCancelWait)
+	}
+
+	return observeBy
+}
+
+// cancelForJoin serves a make-available that would attach vol on a
+// second node while a merge holds it (S25, join without a refusal): it
+// cancels the merge and waits, bounded by deadline, until the merge's
+// records are gone; the grant is written after it in the same call. A
+// call that would not leave two nodes cancels nothing.
+func cancelForJoin(ctx context.Context, vols store.SharedStore, vol *crdv1alpha1.SharedVolume, node string,
+	reports attach.Reports, opts attach.Options, deadline time.Time,
+) error {
+	// A refused or unchanged call answers the current nodes, which never
+	// number two while a merge is set (S3); the gate's own call answers a
+	// refusal.
+	change, _ := attach.MakeAvailable(vol, node, reports, opts)
+	if len(change.Attach.Nodes) < 2 {
+		return nil
+	}
+
+	for {
+		merging, err := layer.CancelFor(ctx, vols, vol.Name, layer.MergeHoldJoinPending, time.Now())
+		if err != nil {
+			return fmt.Errorf("shared volume %s: cancel its merge for the join of %s: %w", vol.Name, node, err)
+		}
+
+		if !merging {
+			return nil
+		}
+
+		if !time.Now().Before(deadline) {
+			return fmt.Errorf("%w: shared volume %s: its merge is being cancelled for the join of %s; retry",
+				attach.ErrNotReady, vol.Name, node)
+		}
+
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("shared volume %s: wait for the cancel of its merge: %w", vol.Name, ctx.Err())
+		case <-time.After(observePoll):
+		}
+	}
 }
 
 // ObserveWait bounds the wait for the report a move asked for when the

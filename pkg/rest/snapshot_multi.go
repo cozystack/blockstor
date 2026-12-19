@@ -27,19 +27,22 @@ import (
 	"strings"
 
 	"github.com/cockroachdb/errors"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 
+	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
+	"github.com/cozystack/blockstor/pkg/naming"
+	"github.com/cozystack/blockstor/pkg/sharedlun/take"
+	"github.com/cozystack/blockstor/pkg/store"
 	"github.com/cozystack/blockstor/pkg/validate"
 )
 
 // registerSnapshotMulti wires `POST /v1/actions/snapshot/multi`. The
 // linstor CLI's `snapshot create-multiple` and a few operator
 // bookkeeping flows (consistency groups, scheduled-snapshot jobs)
-// fan out one snapshot per (rd, snap, nodes) tuple here. Best-
-// effort: per-entry outcomes land in the ApiCallRc envelope so
-// partial successes are visible — matches upstream LINSTOR's
-// behaviour (the controller cannot two-phase-commit across the
-// store + satellite reconciler chain either).
+// fan out one snapshot per (rd, snap, nodes) tuple here. The batch
+// is all or nothing, as upstream LINSTOR's one transaction
+// (handleSnapshotCreateMulti).
 func (s *Server) registerSnapshotMulti(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/actions/snapshot/multi",
 		s.requireStore(s.handleSnapshotCreateMulti))
@@ -67,8 +70,9 @@ type multiSnapshotCreateEntry struct {
 
 // handleSnapshotCreateMulti POSTs one snapshot per entry. The wire
 // path matches upstream LINSTOR's `/v1/actions/snapshot/multi`
-// action shape. Per-entry errors land in the ApiCallRc envelope
-// rather than aborting the batch.
+// action shape. The batch is all or nothing, as upstream's one
+// transaction: a refused entry refuses the batch, its refusals are the
+// answer, with upstream's status for them, and no entry is created.
 //
 // b353: every entry in the batch is stamped with the same
 // crypto/rand-generated GroupID + SuspendIO=true so the
@@ -88,6 +92,10 @@ func (s *Server) handleSnapshotCreateMulti(w http.ResponseWriter, r *http.Reques
 	if len(body.Snapshots) == 0 {
 		writeError(w, http.StatusBadRequest, "snapshots list is required and must be non-empty")
 
+		return
+	}
+
+	if !s.refuseMixedMulti(r.Context(), w, body.Snapshots) {
 		return
 	}
 
@@ -115,31 +123,328 @@ func (s *Server) handleSnapshotCreateMulti(w http.ResponseWriter, r *http.Reques
 	// has a handful of RDs; the clamp only matters for a pathological
 	// request and a saturated denominator still gates correctly (the
 	// controller never sees more siblings than were created).
-	groupSize := clampInt32(len(body.Snapshots))
+	groupSize := clampInt32(len(body.Snapshots) - s.sharedMultiEntries(r.Context(), body.Snapshots))
 
-	created := make([]snapshotRef, 0, len(body.Snapshots))
+	// The batch is all or nothing, as LINSTOR creates it in one
+	// transaction: every entry is checked before any is written, and a
+	// refused entry leaves no snapshot of the batch.
+	snaps, refused := s.prepareMulti(r.Context(), body.Snapshots, groupID, groupSize)
+	if len(refused) > 0 {
+		writeSnapshotCreateAnswer(w, refused, nil)
+
+		return
+	}
+
+	// The shared entries are a batch under an id of their own: a batch
+	// sharing the suspend group's id is what a kubectl group mixing pools
+	// looks like, which the controller fails (S47).
+	setSharedBatch(snaps, groupID+"-shared")
+
+	created, refused := s.createMulti(r.Context(), body.Snapshots, snaps)
+	if len(refused) > 0 {
+		writeSnapshotCreateAnswer(w, refused, nil)
+
+		return
+	}
 
 	for i := range body.Snapshots {
-		rc := s.createOneFromMulti(r.Context(), &body.Snapshots[i], groupID, groupSize)
-		if rc.RetCode&apiCallRcError == 0 {
-			created = append(created, snapshotRef{rd: body.Snapshots[i].ResourceName, name: body.Snapshots[i].Name})
-		}
-
-		results = append(results, rc)
+		results = append(results, apiv1.APICallRc{
+			RetCode: maskInfo,
+			Message: "snapshot created: " + body.Snapshots[i].ResourceName + "/" + body.Snapshots[i].Name,
+		})
 	}
 
 	// Answer once the takes are over, as LINSTOR does: linstor-csi caches
-	// the view it reads right after this call. A batch with a refused
-	// entry is answered at once: its siblings were stamped with the full
-	// GroupSize, so the group never assembles and no take starts until
-	// the controller's suspend deadline aborts it, past the point a
-	// client still waits for the refusal.
-	var failures []apiv1.APICallRc
-	if len(created) == len(body.Snapshots) {
-		failures = takeFailureRcs(created, s.waitSnapshotsSettled(r.Context(), created))
+	// the view it reads right after this call.
+	refs := refsOf(created)
+	outcomes := s.waitSnapshotsSettled(r.Context(), refs)
+
+	// A shared entry the controller refused before its take's first write
+	// refuses the batch, which leaves nothing, as when the door checked it
+	// itself (S47).
+	if s.answerRefusedMulti(r.Context(), w, created, outcomes) {
+		return
 	}
 
-	writeSnapshotCreateAnswer(w, results, failures)
+	writeSnapshotCreateAnswer(w, results, takeFailureRcs(refs, outcomes))
+}
+
+// answerRefusedMulti answers a batch with an entry the controller
+// refused (S47), after deleting every snapshot of the batch: a cut this
+// phase does not serve with 501, other refusals entry by entry with
+// LINSTOR's status for their codes. False when none was refused.
+func (s *Server) answerRefusedMulti(ctx context.Context, w http.ResponseWriter, created []writtenSnapshot,
+	outcomes map[snapshotRef]takeOutcome,
+) bool {
+	refs := refsOf(created)
+	if _, ok := sharedRefusal(refs, outcomes); !ok {
+		return false
+	}
+
+	undo := s.dropRefused(ctx, created)
+
+	var refused []apiv1.APICallRc
+
+	for _, ref := range refs {
+		outcome := outcomes[ref]
+		if outcome.end != takeFailed || !crdv1alpha1.IsSnapshotRefusalReason(outcome.code) {
+			continue
+		}
+
+		if cutNotServed(outcome.code) {
+			writeError(w, http.StatusNotImplemented, "snapshot refused: "+outcome.reason)
+
+			return true
+		}
+
+		_, rc := sharedRefusalRc(ref.rd, ref.rd+"/"+ref.name+": "+outcome.reason, outcome.code)
+		refused = append(refused, rc)
+	}
+
+	writeSnapshotCreateAnswer(w, append(refused, undo...), nil)
+
+	return true
+}
+
+// sharedMultiEntries counts the entries of a batch on definitions in a
+// shared qcow2 pool: they are taken outside the suspend group, so the
+// group assembles without them. An entry whose pool cannot be read
+// counts in the group; it fails on its own create.
+func (s *Server) sharedMultiEntries(ctx context.Context, entries []multiSnapshotCreateEntry) int {
+	count := 0
+
+	for i := range entries {
+		space, err := s.sharedSnapshotSpace(ctx, entries[i].ResourceName)
+		if err == nil && space != "" {
+			count++
+		}
+	}
+
+	return count
+}
+
+// refuseMixedMulti answers 501 to a batch with a running qcow2 volume
+// beside entries of other pools (S24), and a read that failed as such;
+// otherwise it returns the definitions of the batch's shared entries,
+// and true.
+func (s *Server) refuseMixedMulti(ctx context.Context, w http.ResponseWriter, entries []multiSnapshotCreateEntry) bool {
+	mixed, err := s.mixedRunningMulti(ctx, entries)
+	if err != nil {
+		writeStoreError(w, err)
+
+		return false
+	}
+
+	if mixed {
+		writeError(w, http.StatusNotImplemented, take.ErrMixedRunning.Error())
+
+		return false
+	}
+
+	return true
+}
+
+// mixedRunningMulti reports whether a batch has a running qcow2 volume
+// beside entries of other pools (S24), which the door refuses before
+// anything of the batch is written: the suspend group of the others
+// would freeze them while the volume goes on writing (S47).
+func (s *Server) mixedRunningMulti(ctx context.Context, entries []multiSnapshotCreateEntry) (bool, error) {
+	rds, mixed, err := s.sharedQcow2Entries(ctx, entries)
+	if err != nil || !mixed || len(rds) == 0 {
+		return false, err
+	}
+
+	shared, ok := s.Store.(store.SharedStore)
+	if !ok {
+		return false, nil
+	}
+
+	running, err := take.RunningVolumes(ctx, shared, rds)
+
+	return running > 0, err //nolint:wrapcheck // the store's read, answered as such
+}
+
+// setSharedBatch is store.SetSharedBatch.
+func setSharedBatch(snaps []apiv1.Snapshot, groupID string) {
+	store.SetSharedBatch(snaps, groupID)
+}
+
+// prepareMulti checks every entry of a batch and builds its snapshot
+// without writing anything: the snapshots in the entries' order, or the
+// refusal of every entry that cannot be created.
+func (s *Server) prepareMulti(ctx context.Context, entries []multiSnapshotCreateEntry, groupID string, groupSize int32,
+) ([]apiv1.Snapshot, []apiv1.APICallRc) {
+	snaps := make([]apiv1.Snapshot, 0, len(entries))
+
+	var refused []apiv1.APICallRc
+
+	seen := map[snapshotRef]bool{}
+
+	for i := range entries {
+		snap, refusal := s.prepareOneFromMulti(ctx, &entries[i], groupID, groupSize)
+		if refusal == nil {
+			ref := snapshotRef{rd: naming.Key(snap.ResourceName), name: naming.Key(snap.Name)}
+			if seen[ref] {
+				refusal = &apiv1.APICallRc{
+					RetCode: apiCallRcError | apiCallRcFailExistsSnapshotDfn,
+					Message: entries[i].ResourceName + "/" + entries[i].Name + ": named twice in the batch",
+				}
+			}
+
+			seen[ref] = true
+		}
+
+		if refusal != nil {
+			refused = append(refused, *refusal)
+
+			continue
+		}
+
+		snaps = append(snaps, snap)
+	}
+
+	return snaps, refused
+}
+
+// writtenSnapshot is a snapshot a batch wrote, or may have written, and
+// the owner that names it for the undo.
+type writtenSnapshot struct {
+	snapshotRef
+
+	owner store.SnapshotOwner
+}
+
+// refsOf is the snapshots of written, in order.
+func refsOf(written []writtenSnapshot) []snapshotRef {
+	refs := make([]snapshotRef, 0, len(written))
+	for i := range written {
+		refs = append(refs, written[i].snapshotRef)
+	}
+
+	return refs
+}
+
+// createMulti writes the checked snapshots of a batch. A write refused
+// by the store, a snapshot created meanwhile under the same name or a
+// store error, deletes the snapshots this batch already wrote, so the
+// batch still leaves none.
+//
+// The shared entries are written last: the controller starts the take
+// of a shared snapshot as soon as it is written (S24), and a rollback
+// would delete it under a live take. Written after every other entry,
+// only a failed write of another shared entry can roll one back.
+func (s *Server) createMulti(ctx context.Context, entries []multiSnapshotCreateEntry, snaps []apiv1.Snapshot,
+) ([]writtenSnapshot, []apiv1.APICallRc) {
+	written := make([]writtenSnapshot, 0, len(snaps))
+
+	order := make([]int, 0, len(snaps))
+	for i := range snaps {
+		if snaps[i].SharedSpaceID == "" {
+			order = append(order, i)
+		}
+	}
+
+	for i := range snaps {
+		if snaps[i].SharedSpaceID != "" {
+			order = append(order, i)
+		}
+	}
+
+	for _, i := range order {
+		ref := snapshotRef{rd: snaps[i].ResourceName, name: snaps[i].Name}
+
+		err := s.Store.Snapshots().Create(ctx, &snaps[i])
+		if err == nil {
+			written = append(written, writtenSnapshot{ref, store.SnapshotOwner{UID: snaps[i].UUID, GroupID: snaps[i].GroupID}})
+
+			continue
+		}
+
+		// A write whose answer was lost (a timeout, a dropped connection,
+		// a cancelled request) may have landed, and goes with the rest.
+		// Its UID is unknown: the undo takes it by the batch's group id,
+		// which nobody else writes.
+		if !snapshotWriteRefused(err) {
+			written = append(written, writtenSnapshot{ref, store.SnapshotOwner{GroupID: snaps[i].GroupID}})
+		}
+
+		return nil, append([]apiv1.APICallRc{multiSnapshotEntryErr(&entries[i], err)}, s.undoMulti(ctx, written)...)
+	}
+
+	return written, nil
+}
+
+// undoMulti deletes the snapshots a refused batch wrote and answers the
+// ones it could not. It runs on a context the request cannot cancel: a
+// caller that went away mid-batch is when the undo is needed most, and on
+// its context every delete would fail and leave the snapshot the retry is
+// then refused over.
+//
+// A snapshot is undone as an operator's delete would take it: one a restore
+// that is not finished reads from is kept, and answered. The undo waits for
+// each delete to finish, as the name stays taken until the satellite lets
+// go of the snapshot, and answers one still being deleted when its budget
+// ran out.
+//
+// It deletes a snapshot only while it is the one the batch wrote: one
+// deleted and created again under the name by another request since, or
+// one another request took the name with before a write whose answer was
+// lost, stays. A snapshot with nothing that would tell it from another
+// request's, a shared entry whose write's answer was lost, is left, and
+// answered.
+func (s *Server) undoMulti(ctx context.Context, written []writtenSnapshot) []apiv1.APICallRc {
+	budget := s.snapshotUndoBudget
+	if budget <= 0 {
+		budget = detachedRollbackBudget
+	}
+
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), budget)
+	defer cancel()
+
+	var failed []apiv1.APICallRc
+
+	for i := range written {
+		ref, owner := written[i].snapshotRef, written[i].owner
+		if owner == (store.SnapshotOwner{}) {
+			failed = append(failed, apiv1.APICallRc{
+				RetCode: apiCallRcError,
+				Message: ref.rd + "/" + ref.name + ": undo of the batch: the snapshot cannot be told " +
+					"from one another request wrote; it was left in place",
+			})
+
+			continue
+		}
+
+		err := store.UndoSnapshot(ctx, s.Store, ref.rd, ref.name, owner, snapshotTakePollInterval)
+		if err != nil && !errors.Is(err, store.ErrNotFound) && !errors.Is(err, store.ErrNotOwned) {
+			failed = append(failed, apiv1.APICallRc{
+				RetCode: apiCallRcError,
+				Message: ref.rd + "/" + ref.name + ": undo of the batch: " + scrubImplDetails(err.Error()),
+			})
+		}
+	}
+
+	return failed
+}
+
+// snapshotWriteRefused reports whether a snapshot create was answered with
+// a refusal, so nothing of it was written: the name taken, or the API
+// server turning the request down (4xx). A timeout, a throttle, a server
+// error or a transport failure leaves the outcome unknown.
+func snapshotWriteRefused(err error) bool {
+	if errors.Is(err, store.ErrAlreadyExists) {
+		return true
+	}
+
+	var status apierrors.APIStatus
+	if !errors.As(err, &status) {
+		return false
+	}
+
+	code := status.Status().Code
+
+	return code >= http.StatusBadRequest && code < http.StatusInternalServerError &&
+		code != http.StatusRequestTimeout && code != http.StatusTooManyRequests
 }
 
 // clampInt32 narrows a non-negative count to int32, saturating at
@@ -176,10 +481,27 @@ func newSnapshotGroupID() (string, error) {
 	return hex.EncodeToString(buf[:]), nil
 }
 
-// createOneFromMulti turns one multi-entry into the existing
-// per-snapshot create pipeline and packages the result as an
-// ApiCallRc. Validation failures + store errors all land in the
-// returned envelope rather than 4xx the whole batch.
+// multiSharedRefusal is the answer to an entry of a definition the
+// snapshot path does not take for its shared volumes, and true; false
+// when the entry may go on.
+func (s *Server) multiSharedRefusal(ctx context.Context, entry *multiSnapshotCreateEntry) (apiv1.APICallRc, bool) {
+	sharedErr := s.sharedSnapshotRefusal(ctx, entry.ResourceName)
+	if errors.Is(sharedErr, validate.ErrSharedSnapshot) {
+		return apiv1.APICallRc{
+			RetCode: apiCallRcError | apiCallRcFailSnapshotsNotSupported,
+			Message: entry.ResourceName + "/" + entry.Name + ": " + sharedErr.Error(),
+		}, true
+	}
+
+	if sharedErr != nil {
+		return multiSnapshotEntryErr(entry, sharedErr), true
+	}
+
+	return apiv1.APICallRc{}, false
+}
+
+// prepareOneFromMulti checks one multi-entry and builds its snapshot,
+// or returns its refusal; it writes nothing.
 //
 // `groupID` is the crypto/rand-generated transactional-batch
 // handle stamped onto every entry's apiv1.Snapshot.GroupID. The
@@ -187,11 +509,11 @@ func newSnapshotGroupID() (string, error) {
 // Spec.GroupID + a metadata.label so the controller-side
 // SnapshotReconciler can list same-Group siblings via a label
 // selector. b353.
-func (s *Server) createOneFromMulti(
+func (s *Server) prepareOneFromMulti(
 	ctx context.Context, entry *multiSnapshotCreateEntry, groupID string, groupSize int32,
-) apiv1.APICallRc {
+) (apiv1.Snapshot, *apiv1.APICallRc) {
 	if entry.ResourceName == "" || entry.Name == "" {
-		return apiv1.APICallRc{
+		return apiv1.Snapshot{}, &apiv1.APICallRc{
 			RetCode: apiCallRcError,
 			Message: "snapshot create-multiple entry needs resource_name + name",
 		}
@@ -208,33 +530,77 @@ func (s *Server) createOneFromMulti(
 		GroupSize:         groupSize,
 	}
 
-	err := s.hydrateSnapshotFromRD(ctx, &snap, entry.ResourceName)
-	if err != nil {
-		return multiSnapshotEntryErr(entry, err)
+	// The snapshot goes under the spelling the definition was registered
+	// with, whatever spelling the entry names it by: the store writes it
+	// there, and the batch's own reads, its undo and its wait for the take
+	// have to address it where it is.
+	rd, err := getRDWithCacheRetry(ctx, s.Store, entry.ResourceName)
+	if err == nil {
+		snap.ResourceName = rd.Name
+		err = s.hydrateSnapshotFromRD(ctx, &snap, rd.Name)
 	}
 
-	sharedErr := s.sharedSnapshotRefusal(ctx, entry.ResourceName)
-	if errors.Is(sharedErr, validate.ErrSharedSnapshot) {
-		return apiv1.APICallRc{
-			RetCode: apiCallRcError | apiCallRcFailSnapshotsNotSupported,
-			Message: entry.ResourceName + "/" + entry.Name + ": " + sharedErr.Error(),
+	if err != nil {
+		rc := multiSnapshotEntryErr(entry, err)
+
+		return apiv1.Snapshot{}, &rc
+	}
+
+	space, err := s.sharedSnapshotSpace(ctx, entry.ResourceName)
+	if err != nil {
+		rc := multiSnapshotEntryErr(entry, err)
+
+		return apiv1.Snapshot{}, &rc
+	}
+
+	if rc := s.checkPoolFromMulti(ctx, entry, &snap, space); rc != nil {
+		return apiv1.Snapshot{}, rc
+	}
+
+	// A snapshot of that name refuses the entry before anything of the
+	// batch is written; one created meanwhile is caught by the write.
+	_, err = s.Store.Snapshots().Get(ctx, snap.ResourceName, snap.Name)
+	if err == nil {
+		return apiv1.Snapshot{}, &apiv1.APICallRc{
+			RetCode: apiCallRcError | apiCallRcFailExistsSnapshotDfn,
+			Message: entry.ResourceName + "/" + entry.Name + ": snapshot already exists",
 		}
 	}
 
-	if sharedErr != nil {
-		return multiSnapshotEntryErr(entry, sharedErr)
+	if !errors.Is(err, store.ErrNotFound) {
+		rc := multiSnapshotEntryErr(entry, err)
+
+		return apiv1.Snapshot{}, &rc
+	}
+
+	return snap, nil
+}
+
+// checkPoolFromMulti checks an entry against its pool: a shared entry is
+// made a shared snapshot, and refused when its volumes cannot be taken
+// now; any other entry is refused on a shared pool without snapshots
+// and when a node it targets is offline. Nil when the entry may go on.
+func (s *Server) checkPoolFromMulti(ctx context.Context, entry *multiSnapshotCreateEntry, snap *apiv1.Snapshot,
+	space string,
+) *apiv1.APICallRc {
+	if space != "" {
+		// Its checks are the controller's, which fails the batch when
+		// one refuses it (S47).
+		prepareSharedFromMulti(snap, space)
+
+		return nil
+	}
+
+	if rc, refused := s.multiSharedRefusal(ctx, entry); refused {
+		return &rc
 	}
 
 	// Fail-fast offline pre-check, same contract as the per-RD create
 	// path: refuse before stamping SuspendIO so a snapshot that can
 	// never complete doesn't freeze the reachable replicas. In a
-	// multi-RD batch the per-entry refusal lands in the ApiCallRc
-	// envelope (best-effort batch semantics) — the controller's
-	// transactional GroupID gate then resumes any sibling that did
-	// get suspended once this entry never acks, but refusing here
-	// avoids the freeze entirely for the offline-target entry.
+	// multi-RD batch the refusal of one entry refuses the batch.
 	if offline := s.offlineTargetNodes(ctx, snap.Nodes); len(offline) > 0 {
-		return apiv1.APICallRc{
+		return &apiv1.APICallRc{
 			RetCode: apiCallRcError,
 			Message: entry.ResourceName + "/" + entry.Name +
 				": targeted node(s) " + strings.Join(offline, ", ") +
@@ -242,15 +608,7 @@ func (s *Server) createOneFromMulti(
 		}
 	}
 
-	err = s.Store.Snapshots().Create(ctx, &snap)
-	if err != nil {
-		return multiSnapshotEntryErr(entry, err)
-	}
-
-	return apiv1.APICallRc{
-		RetCode: maskInfo,
-		Message: "snapshot created: " + entry.ResourceName + "/" + entry.Name,
-	}
+	return nil
 }
 
 // multiSnapshotEntryErr packages a per-entry failure into an ApiCallRc

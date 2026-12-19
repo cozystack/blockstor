@@ -93,6 +93,7 @@ func main() {
 		In:       os.Stdin,
 		StoreFor: openStore,
 		KubeFor:  openKube,
+		RESTFor:  openREST,
 	}
 
 	os.Exit(app.Run(context.Background(), os.Args[1:]))

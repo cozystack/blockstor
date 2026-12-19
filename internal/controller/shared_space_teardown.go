@@ -125,8 +125,9 @@ func (r *FenceReconciler) removeUnused(ctx context.Context, spaceID string) erro
 }
 
 // references lists what names the space, past the cache: its live pools
-// of a shared kind and its volumes, those being deleted included (their
-// LV is removed only by a coordinator, which needs a pool).
+// of a shared kind, its volumes, its shared snapshots and their frozen
+// layers, those being deleted included (their LV is removed only by a
+// coordinator, which needs a pool; the removal never removes one).
 func (r *FenceReconciler) references(ctx context.Context, spaceID string) ([]string, error) {
 	pools, err := r.poolNodes(ctx, r.direct(), spaceID)
 	if err != nil {
@@ -151,7 +152,15 @@ func (r *FenceReconciler) references(ctx context.Context, spaceID string) ([]str
 		}
 	}
 
-	return refs, nil
+	// A frozen layer of a snapshot holds an LV of the space as a volume
+	// does, and a shared snapshot names its layers
+	// (docs/shared-lun-snapshots.md); only a coordinator removes a layer.
+	snaps, err := spaceDependants(ctx, r.direct(), spaceID, false)
+	if err != nil {
+		return nil, err
+	}
+
+	return append(refs, snaps...), nil
 }
 
 // tearDown removes a deleted space once nothing names it (D61): it waits

@@ -149,9 +149,12 @@ preflight_check() {
 #   - quorum-loss-2tb-recovery: stand-"big"-only (zfs-thick StoragePool
 #     with providerKind=ZFS + 2 TiB of zpool headroom per diskful node);
 #     SKIPs by design on the regular CI lanes' small disks.
+#   - shared-qcow2-kubevirt-snapshot: run by hand on a stand with KubeVirt,
+#     CDI and a shared qcow2 StorageClass named by STORAGECLASS; the CI
+#     lanes have none of them and leave STORAGECLASS unset.
 # EVERY other scenario that skips is a regression (a mandatory test
 # silently opting out) and is recorded as FAIL so the lane goes red.
-SKIP_ALLOWLIST="backing-device-fail storage-error-injection quorum-loss-recovery recovery-bitmap-drop resize-pvc quorum-loss-2tb-recovery"
+SKIP_ALLOWLIST="backing-device-fail storage-error-injection quorum-loss-recovery recovery-bitmap-drop resize-pvc quorum-loss-2tb-recovery shared-qcow2-kubevirt-snapshot"
 
 scenario_count=${#SCENARIOS[@]}
 scenario_idx=0

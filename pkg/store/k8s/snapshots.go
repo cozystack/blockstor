@@ -26,6 +26,7 @@ import (
 
 	"github.com/cockroachdb/errors"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/retry"
@@ -179,6 +180,8 @@ func (s *snapshots) Create(ctx context.Context, in *apiv1.Snapshot) error {
 		return errors.Wrapf(err, "create Snapshot %s/%s", in.ResourceName, in.Name)
 	}
 
+	in.UUID = string(crd.UID)
+
 	return nil
 }
 
@@ -240,6 +243,9 @@ func (s *snapshots) Update(ctx context.Context, in *apiv1.Snapshot) error {
 		// The controller's record of an aborted take: lost, the next
 		// pass could freeze I/O again for a take that is over.
 		preservedAbortReason := existing.Spec.AbortReason
+		// The frozen layers of a shared snapshot: lost, the layers lose a
+		// direct dependant and S22 may remove what the snapshot reads.
+		preservedSharedLayers := existing.Spec.SharedLayers
 
 		existing.Spec = wireToCRDSnapshotSpec(in)
 		existing.Spec.LUKSKeys = preservedLUKSKeys
@@ -249,6 +255,7 @@ func (s *snapshots) Update(ctx context.Context, in *apiv1.Snapshot) error {
 		existing.Spec.GroupSize = preservedGroupSize
 		existing.Spec.ResourceDefinitionName = preservedRD
 		existing.Spec.AbortReason = preservedAbortReason
+		existing.Spec.SharedLayers = preservedSharedLayers
 		mergeUserAnnotationsInto(&existing.ObjectMeta, withoutCallerNameAnnotations(in.Annotations), AnnotationLinstorRDName)
 
 		return s.c.Update(ctx, &existing)
@@ -318,6 +325,50 @@ func (s *snapshots) Delete(ctx context.Context, rdName, snapName string) error {
 	}
 
 	return nil
+}
+
+// DeleteOwned reads the snapshot past the cache, refuses one owner does not
+// name, and deletes the one it read under its UID and resourceVersion. A
+// snapshot replaced in between, or changed by its satellite, fails the
+// precondition, and the check runs again on a fresh read.
+func (s *snapshots) DeleteOwned(ctx context.Context, rdName, snapName string, owner store.SnapshotOwner) error {
+	reader := ctrlclient.Reader(s.c)
+	if s.apiReader != nil {
+		reader = s.apiReader
+	}
+
+	key := types.NamespacedName{Name: snapshotCRDName(rdName, snapName)}
+
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var crd crdv1alpha1.Snapshot
+
+		err := reader.Get(ctx, key, &crd)
+		if apierrors.IsNotFound(err) {
+			return errors.Wrapf(store.ErrNotFound, "snapshot %q on RD %q", snapName, rdName)
+		}
+
+		if err != nil {
+			return errors.Wrapf(err, "get Snapshot %s/%s", rdName, snapName)
+		}
+
+		if !owner.Owns(string(crd.UID), crd.Spec.GroupID) {
+			return errors.Wrapf(store.ErrNotOwned, "snapshot %q on RD %q", snapName, rdName)
+		}
+
+		uid, version := crd.UID, crd.ResourceVersion
+
+		err = s.c.Delete(ctx, &crd, ctrlclient.Preconditions{UID: &uid, ResourceVersion: &version})
+		if apierrors.IsNotFound(err) {
+			return errors.Wrapf(store.ErrNotFound, "snapshot %q on RD %q", snapName, rdName)
+		}
+
+		return err //nolint:wrapcheck // a conflict is retried as it is, the rest wrapped below
+	})
+	if errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrNotOwned) {
+		return err //nolint:wrapcheck // already wrapped inside, the sentinel kept
+	}
+
+	return errors.Wrapf(err, "delete Snapshot %s/%s", rdName, snapName)
 }
 
 // listByDefinitionThrough lists the definition's snapshots under every
@@ -434,11 +485,18 @@ func crdToWireSnapshot(
 		AbortReason:             crd.Spec.AbortReason,
 	}
 
+	out.SharedSpaceID = crd.Labels[crdv1alpha1.SnapshotLabelSharedSpace]
+	for _, ref := range crd.Spec.SharedLayers {
+		out.SharedLayers = append(out.SharedLayers, apiv1.SnapshotSharedLayer{VolumeNumber: ref.VolumeNumber, Layer: ref.Layer})
+	}
+
 	// A writer that predates Spec.AbortReason keeps the record only in
 	// the annotation the controller writes beside it.
 	if out.AbortReason == "" {
 		out.AbortReason = crd.Annotations[crdv1alpha1.AnnotationSnapshotAbortReason]
 	}
+
+	showSharedRefusal(crd, &out)
 
 	// Parent-RD-derived fields — guarded by nil-check so an orphan
 	// Snapshot whose RD has already been deleted still renders.
@@ -611,7 +669,9 @@ func wireToCRDSnapshot(in *apiv1.Snapshot) *crdv1alpha1.Snapshot {
 	// suspend-io barrier on ALL siblings in one pass, so they enter
 	// suspend together. Leaving SuspendIO=false here is what defers
 	// Phase 1 entry to that coordinated flip.
-	if in.GroupID == "" {
+	// A shared snapshot is taken by the controller alone, with no
+	// suspend on any node (docs/shared-lun-snapshots.md S32).
+	if in.GroupID == "" && in.SharedSpaceID == "" {
 		spec.SuspendIO = true
 	}
 
@@ -627,6 +687,10 @@ func wireToCRDSnapshot(in *apiv1.Snapshot) *crdv1alpha1.Snapshot {
 	// scanning the whole Snapshot collection on every Reconcile.
 	if in.GroupID != "" {
 		labels[LabelSnapshotGroupID] = in.GroupID
+	}
+
+	if in.SharedSpaceID != "" {
+		labels[crdv1alpha1.SnapshotLabelSharedSpace] = in.SharedSpaceID
 	}
 
 	return &crdv1alpha1.Snapshot{
@@ -834,4 +898,19 @@ func resourceCRDsNamedAnyOf(ctx context.Context, reader ctrlclient.Reader, spell
 	}
 
 	return out, nil
+}
+
+// showSharedRefusal shows the kind and the message of the refusal of a
+// shared snapshot refused before its take's first write, which its
+// condition records (docs/shared-lun-snapshots.md S47).
+func showSharedRefusal(crd *crdv1alpha1.Snapshot, out *apiv1.Snapshot) {
+	cond := apimeta.FindStatusCondition(crd.Status.Conditions, crdv1alpha1.SnapshotStatusConditionType)
+	if cond == nil || cond.Status != metav1.ConditionFalse || !crdv1alpha1.IsSnapshotRefusalReason(cond.Reason) {
+		return
+	}
+
+	out.AbortCode = cond.Reason
+	if out.AbortReason == "" {
+		out.AbortReason = cond.Message
+	}
 }

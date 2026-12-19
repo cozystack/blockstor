@@ -90,6 +90,7 @@ func TestSharedPoolChecksTheVolumeGroup(t *testing.T) {
 					NodeName: "n1", PoolName: "san", ProviderKind: apiv1.StoragePoolKindSharedLVM, SharedSpaceID: "san-a",
 					Props: map[string]string{"StorDriver/LvmVg": "san_a"},
 				},
+				Status: blockstoriov1alpha1.StoragePoolStatus{SupportsSnapshots: true},
 			}
 			space := &blockstoriov1alpha1.SharedSpace{
 				ObjectMeta: metav1.ObjectMeta{Name: "san-a"},
@@ -126,6 +127,27 @@ func TestSharedPoolChecksTheVolumeGroup(t *testing.T) {
 
 			if len(lvm.Writes()) != 0 {
 				t.Fatalf("the pool check wrote %v", lvm.Writes())
+			}
+
+			// A raw pool takes no snapshots (D16), and a stale report is
+			// corrected when nothing else changed.
+			if got.Status.SupportsSnapshots {
+				t.Fatal("a raw shared pool reports snapshots")
+			}
+
+			got.Status.SupportsSnapshots = true
+			if err := cli.Status().Update(t.Context(), &got); err != nil {
+				t.Fatal(err)
+			}
+
+			_, err = reconciler.Reconcile(t.Context(), ctrl.Request{NamespacedName: types.NamespacedName{Name: "san.n1"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			_ = cli.Get(t.Context(), client.ObjectKey{Name: "san.n1"}, &got)
+			if got.Status.SupportsSnapshots {
+				t.Fatal("a stale snapshot report stayed")
 			}
 		})
 	}
@@ -211,6 +233,12 @@ func TestQcow2PoolReportsTheQSDSignals(t *testing.T) {
 
 			if (locks.Status == metav1.ConditionTrue) != (tc.locks == "Visible") {
 				t.Fatalf("locks %+v", locks)
+			}
+
+			// docs/shared-lun-snapshots.md 13.1: a qcow2 pool takes
+			// snapshots as layers.
+			if !got.Status.SupportsSnapshots {
+				t.Fatal("a qcow2 pool reports no snapshots")
 			}
 		})
 	}

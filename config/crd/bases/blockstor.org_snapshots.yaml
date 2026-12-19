@@ -194,6 +194,35 @@ spec:
               resourceDefinitionName:
                 description: resourceDefinitionName is the parent ResourceDefinition.
                 type: string
+              sharedLayers:
+                description: |-
+                  sharedLayers are, for a snapshot of volumes in a shared qcow2
+                  pool, the frozen layer each volume's snapshot names. Written by
+                  the controller when the snapshot is taken and when a merge
+                  repoints it (docs/shared-lun-snapshots.md 4.1).
+                items:
+                  description: SnapshotSharedLayer is the layer a snapshot names for
+                    one volume.
+                  properties:
+                    layer:
+                      description: layer is the SharedLayer's name.
+                      maxLength: 127
+                      minLength: 1
+                      type: string
+                    volumeNumber:
+                      description: volumeNumber is the volume's number in the definition.
+                      format: int32
+                      minimum: 0
+                      type: integer
+                  required:
+                  - layer
+                  - volumeNumber
+                  type: object
+                maxItems: 128
+                type: array
+                x-kubernetes-list-map-keys:
+                - volumeNumber
+                x-kubernetes-list-type: map
               snapshotName:
                 description: snapshotName is the user-facing snapshot identifier.
                 type: string

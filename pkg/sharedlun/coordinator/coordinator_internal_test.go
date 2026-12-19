@@ -70,7 +70,7 @@ func newClient(t *testing.T, objs ...client.Object) client.Client {
 	}
 
 	return fake.NewClientBuilder().WithScheme(scheme).
-		WithStatusSubresource(&crdv1alpha1.SharedSpace{}, &crdv1alpha1.SharedVolume{}).
+		WithStatusSubresource(&crdv1alpha1.SharedSpace{}, &crdv1alpha1.SharedVolume{}, &crdv1alpha1.SharedLayer{}).
 		WithObjects(objs...).Build()
 }
 
@@ -1003,7 +1003,7 @@ func refusingClient(t *testing.T, refuse *atomic.Bool, objs ...client.Object) cl
 	}
 
 	return fake.NewClientBuilder().WithScheme(scheme).
-		WithStatusSubresource(&crdv1alpha1.SharedSpace{}, &crdv1alpha1.SharedVolume{}).
+		WithStatusSubresource(&crdv1alpha1.SharedSpace{}, &crdv1alpha1.SharedVolume{}, &crdv1alpha1.SharedLayer{}).
 		WithObjects(objs...).
 		WithInterceptorFuncs(interceptor.Funcs{
 			SubResourceUpdate: func(ctx context.Context, cli client.Client, sub string, obj client.Object,
@@ -1279,6 +1279,39 @@ func TestAnEnforcedSpaceWritesNothingWithoutItsReservation(t *testing.T) {
 
 	if err := c.pass(t.Context()); err == nil || len(lvm.Writes()) != 0 {
 		t.Fatalf("pass %v, writes %v; want the pass failed before any write", err, lvm.Writes())
+	}
+}
+
+// docs/storage-pool-lost.md 4.2: a coordinator of a lost space runs no
+// LVM command, neither a read nor the lvremove of a deleted volume, and
+// says why.
+func TestALostSpaceIsNotCoordinated(t *testing.T) {
+	t.Parallel()
+
+	lvm := vg.NewFake()
+	space := initialised(lvm)
+	space.Spec.Lost = &crdv1alpha1.StorageLost{At: metav1.Now(), Requester: "CN=ops", Pool: self + "/san"}
+	lvm.SetLV(&vg.LVInfo{Name: "pvc-1_00000", UUID: "u", SizeKib: 4096})
+
+	vol := volume("pvc-1")
+	vol.Status.Phase = crdv1alpha1.SharedVolumePhaseReady
+	cli := newClient(t, space, vol)
+
+	if err := cli.Delete(t.Context(), vol); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := leading(t, cli, lvm).pass(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	if cmds := lvm.Commands(); len(cmds) != 0 {
+		t.Fatalf("LVM ran on a lost space: %v", cmds)
+	}
+
+	cond := meta.FindStatusCondition(getSpace(t, cli).Status.Conditions, crdv1alpha1.SharedSpaceConditionCoordinatorReady)
+	if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != "StorageLost" {
+		t.Fatalf("condition %+v", cond)
 	}
 }
 
