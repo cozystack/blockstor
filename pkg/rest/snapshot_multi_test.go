@@ -407,3 +407,71 @@ func TestSnapshotUndoLeavesASnapshotItCannotTellApart(t *testing.T) {
 		t.Errorf("a snapshot the undo could not tell apart was deleted: %v", err)
 	}
 }
+
+// restoringSnapshots starts a restore from the batch's first snapshot
+// before it refuses the write of the second, as a restore that read the
+// snapshot while the batch was still being written would.
+type restoringSnapshots struct {
+	refusingSnapshotWrites
+
+	st *store.InMemory
+}
+
+func (r restoringSnapshots) Create(ctx context.Context, snap *apiv1.Snapshot) error {
+	if snap.ResourceName == r.fail {
+		err := r.st.ResourceDefinitions().Create(ctx, &apiv1.ResourceDefinition{
+			Name: "pvc-restored", Props: map[string]string{store.RestoreFromSnapshotProp: "pvc-a:s1"},
+		})
+		if err != nil {
+			return err //nolint:wrapcheck // the store's own answer
+		}
+	}
+
+	return r.refusingSnapshotWrites.Create(ctx, snap)
+}
+
+type restoringSnapshotsStore struct {
+	*store.InMemory
+}
+
+func (r restoringSnapshotsStore) Snapshots() store.SnapshotStore {
+	return restoringSnapshots{
+		refusingSnapshotWrites: refusingSnapshotWrites{SnapshotStore: r.InMemory.Snapshots(), fail: "pvc-b"},
+		st:                     r.InMemory,
+	}
+}
+
+// The undo of a refused batch keeps a snapshot a restore that is not
+// finished reads from, as an operator's delete would, and names it.
+func TestSnapshotCreateMultiUndoKeepsARestoreSource(t *testing.T) {
+	st := store.NewInMemory()
+	ctx := context.Background()
+
+	for _, rd := range []string{"pvc-a", "pvc-b"} {
+		if err := st.ResourceDefinitions().Create(ctx, &apiv1.ResourceDefinition{Name: rd}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	base, stop := startServerWithStore(t, restoringSnapshotsStore{InMemory: st})
+	defer stop()
+
+	resp := httpPost(t, base+"/v1/actions/snapshot/multi", []byte(`{"snapshots":[
+		{"resource_name":"pvc-a","name":"s1"},
+		{"resource_name":"pvc-b","name":"s1"}
+	]}`))
+	defer func() { _ = resp.Body.Close() }()
+
+	var rcs []apiv1.APICallRc
+	if err := json.NewDecoder(resp.Body).Decode(&rcs); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := st.Snapshots().Get(ctx, "pvc-a", "s1"); err != nil {
+		t.Fatalf("the undo deleted a snapshot an unfinished restore reads from: %v", err)
+	}
+
+	if len(rcs) != 2 || !strings.Contains(rcs[1].Message, "pvc-a/s1") || rcs[1].RetCode&apiCallRcError == 0 {
+		t.Fatalf("want the kept snapshot named after the refusal, got %#v", rcs)
+	}
+}

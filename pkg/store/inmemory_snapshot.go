@@ -49,11 +49,6 @@ type inMemorySnapshots struct {
 	// lagSharedLayers is what SnapshotLayers().List answers while the
 	// reads lag (LagSharedReads).
 	lagSharedLayers map[snapKey][]SnapshotLayerRef
-
-	// uids is the identity Create gave each snapshot, the UID the API
-	// server gives a CR. Kept beside the rows, so what Get answers stays
-	// what was written.
-	uids map[snapKey]string
 }
 
 func (s *inMemorySnapshots) List(_ context.Context) ([]apiv1.Snapshot, error) {
@@ -124,14 +119,10 @@ func (s *inMemorySnapshots) Create(_ context.Context, snap *apiv1.Snapshot) erro
 		return errors.Wrapf(ErrAlreadyExists, "snapshot %q on resource definition %q", snap.Name, snap.ResourceName)
 	}
 
+	// The identity the API server gives a CR, answered as the snapshot's
+	// UUID by every read, as the k8s store answers its UID.
+	snap.UUID = rand.Text()
 	s.m[key] = *snap
-
-	if s.uids == nil {
-		s.uids = map[snapKey]string{}
-	}
-
-	s.uids[key] = rand.Text()
-	snap.UUID = s.uids[key]
 
 	return nil
 }
@@ -152,6 +143,9 @@ func (s *inMemorySnapshots) Update(_ context.Context, snap *apiv1.Snapshot) erro
 	}
 
 	next := *snap
+	// The identity is the store's, kept across updates as the API server
+	// keeps a CR's UID.
+	next.UUID = prev.UUID
 	// Bug-021: nil wire annotations = "untouched"; empty = "clear".
 	// Mirrors the k8s store's mergeUserAnnotationsInto contract.
 	next.Annotations = carryAnnotationsOnNil(next.Annotations, prev.Annotations)
@@ -210,13 +204,12 @@ func (s *inMemorySnapshots) DeleteOwned(_ context.Context, rdName, snapName stri
 		return errors.Wrapf(ErrNotFound, "snapshot %q on resource definition %q", snapName, rdName)
 	}
 
-	if !owner.Owns(s.uids[key], snap.GroupID) {
+	if !owner.Owns(snap.UUID, snap.GroupID) {
 		return errors.Wrapf(ErrNotOwned, "snapshot %q on resource definition %q", snapName, rdName)
 	}
 
 	delete(s.m, key)
 	delete(s.sharedLayers, key)
-	delete(s.uids, key)
 
 	return nil
 }
@@ -232,7 +225,6 @@ func (s *inMemorySnapshots) Delete(_ context.Context, rdName, snapName string) e
 
 	delete(s.m, key)
 	delete(s.sharedLayers, key)
-	delete(s.uids, key)
 
 	return nil
 }

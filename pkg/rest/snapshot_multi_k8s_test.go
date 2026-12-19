@@ -21,10 +21,13 @@ package rest
 import (
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -231,5 +234,125 @@ func TestSnapshotWriteRefused(t *testing.T) {
 				t.Fatalf("snapshotWriteRefused(%v) = %v, want %v", tc.err, got, tc.want)
 			}
 		})
+	}
+}
+
+// satelliteFinalizer stands in for the satellite's hold on a snapshot.
+const satelliteFinalizer = "test.blockstor.org/satellite"
+
+// postMultiHeldBySatellite posts a batch whose second write is refused,
+// over a fake API server where the satellite holds the first snapshot.
+// With release, the satellite lets go of it once its delete is issued.
+// It answers the batch's rcs and whether the snapshot was there when the
+// answer came.
+func postMultiHeldBySatellite(t *testing.T, release bool) ([]apiv1.APICallRc, bool) {
+	t.Helper()
+
+	// The test's own stand-in for the shutdown-bounded budget.
+	const undoBudget = time.Second
+
+	base := fake.NewClientBuilder().WithScheme(crScheme(t)).Build()
+
+	cli := interceptor.NewClient(base, interceptor.Funcs{
+		Create: func(ctx context.Context, c ctrlclient.WithWatch, obj ctrlclient.Object, opts ...ctrlclient.CreateOption) error {
+			snap, ok := obj.(*crdv1alpha1.Snapshot)
+			if !ok {
+				return c.Create(ctx, obj, opts...)
+			}
+
+			if snap.Spec.ResourceDefinitionName == "pvc-b" {
+				return apierrors.NewAlreadyExists(schema.GroupResource{Resource: "snapshots"}, snap.Name)
+			}
+
+			snap.UID = types.UID(rand.Text())
+			snap.Finalizers = append(snap.Finalizers, satelliteFinalizer)
+
+			return c.Create(ctx, obj, opts...)
+		},
+	})
+
+	st := k8s.New(cli)
+
+	for _, rd := range []string{"pvc-a", "pvc-b"} {
+		if err := st.ResourceDefinitions().Create(t.Context(), &apiv1.ResourceDefinition{Name: rd}); err != nil {
+			t.Fatalf("seed definition %s: %v", rd, err)
+		}
+	}
+
+	if release {
+		go letGoOnceDeleted(t, base)
+	}
+
+	addr, stop := startServerCustom(t, &Server{
+		Addr:               pickFreeAddr(t),
+		Store:              st,
+		Client:             newFakeRESTClient(t),
+		Namespace:          testRESTNamespace,
+		snapshotUndoBudget: undoBudget,
+	})
+	defer stop()
+
+	resp := httpPost(t, addr+"/v1/actions/snapshot/multi", []byte(`{"snapshots":[
+		{"resource_name":"pvc-a","name":"s1"},
+		{"resource_name":"pvc-b","name":"s1"}
+	]}`))
+	defer func() { _ = resp.Body.Close() }()
+
+	var left crdv1alpha1.SnapshotList
+	if err := base.List(t.Context(), &left); err != nil {
+		t.Fatal(err)
+	}
+
+	var rcs []apiv1.APICallRc
+	if err := json.NewDecoder(resp.Body).Decode(&rcs); err != nil {
+		t.Fatal(err)
+	}
+
+	return rcs, len(left.Items) > 0
+}
+
+// letGoOnceDeleted removes the satellite's finalizer from every snapshot
+// whose delete was issued, as the satellite does once the snapshot is gone
+// from disk, until none is left.
+func letGoOnceDeleted(t *testing.T, c ctrlclient.Client) {
+	t.Helper()
+
+	for range 100 {
+		time.Sleep(20 * time.Millisecond)
+
+		var snaps crdv1alpha1.SnapshotList
+		if err := c.List(context.Background(), &snaps); err != nil {
+			return
+		}
+
+		for i := range snaps.Items {
+			if snaps.Items[i].DeletionTimestamp.IsZero() {
+				continue
+			}
+
+			snaps.Items[i].Finalizers = nil
+			_ = c.Update(context.Background(), &snaps.Items[i])
+
+			return
+		}
+	}
+}
+
+// The undo of a refused batch answers once the satellite has let go of
+// the snapshots it deleted, so a retry under the same names is not
+// refused; one the satellite still holds when the budget runs out is
+// named in the answer.
+func TestSnapshotCreateMultiUndoWaitsForTheSatellite(t *testing.T) {
+	t.Parallel()
+
+	rcs, left := postMultiHeldBySatellite(t, true)
+	if left || len(rcs) != 1 {
+		t.Fatalf("released: the answer came with the snapshot still there (%v), rcs %#v", left, rcs)
+	}
+
+	rcs, left = postMultiHeldBySatellite(t, false)
+	if !left || len(rcs) != 2 || !strings.Contains(rcs[1].Message, "pvc-a/s1") ||
+		!strings.Contains(rcs[1].Message, "has not finished") {
+		t.Fatalf("held: want the snapshot still being deleted named, got left=%v rcs %#v", left, rcs)
 	}
 }

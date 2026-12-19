@@ -102,6 +102,12 @@ type Server struct {
 	// it decides on; zero means DefaultLostProbeWait.
 	LostProbeWait time.Duration
 
+	// snapshotUndoBudget bounds the undo of a refused multi-snapshot batch,
+	// its waits for the satellite included. Zero is detachedRollbackBudget,
+	// the compensation budget the graceful-shutdown window is derived from;
+	// a test sets less.
+	snapshotUndoBudget time.Duration
+
 	// StateReader reads the ControllerConfig and the Secrets the
 	// encryption state of the resource view is derived from. The view is
 	// polled, by linstor-csi among others, so production wires a
