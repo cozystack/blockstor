@@ -27,6 +27,7 @@ import (
 
 	"github.com/cockroachdb/errors"
 
+	"github.com/cozystack/blockstor/pkg/qsd/hostdev"
 	"github.com/cozystack/blockstor/pkg/storage"
 )
 
@@ -87,7 +88,8 @@ const (
 // Phase 10.5+ : every shell-out via `Exec.Run("lvX", …)` MUST
 // include `--config ConfigFilter` as its first arg. The
 // `Args(...)` helper enforces this, and adds to the filter the loop
-// devices kubelet attached for block volumes (configFilter).
+// devices kubelet attached for block volumes and the devices of qcow2
+// volumes (hostFilter).
 const ConfigFilter = "devices { filter=[" + filterRejects + "] use_devicesfile=0 }"
 
 // filterRejects are the patterns every filter rejects.
@@ -101,27 +103,78 @@ const sysBlock = "/sys/block"
 // (/var/lib/kubelet/plugins/kubernetes.io/csi/volumeDevices/...).
 const kubeletVolumeDevices = "/volumeDevices/"
 
-// configFilter is ConfigFilter with a reject for each loop device of
-// sysBlockDir that kubelet attached for a block volume. Such a device
-// shows the guest's data: its LVM metadata would give the host
-// duplicate or foreign VGs, and a scan of one whose volume has no
-// server behind it hangs in D, holding LVM's global lock. Other loop
-// devices, the files of loop-backed pools, stay scanned. Only sysfs
-// is read, so the kubelet path need not be visible here.
-func configFilter(sysBlockDir string) string {
-	loops := kubeletLoops(sysBlockDir)
-	if len(loops) == 0 {
-		return ConfigFilter
-	}
+// devMapper is where device-mapper devices are named.
+const devMapper = "/dev/mapper"
 
-	rejects := make([]string, 0, len(loops)+1)
+// filter is the device filter with rejects ahead of filterRejects.
+// Every filter an LVM command of the satellite runs with is built
+// here, so use_devicesfile=0 is set once and no reject is lost to an
+// edit of another filter's text; without rejects it is ConfigFilter.
+func filter(rejects []string) string {
+	all := make([]string, 0, len(rejects)+1)
+	all = append(all, rejects...)
+	all = append(all, filterRejects)
+
+	return "devices { filter=[" + strings.Join(all, ",") + "] use_devicesfile=0 }"
+}
+
+// hostFilter is the filter on this host: filterIn over its sysfs and
+// /dev/mapper.
+func hostFilter() string {
+	return filterIn(sysBlock, "", devMapper)
+}
+
+// filterIn is ConfigFilter with two more kinds of rejects: the loop
+// devices of sysBlockDir that kubelet attached for block volumes
+// (loopRejects), and the devices of the qcow2 volumes this node serves,
+// the VDUSE disks listed under sysRoot and the consumer devices in
+// mapperDir (qcow2Rejects). The devices are looked up on every call,
+// because they come and go with attachments; a node without any gets
+// ConfigFilter unchanged.
+func filterIn(sysBlockDir, sysRoot, mapperDir string) string {
+	mappers, _ := filepath.Glob(filepath.Join(mapperDir, hostdev.DMPrefix+"*"))
+
+	rejects := loopRejects(kubeletLoops(sysBlockDir))
+	rejects = append(rejects, qcow2Rejects(hostdev.Disks(sysRoot), len(mappers) > 0)...)
+
+	return filter(rejects)
+}
+
+// loopRejects rejects each loop device kubelet attached for a block
+// volume. Such a device shows the guest's data: its LVM metadata would
+// give the host duplicate or foreign VGs, and a scan of one whose
+// volume has no server behind it hangs in D, holding LVM's global
+// lock. Other loop devices, the files of loop-backed pools, stay
+// scanned. Only sysfs is read, so the kubelet path need not be visible
+// here.
+func loopRejects(loops []string) []string {
+	rejects := make([]string, 0, len(loops))
 	for _, loop := range loops {
 		rejects = append(rejects, "'r|^/dev/"+loop+"$|'")
 	}
 
-	rejects = append(rejects, filterRejects)
+	return rejects
+}
 
-	return "devices { filter=[" + strings.Join(rejects, ",") + "] use_devicesfile=0 }"
+// qcow2Rejects rejects the devices of qcow2 volumes
+// (docs/shared-lun-qcow2.md 9.2, R1): the consumer devices when
+// mappers is set, and each VDUSE disk with its partitions, by kernel
+// name. A scan of a standby node's device is a request that takes the
+// image from the node that runs the VM; a stand without the rejects
+// saw 433 such takeovers in 169 s. A VDUSE disk is a /dev/vdX like a
+// host's own virtio disk, so only the disks of volumes are named, never
+// /dev/vd as a whole.
+func qcow2Rejects(disks []string, mappers bool) []string {
+	if len(disks) == 0 && !mappers {
+		return nil
+	}
+
+	rejects := []string{`'r|` + hostdev.MapperPattern + `|'`}
+	for _, disk := range disks {
+		rejects = append(rejects, `'r|^/dev/`+disk+`[0-9]*$|'`)
+	}
+
+	return rejects
 }
 
 // kubeletLoops are the loop devices of sysBlockDir whose backing file
@@ -177,7 +230,7 @@ const activationUdevless = `activation { udev_sync=0 udev_rules=0 }`
 // filter in one place keeps every LVM invocation in lock-step
 // with upstream's defensive scan-rejection rules.
 func Args(extra ...string) []string {
-	return argsIn(sysBlock, "", extra...)
+	return argsIn(hostFilter(), "", extra...)
 }
 
 // ArgsUdevless is Args for write commands (lvcreate, lvextend) that
@@ -187,14 +240,14 @@ func Args(extra ...string) []string {
 // forbids a repeated `--config`, so callers MUST NOT add their own
 // second `--config activation{…}` on top of this (Bug 305).
 func ArgsUdevless(extra ...string) []string {
-	return argsIn(sysBlock, " "+activationUdevless, extra...)
+	return argsIn(hostFilter(), " "+activationUdevless, extra...)
 }
 
-// argsIn is Args with the loop devices of sysBlockDir, the filter
-// followed by sections in the one `--config`.
-func argsIn(sysBlockDir, sections string, extra ...string) []string {
+// argsIn is Args with the filter devices, followed by sections in the
+// one `--config`.
+func argsIn(devices, sections string, extra ...string) []string {
 	out := make([]string, 0, 2+len(extra))
-	out = append(out, "--config", configFilter(sysBlockDir)+sections)
+	out = append(out, "--config", devices+sections)
 	out = append(out, extra...)
 
 	return out

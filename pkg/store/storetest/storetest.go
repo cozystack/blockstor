@@ -1708,7 +1708,7 @@ func testSPSharedKindRoundTrip(t *testing.T, newStore Factory) {
 
 	for pool, kind := range map[string]string{
 		"san":      apiv1.StoragePoolKindSharedLVM,
-		"san-thin": apiv1.StoragePoolKindSharedLVMThin,
+		"san-thin": apiv1.StoragePoolKindSharedLVMQcow2,
 	} {
 		err := s.Create(ctx, &apiv1.StoragePool{
 			StoragePoolName: pool,

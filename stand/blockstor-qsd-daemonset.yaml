@@ -1,0 +1,133 @@
+# blockstor-qsd DaemonSet: the storage daemons of qcow2 volumes on
+# shared LUNs (docs/shared-lun-qcow2.md 5.2). One qemu-storage-daemon
+# per attached volume, exported to the host through VDUSE and the
+# vDPA bus, behind a device-mapper device the consumer opens. The
+# satellite of the same node drives it over the unix socket and the
+# permit files in /run/blockstor/qsd.
+#
+#   - hostNetwork: the vdpa netlink family is reachable only from the
+#     host network namespace.
+#   - privileged, hostPath /dev: /dev/vduse/control, the LVs, dm.
+#   - hostPID: the takeover of a qcow2 volume follows QEMU's image
+#     locks (docs/shared-lun-qcow2.md 9.2, QN8), which are read from
+#     /proc/<pid>/fdinfo of the virt-launcher pods' QEMU; a pod in its
+#     own PID namespace sees none of them.
+#   - hostPath /run/blockstor/qsd: socket, recorded specs, permits and
+#     each daemon's TMPDIR. /run on purpose: the reconnect state must
+#     survive a pod restart and must not survive a reboot.
+#   - RollingUpdate with maxSurge 1 and maxUnavailable 0: the new pod
+#     starts beside the old one and takes the volumes over one at a
+#     time, each pausing only for its own handover; it is ready once
+#     it serves them all, and only then is the old pod deleted (5.6).
+#     POD_UID keeps a pod's generation across its container restarts.
+#   - hostPath /var/lib/kubelet, read-only: the backing files of the
+#     kubelet's loop devices, which the arming rule of a standby device
+#     does not count as openers (9.2).
+#   - hostPath /run/udev/rules.d: the pod installs 11-blockstor-qsd.rules,
+#     which keeps udev from reading the devices of qcow2 volumes; a read
+#     of a standby device takes the image from the VM (9.2, R1).
+#   - hostPath /sys/kernel/debug, read-only: the flushes that wait on an
+#     armed device, which /sys/block/<disk>/inflight leaves out (R3).
+#   - no memory limit: a limit on the pod lets the kernel kill any
+#     daemon in it.
+#   - its own priority class, high but below the system classes and
+#     with preemptionPolicy Never: the pod is the last to be evicted,
+#     yet the surge pod of an upgrade never preempts a tenant pod, a
+#     VM's virt-launcher included, to find room. On a full node it
+#     waits Pending while the old pod keeps serving (maxUnavailable 0).
+#     system-node-critical would let the scheduler preempt, and the
+#     kubelet's admission of critical pods evict, tenant pods for it.
+#   - no node affinity: in Cozystack the nodes that run VMs are often
+#     control-plane nodes too.
+#   - the node needs the modules vdpa, vduse and virtio_vdpa, loaded
+#     through the machine configuration (5.7); GET /v1/health on the
+#     socket says which are missing.
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: blockstor-qsd
+value: 1000000000
+preemptionPolicy: Never
+globalDefault: false
+description: >-
+  blockstor-qsd: evicted last, never preempts other pods.
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: blockstor-qsd
+  namespace: blockstor-system
+automountServiceAccountToken: false
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: blockstor-qsd
+  namespace: blockstor-system
+  labels: {app: blockstor-qsd}
+spec:
+  selector: {matchLabels: {app: blockstor-qsd}}
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate: {maxSurge: 1, maxUnavailable: 0}
+  template:
+    metadata: {labels: {app: blockstor-qsd}}
+    spec:
+      serviceAccountName: blockstor-qsd
+      automountServiceAccountToken: false
+      priorityClassName: blockstor-qsd
+      hostNetwork: true
+      hostPID: true
+      dnsPolicy: ClusterFirstWithHostNet
+      tolerations:
+        - operator: Exists
+      # SIGTERM quits every daemon in parallel within 45 s, so that
+      # what was in flight is written and the images are closed.
+      terminationGracePeriodSeconds: 60
+      containers:
+        - name: qsd
+          image: __REGISTRY__/blockstor-qsd:dev
+          imagePullPolicy: IfNotPresent
+          args:
+            - --state-dir=/run/blockstor/qsd
+          env:
+            - name: POD_UID
+              valueFrom: {fieldRef: {fieldPath: metadata.uid}}
+          # Ready once no volume waits for the old pod to hand it over.
+          readinessProbe:
+            exec:
+              command: [/usr/local/bin/qsd, --state-dir=/run/blockstor/qsd, --probe=ready]
+            periodSeconds: 2
+            timeoutSeconds: 5
+          # A hung supervisor would let a full LV fail writes instead
+          # of pausing them: three failed checks restart the container,
+          # and the new supervisor revives every volume (QN6).
+          livenessProbe:
+            exec:
+              command: [/usr/local/bin/qsd, --state-dir=/run/blockstor/qsd, --probe=live]
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          securityContext:
+            privileged: true
+          volumeMounts:
+            - {name: dev, mountPath: /dev}
+            - {name: state, mountPath: /run/blockstor/qsd}
+            # The backing files of the kubelet's loop devices, which the
+            # arming rule of a standby device does not count as openers
+            # (docs/shared-lun-qcow2.md 9.2).
+            - {name: kubelet, mountPath: /var/lib/kubelet, readOnly: true, mountPropagation: HostToContainer}
+            # udev's runtime rules: the pod installs the rules that keep
+            # udev from reading the devices of qcow2 volumes (9.2, R1).
+            - {name: udev-rules, mountPath: /run/udev/rules.d}
+            # debugfs: the flushes waiting on an armed device, which
+            # /sys/block/<disk>/inflight does not count (9.2, R3).
+            - {name: debugfs, mountPath: /sys/kernel/debug, readOnly: true}
+          resources:
+            requests: {cpu: 10m, memory: 128Mi}
+      volumes:
+        - {name: dev, hostPath: {path: /dev, type: Directory}}
+        - {name: state, hostPath: {path: /run/blockstor/qsd, type: DirectoryOrCreate}}
+        - {name: kubelet, hostPath: {path: /var/lib/kubelet, type: Directory}}
+        - {name: udev-rules, hostPath: {path: /run/udev/rules.d, type: DirectoryOrCreate}}
+        - {name: debugfs, hostPath: {path: /sys/kernel/debug, type: Directory}}

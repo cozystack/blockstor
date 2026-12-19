@@ -30,7 +30,7 @@ import (
 	"github.com/cozystack/blockstor/pkg/store"
 )
 
-// seedSharedPools creates n1..n3 with a SHARED_LVM_THIN pool "san": n1 and
+// seedSharedPools creates n1..n3 with a SHARED_LVM_QCOW2 pool "san": n1 and
 // n2 in space san-a, n3 in space san-b, each node carrying the property
 // of its space.
 func seedSharedPools(t *testing.T, st store.Store) {
@@ -49,9 +49,9 @@ func seedSharedPools(t *testing.T, st store.Store) {
 	}
 
 	for _, sp := range []apiv1.StoragePool{
-		{NodeName: "n1", StoragePoolName: "san", ProviderKind: apiv1.StoragePoolKindSharedLVMThin, FreeCapacity: 3000, SharedSpaceID: "san-a"},
-		{NodeName: "n2", StoragePoolName: "san", ProviderKind: apiv1.StoragePoolKindSharedLVMThin, FreeCapacity: 3000, SharedSpaceID: "san-a"},
-		{NodeName: "n3", StoragePoolName: "san", ProviderKind: apiv1.StoragePoolKindSharedLVMThin, FreeCapacity: 1000, SharedSpaceID: "san-b"},
+		{NodeName: "n1", StoragePoolName: "san", ProviderKind: apiv1.StoragePoolKindSharedLVMQcow2, FreeCapacity: 3000, SharedSpaceID: "san-a"},
+		{NodeName: "n2", StoragePoolName: "san", ProviderKind: apiv1.StoragePoolKindSharedLVMQcow2, FreeCapacity: 3000, SharedSpaceID: "san-a"},
+		{NodeName: "n3", StoragePoolName: "san", ProviderKind: apiv1.StoragePoolKindSharedLVMQcow2, FreeCapacity: 1000, SharedSpaceID: "san-b"},
 	} {
 		err := st.StoragePools().Create(ctx, &sp)
 		if err != nil {
@@ -328,6 +328,63 @@ func TestSharedSpaceCapacity(t *testing.T) {
 	}
 }
 
+// QN5: growthReservePercent keeps the last N % of the VG from new
+// volumes of either kind while a qcow2 volume below its cap exists; it
+// has no effect at 0 or when every qcow2 volume reached its cap.
+func TestSharedSpaceGrowthReserve(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		pct           int32
+		physical, max int64
+		free          int64
+	}{
+		"off by default":           {0, 100, 500, 300},
+		"a qcow2 volume can grow":  {10, 100, 500, 200},
+		"every volume at its cap":  {10, 500, 500, 300},
+		"reserve larger than free": {50, 100, 500, 0},
+	} {
+		st := store.NewInMemory()
+		ctx := t.Context()
+
+		space := &crdv1alpha1.SharedSpace{
+			ObjectMeta: metav1.ObjectMeta{Name: "san-a"}, Spec: crdv1alpha1.SharedSpaceSpec{VGName: "san_a"},
+			Status: crdv1alpha1.SharedSpaceStatus{TotalCapacity: 1000, FreeCapacity: 300},
+		}
+		space.Spec.Qcow2.GrowthReservePercent = tc.pct
+
+		if err := st.SharedSpaces().Create(ctx, space); err != nil {
+			t.Fatal(err)
+		}
+
+		err := st.SharedVolumes().Create(ctx, &crdv1alpha1.SharedVolume{
+			ObjectMeta: metav1.ObjectMeta{Name: store.SharedVolumeName("pvc-q", 0)},
+			Spec: crdv1alpha1.SharedVolumeSpec{
+				SharedSpaceID: "san-a", ResourceDefinition: "pvc-q", Format: crdv1alpha1.SharedVolumeFormatQcow2,
+				VirtualSizeKib: tc.max, PhysicalSizeKib: tc.physical, MaxPhysicalSizeKib: tc.max,
+			},
+			Status: crdv1alpha1.SharedVolumeStatus{Phase: crdv1alpha1.SharedVolumePhaseReady, PhysicalSizeKib: tc.physical},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		pools := []apiv1.StoragePool{
+			{NodeName: "n1", StoragePoolName: "san", ProviderKind: apiv1.StoragePoolKindSharedLVM, SharedSpaceID: "san-a"},
+			{NodeName: "n1", StoragePoolName: "q", ProviderKind: apiv1.StoragePoolKindSharedLVMQcow2, SharedSpaceID: "san-a"},
+		}
+
+		got, err := placer.SharedSpaceCapacity(ctx, st, pools, "pvc-new")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if got[0].FreeCapacity != tc.free || got[1].FreeCapacity != tc.free {
+			t.Errorf("%s: free %d and %d, want %d", name, got[0].FreeCapacity, got[1].FreeCapacity, tc.free)
+		}
+	}
+}
+
 // The placer's capacity gate reads the space, not a node's older row.
 func TestPlaceReadsTheSharedSpaceCapacity(t *testing.T) {
 	t.Parallel()
@@ -359,6 +416,104 @@ func TestPlaceReadsTheSharedSpaceCapacity(t *testing.T) {
 	var capErr *placer.CapacityShortfallError
 	if !errors.As(err, &capErr) {
 		t.Fatalf("got %v; the space has 100 KiB free, its rows say 3000", err)
+	}
+}
+
+// seedQcow2Space creates nodes n1 and n2 with a pool "san" of the given
+// kind in space san-a, whose coordinator recorded free of total KiB,
+// and a definition pvc-1 with one volume of sizeKib.
+func seedQcow2Space(t *testing.T, st *store.InMemory, kind string, free, total, sizeKib int64) {
+	t.Helper()
+
+	ctx := t.Context()
+
+	err := st.SharedSpaces().Create(ctx, &crdv1alpha1.SharedSpace{
+		ObjectMeta: metav1.ObjectMeta{Name: "san-a"}, Spec: crdv1alpha1.SharedSpaceSpec{VGName: "san_a"},
+		Status: crdv1alpha1.SharedSpaceStatus{TotalCapacity: total, FreeCapacity: free, ExtentSizeKib: 4 << 10},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, node := range []string{"n1", "n2"} {
+		err = st.Nodes().Create(ctx, &apiv1.Node{
+			Name: node, Type: apiv1.NodeTypeSatellite,
+			Props: map[string]string{apiv1.SharedSpaceNodeProp("san-a"): "true"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		err = st.StoragePools().Create(ctx, &apiv1.StoragePool{
+			NodeName: node, StoragePoolName: "san", ProviderKind: kind, SharedSpaceID: "san-a",
+			FreeCapacity: free, TotalCapacity: total,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	err = st.ResourceDefinitions().Create(ctx, &apiv1.ResourceDefinition{Name: "pvc-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = st.VolumeDefinitions().Create(ctx, "pvc-1", &apiv1.VolumeDefinition{VolumeNumber: 0, SizeKib: sizeKib})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// QN5: a qcow2 volume takes from the volume group only its initial
+// allocation, so its virtual size is bounded by the over-subscription
+// ratios alone, as on LVM_THIN; a raw shared volume needs its whole
+// size free.
+func TestPlaceQcow2NeedsOnlyItsInitialAllocation(t *testing.T) {
+	t.Parallel()
+
+	const gib = int64(1) << 20
+
+	for name, tc := range map[string]struct {
+		kind        string
+		free, total int64
+		size        int64
+		ratio       string
+		placed      bool
+	}{
+		"qcow2 of 1 TiB on 8 GiB free under a ratio that allows it": {
+			kind: apiv1.StoragePoolKindSharedLVMQcow2, free: 8 * gib, total: 8 * gib, size: 1024 * gib, ratio: "200", placed: true,
+		},
+		"qcow2 of 100 GiB on 7.7 GiB free under the default ratio": {
+			kind: apiv1.StoragePoolKindSharedLVMQcow2, free: 8077312, total: 20 * gib, size: 100 * gib, placed: true,
+		},
+		"qcow2 of 1 TiB on 8 GiB free under the default ratio": {
+			kind: apiv1.StoragePoolKindSharedLVMQcow2, free: 8 * gib, total: 8 * gib, size: 1024 * gib,
+		},
+		"qcow2 whose initial allocation does not fit": {
+			kind: apiv1.StoragePoolKindSharedLVMQcow2, free: 1 << 10, total: 8 * gib, size: 10 * gib, ratio: "200000",
+		},
+		"raw of 1 TiB on 8 GiB free": {
+			kind: apiv1.StoragePoolKindSharedLVM, free: 8 * gib, total: 8 * gib, size: 1024 * gib, ratio: "200",
+		},
+	} {
+		st := store.NewInMemory()
+		seedQcow2Space(t, st, tc.kind, tc.free, tc.total, tc.size)
+
+		if tc.ratio != "" {
+			err := st.ControllerProps().Set(t.Context(), map[string]string{"MaxOversubscriptionRatio": tc.ratio})
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		placed, _, err := placer.New(st).Place(t.Context(), "pvc-1", &apiv1.AutoSelectFilter{PlaceCount: 2, StoragePool: "san"})
+
+		switch {
+		case tc.placed && (err != nil || placed != 2):
+			t.Errorf("%s: placed %d: %v", name, placed, err)
+		case !tc.placed && err == nil:
+			t.Errorf("%s: placed %d on %v", name, placed, replicaNodes(t, st, "pvc-1"))
+		}
 	}
 }
 

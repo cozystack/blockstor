@@ -38,6 +38,7 @@ import (
 	"github.com/cozystack/blockstor/pkg/sharedlun/attach"
 	"github.com/cozystack/blockstor/pkg/sharedlun/coordinator"
 	"github.com/cozystack/blockstor/pkg/sharedlun/reservation"
+	"github.com/cozystack/blockstor/pkg/sharedlun/thin"
 )
 
 // JanitorInterval is how often a satellite looks for the metadata copies
@@ -96,7 +97,8 @@ func (r *Runner) owesTeardown(space *crdv1alpha1.SharedSpace) bool {
 // direct read. In order: its candidacy for the coordinator stopped and its
 // term returned, which steps down and releases the Lease in D30's order;
 // no LVM command of the space alive on the host and coordinator.node no
-// longer naming this node (ReleaseStale); its keys gone from the LUN, the
+// longer naming this node (ReleaseStale); nothing of the space's qcow2
+// volumes left in the node's qsd pod; its keys gone from the LUN, the
 // reservation released first; its metadata copies and pending note
 // removed. A step that fails is reported as the reason and repeated on the
 // next pass; once all ran, the node reports done, with what it could not
@@ -140,6 +142,11 @@ func (r *Runner) teardownSteps(ctx context.Context, space *crdv1alpha1.SharedSpa
 		return "", fmt.Errorf("release this node's coordinator state: %w", err)
 	}
 
+	err = r.clearThin(ctx, space)
+	if err != nil {
+		return "", err
+	}
+
 	left, err := r.unregisterAll(ctx, space, member)
 	if err != nil {
 		return "", err
@@ -151,6 +158,44 @@ func (r *Runner) teardownSteps(ctx context.Context, space *crdv1alpha1.SharedSpa
 	}
 
 	return left, nil
+}
+
+// ThinSpace is the node's qsd pod as the removal of a space sees it
+// (pkg/sharedlun/thin.Exporter.ClearSpace): what it keeps of the
+// volumes of a volume group, their permits and recorded daemons.
+type ThinSpace interface {
+	ClearSpace(ctx context.Context, vgName string, live map[string]bool) error
+}
+
+// clearThin removes what the node's qsd pod keeps of the space: the
+// permits and recorded daemons of its qcow2 volumes, which a satellite
+// that was away when a volume went may have left, and with them their
+// growth loops. live, the daemon names of the volumes that exist, is read
+// past the cache after the pod's state: a volume is recorded only after
+// its SharedVolume exists.
+func (r *Runner) clearThin(ctx context.Context, space *crdv1alpha1.SharedSpace) error {
+	if r.ThinState == nil {
+		return nil
+	}
+
+	var vols crdv1alpha1.SharedVolumeList
+
+	err := r.reader().List(ctx, &vols)
+	if err != nil {
+		return fmt.Errorf("list shared volumes: %w", err)
+	}
+
+	live := make(map[string]bool, len(vols.Items))
+	for i := range vols.Items {
+		live[naming.Key(thin.VDUSEName(vols.Items[i].Spec.ResourceDefinition, vols.Items[i].Spec.VolumeNumber))] = true
+	}
+
+	err = r.ThinState.ClearSpace(ctx, space.Spec.VGName, live)
+	if err != nil {
+		return fmt.Errorf("clear the qsd pod's volumes of the space: %w", err)
+	}
+
+	return nil
 }
 
 // stopCandidate cancels this node's candidacy for spaceID, if it runs.

@@ -23,11 +23,17 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrlbuilder "sigs.k8s.io/controller-runtime/pkg/builder"
 	ctrl "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	ctrlmgr "sigs.k8s.io/controller-runtime/pkg/manager"
+	"sigs.k8s.io/controller-runtime/pkg/metrics"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	blockstoriov1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
@@ -38,16 +44,30 @@ import (
 	"github.com/cozystack/blockstor/pkg/store"
 )
 
+// imageMoves counts the moves of each qcow2 image between nodes
+// (docs/shared-lun-qcow2.md 9.5).
+var imageMoves = promauto.With(metrics.Registry).NewCounterVec(prometheus.CounterOpts{
+	Name: "blockstor_shared_volume_image_moves_total",
+	Help: "Moves of a qcow2 volume's image from one node to the other since the controller started.",
+}, []string{"volume"})
+
 // SharedAttachReconciler is the controller's part of the attach gate
 // (docs/shared-lun.md 6.1): it is the one writer that drains
 // attach.releasing on a node's epoch-qualified confirmation, drops a
 // fenced entry once its node confirmed or is gone, releases a node whose
 // attachment is being deleted, and keeps the wire's INACTIVE flag equal
-// to "not in attach.nodes".
+// to "not in attach.nodes". For a qcow2 volume it moves the writer
+// (docs/shared-lun-qcow2.md 9.2) and keeps the Contended condition.
 type SharedAttachReconciler struct {
 	ctrl.Client
 
 	Store store.Store
+
+	// Moves remembers the image moves for Contended; the zero value is
+	// ready.
+	Moves attach.Moves
+	// Now is time.Now unless a test sets it.
+	Now func() time.Time
 }
 
 // Reconcile implements reconcile.Reconciler for SharedVolumes.
@@ -59,6 +79,9 @@ func (r *SharedAttachReconciler) Reconcile(ctx context.Context, req reconcile.Re
 
 	vol, err := shared.SharedVolumes().Get(ctx, req.Name)
 	if errors.Is(err, store.ErrNotFound) {
+		r.Moves.Forget(req.Name)
+		imageMoves.DeleteLabelValues(req.Name)
+
 		return reconcile.Result{}, nil
 	}
 
@@ -75,9 +98,19 @@ func (r *SharedAttachReconciler) Reconcile(ctx context.Context, req reconcile.Re
 
 	reports := door.Reports(ctx, r.Store, replicas, &vol)
 
+	moved := false
+
 	_, err = shared.SharedVolumes().UpdateAttach(ctx, vol.Name,
 		func(fresh *blockstoriov1alpha1.SharedVolume) (blockstoriov1alpha1.SharedVolumeAttach, bool, error) {
 			change := attach.Settle(&fresh.Spec.Attach, reports)
+			moved = false
+
+			if !change.Changed {
+				// One write at a time: the move is judged on an attach
+				// that nothing else is changing (9.2, step 3).
+				change = attach.MoveWriter(fresh, reports)
+				moved = change.Changed
+			}
 
 			return change.Attach, change.Changed, nil
 		})
@@ -85,7 +118,61 @@ func (r *SharedAttachReconciler) Reconcile(ctx context.Context, req reconcile.Re
 		return reconcile.Result{}, fmt.Errorf("settle the attach of %s: %w", vol.Name, err)
 	}
 
-	return reconcile.Result{}, r.syncInactive(ctx, shared, rdName, replicas)
+	result, err := r.syncContended(ctx, shared, &vol, moved && err == nil)
+	if err != nil {
+		return reconcile.Result{}, err
+	}
+
+	return result, r.syncInactive(ctx, shared, rdName, replicas)
+}
+
+// syncContended records a move of the image of a qcow2 volume and keeps
+// its Contended condition (docs/shared-lun-qcow2.md 9.5): True while the
+// image moved ContentionMoves times or more within ContentionWindow.
+// While it is True the volume is looked at again after the window, so
+// that the condition clears once the moves stop. A volume that was never
+// contended gets no condition, which spares a status write per volume.
+func (r *SharedAttachReconciler) syncContended(ctx context.Context, shared store.SharedStore,
+	vol *blockstoriov1alpha1.SharedVolume, moved bool,
+) (reconcile.Result, error) {
+	if vol.Spec.Format != blockstoriov1alpha1.SharedVolumeFormatQcow2 {
+		return reconcile.Result{}, nil
+	}
+
+	now := time.Now
+	if r.Now != nil {
+		now = r.Now
+	}
+
+	if moved {
+		r.Moves.Record(vol.Name, now())
+		imageMoves.WithLabelValues(vol.Name).Inc()
+	}
+
+	want := attach.Contended(r.Moves.Count(vol.Name, now()))
+
+	var result reconcile.Result
+	if want.Status == metav1.ConditionTrue {
+		result.RequeueAfter = attach.ContentionWindow
+	}
+
+	cur := meta.FindStatusCondition(vol.Status.Conditions, want.Type)
+	if cur == nil && want.Status != metav1.ConditionTrue {
+		return result, nil
+	}
+
+	if cur != nil && cur.Status == want.Status && cur.Reason == want.Reason {
+		return result, nil
+	}
+
+	err := shared.SharedVolumes().PatchStatus(ctx, vol.Name, func(status *blockstoriov1alpha1.SharedVolumeStatus) {
+		meta.SetStatusCondition(&status.Conditions, want)
+	})
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return reconcile.Result{}, fmt.Errorf("set Contended on %s: %w", vol.Name, err)
+	}
+
+	return result, nil
 }
 
 // syncInactive sets INACTIVE on exactly the replicas of rdName whose node

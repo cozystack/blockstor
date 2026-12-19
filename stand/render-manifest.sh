@@ -7,6 +7,7 @@
 #   __REGISTRY__/blockstor-controller:dev     → <reg>/blockstor-controller@sha256:<digest>
 #   __REGISTRY__/blockstor-apiserver:dev      → <reg>/blockstor-apiserver@sha256:<digest>
 #   __REGISTRY__/blockstor-satellite:dev      → <reg>/blockstor-satellite@sha256:<digest>
+#   __REGISTRY__/blockstor-qsd:dev            → <reg>/blockstor-qsd@sha256:<digest>
 # and writes the result to stdout. Digests come from
 # .work/_factory/digest-<name>.txt, written by stand/build-images.sh
 # after each `docker push`.
@@ -59,6 +60,7 @@ render_image() {
 CONTROLLER_IMG=$(render_image blockstor-controller)
 APISERVER_IMG=$(render_image blockstor-apiserver)
 SATELLITE_IMG=$(render_image blockstor-satellite)
+QSD_IMG=$(render_image blockstor-qsd)
 
 # Order matters: the more-specific `:dev` substitutions run first so
 # the catch-all `__REGISTRY__` doesn't rewrite the image line before
@@ -67,5 +69,6 @@ SATELLITE_IMG=$(render_image blockstor-satellite)
 sed -e "s|__REGISTRY__/blockstor-controller:dev|$CONTROLLER_IMG|g" \
     -e "s|__REGISTRY__/blockstor-apiserver:dev|$APISERVER_IMG|g" \
     -e "s|__REGISTRY__/blockstor-satellite:dev|$SATELLITE_IMG|g" \
+    -e "s|__REGISTRY__/blockstor-qsd:dev|$QSD_IMG|g" \
     -e "s|__REGISTRY__|$REGISTRY|g" \
     "$YAML"

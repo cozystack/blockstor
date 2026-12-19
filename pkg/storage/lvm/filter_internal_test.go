@@ -44,6 +44,14 @@ func loopDevice(t *testing.T, sysBlockDir, name, backing string) {
 	}
 }
 
+// loopFilter is the filter of a node whose sysfs lists the loop devices
+// of sysBlockDir and no qcow2 device.
+func loopFilter(t *testing.T, sysBlockDir string) string {
+	t.Helper()
+
+	return filterIn(sysBlockDir, t.TempDir(), t.TempDir())
+}
+
 // A loop device kubelet attached for a block volume is rejected by the
 // filter; one backing a loop-backed pool is still scanned, and so is a
 // disk.
@@ -60,7 +68,7 @@ func TestTheFilterRejectsKubeletBlockVolumeLoops(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	filter := configFilter(sysBlockDir)
+	filter := loopFilter(t, sysBlockDir)
 
 	for pattern, rejected := range map[string]bool{
 		"'r|^/dev/loop18$|'": true,
@@ -85,12 +93,16 @@ func TestTheFilterWithoutKubeletLoopsIsConfigFilter(t *testing.T) {
 	sysBlockDir := t.TempDir()
 	loopDevice(t, sysBlockDir, "loop0", "/var/tmp/pool.img")
 
-	if got := configFilter(sysBlockDir); got != ConfigFilter || !strings.Contains(got, "use_devicesfile=0") {
+	if got := loopFilter(t, sysBlockDir); got != ConfigFilter || !strings.Contains(got, "use_devicesfile=0") {
 		t.Fatalf("filter %s", got)
 	}
 
-	if got := configFilter(filepath.Join(sysBlockDir, "missing")); got != ConfigFilter {
+	if got := loopFilter(t, filepath.Join(sysBlockDir, "missing")); got != ConfigFilter {
 		t.Fatalf("filter without sysfs %s", got)
+	}
+
+	if got := filter(nil); got != ConfigFilter {
+		t.Fatalf("filter without rejects %s", got)
 	}
 }
 
@@ -102,14 +114,14 @@ func TestArgsCarryTheKubeletLoopRejects(t *testing.T) {
 	sysBlockDir := t.TempDir()
 	loopDevice(t, sysBlockDir, "loop18", "/var/lib/kubelet/plugins/kubernetes.io/csi/volumeDevices/pvc-x/dev/uuid")
 
-	want := configFilter(sysBlockDir)
-	if got := argsIn(sysBlockDir, "", "vgs", "-o", "vg_name"); len(got) != 5 ||
+	want := loopFilter(t, sysBlockDir)
+	if got := argsIn(want, "", "vgs", "-o", "vg_name"); len(got) != 5 ||
 		got[0] != "--config" || got[1] != want || got[2] != "vgs" {
 		t.Errorf("args %q, want --config %s vgs -o vg_name", got, want)
 	}
 
 	udevless := " " + activationUdevless
-	if got := argsIn(sysBlockDir, udevless, "lvcreate"); len(got) != 3 || got[1] != want+udevless {
+	if got := argsIn(want, udevless, "lvcreate"); len(got) != 3 || got[1] != want+udevless {
 		t.Errorf("udevless args %q, want --config %s lvcreate", got, want+udevless)
 	}
 }

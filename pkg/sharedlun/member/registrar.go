@@ -609,8 +609,17 @@ func (r *Runner) clock() time.Time {
 	return time.Now()
 }
 
+// ThinKiller kills the qcow2 data path of one volume: it revokes the
+// permit and kills the daemon, which leaves a drain daemon behind the
+// consumer's device. It reports whether that device is still open.
+type ThinKiller interface {
+	Kill(ctx context.Context, rdName string, vn int32) (bool, error)
+}
+
 // killMappings kills every active LV of the space on this node (D23's
-// kill, for all of them). space nil kills nothing.
+// kill, for all of them). space nil kills nothing. A qcow2 LV loses its
+// daemon first, as the attacher's kill does: wiping its table under a
+// running daemon would leave the image open on an error target.
 func (r *Runner) killMappings(ctx context.Context, space *crdv1alpha1.SharedSpace, devs []string) error {
 	if space == nil {
 		return nil
@@ -666,6 +675,13 @@ func (r *Runner) killMappingsNow(ctx context.Context, space *crdv1alpha1.SharedS
 
 		r.Log.Info("killing a mapping before this node registers its key", "space", space.Name, "lv", lvs[i].Name)
 
+		err = r.killThin(ctx, &lvs[i])
+		if err != nil {
+			errs = append(errs, err)
+
+			continue
+		}
+
 		// An open LV (a VM paused on its I/O errors keeps it open)
 		// cannot be deactivated, but its mapping is the error target
 		// once the kill got that far, which is all the registration
@@ -683,6 +699,21 @@ func (r *Runner) killMappingsNow(ctx context.Context, space *crdv1alpha1.SharedS
 	}
 
 	return errors.Join(errs...)
+}
+
+// killThin kills the qcow2 data path of a qcow2 LV, if this node has one.
+func (r *Runner) killThin(ctx context.Context, logical *vg.LVInfo) error {
+	rdName, vn, ok := logical.Owner()
+	if r.Thin == nil || !ok || !logical.HasTag(vg.TagQcow2) {
+		return nil
+	}
+
+	_, err := r.Thin.Kill(ctx, rdName, vn)
+	if err != nil {
+		return fmt.Errorf("kill the thin export of %s: %w", logical.Name, err)
+	}
+
+	return nil
 }
 
 // ownMember reads the space directly and this node's member, when the

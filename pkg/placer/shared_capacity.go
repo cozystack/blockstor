@@ -27,6 +27,7 @@ import (
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/naming"
+	"github.com/cozystack/blockstor/pkg/sharedlun/thin"
 	"github.com/cozystack/blockstor/pkg/store"
 )
 
@@ -222,15 +223,7 @@ func SharedSpaceCapacity(ctx context.Context, st store.Store, pools []apiv1.Stor
 		return nil, fmt.Errorf("list shared volumes: %w", err)
 	}
 
-	pending := map[string]int64{}
-
-	for i := range vols {
-		vol := &vols[i]
-		if vol.DeletionTimestamp.IsZero() && !naming.Same(vol.Spec.ResourceDefinition, definition) &&
-			(vol.Status.Phase == "" || vol.Status.Phase == crdv1alpha1.SharedVolumePhaseCreating) {
-			pending[vol.Spec.SharedSpaceID] += vol.Spec.PhysicalSizeKib
-		}
-	}
+	pending, growing := spaceDemand(vols, definition)
 
 	byID := make(map[string]*crdv1alpha1.SharedSpace, len(spaces))
 	for i := range spaces {
@@ -246,7 +239,92 @@ func SharedSpaceCapacity(ctx context.Context, st store.Store, pools []apiv1.Stor
 		}
 
 		out[i].TotalCapacity = space.Status.TotalCapacity
-		out[i].FreeCapacity = max(space.Status.FreeCapacity-pending[space.Name], 0)
+		out[i].FreeCapacity = max(space.Status.FreeCapacity-pending[space.Name]-growthReserve(space, growing[space.Name]), 0)
+	}
+
+	return out, nil
+}
+
+// spaceDemand returns, by space, the size of the volumes asked for and
+// not created yet, except those of definition, and whether a qcow2
+// volume below its cap may still grow.
+func spaceDemand(vols []crdv1alpha1.SharedVolume, definition string) (map[string]int64, map[string]bool) {
+	pending := map[string]int64{}
+	growing := map[string]bool{}
+
+	for i := range vols {
+		vol := &vols[i]
+		if !vol.DeletionTimestamp.IsZero() {
+			continue
+		}
+
+		if !naming.Same(vol.Spec.ResourceDefinition, definition) &&
+			(vol.Status.Phase == "" || vol.Status.Phase == crdv1alpha1.SharedVolumePhaseCreating) {
+			pending[vol.Spec.SharedSpaceID] += vol.Spec.PhysicalSizeKib
+		}
+
+		if vol.Spec.Format == crdv1alpha1.SharedVolumeFormatQcow2 && vol.Status.PhysicalSizeKib < vol.Spec.MaxPhysicalSizeKib {
+			growing[vol.Spec.SharedSpaceID] = true
+		}
+	}
+
+	return pending, growing
+}
+
+// growthReserve is the share of the space's volume group that new
+// volumes of either kind may not take while qcow2 volumes below their
+// cap exist (docs/shared-lun-qcow2.md 10, QN5). Off, 0, by default: like
+// LVM_THIN, the pool is governed by the oversubscription ratios alone.
+func growthReserve(space *crdv1alpha1.SharedSpace, growing bool) int64 {
+	pct := int64(space.Spec.Qcow2.GrowthReservePercent)
+	if !growing || pct <= 0 {
+		return 0
+	}
+
+	return space.Status.TotalCapacity * pct / percent
+}
+
+const percent = 100
+
+// PhysicalFloor is the free capacity pool needs to host a volume of
+// virtualKib: the volume's initial allocation for a qcow2 pool of a
+// known space, the virtual size otherwise (see physicalFloors).
+func PhysicalFloor(ctx context.Context, st store.Store, pool *apiv1.StoragePool, virtualKib int64) (int64, error) {
+	floors, err := physicalFloors(ctx, st, []apiv1.StoragePool{*pool}, virtualKib)
+	if err != nil {
+		return 0, err
+	}
+
+	if floor, ok := floors[pool.SharedSpaceID]; ok && pool.ProviderKind == apiv1.StoragePoolKindSharedLVMQcow2 {
+		return floor, nil
+	}
+
+	return virtualKib, nil
+}
+
+// physicalFloors returns, by shared space, the free capacity a qcow2
+// pool of the space needs for a volume of virtualKib: the LV size the
+// volume starts with (docs/shared-lun-qcow2.md 4.2, QN5), which is all
+// it takes from the volume group when it is created. A space that is
+// not listed keeps the virtual size as its floor.
+func physicalFloors(ctx context.Context, st store.Store, pools []apiv1.StoragePool, virtualKib int64) (map[string]int64, error) {
+	shared, ok := st.(store.SharedStore)
+	if !ok || virtualKib <= 0 || !slices.ContainsFunc(pools, func(p apiv1.StoragePool) bool {
+		return p.ProviderKind == apiv1.StoragePoolKindSharedLVMQcow2
+	}) {
+		return map[string]int64{}, nil
+	}
+
+	spaces, err := shared.SharedSpaces().List(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list shared spaces: %w", err)
+	}
+
+	out := make(map[string]int64, len(spaces))
+
+	for i := range spaces {
+		initialKib, _ := thin.Sizes(&spaces[i].Spec.Qcow2, spaces[i].Status.ExtentSizeKib, virtualKib)
+		out[spaces[i].Name] = initialKib
 	}
 
 	return out, nil

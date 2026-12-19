@@ -41,7 +41,7 @@ import (
 // of them probe for the LV and remove it.
 
 func sharedKinds() []string {
-	return []string{satellite.ProviderKindSharedLVM, satellite.ProviderKindSharedLVMThin}
+	return []string{satellite.ProviderKindSharedLVM, satellite.ProviderKindSharedLVMQcow2}
 }
 
 // lvCommands returns the LVM commands the fake saw. The local LVM

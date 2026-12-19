@@ -39,7 +39,7 @@ func doorStore(t *testing.T) *store.InMemory {
 	t.Helper()
 
 	st := store.NewInMemory()
-	served := []string{apiv1.StoragePoolKindLVM, apiv1.StoragePoolKindSharedLVM, apiv1.StoragePoolKindSharedLVMThin}
+	served := []string{apiv1.StoragePoolKindLVM, apiv1.StoragePoolKindSharedLVM, apiv1.StoragePoolKindSharedLVMQcow2}
 
 	for _, node := range []string{"node-a", "node-b", "node-old"} {
 		n := &apiv1.Node{Name: node, Type: apiv1.NodeTypeSatellite, ServedProviders: served}

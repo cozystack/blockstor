@@ -42,6 +42,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	"github.com/cozystack/blockstor/pkg/sharedlun/reservation"
+	"github.com/cozystack/blockstor/pkg/sharedlun/thin"
 	"github.com/cozystack/blockstor/pkg/sharedlun/vg"
 )
 
@@ -205,7 +207,8 @@ func TestCreateVolume(t *testing.T) {
 	}
 }
 
-// Thin volumes are not served before stage 5: nothing is created.
+// A thin volume needs the blockstor-qsd pod on the coordinator's node to
+// format its image; without one nothing is created.
 func TestCreateQcow2IsNotServed(t *testing.T) {
 	t.Parallel()
 
@@ -219,6 +222,201 @@ func TestCreateQcow2IsNotServed(t *testing.T) {
 	vol := getVolume(t, cli, "pvc-1")
 	if len(lvm.Writes()) != 0 || !meta.IsStatusConditionFalse(vol.Status.Conditions, crdv1alpha1.SharedVolumeConditionCreated) {
 		t.Fatalf("writes %v, status %+v", lvm.Writes(), vol.Status)
+	}
+}
+
+// images records the formats and whether the LV was mapped for each.
+type images struct {
+	lvm    *vg.Fake
+	got    []string
+	mapped bool
+}
+
+func (i *images) Format(_ context.Context, path string, virtualBytes int64) error {
+	i.got = append(i.got, fmt.Sprintf("%s %d", path, virtualBytes))
+	lv, _ := i.lvm.LV("pvc-1_00000_new")
+	i.mapped = lv.Active
+
+	return nil
+}
+
+// 5.3: a thin volume's image is formatted on the mapped LV under its
+// temporary name, after the wipe, with the volume's virtual size, at
+// the initial physical size the controller chose.
+func TestCreateQcow2(t *testing.T) {
+	t.Parallel()
+
+	lvm := vg.NewFake()
+	cli := newClient(t, initialised(lvm), volume("pvc-1", func(v *crdv1alpha1.SharedVolume) {
+		v.Spec.Format = crdv1alpha1.SharedVolumeFormatQcow2
+		v.Spec.VirtualSizeKib = 10 << 20
+		v.Spec.PhysicalSizeKib = 4 << 20
+		v.Spec.MaxPhysicalSizeKib = 11 << 20
+	}))
+	img := &images{lvm: lvm}
+	c := leading(t, cli, lvm)
+	c.cfg.Images = img
+
+	err := c.pass(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if len(img.got) != 1 || img.got[0] != fmt.Sprintf("/dev/%s/pvc-1_00000_new %d", vgName, int64(10)<<30) || !img.mapped {
+		t.Fatalf("formats %v, mapped %v", img.got, img.mapped)
+	}
+
+	if !slices.Contains(lvm.Commands(), "wipefs /dev/"+vgName+"/pvc-1_00000_new") {
+		t.Fatalf("commands %v", lvm.Commands())
+	}
+
+	vol := getVolume(t, cli, "pvc-1")
+	lv, _ := lvm.LV("pvc-1_00000")
+
+	if vol.Status.Phase != crdv1alpha1.SharedVolumePhaseReady || lv.SizeKib != 4<<20 || lv.Active ||
+		!lv.HasTag(vg.TagFormatPrefix+"qcow2") {
+		t.Fatalf("status %+v lv %+v", vol.Status, lv)
+	}
+}
+
+// 5.3, 6.3: a thin volume grows to the largest size a writer asks for,
+// never past maxPhysicalSizeKib.
+func TestExtendFollowsRequests(t *testing.T) {
+	t.Parallel()
+
+	lvm := vg.NewFake()
+	space := initialised(lvm)
+	lvm.SetLV(&vg.LVInfo{Name: "pvc-1_00000", UUID: "u", SizeKib: 4096})
+
+	vol := volume("pvc-1", func(v *crdv1alpha1.SharedVolume) {
+		v.Spec.Format = crdv1alpha1.SharedVolumeFormatQcow2
+		v.Spec.MaxPhysicalSizeKib = 10240
+	})
+	vol.Status.Phase = crdv1alpha1.SharedVolumePhaseReady
+
+	writer := func(node string, requested int64) *crdv1alpha1.Resource {
+		return &crdv1alpha1.Resource{
+			ObjectMeta: metav1.ObjectMeta{Name: "pvc-1." + node},
+			Spec:       crdv1alpha1.ResourceSpec{ResourceDefinitionName: "pvc-1", NodeName: node},
+			Status: crdv1alpha1.ResourceStatus{Shared: []crdv1alpha1.ResourceSharedStatus{
+				{VolumeNumber: 0, RequestedPhysicalSizeKib: requested},
+			}},
+		}
+	}
+
+	cli := newClient(t, space, vol, writer("n1", 8192))
+
+	_ = leading(t, cli, lvm).pass(t.Context())
+
+	if lv, _ := lvm.LV("pvc-1_00000"); lv.SizeKib != 8192 {
+		t.Fatalf("lv %+v, want the writer's request", lv)
+	}
+
+	err := cli.Create(t.Context(), writer("n2", 1<<20))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_ = leading(t, cli, lvm).pass(t.Context())
+
+	if lv, _ := lvm.LV("pvc-1_00000"); lv.SizeKib != 10240 || getVolume(t, cli, "pvc-1").Status.PhysicalSizeKib != 10240 {
+		t.Fatalf("lv %+v, want the cap", lv)
+	}
+}
+
+// 10: a request the VG cannot meet leaves the space GrowthStarved until
+// the space is there.
+func TestGrowthStarved(t *testing.T) {
+	t.Parallel()
+
+	lvm := vg.NewFake()
+	space := initialised(lvm)
+	lvm.SetLV(&vg.LVInfo{Name: "pvc-1_00000", UUID: "u", SizeKib: 4096})
+	lvm.Fail = map[string]bool{"lvextend": true}
+
+	vol := volume("pvc-1", func(v *crdv1alpha1.SharedVolume) {
+		v.Spec.Format = crdv1alpha1.SharedVolumeFormatQcow2
+		v.Spec.MaxPhysicalSizeKib = 4 << 20
+	})
+	vol.Status.Phase = crdv1alpha1.SharedVolumePhaseReady
+
+	writer := &crdv1alpha1.Resource{
+		ObjectMeta: metav1.ObjectMeta{Name: "pvc-1.n1"},
+		Spec:       crdv1alpha1.ResourceSpec{ResourceDefinitionName: "pvc-1", NodeName: "n1"},
+		Status: crdv1alpha1.ResourceStatus{Shared: []crdv1alpha1.ResourceSharedStatus{
+			{VolumeNumber: 0, RequestedPhysicalSizeKib: 2 << 20},
+		}},
+	}
+
+	cli := newClient(t, space, vol, writer)
+
+	_ = leading(t, cli, lvm).pass(t.Context())
+
+	if !meta.IsStatusConditionTrue(getSpace(t, cli).Status.Conditions, crdv1alpha1.SharedSpaceConditionGrowthStarved) {
+		t.Fatalf("conditions %+v", getSpace(t, cli).Status.Conditions)
+	}
+
+	// The operator adds a PV: the extension goes through.
+	lvm.SizeKib, lvm.Fail = 8<<20, nil
+
+	_ = leading(t, cli, lvm).pass(t.Context())
+
+	if !meta.IsStatusConditionFalse(getSpace(t, cli).Status.Conditions, crdv1alpha1.SharedSpaceConditionGrowthStarved) {
+		t.Fatalf("still starved after the extension: %+v", getSpace(t, cli).Status.Conditions)
+	}
+}
+
+// 4.3: a volume at its cap whose image has written past a fully
+// allocated image is ImageFull; below the cap it is not.
+func TestImageFull(t *testing.T) {
+	t.Parallel()
+
+	const virtualKib = 1 << 20 // 1 GiB
+
+	capKib := thin.Cap(virtualKib<<10, 4<<20, 0) >> 10
+	fullKib := thin.Measure(virtualKib<<10) >> 10
+
+	for name, tc := range map[string]struct {
+		lvKib, allocatedKib int64
+		full                bool
+	}{
+		"below the cap":          {capKib - 4096, fullKib + 1024, false},
+		"at the cap, no leaks":   {capKib, fullKib, false},
+		"at the cap, with leaks": {capKib, fullKib + 1024, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			lvm := vg.NewFake()
+			space := initialised(lvm)
+			lvm.SetLV(&vg.LVInfo{Name: "pvc-1_00000", UUID: "u", SizeKib: tc.lvKib})
+
+			vol := volume("pvc-1", func(v *crdv1alpha1.SharedVolume) {
+				v.Spec.Format = crdv1alpha1.SharedVolumeFormatQcow2
+				v.Spec.VirtualSizeKib = virtualKib
+				v.Spec.PhysicalSizeKib = 4096
+				v.Spec.MaxPhysicalSizeKib = capKib
+			})
+			vol.Status.Phase = crdv1alpha1.SharedVolumePhaseReady
+
+			writer := &crdv1alpha1.Resource{
+				ObjectMeta: metav1.ObjectMeta{Name: "pvc-1.n1"},
+				Spec:       crdv1alpha1.ResourceSpec{ResourceDefinitionName: "pvc-1", NodeName: "n1"},
+				Status: crdv1alpha1.ResourceStatus{Shared: []crdv1alpha1.ResourceSharedStatus{
+					{VolumeNumber: 0, AllocatedKib: tc.allocatedKib},
+				}},
+			}
+
+			cli := newClient(t, space, vol, writer)
+
+			_ = leading(t, cli, lvm).pass(t.Context())
+
+			got := meta.FindStatusCondition(getVolume(t, cli, "pvc-1").Status.Conditions,
+				crdv1alpha1.SharedVolumeConditionImageFull)
+			if got == nil || (got.Status == metav1.ConditionTrue) != tc.full {
+				t.Fatalf("ImageFull %+v, want %v", got, tc.full)
+			}
+		})
 	}
 }
 
@@ -1056,6 +1254,31 @@ func TestWriteStopsWhenTheTermEnds(t *testing.T) {
 
 	if got := getSpace(t, cli).Status.VGMetadataSHA256; got != "" {
 		t.Fatalf("recorded %q after the term ended", got)
+	}
+}
+
+// unopenable is a LUN whose reservation commands cannot be sent.
+type unopenable struct{}
+
+func (unopenable) Open(string) (reservation.Device, error) {
+	return nil, errors.New("no such device") //nolint:err113 // test
+}
+
+// m14 of the holistic review r1: on a space enforced in spec, a pass
+// whose reservation step fails writes no metadata, even when the status
+// lost its Enabled state (9.5).
+func TestAnEnforcedSpaceWritesNothingWithoutItsReservation(t *testing.T) {
+	t.Parallel()
+
+	lvm := vg.NewFake()
+	space := initialised(lvm)
+	space.Spec.ReservationsEnforced = true
+	cli := newClient(t, space, volume("pvc-1"))
+	c := leading(t, cli, lvm)
+	c.cfg.Reservations = unopenable{}
+
+	if err := c.pass(t.Context()); err == nil || len(lvm.Writes()) != 0 {
+		t.Fatalf("pass %v, writes %v; want the pass failed before any write", err, lvm.Writes())
 	}
 }
 

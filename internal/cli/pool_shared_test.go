@@ -84,31 +84,32 @@ func TestStoragePoolCreateSharedNeedsSpace(t *testing.T) {
 	}
 }
 
-// qcow2 over a shared LUN is not served yet: the native door refuses
-// its pool kind and creates nothing.
-func TestSharedQcow2PoolIsRefusedNativeDoor(t *testing.T) {
+// docs/shared-lun-qcow2.md 4: the native door creates a pool of the
+// qcow2 kind with `sp c shared-lvm-qcow2`.
+func TestSharedQcow2PoolNativeDoor(t *testing.T) {
 	t.Parallel()
 
 	for name, argv := range map[string][]string{
-		"sp create": {"sp", "c", "shared-lvm-thin", "node-1", "san", "san_a", "--shared-space", "san-a"},
+		"sp create": {"sp", "c", "shared-lvm-qcow2", "node-1", "san", "san_a", "--shared-space", "san-a"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
 			app, _, errBuf := newApp(t, func(ctx context.Context, backend store.Store) {
 				_ = backend.Nodes().Create(ctx, &apiv1.Node{
-					Name: "node-1", ServedProviders: []string{apiv1.StoragePoolKindSharedLVM, apiv1.StoragePoolKindSharedLVMThin},
+					Name: "node-1", ServedProviders: []string{apiv1.StoragePoolKindSharedLVM, apiv1.StoragePoolKindSharedLVMQcow2},
 				})
 				_ = backend.PhysicalDevices().Create(ctx, &apiv1.PhysicalDevice{
 					Name: "node-1.sdb", NodeName: "node-1", StableID: "sdb", DevicePath: "/dev/sdb", Phase: "Available",
 				})
 			})
 
-			if got := app.Run(t.Context(), argv); got == 0 || !strings.Contains(errBuf.String(), "not served") {
-				t.Fatalf("exit %d, stderr %q; want the qcow2 kind refused", got, errBuf.String())
+			if got := app.Run(t.Context(), argv); got != 0 {
+				t.Fatalf("exit %d, stderr %q", got, errBuf.String())
 			}
 
-			if pools, _ := appStore(t, app).StoragePools().List(t.Context()); len(pools) != 0 {
+			pools, _ := appStore(t, app).StoragePools().List(t.Context())
+			if len(pools) != 1 || pools[0].ProviderKind != apiv1.StoragePoolKindSharedLVMQcow2 || pools[0].SharedSpaceID != "san-a" {
 				t.Fatalf("pools %+v", pools)
 			}
 		})
@@ -122,7 +123,7 @@ func TestSharedQcow2PoolIsRefusedNativeDoor(t *testing.T) {
 func TestSharedDoorsNativeCLI(t *testing.T) {
 	t.Parallel()
 
-	served := []string{apiv1.StoragePoolKindSharedLVM, apiv1.StoragePoolKindSharedLVMThin}
+	served := []string{apiv1.StoragePoolKindSharedLVM, apiv1.StoragePoolKindSharedLVMQcow2}
 
 	app, _, errBuf := newApp(t, func(ctx context.Context, backend store.Store) {
 		for _, node := range []string{"node-1", "node-2"} {

@@ -1348,7 +1348,10 @@ func excludedDirs() map[string]string {
 		"pkg/store/k8s": "the store backend: it resolves a caller's spelling to the CR name, " +
 			"and its scoped reads ask in one given spelling at a time, as the field selector does",
 		"pkg/store/storetest": "the conformance suite, which writes spellings on purpose",
-		"third_party":         "vendored code",
+		"pkg/qsd": "the qcow2 data path of a node: it is handed only VDUSE and device-mapper names, which " +
+			"pkg/sharedlun/thin derives once from the LV name, and keys and compares them only with " +
+			"each other and with what the kernel reports",
+		"third_party": "vendored code",
 	}
 }
 
@@ -1468,6 +1471,8 @@ func allowed() map[string]string {
 			"attach.Reports keep the node as spelled; they are read only through Reports.Lookup, which uses naming.Same",
 		"pkg/sharedlun/coordinator/reservations.go: Name: node": "" +
 			"the Kubernetes Node of the satellite, whose name is its own key; the blockstor Node is read under naming.Key",
+		"pkg/sharedlun/thin/thin.go: st.Name == name": "" +
+			"two VDUSE names, both made by VDUSEName from the same LV name",
 		"pkg/sharedlun/vg/fake.go: f.lvs[name]": "" +
 			"the test fake's LVs, keyed by the LV names its callers create",
 		"pkg/sharedlun/vg/fake.go: f.Fail[name]": "" +

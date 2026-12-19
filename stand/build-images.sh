@@ -2,7 +2,7 @@
 #
 # usage: build-images.sh [REGISTRY]
 #
-# Build the controller + satellite container images from the current
+# Build the controller, apiserver, satellite and qsd images from the current
 # checkout and push them to the host's local Docker registry. The
 # blockstor-deploy.yaml / blockstor-satellite-daemonset.yaml on the
 # stand pull these via the per-cluster bridge gateway (see
@@ -104,8 +104,12 @@ docker build "${BUILD_ARGS[@]}" --target apiserver -t "$REGISTRY/blockstor-apise
 echo ">> docker build $REGISTRY/blockstor-satellite:dev (satellite stage)"
 docker build "${BUILD_ARGS[@]}" --target satellite  -t "$REGISTRY/blockstor-satellite:dev" .
 
+echo ">> docker build $REGISTRY/blockstor-qsd:dev (qsd stage)"
+docker build "${BUILD_ARGS[@]}" --target qsd        -t "$REGISTRY/blockstor-qsd:dev" .
+
 push blockstor-controller
 push blockstor-apiserver
 push blockstor-satellite
+push blockstor-qsd
 
 echo ">> images ready (digests in $DIGEST_DIR/)"

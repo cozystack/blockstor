@@ -19,6 +19,7 @@ limitations under the License.
 package rest
 
 import (
+	"encoding/json"
 	"net/http"
 	"slices"
 	"strconv"
@@ -321,19 +322,32 @@ func TestSharedSecondConsumerRaw(t *testing.T) {
 	}
 }
 
-// qcow2 over a shared LUN is not served yet: a qcow2 volume left by
-// an earlier object is never attached, and the refusal writes nothing.
-func TestSharedQcow2AttachRefused(t *testing.T) {
+// docs/shared-lun-qcow2.md 9: a qcow2 volume is made available on one
+// node, which becomes its writer, and then on a second one with
+// auto_manage_dual_primary, as linstor-csi does for a live migration
+// (row 124): both nodes are attached and the writer stays where it was.
+func TestSharedQcow2MakeAvailable(t *testing.T) {
 	st := seedSharedVolume(t, crdv1alpha1.SharedVolumeFormatQcow2)
 	base := startSharedServer(t, st)
 
 	code, body := makeAvailable(t, base, "n1", "")
-	if code != http.StatusBadRequest || !strings.Contains(body, "not served") {
-		t.Fatalf("got %d %s", code, body)
+	if code != http.StatusOK {
+		t.Fatalf("n1: %d %s", code, body)
 	}
 
-	if cur := attachOf(t, st); cur.Epoch != 0 || len(cur.Nodes) != 0 {
-		t.Fatalf("a refusal wrote %+v", cur)
+	if cur := attachOf(t, st); cur.Epoch == 0 || !slices.Equal(cur.Nodes, []string{"n1"}) || cur.WriterNode != "n1" {
+		t.Fatalf("after n1: %+v", cur)
+	}
+
+	reportAs(t, st, "n1", crdv1alpha1.ResourceSharedStateActive, attachOf(t, st).Epoch, true)
+
+	code, body = makeAvailable(t, base, "n2", `{"auto_manage_dual_primary":true}`)
+	if code != http.StatusOK {
+		t.Fatalf("n2: %d %s", code, body)
+	}
+
+	if cur := attachOf(t, st); len(cur.Nodes) != 2 || cur.WriterNode != "n1" || len(cur.Releasing) != 0 {
+		t.Fatalf("after n2: %+v", cur)
 	}
 }
 
@@ -441,5 +455,79 @@ func TestSharedUnmakeAvailableAndDeactivate(t *testing.T) {
 
 	if _, err := st.Resources().Get(t.Context(), "pvc-t", "n1"); err != nil {
 		t.Fatalf("the replica went: %v", err)
+	}
+}
+
+// seedQcow2Pools turns the pools of seedSharedVolume into qcow2 pools,
+// with the one on faulty reporting that its qsd pod cannot serve.
+func seedQcow2Pools(t *testing.T, st *store.InMemory, faulty string) {
+	t.Helper()
+
+	for _, n := range []string{"n1", "n2", "n3"} {
+		pool, err := st.StoragePools().Get(t.Context(), n, "san")
+		must(t, err)
+
+		pool.ProviderKind = apiv1.StoragePoolKindSharedLVMQcow2
+		if n == faulty {
+			pool.PoolMissing, pool.QSDFault = true, "Unhealthy: kernel modules not loaded: vduse"
+		}
+
+		must(t, st.StoragePools().Update(t.Context(), &pool))
+	}
+}
+
+// Decision on the holistic review r1: an attach of a qcow2 volume on a
+// node whose qcow2 pool is Faulty for its qsd pod is refused up front,
+// with the condition's reason, and nothing is written; the other nodes
+// attach as before.
+func TestSharedQcow2MakeAvailableRefusedWithoutQSD(t *testing.T) {
+	st := seedSharedVolume(t, crdv1alpha1.SharedVolumeFormatQcow2)
+	seedQcow2Pools(t, st, "n2")
+	base := startSharedServer(t, st)
+
+	code, body := makeAvailable(t, base, "n2", "")
+	if code != http.StatusConflict || !strings.Contains(body, "QSD Unhealthy") ||
+		!strings.Contains(body, "kernel modules not loaded: vduse") {
+		t.Fatalf("n2: %d %s", code, body)
+	}
+
+	var rcs []apiv1.APICallRc
+
+	must(t, json.Unmarshal([]byte(body), &rcs))
+
+	if len(rcs) != 1 || rcs[0].RetCode&apiv1.APICallRcFailStorPoolConfigurationError !=
+		apiv1.APICallRcFailStorPoolConfigurationError || rcs[0].RetCode&apiCallRcError == 0 {
+		t.Fatalf("ApiCallRc %+v", rcs)
+	}
+
+	if cur := attachOf(t, st); cur.Epoch != 0 || len(cur.Nodes) != 0 {
+		t.Fatalf("the refusal wrote the attach: %+v", cur)
+	}
+
+	if _, err := st.Resources().Get(t.Context(), "pvc-t", "n2"); err == nil {
+		t.Fatal("the refusal created a replica on n2")
+	}
+
+	code, body = makeAvailable(t, base, "n1", "")
+	if code != http.StatusOK {
+		t.Fatalf("n1: %d %s", code, body)
+	}
+}
+
+// A raw volume of the same space attaches on a node whose qcow2 pool is
+// Faulty for its qsd pod: the raw pool does not depend on the pod.
+func TestSharedRawMakeAvailableIgnoresTheQSDFault(t *testing.T) {
+	st := seedThickDefinition(t)
+
+	must(t, st.StoragePools().Create(t.Context(), &apiv1.StoragePool{
+		StoragePoolName: "thin", NodeName: "n2", ProviderKind: apiv1.StoragePoolKindSharedLVMQcow2,
+		SharedSpaceID: "san-a", PoolMissing: true, QSDFault: "QSDUnreachable: the qsd pod does not answer",
+	}))
+
+	base := startSharedServer(t, st)
+
+	code, body := makeAvailable(t, base, "n2", "")
+	if code != http.StatusOK {
+		t.Fatalf("n2: %d %s", code, body)
 	}
 }

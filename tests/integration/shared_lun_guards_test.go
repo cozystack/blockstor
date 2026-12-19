@@ -87,7 +87,7 @@ func TestSharedPoolGuardsK8sStore(t *testing.T) {
 			Spec: blockstoriov1alpha1.StoragePoolSpec{
 				NodeName:      node,
 				PoolName:      "san",
-				ProviderKind:  "SHARED_LVM_THIN",
+				ProviderKind:  "SHARED_LVM_QCOW2",
 				SharedSpaceID: "san-a",
 			},
 		})
@@ -136,7 +136,7 @@ func TestSharedPoolGuardsK8sStore(t *testing.T) {
 		{http.MethodPut, "/v1/resource-definitions/pvc-shared/resources/" + w1 + "/toggle-disk/diskless", "", "toggle-disk is refused"},
 		{
 			http.MethodPost, "/v1/resource-definitions/pvc-shared/resources/" + harness.NodeWorker3 + "/make-available", "{}",
-			"has no SHARED_LVM_THIN pool of shared space san-a",
+			"has no SHARED_LVM_QCOW2 pool of shared space san-a",
 		},
 		{http.MethodPost, "/v1/resource-definitions/pvc-shared/snapshots", `{"name":"s1"}`, "shared pools have no snapshots"},
 		{

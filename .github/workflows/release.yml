@@ -1,14 +1,15 @@
 name: Release Images
 
-# Build and publish the three blockstor container images on a version tag.
+# Build and publish the blockstor container images on a version tag.
 #
 # Images (Dockerfile multi-stage targets → canonical ghcr.io paths):
 #   - controller → ghcr.io/cozystack/blockstor-controller
 #   - apiserver  → ghcr.io/cozystack/blockstor-apiserver
 #   - satellite  → ghcr.io/cozystack/blockstor-satellite
+#   - qsd        → ghcr.io/cozystack/blockstor-qsd
 #
 # The repository's dev stand (stand/build-images.sh) builds the exact same
-# three targets into a throwaway localhost:5000 registry with a floating
+# targets into a throwaway localhost:5000 registry with a floating
 # `:dev` tag. This release flow instead pushes to the canonical public
 # registry (ghcr.io, derived from the Go module path
 # github.com/cozystack/blockstor and the short image names used by the stand
@@ -68,7 +69,7 @@ jobs:
       matrix:
         # `target` is the Dockerfile stage; the image is
         # ghcr.io/${{ github.repository_owner }}/blockstor-<target>.
-        target: [controller, apiserver, satellite]
+        target: [controller, apiserver, satellite, qsd]
         platform: [linux/amd64, linux/arm64]
         include:
           - platform: linux/amd64
@@ -179,7 +180,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [controller, apiserver, satellite]
+        target: [controller, apiserver, satellite, qsd]
     env:
       IMAGE: ghcr.io/${{ github.repository_owner }}/blockstor-${{ matrix.target }}
     steps:
@@ -308,7 +309,7 @@ jobs:
 
   github-release:
     name: Create GitHub Release
-    # After all three images publish, cut the GitHub Release for the tag:
+    # After all images publish, cut the GitHub Release for the tag:
     # title = the tag, body = the matching "## <tag> — <date>" section of
     # CHANGELOG.md (the same content used for prior releases). Pre-release tags
     # (vMAJOR.MINOR.PATCH-rc.N / -alpha / -beta) are marked pre-release and not
