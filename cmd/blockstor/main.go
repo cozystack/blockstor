@@ -37,6 +37,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -46,8 +47,11 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/config"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 
+	authenticationv1 "k8s.io/api/authentication/v1"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	authenticationv1client "k8s.io/client-go/kubernetes/typed/authentication/v1"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 
@@ -93,6 +97,7 @@ func main() {
 		In:       os.Stdin,
 		StoreFor: openStore,
 		KubeFor:  openKube,
+		WhoAmI:   whoAmI,
 	}
 
 	os.Exit(app.Run(context.Background(), os.Args[1:]))
@@ -141,6 +146,37 @@ func openKube(ctx context.Context) (ctrlclient.Client, string, error) {
 
 	return c, namespace(), nil
 }
+
+// whoAmI is the caller's username as the Kubernetes API authenticates
+// it, as `kubectl auth whoami` tells it: the requester a request to
+// declare a pool's storage lost names, which the admission policy
+// blockstor-storage-lost checks against the writer
+// (docs/storage-pool-lost.md 4.6).
+func whoAmI(ctx context.Context) (string, error) {
+	cfg, err := restConfig(cli.KubeTargetFrom(ctx))
+	if err != nil {
+		return "", fmt.Errorf("load kubeconfig: %w", err)
+	}
+
+	auth, err := authenticationv1client.NewForConfig(cfg)
+	if err != nil {
+		return "", fmt.Errorf("connect to the Kubernetes API: %w", err)
+	}
+
+	review, err := auth.SelfSubjectReviews().Create(ctx, &authenticationv1.SelfSubjectReview{}, metav1.CreateOptions{})
+	if err != nil {
+		return "", fmt.Errorf("create a SelfSubjectReview: %w", err)
+	}
+
+	if review.Status.UserInfo.Username == "" {
+		return "", errNoUsername
+	}
+
+	return review.Status.UserInfo.Username, nil
+}
+
+// errNoUsername is returned when the API server names no user.
+var errNoUsername = errors.New("the Kubernetes API named no user for these credentials")
 
 // restConfig loads the cluster configuration. Without --kubeconfig or
 // --context it is the ambient one, in-cluster fallback included. With

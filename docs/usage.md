@@ -382,6 +382,38 @@ A volume has one row per node that has attached it at some point. Rows of nodes 
 - The LV is removed when the resource definition is deleted, on a truncate (linstor-csi's DeleteVolume), or when the last replica is deleted with `linstor resource delete`. Deleting one of several replicas, `node lost` and eviction never remove it.
 - Deleting the last pool of a space (`linstor storage-pool delete <node> san` on every node) ends the space, as in LINSTOR: the volume group on the LUN is left as it is, and blockstor removes only what it made for the space, that is each node's reservation key, the reservation, the coordinator Lease, the metadata copies under `/var/lib/blockstor/shared/<space>/` and the node property. The delete of the last pool is refused while a volume of the space is left. A node that is offline is waited for up to 10 minutes; what it keeps is then named in a Warning Event `TeardownLeftBehind` on the SharedSpace, and its copies are removed when it comes back. `kubectl delete sharedspace` of a space that still has pools is held until the last pool is gone. The same volume group can be registered again afterwards with `blockstor storage-pool create shared-lvm`, under the old space id or a new one.
 
+## Declaring a pool's storage lost
+
+When the storage behind a pool is gone for good, its replicas cannot be deleted, because the satellite waits for the storage to answer. Examples: a failed disk with its VG, a destroyed zpool, a LUN that was deleted on the array. `blockstor storage-pool lost` declares it lost (`docs/storage-pool-lost.md`):
+
+```sh
+blockstor storage-pool lost worker-1 data     # or: blockstor sp lost worker-1 data
+```
+
+The command writes a request on the pool's `StoragePool` in your name and waits, up to 40 seconds, for the controller's answer. The controller checks first, against probes it asks the satellites for, and refuses in these cases:
+
+- the node is not `ONLINE`;
+- the satellite still sees the backing, or still has a device of it active;
+- for a shared pool, any online member still sees the volume group;
+- for a shared pool, a member that is not `ONLINE` and not fenced may still map a volume (set the `node.kubernetes.io/out-of-service` taint on it, or run `linstor node lost`, once it is powered off).
+
+A device left active is often a device-mapper device of a volume whose DRBD already detached from the failed disk by itself: the refusal names it, and its correction gives the node and the exact command, for example "on node worker-1 run `dmsetup remove data-pvc-1_00000`". The call never removes such a device itself, because it cannot tell one nobody uses from one a process still holds. Run the command on that node (from a debug pod with the host's `/dev`, or the node's shell); if `dmsetup` answers that the device is busy, find and stop its holder first (`dmsetup info -c`, `ls /sys/block/dm-*/holders`). Then call `sp lost` again.
+
+When the checks pass, the call marks the pool lost, or the whole shared space with all its pools. It cannot be undone. It deletes nothing itself. Delete the replicas as usual (`linstor resource delete`, or the PVCs); they now complete without the storage. Once the pool is empty, the controller removes the pool row, and a pool of the same name can be created again. A Warning Event `StorageLost` on each pool records who asked and what the satellites answered; like every blockstor Event on a cluster-scoped object it is in namespace `default`, with `blockstor-controller` as its reporter (`kubectl get events -n default --field-selector reason=StorageLost`).
+
+The same request can be written with kubectl, or through the REST endpoint `DELETE /v1/nodes/{node}/storage-pools/{pool}/lost`, which answers as the command prints. With kubectl, name yourself as `kubectl auth whoami` tells it and read the answer from the status:
+
+```sh
+me=$(kubectl auth whoami -o jsonpath='{.status.userInfo.username}')
+kubectl patch storagepool data.worker-1 --type merge \
+  -p "{\"spec\":{\"lostRequest\":{\"requester\":\"$me\",\"at\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"}}}"
+kubectl get storagepool data.worker-1 -o jsonpath='{.status.lostRequest}'
+```
+
+The answer names the request it answers by its `at`, to the second; to try again after a refusal, write a request with a later `at`. A request is decided only within 2 minutes of its write, counted by the API server's clock. A `Failed` answer means the controller could not read or write the cluster state; call again. Writing a request needs `get` and `patch` on `storagepools`. The command needs Kubernetes 1.28 or later, for `SelfSubjectReview` in `authentication.k8s.io/v1`, and the CRDs of its own version.
+
+The `ValidatingAdmissionPolicy` `blockstor-storage-lost` admits `spec.lost`, the record of the loss, only from the controller's service account, a request only in the writer's own name (a REST server, the apiserver or the controller with its REST API, writes the REST caller's), and the answer in `status.lostRequest` only from the controller. Deleting that policy lets anyone with `update` on the pools set `spec.lost` by hand and skip every check above.
+
 ## Cleanup
 
 Deleting the resource-definition removes every replica, frees the DRBD port, and tears down the backing volumes:

@@ -369,6 +369,37 @@ func TestRefuseKeptArmed(t *testing.T) {
 	}
 }
 
+// docs/storage-pool-lost.md 4.2: Purge kills the volume without its
+// permit and reports the record the pod still has, also once the
+// consumer's device is gone; without a record, nothing is left.
+func TestPurgeReportsTheRecord(t *testing.T) {
+	t.Parallel()
+
+	exp, p := setup(t)
+
+	if err := p.perms.Grant(name); err != nil {
+		t.Fatal(err)
+	}
+
+	p.status[name] = supervisor.Status{Name: name, Kind: supervisor.KindTeardown}
+
+	left, err := exp.Purge(t.Context(), "pvc-1", 0)
+	if err != nil || !left {
+		t.Fatalf("left %v, %v with the record", left, err)
+	}
+
+	if !slices.Equal(p.log, []string{"kill (no permit)"}) {
+		t.Fatalf("pod calls %v", p.log)
+	}
+
+	delete(p.status, name)
+
+	left, err = exp.Purge(t.Context(), "pvc-1", 0)
+	if err != nil || left {
+		t.Fatalf("left %v, %v without the record", left, err)
+	}
+}
+
 // docs/shared-lun.md D61: the removal of a space clears what the pod
 // keeps of the space's volumes: each volume on an LV of its volume group
 // loses its permit before it is stopped, one whose device is open is

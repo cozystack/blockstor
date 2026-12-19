@@ -101,6 +101,7 @@ type fakeDM struct {
 	table     string
 	suspended bool
 	open      int
+	uuid      string
 }
 
 func newWorld() *world {
@@ -466,7 +467,17 @@ func (w *world) Info(_ context.Context, name string) (dm.Info, error) {
 		return dm.Info{}, dm.ErrNotFound
 	}
 
-	return dm.Info{Suspended: d.suspended, OpenCount: d.open}, nil
+	return dm.Info{Suspended: d.suspended, OpenCount: d.open, UUID: d.uuid}, nil
+}
+
+func (w *world) SetUUID(_ context.Context, name, uuid string) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	w.log("dm setuuid " + uuid)
+	w.dms[name].uuid = uuid
+
+	return nil
 }
 
 func (w *world) Table(_ context.Context, name string) (string, error) {

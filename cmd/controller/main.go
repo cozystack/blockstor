@@ -45,6 +45,7 @@ import (
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/apihealth"
 	"github.com/cozystack/blockstor/pkg/passphrase"
+	"github.com/cozystack/blockstor/pkg/poollost"
 	"github.com/cozystack/blockstor/pkg/rest"
 	"github.com/cozystack/blockstor/pkg/store"
 	storek8s "github.com/cozystack/blockstor/pkg/store/k8s"
@@ -239,8 +240,19 @@ func main() {
 	if err := (&controller.StoragePoolReconciler{
 		Client: mgr.GetClient(),
 		Scheme: mgr.GetScheme(),
+		Store:  st,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "storagepool")
+		os.Exit(1)
+	}
+	if err := (&controller.StoragePoolLostReconciler{
+		Client:    mgr.GetClient(),
+		APIReader: mgr.GetAPIReader(),
+		Decider: &poollost.Decider{
+			Store: st, Client: mgr.GetClient(), Events: mgr.GetEventRecorder("blockstor-controller"),
+		},
+	}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "Failed to create controller", "controller", "storagepool-lost")
 		os.Exit(1)
 	}
 	if err := (&controller.ResourceGroupReconciler{

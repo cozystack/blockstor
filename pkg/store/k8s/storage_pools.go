@@ -277,7 +277,18 @@ func (s *storagePools) PatchStoragePoolSpec(ctx context.Context, node, pool stri
 
 		existing.Spec = wireToCRDStoragePoolSpec(&wire)
 
-		return s.c.Patch(ctx, &existing, ctrlclient.MergeFromWithOptions(base, ctrlclient.MergeFromWithOptimisticLock{}))
+		err = s.c.Patch(ctx, &existing, ctrlclient.MergeFromWithOptions(base, ctrlclient.MergeFromWithOptimisticLock{}))
+		if err != nil {
+			return err //nolint:wrapcheck // wrapped once below, after the retries
+		}
+
+		// The object written back is the API server's: a CRD that
+		// predates spec.lostRequest pruned it.
+		if wire.LostRequest != nil && existing.Spec.LostRequest == nil {
+			return store.ErrLostRequestPruned
+		}
+
+		return nil
 	}), "patch StoragePool %s/%s", node, pool)
 }
 
@@ -358,6 +369,12 @@ func crdToWireStoragePool(crd *crdv1alpha1.StoragePool) apiv1.StoragePool {
 		reports = []apiv1.APICallRc{poolMissingReport(crd.Spec.NodeName, poolName)}
 	}
 
+	lost := lostToWire(crd.Spec.Lost)
+	if lost != nil {
+		state = storagePoolStateFaulty
+		reports = []apiv1.APICallRc{apiv1.LostReport(crd.Spec.NodeName, poolName, lost)}
+	}
+
 	return apiv1.StoragePool{
 		StoragePoolName:  poolName,
 		NodeName:         crd.Spec.NodeName,
@@ -375,6 +392,11 @@ func crdToWireStoragePool(crd *crdv1alpha1.StoragePool) apiv1.StoragePool {
 		PoolMissing:      crd.Status.PoolMissing,
 		Deleting:         !crd.DeletionTimestamp.IsZero(),
 		QSDFault:         qsdFault(crd),
+		Lost:             lost,
+		Probe:            probeToWire(crd.Status.Probe),
+		ProbeRequested:   crd.Annotations[AnnotationProbeRequested],
+		LostRequest:      lostRequestToWire(crd),
+		LostAnswer:       lostAnswerToWire(crd.Status.LostRequest),
 	}
 }
 
@@ -553,6 +575,8 @@ func wireToCRDStoragePoolSpec(in *apiv1.StoragePool) crdv1alpha1.StoragePoolSpec
 		ProviderKind:  in.ProviderKind,
 		SharedSpaceID: in.SharedSpaceID,
 		Props:         in.Props,
+		Lost:          lostToCRD(in.Lost),
+		LostRequest:   lostRequestToCRD(in.LostRequest),
 	}
 }
 

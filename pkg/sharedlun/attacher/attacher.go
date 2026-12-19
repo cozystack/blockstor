@@ -83,6 +83,9 @@ type Attacher struct {
 	// Thin is the thin data path of this node; nil means thin volumes
 	// are not served here and are never mapped.
 	Thin Thin
+	// DM is this node's device-mapper, which the teardown of a lost
+	// space works on (TearDownLost); nil looks at no device.
+	DM Mapper
 	// DrainAfter bounds how long a request may wait on a standby device
 	// without asking for the image (attach.DrainsWait); DefaultDrainAfter
 	// when zero.
@@ -108,6 +111,8 @@ type Thin interface {
 	Detach(ctx context.Context, rdName string, vn int32) error
 	Kill(ctx context.Context, rdName string, vn int32) (bool, error)
 	Refuse(ctx context.Context, rdName string, vn int32) error
+	Purge(ctx context.Context, rdName string, vn int32) (bool, error)
+	Records(ctx context.Context) ([]string, error)
 }
 
 // Result says what the caller does next.
@@ -126,6 +131,7 @@ type Result struct {
 // space is what the commands need about the replica's shared space.
 type space struct {
 	vgName    string
+	vgUUID    string
 	devs      []string
 	qcow2     *crdv1alpha1.SharedSpaceQcow2
 	extentKib int64
@@ -209,6 +215,12 @@ func (a *Attacher) Sweep(ctx context.Context, spaceID string) error {
 	err := a.Client.Get(ctx, client.ObjectKey{Name: spaceID}, &shared)
 	if err != nil {
 		return fmt.Errorf("get shared space %s: %w", spaceID, err)
+	}
+
+	// docs/storage-pool-lost.md 4.2: nothing is read of a lost space's
+	// LUN; its mappings go by TearDownLost.
+	if shared.Spec.Lost != nil {
+		return nil
 	}
 
 	devs, err := a.Devices.Resolve(ctx, shared.Status.PVUUIDs)
@@ -837,6 +849,7 @@ func (a *Attacher) standby(ctx context.Context, res *crdv1alpha1.Resource, sp sp
 	path, err := a.Thin.Standby(ctx, &thin.Volume{
 		Definition: rdName, Number: vn, Image: "/dev/" + sp.vgName + "/" + logical.Name,
 		VirtualBytes: vol.Spec.VirtualSizeKib * kib, Policy: policy(sp, vol), Allocated: prev.AllocatedKib * kib,
+		DMUUID: supervisor.ConsumerUUID(sp.vgUUID, logical.UUID),
 	})
 	if err != nil {
 		err = fmt.Errorf("stand by %s/%s: %w", sp.vgName, logical.Name, err)
@@ -976,6 +989,7 @@ func (a *Attacher) keepThin(ctx context.Context, res *crdv1alpha1.Resource, sp s
 	path, err := a.Thin.Attach(ctx, &thin.Volume{
 		Definition: rdName, Number: vn, Image: "/dev/" + sp.vgName + "/" + logical.Name,
 		VirtualBytes: vol.Spec.VirtualSizeKib * kib, Policy: policy(sp, vol), Allocated: allocatedKib * kib,
+		DMUUID: supervisor.ConsumerUUID(sp.vgUUID, logical.UUID),
 	})
 	if err != nil {
 		return fmt.Errorf("serve %s/%s: %w", sp.vgName, logical.Name, err)
@@ -1271,25 +1285,16 @@ func (a *Attacher) report(ctx context.Context, res *crdv1alpha1.Resource, vn int
 
 // spaceOf finds the shared space of the replica's pool on this node.
 func (a *Attacher) spaceOf(ctx context.Context, res *crdv1alpha1.Resource) (space, error) {
-	var pools crdv1alpha1.StoragePoolList
-
-	err := a.Client.List(ctx, &pools)
+	pool, err := a.poolOf(ctx, res)
 	if err != nil {
-		return space{}, fmt.Errorf("list storage pools: %w", err)
-	}
-
-	idx := slices.IndexFunc(pools.Items, func(p crdv1alpha1.StoragePool) bool {
-		return naming.Same(p.Spec.NodeName, a.Node) && naming.Same(p.Spec.PoolName, res.Spec.StoragePool)
-	})
-	if idx < 0 || pools.Items[idx].Spec.SharedSpaceID == "" {
-		return space{}, fmt.Errorf("%w: %s on %s", ErrNotSharedPool, res.Spec.StoragePool, a.Node)
+		return space{}, err
 	}
 
 	var sp crdv1alpha1.SharedSpace
 
-	err = a.Client.Get(ctx, client.ObjectKey{Name: pools.Items[idx].Spec.SharedSpaceID}, &sp)
+	err = a.Client.Get(ctx, client.ObjectKey{Name: pool.Spec.SharedSpaceID}, &sp)
 	if err != nil {
-		return space{}, fmt.Errorf("get shared space %s: %w", pools.Items[idx].Spec.SharedSpaceID, err)
+		return space{}, fmt.Errorf("get shared space %s: %w", pool.Spec.SharedSpaceID, err)
 	}
 
 	devs, err := a.Devices.Resolve(ctx, sp.Status.PVUUIDs)
@@ -1297,7 +1302,26 @@ func (a *Attacher) spaceOf(ctx context.Context, res *crdv1alpha1.Resource) (spac
 		return space{}, fmt.Errorf("resolve the PVs of %s: %w", sp.Name, err)
 	}
 
-	return space{vgName: sp.Spec.VGName, devs: devs, qcow2: &sp.Spec.Qcow2, extentKib: sp.Status.ExtentSizeKib}, nil
+	return space{vgName: sp.Spec.VGName, vgUUID: sp.Status.VGUUID, devs: devs, qcow2: &sp.Spec.Qcow2, extentKib: sp.Status.ExtentSizeKib}, nil
+}
+
+// poolOf finds the replica's pool on this node, a pool of a shared space.
+func (a *Attacher) poolOf(ctx context.Context, res *crdv1alpha1.Resource) (*crdv1alpha1.StoragePool, error) {
+	var pools crdv1alpha1.StoragePoolList
+
+	err := a.Client.List(ctx, &pools)
+	if err != nil {
+		return nil, fmt.Errorf("list storage pools: %w", err)
+	}
+
+	idx := slices.IndexFunc(pools.Items, func(p crdv1alpha1.StoragePool) bool {
+		return naming.Same(p.Spec.NodeName, a.Node) && naming.Same(p.Spec.PoolName, res.Spec.StoragePool)
+	})
+	if idx < 0 || pools.Items[idx].Spec.SharedSpaceID == "" {
+		return nil, fmt.Errorf("%w: %s on %s", ErrNotSharedPool, res.Spec.StoragePool, a.Node)
+	}
+
+	return &pools.Items[idx], nil
 }
 
 // volumeNumbers are the definition's volumes, read directly, and every

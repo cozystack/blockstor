@@ -78,6 +78,56 @@ spec:
           spec:
             description: spec defines the desired state of StoragePool
             properties:
+              lost:
+                description: |-
+                  lost records that the pool's storage was declared lost with
+                  `sp lost` (docs/storage-pool-lost.md). Only the controller sets
+                  it, when it decides a lostRequest and the checks pass; once set
+                  it never changes.
+                properties:
+                  at:
+                    description: at is when the storage was declared lost.
+                    format: date-time
+                    type: string
+                  pool:
+                    description: |-
+                      pool is the pool the call named, as <node>/<pool>; on a shared
+                      space it tells which pool row declared the space lost.
+                    maxLength: 253
+                    type: string
+                  requester:
+                    description: requester is the requester of the lostRequest that
+                      was decided.
+                    maxLength: 253
+                    type: string
+                required:
+                - at
+                type: object
+              lostRequest:
+                description: |-
+                  lostRequest asks the controller to declare the pool's storage
+                  lost (docs/storage-pool-lost.md 3). The controller probes the
+                  satellites, and answers in status.lostRequest and the condition
+                  LostRequest; it sets lost only when the checks pass.
+                properties:
+                  at:
+                    description: |-
+                      at is when the request was made. A request is answered once: a
+                      new attempt after a refusal carries a later at.
+                    format: date-time
+                    type: string
+                  requester:
+                    description: |-
+                      requester is who asks: the writer's own username, which the
+                      policy blockstor-storage-lost checks; only the apiserver writes
+                      another, the caller of the REST call.
+                    maxLength: 253
+                    minLength: 1
+                    type: string
+                required:
+                - at
+                - requester
+                type: object
               nodeName:
                 description: |-
                   nodeName is the name of the satellite hosting this pool. Same as the
@@ -146,6 +196,8 @@ spec:
               rule: '!(oldSelf.providerKind in [''SHARED_LVM'', ''SHARED_LVM_QCOW2''])
                 || (has(self.sharedSpaceID) && has(oldSelf.sharedSpaceID) && self.sharedSpaceID
                 == oldSelf.sharedSpaceID)'
+            - message: lost is set once and never cleared or changed (docs/storage-pool-lost.md)
+              rule: '!has(oldSelf.lost) || (has(self.lost) && self.lost == oldSelf.lost)'
           status:
             description: status defines the observed state of StoragePool
             properties:
@@ -218,6 +270,55 @@ spec:
                   can read this field directly without a unit conversion.
                 format: int64
                 type: integer
+              lostRequest:
+                description: |-
+                  lostRequest is the controller's answer to spec.lostRequest
+                  (docs/storage-pool-lost.md 3).
+                properties:
+                  at:
+                    description: at is the time of the request this answers.
+                    format: date-time
+                    type: string
+                  cause:
+                    description: cause says, for a refusal, why.
+                    maxLength: 4096
+                    type: string
+                  correction:
+                    description: correction says what to do next.
+                    maxLength: 4096
+                    type: string
+                  decidedAt:
+                    description: decidedAt is when the controller decided.
+                    format: date-time
+                    type: string
+                  details:
+                    description: |-
+                      details names, for a declared loss, the replicas whose deletion
+                      now completes.
+                    maxLength: 4096
+                    type: string
+                  message:
+                    description: message says what was decided.
+                    maxLength: 4096
+                    type: string
+                  requester:
+                    description: requester is the requester of the request this answers.
+                    maxLength: 253
+                    type: string
+                  result:
+                    description: result is how the request ended.
+                    enum:
+                    - Declared
+                    - AlreadyLost
+                    - Refused
+                    - Failed
+                    type: string
+                required:
+                - at
+                - decidedAt
+                - requester
+                - result
+                type: object
               poolMissing:
                 description: |-
                   poolMissing indicates the satellite's last PoolStatus probe failed —
@@ -225,6 +326,51 @@ spec:
                   out-of-band. While true, the placer skips this pool and the REST
                   wire view emits state="Faulty" instead of "Ok".
                 type: boolean
+              probe:
+                description: |-
+                  probe is the satellite's answer to the last probe request, the
+                  token of the annotation blockstor.org/probe-requested.
+                properties:
+                  active:
+                    description: |-
+                      active lists what of the backing is still active on the node: a
+                      DRBD volume with a disk attached, a device-mapper device of the
+                      VG, a zvol of the zpool, a mapping of the space.
+                    items:
+                      maxLength: 512
+                      type: string
+                    maxItems: 64
+                    type: array
+                    x-kubernetes-list-type: atomic
+                  backingPresent:
+                    description: |-
+                      backingPresent: the backing was found (the VG, the zpool, the
+                      directory; on a shared pool a VG with the space's UUID).
+                    type: boolean
+                  observedAt:
+                    description: observedAt is when the satellite looked.
+                    format: date-time
+                    type: string
+                  token:
+                    description: token is the token of the request this answers.
+                    maxLength: 64
+                    type: string
+                  unknown:
+                    description: |-
+                      unknown says why the satellite could not tell, as when a read of
+                      a device did not return. A probe that cannot tell counts as one
+                      that found the backing.
+                    maxLength: 1024
+                    type: string
+                  vgUUID:
+                    description: vgUUID is the UUID of the VG found under the pool's
+                      VG name.
+                    maxLength: 64
+                    type: string
+                required:
+                - observedAt
+                - token
+                type: object
               staticTraits:
                 additionalProperties:
                   type: string

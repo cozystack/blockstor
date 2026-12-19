@@ -91,6 +91,9 @@ type Volume struct {
 	// Allocated is the allocation last reported, in bytes: the seed of
 	// the growth loop after a reboot.
 	Allocated int64
+	// DMUUID is the consumer device's dm UUID, naming the LV it serves
+	// (supervisor.ConsumerUUID).
+	DMUUID string
 }
 
 // Device is the state of a volume's consumer device on this node.
@@ -181,6 +184,7 @@ func spec(vol *Volume) *supervisor.VolumeSpec {
 			Size: vol.VirtualBytes,
 		},
 		DMName:    DMName(vol.Definition, vol.Number),
+		DMUUID:    vol.DMUUID,
 		Policy:    vol.Policy,
 		Allocated: vol.Allocated,
 	}
@@ -287,6 +291,40 @@ func (e *Exporter) Kill(ctx context.Context, rdName string, vn int32) (bool, err
 	}
 
 	return found && st.OpenCount > 0, nil
+}
+
+// Purge takes away a volume of a lost space (docs/storage-pool-lost.md
+// 4.2) as Kill does, and reports whether the pod still has its record.
+// The pod drops the record last, once the consumer's and the VDUSE
+// devices are gone, so no later pod revives the volume.
+func (e *Exporter) Purge(ctx context.Context, rdName string, vn int32) (bool, error) {
+	_, err := e.Kill(ctx, rdName, vn)
+	if err != nil {
+		return true, err
+	}
+
+	_, found, err := e.status(ctx, rdName, vn)
+	if err != nil {
+		return true, err
+	}
+
+	return found, nil
+}
+
+// Records names the volumes the pod has records of: their daemons and
+// VDUSE devices.
+func (e *Exporter) Records(ctx context.Context) ([]string, error) {
+	list, err := e.QSD.List(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list the volumes of the qsd pod: %w", err)
+	}
+
+	names := make([]string, 0, len(list))
+	for i := range list {
+		names = append(names, list[i].Name)
+	}
+
+	return names, nil
 }
 
 // ErrStillOpen: a consumer still has the device of a volume of a removed
