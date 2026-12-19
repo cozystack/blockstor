@@ -30,6 +30,7 @@ import (
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	blockstoriov1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
@@ -130,13 +131,19 @@ func markSpaceLost(ctx context.Context, t *testing.T, cli client.Client) {
 		t.Fatal(err)
 	}
 
-	var pool blockstoriov1alpha1.StoragePool
-	if err := cli.Get(ctx, client.ObjectKey{Name: "san.worker-1"}, &pool); err != nil {
-		t.Fatal(err)
-	}
+	// The stack's controllers write the pool too: the update is retried on
+	// the fresh object rather than failing on their write.
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var pool blockstoriov1alpha1.StoragePool
+		if err := cli.Get(ctx, client.ObjectKey{Name: "san.worker-1"}, &pool); err != nil {
+			return err //nolint:wrapcheck // the API server's own answer
+		}
 
-	pool.Spec.Lost = lost
-	if err := cli.Update(ctx, &pool); err != nil {
+		pool.Spec.Lost = lost
+
+		return cli.Update(ctx, &pool) //nolint:wrapcheck // the API server's own answer
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
 }
