@@ -161,6 +161,19 @@ func TestSharedSnapshotOfALostSpaceGoes(t *testing.T) {
 	cli := stack.Env.Client
 	layerName := seedLostSpaceSnapshot(ctx, t, cli)
 
+	// A space whose pool is in use has its members and the removal's
+	// finalizer long before it can be lost. Without them a delete has no
+	// member to wait for and drops the space with no teardown, which is
+	// right for a space nobody joined but is not the flow under test.
+	var settled blockstoriov1alpha1.SharedSpace
+
+	harness.Eventually(t, lostFlowTimeout, func() bool {
+		harness.MustGet(t, cli, lostSpaceID, &settled)
+
+		return len(settled.Spec.Members) > 0 &&
+			slices.Contains(settled.Finalizers, blockstoriov1alpha1.SharedSpaceFinalizer)
+	}, "the space's members and the finalizer of its removal")
+
 	markSpaceLost(ctx, t, cli)
 
 	// A node still lists the layer's device: the layer must outlive the
