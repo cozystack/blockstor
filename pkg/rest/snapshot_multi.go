@@ -245,13 +245,24 @@ func (s *Server) createMulti(ctx context.Context, entries []multiSnapshotCreateE
 // its context every delete would fail and leave the snapshot the retry is
 // then refused over.
 //
+// A snapshot is undone as an operator's delete would take it: one a restore
+// that is not finished reads from is kept, and answered. The undo waits for
+// each delete to finish, as the name stays taken until the satellite lets
+// go of the snapshot, and answers one still being deleted when its budget
+// ran out.
+//
 // It deletes a snapshot only while it is the one the batch wrote: one
 // deleted and created again under the name by another request since, or
 // one another request took the name with before a write whose answer was
 // lost, stays. A write whose answer was lost and that carries nothing
 // that would tell it from another request's is left, and answered.
 func (s *Server) undoMulti(ctx context.Context, written []writtenSnapshot) []apiv1.APICallRc {
-	ctx, cancel := detachedCompensation(ctx)
+	budget := s.snapshotUndoBudget
+	if budget <= 0 {
+		budget = detachedRollbackBudget
+	}
+
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), budget)
 	defer cancel()
 
 	var failed []apiv1.APICallRc
@@ -268,7 +279,7 @@ func (s *Server) undoMulti(ctx context.Context, written []writtenSnapshot) []api
 			continue
 		}
 
-		err := s.Store.Snapshots().DeleteOwned(ctx, ref.rd, ref.name, owner)
+		err := store.UndoSnapshot(ctx, s.Store, ref.rd, ref.name, owner, snapshotTakePollInterval)
 		if err != nil && !errors.Is(err, store.ErrNotFound) && !errors.Is(err, store.ErrNotOwned) {
 			failed = append(failed, apiv1.APICallRc{
 				RetCode: apiCallRcError,
