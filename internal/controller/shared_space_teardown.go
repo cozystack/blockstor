@@ -69,10 +69,14 @@ const (
 // deployment that runs without leader election.
 // +kubebuilder:rbac:groups=coordination.k8s.io,resources=leases,verbs=delete,namespace=system
 
-// ensureFinalizer adds the finalizer of D61 to a space that lacks it, so
-// that its removal waits for its members.
+// ensureFinalizer adds the finalizer of D61 to a live space that lacks it,
+// so that its removal waits for its members. Reconcile adds it before
+// anything else, the members above all: a space without it is dropped on
+// delete with no teardown, so a delete landing after a member was written
+// would leave the member's keys and the coordinator's Lease behind.
 func (r *FenceReconciler) ensureFinalizer(ctx context.Context, space *blockstoriov1alpha1.SharedSpace) error {
-	if controllerutil.ContainsFinalizer(space, blockstoriov1alpha1.SharedSpaceFinalizer) {
+	if !space.DeletionTimestamp.IsZero() ||
+		controllerutil.ContainsFinalizer(space, blockstoriov1alpha1.SharedSpaceFinalizer) {
 		return nil
 	}
 

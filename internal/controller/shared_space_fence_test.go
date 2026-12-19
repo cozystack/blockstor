@@ -518,7 +518,11 @@ func TestTheTopologyKeyGoesWithTheLastPool(t *testing.T) {
 func TestTheTopologyKeyFollowsADirectRead(t *testing.T) {
 	t.Parallel()
 
-	space := &blockstoriov1alpha1.SharedSpace{ObjectMeta: metav1.ObjectMeta{Name: "san-a"}}
+	// Its finalizer is there already: the two fakes stand in for one API
+	// server, and a write to one would leave the other a version behind.
+	space := &blockstoriov1alpha1.SharedSpace{ObjectMeta: metav1.ObjectMeta{
+		Name: "san-a", Finalizers: []string{blockstoriov1alpha1.SharedSpaceFinalizer},
+	}}
 	pool := &blockstoriov1alpha1.StoragePool{
 		ObjectMeta: metav1.ObjectMeta{Name: "san.n2"},
 		Spec: blockstoriov1alpha1.StoragePoolSpec{
