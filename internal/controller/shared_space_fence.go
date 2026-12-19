@@ -111,6 +111,11 @@ func (r *FenceReconciler) Reconcile(ctx context.Context, req reconcile.Request) 
 
 	var result reconcile.Result
 
+	err = r.ensureFinalizer(ctx, &space)
+	if err != nil {
+		return reconcile.Result{}, ctrl.IgnoreNotFound(err)
+	}
+
 	if !space.DeletionTimestamp.IsZero() {
 		var held bool
 
@@ -156,18 +161,11 @@ func (r *FenceReconciler) Reconcile(ctx context.Context, req reconcile.Request) 
 	return result, r.settle(ctx, &space, pools)
 }
 
-// settle publishes the node property of D26, adds the finalizer of D61
-// and removes a space whose last pool is gone.
+// settle publishes the node property of D26 and removes a space whose
+// last pool is gone; Reconcile added the finalizer of D61 first.
 func (r *FenceReconciler) settle(ctx context.Context, space *blockstoriov1alpha1.SharedSpace, pools []string) error {
 	err := r.publish(ctx, space, pools)
 	if err != nil || !space.DeletionTimestamp.IsZero() {
-		return err
-	}
-
-	// After the members: the finalizer is a patch of its own, so a
-	// decision written above on a fresh read is not refused as stale.
-	err = r.ensureFinalizer(ctx, space)
-	if err != nil {
 		return err
 	}
 
