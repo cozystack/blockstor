@@ -127,14 +127,32 @@ dump_diag() {
 }
 
 cleanup() {
-    kubectl delete pod "$P1" "$P2" "$P3" --ignore-not-found --wait=false 2>/dev/null || true
-    kubectl delete pvc "$PVC" --ignore-not-found --wait=false 2>/dev/null || true
-    kubectl delete sc "$SC" --ignore-not-found 2>/dev/null || true
-    # Best-effort: let the linstor-csi-controller reap the underlying
-    # RD asynchronously; the inter-scenario reset_cluster_state in
-    # run-scenarios-only.sh sweeps anything it leaves behind.
+    local pv=${PV:-}
+    if [[ -z "$pv" ]]; then
+        pv=$(kubectl get pvc "$PVC" --ignore-not-found -o jsonpath='{.spec.volumeName}') || return
+    fi
+
+    # Let CSI unpublish the clients and remove the Ganesha export before
+    # the lane reset can race CSI's deletion of the backing replicas.
+    kubectl delete pod "$P1" "$P2" "$P3" --ignore-not-found --timeout=90s || return
+    kubectl delete pvc "$PVC" --ignore-not-found --timeout=90s || return
+    if [[ -n "$pv" ]]; then
+        kubectl wait --for=delete --timeout=90s "pv/$pv" "resourcedefinitions.blockstor.org/$pv" || return
+    fi
+    kubectl delete sc "$SC" --ignore-not-found --timeout=90s
 }
-trap cleanup EXIT
+
+finish() {
+    local status=$?
+    if ! cleanup; then
+        dump_diag cleanup
+        if (( status == 0 )); then
+            status=1
+        fi
+    fi
+    exit "$status"
+}
+trap finish EXIT
 
 echo ">> StorageClass against linstor-csi (external-mode → blockstor apiserver, pool=$POOL, replicas=2)"
 cat <<EOF | kubectl apply -f -
