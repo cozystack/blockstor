@@ -153,6 +153,29 @@ preflight_check() {
 # silently opting out) and is recorded as FAIL so the lane goes red.
 SKIP_ALLOWLIST="backing-device-fail storage-error-injection quorum-loss-recovery recovery-bitmap-drop resize-pvc quorum-loss-2tb-recovery"
 
+run_scenario() {
+    local scenario=$1
+    if [[ "$scenario" != rwx-ganesha ]]; then
+        timeout 600 make e2e "NAME=$NAME" "SCENARIO=$scenario"
+        return
+    fi
+
+    local script=tests/e2e/rwx-ganesha.sh work_dir=${KUBECONFIG%/kubeconfig}
+    local work_status=0 cleanup_status=0
+
+    # The scenario timeout signals its process group. Start CSI teardown
+    # in a second invocation so that signal cannot interrupt its waits.
+    timeout --kill-after=10s 600s bash "$script" "$work_dir" --work-only || work_status=$?
+    timeout --kill-after=10s 420s bash "$script" "$work_dir" --cleanup-only || cleanup_status=$?
+    if (( cleanup_status != 0 )); then
+        echo "rwx-ganesha teardown failed (exit $cleanup_status)" >&2
+    fi
+    if (( work_status != 0 )); then
+        return "$work_status"
+    fi
+    return "$cleanup_status"
+}
+
 scenario_count=${#SCENARIOS[@]}
 scenario_idx=0
 prev_sc=""
@@ -208,7 +231,7 @@ PY
     fi
 
     echo "=== START $(date -Iseconds) $sc ===" >> "$RESULTS"
-    if timeout 600 make e2e NAME=$NAME SCENARIO=$sc > "$logf" 2>&1; then
+    if run_scenario "$sc" > "$logf" 2>&1; then
         # exit 0 from make — but a scenario may have emitted the SKIP
         # sentinel (tests/e2e/lib.sh skip()) and exited 0 so make reports
         # success. Reclassify: allowlisted env-gated scenario → SKIP;

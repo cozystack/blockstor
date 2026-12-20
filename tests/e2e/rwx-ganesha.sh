@@ -46,11 +46,6 @@ WORK_DIR=${1:?work_dir required}
 export KUBECONFIG="$WORK_DIR/kubeconfig"
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-# shellcheck source=lib.sh
-source "$SCRIPT_DIR/lib.sh"
-
-require_workers 3
-
 SC=e2e-rwx-sc
 PVC=e2e-rwx
 P1=e2e-rwx-pod-1
@@ -127,23 +122,22 @@ dump_diag() {
 }
 
 cleanup() {
-    local pv=${PV:-}
-    if [[ -z "$pv" ]]; then
-        pv=$(kubectl get pvc "$PVC" --ignore-not-found -o jsonpath='{.spec.volumeName}') || return
+    if [[ -z "${PV:-}" ]]; then
+        PV=$(kubectl get pvc "$PVC" --ignore-not-found -o jsonpath='{.spec.volumeName}') || return
     fi
 
     # Let CSI unpublish the clients and remove the Ganesha export before
     # the lane reset can race CSI's deletion of the backing replicas.
     kubectl delete pod "$P1" "$P2" "$P3" --ignore-not-found --timeout=90s || return
     kubectl delete pvc "$PVC" --ignore-not-found --timeout=90s || return
-    if [[ -n "$pv" ]]; then
-        kubectl wait --for=delete --timeout=90s "pv/$pv" "resourcedefinitions.blockstor.org/$pv" || return
+    if [[ -n "$PV" ]]; then
+        kubectl wait --for=delete --timeout=90s "pv/$PV" "resourcedefinitions.blockstor.org/$PV" || return
     fi
     kubectl delete sc "$SC" --ignore-not-found --timeout=90s
 }
 
 finish() {
-    local status=$?
+    local status=$1
     if ! cleanup; then
         dump_diag cleanup
         if (( status == 0 )); then
@@ -152,7 +146,20 @@ finish() {
     fi
     exit "$status"
 }
-trap finish EXIT
+# The lane runner calls the work and cleanup phases under separate timeouts.
+# A direct make e2e invocation still runs both phases.
+case "${2:-}" in
+    --cleanup-only) finish 0 ;;
+    --work-only|"") ;;
+    *) echo "unknown rwx-ganesha phase: $2" >&2; exit 2 ;;
+esac
+
+# shellcheck source=lib.sh
+source "$SCRIPT_DIR/lib.sh"
+require_workers 3
+if [[ -z "${2:-}" ]]; then
+    trap 'finish "$?"' EXIT
+fi
 
 echo ">> StorageClass against linstor-csi (external-mode → blockstor apiserver, pool=$POOL, replicas=2)"
 cat <<EOF | kubectl apply -f -
