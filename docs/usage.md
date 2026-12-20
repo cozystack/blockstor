@@ -89,6 +89,54 @@ linstor node list
 
 > Note: `linstor controller version` reports the blockstor version with a `git=blockstor` build stamp (e.g. `1.33.2+ git=blockstor`) rather than a hex commit hash — this is intentional. See [`docs/cli-parity-known-deltas.md`](cli-parity-known-deltas.md) for the full list of user-visible divergences from upstream LINSTOR (notably `advise`, `backup`, and `schedule` subcommands are not implemented).
 
+## Run the native `blockstor` CLI
+
+The native binary talks directly to Kubernetes using the current kubeconfig
+identity, or the in-cluster service account. Use `--kubeconfig` and `--context`
+to choose a target explicitly. `BLOCKSTOR_NAMESPACE` selects the namespace
+where CLI commands look for blockstor's configuration and encryption Secrets.
+
+Apply the cluster roles in [`config/rbac/`](../config/rbac) for the objects
+the operator needs. For example, `resourcedefinition-viewer-role` gives an
+operator read access to ResourceDefinitions for `blockstor rd list`. Listing
+replicas or snapshots also requires read access to the related objects used
+by those views. Use `kubectl auth can-i list resourcedefinitions.blockstor.org`
+with the CLI's kubeconfig and context to check a permission. Bind viewer
+roles for inspection and grant write access only for the resource types the
+operator manages. Composite operations such as restore can write multiple
+resource types.
+
+Commands that inspect or use cluster encryption, such as `encryption status`,
+`encryption enter-passphrase` and LUKS volume creation, also need access to
+the encryption objects they read in the blockstor namespace. The native CLI
+can read the keyring Secret and the configured unlock Secret directly using
+the caller's credentials. Grant that access to trusted encryption operators
+and scope Secret reads to the needed names. Operations that create or change
+the Secrets also need the corresponding write permissions. See
+[the encryption key guide](encryption-keys.md) for the keyring and unlock
+configuration.
+
+To run the CLI matrix on a disposable stand, build the binary and pass its
+absolute path to the existing runner. The same cases and assertions run
+through the native CLI. Cases with explicit REST assertions still use the
+port-forward.
+
+```bash
+go build -o /tmp/blockstor-native ./cmd/blockstor
+scenarios=()
+for script in tests/e2e/cli-matrix/*.sh; do
+    [[ $script == */lib.sh ]] && continue
+    scenarios+=("${script#tests/e2e/}")
+done
+BS_REPO="$PWD" BLOCKSTOR_CLI_MATRIX_BINARY=/tmp/blockstor-native \
+    bash stand/run-scenarios-only.sh blockstor "${scenarios[@]%.sh}"
+grep -E '^(PASS|FAIL|TIMEOUT|SKIP|FATAL)' /tmp/e2e-blockstor.results
+```
+
+Replace `blockstor` with the stand name. The separate
+`observability-three-way` and `observability-capacity-correlation` scenarios
+still need the upstream `linstor` binary for their interoperability checks.
+
 ## Basic setup, end to end
 
 The commands below assume `LS_CONTROLLERS` is exported (otherwise add `--controllers …`). Replace node names, devices, and pool names with your own.
