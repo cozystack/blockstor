@@ -246,10 +246,12 @@ func (s *Server) createMulti(ctx context.Context, entries []multiSnapshotCreateE
 // then refused over.
 //
 // A snapshot is undone as an operator's delete would take it: one a restore
-// that is not finished reads from is kept, and answered. The undo waits for
-// each delete to finish, as the name stays taken until the satellite lets
-// go of the snapshot, and answers one still being deleted when its budget
-// ran out.
+// that is not finished reads from is kept, and answered, and so is one
+// another delete is already under way on. The undo issues every delete
+// before it waits for any, then waits for them all under the one budget, as
+// the name stays taken until the satellite lets go of the snapshot; one
+// snapshot held long so does not keep the next from being deleted at all.
+// One still being deleted when the budget ran out is answered.
 //
 // It deletes a snapshot only while it is the one the batch wrote: one
 // deleted and created again under the name by another request since, or
@@ -265,7 +267,20 @@ func (s *Server) undoMulti(ctx context.Context, written []writtenSnapshot) []api
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), budget)
 	defer cancel()
 
-	var failed []apiv1.APICallRc
+	var (
+		failed  []apiv1.APICallRc
+		pending []*store.PendingSnapshotDelete
+		refs    []snapshotRef
+	)
+
+	undoFailed := func(ref snapshotRef, err error) {
+		if err != nil && !errors.Is(err, store.ErrNotFound) && !errors.Is(err, store.ErrNotOwned) {
+			failed = append(failed, apiv1.APICallRc{
+				RetCode: apiCallRcError,
+				Message: ref.rd + "/" + ref.name + ": undo of the batch: " + scrubImplDetails(err.Error()),
+			})
+		}
+	}
 
 	for i := range written {
 		ref, owner := written[i].snapshotRef, written[i].owner
@@ -279,13 +294,17 @@ func (s *Server) undoMulti(ctx context.Context, written []writtenSnapshot) []api
 			continue
 		}
 
-		err := store.UndoSnapshot(ctx, s.Store, ref.rd, ref.name, owner, snapshotTakePollInterval)
-		if err != nil && !errors.Is(err, store.ErrNotFound) && !errors.Is(err, store.ErrNotOwned) {
-			failed = append(failed, apiv1.APICallRc{
-				RetCode: apiCallRcError,
-				Message: ref.rd + "/" + ref.name + ": undo of the batch: " + scrubImplDetails(err.Error()),
-			})
+		undo, err := store.StartSnapshotUndo(ctx, s.Store, ref.rd, ref.name, owner)
+		undoFailed(ref, err)
+
+		if undo != nil {
+			pending = append(pending, undo)
+			refs = append(refs, ref)
 		}
+	}
+
+	for i := range pending {
+		undoFailed(refs[i], pending[i].Wait(ctx, s.Store, snapshotTakePollInterval))
 	}
 
 	return failed

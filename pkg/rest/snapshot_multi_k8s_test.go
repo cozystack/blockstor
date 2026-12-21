@@ -356,3 +356,100 @@ func TestSnapshotCreateMultiUndoWaitsForTheSatellite(t *testing.T) {
 		t.Fatalf("held: want the snapshot still being deleted named, got left=%v rcs %#v", left, rcs)
 	}
 }
+
+// The undo of a refused batch issues the delete of every snapshot it wrote
+// before it waits for any: one the satellite holds past the budget does not
+// leave the next one without a delete at all, and both are answered as
+// still being deleted.
+func TestSnapshotCreateMultiUndoIssuesEveryDeleteFirst(t *testing.T) {
+	t.Parallel()
+
+	base := fake.NewClientBuilder().WithScheme(crScheme(t)).Build()
+
+	cli := interceptor.NewClient(base, interceptor.Funcs{
+		Create: func(ctx context.Context, c ctrlclient.WithWatch, obj ctrlclient.Object, opts ...ctrlclient.CreateOption) error {
+			snap, ok := obj.(*crdv1alpha1.Snapshot)
+			if !ok {
+				return c.Create(ctx, obj, opts...)
+			}
+
+			if snap.Spec.ResourceDefinitionName == "pvc-c" {
+				return apierrors.NewAlreadyExists(schema.GroupResource{Resource: "snapshots"}, snap.Name)
+			}
+
+			snap.UID = types.UID(rand.Text())
+			snap.Finalizers = append(snap.Finalizers, satelliteFinalizer)
+
+			return c.Create(ctx, obj, opts...)
+		},
+		// The fake ignores its context; an API server does not.
+		Get: func(ctx context.Context, c ctrlclient.WithWatch, key ctrlclient.ObjectKey, obj ctrlclient.Object,
+			opts ...ctrlclient.GetOption,
+		) error {
+			if err := ctx.Err(); err != nil {
+				return err //nolint:wrapcheck // the API server answers the context error as is
+			}
+
+			return c.Get(ctx, key, obj, opts...)
+		},
+		Delete: func(ctx context.Context, c ctrlclient.WithWatch, obj ctrlclient.Object, opts ...ctrlclient.DeleteOption) error {
+			if err := ctx.Err(); err != nil {
+				return err //nolint:wrapcheck // the API server answers the context error as is
+			}
+
+			return c.Delete(ctx, obj, opts...)
+		},
+	})
+
+	st := k8s.New(cli)
+
+	for _, rd := range []string{"pvc-a", "pvc-b", "pvc-c"} {
+		if err := st.ResourceDefinitions().Create(t.Context(), &apiv1.ResourceDefinition{Name: rd}); err != nil {
+			t.Fatalf("seed definition %s: %v", rd, err)
+		}
+	}
+
+	addr, stop := startServerCustom(t, &Server{
+		Addr:               pickFreeAddr(t),
+		Store:              st,
+		Client:             newFakeRESTClient(t),
+		Namespace:          testRESTNamespace,
+		snapshotUndoBudget: 300 * time.Millisecond,
+	})
+	defer stop()
+
+	resp := httpPost(t, addr+"/v1/actions/snapshot/multi", []byte(`{"snapshots":[
+		{"resource_name":"pvc-a","name":"s1"},
+		{"resource_name":"pvc-b","name":"s1"},
+		{"resource_name":"pvc-c","name":"s1"}
+	]}`))
+	defer func() { _ = resp.Body.Close() }()
+
+	var rcs []apiv1.APICallRc
+	if err := json.NewDecoder(resp.Body).Decode(&rcs); err != nil {
+		t.Fatal(err)
+	}
+
+	var left crdv1alpha1.SnapshotList
+	if err := base.List(t.Context(), &left); err != nil {
+		t.Fatal(err)
+	}
+
+	for i := range left.Items {
+		if left.Items[i].DeletionTimestamp.IsZero() {
+			t.Errorf("%s was left without a delete", left.Items[i].Spec.ResourceDefinitionName)
+		}
+	}
+
+	for _, rd := range []string{"pvc-a", "pvc-b"} {
+		named := false
+
+		for i := range rcs {
+			named = named || (strings.Contains(rcs[i].Message, rd+"/s1") && strings.Contains(rcs[i].Message, "has not finished"))
+		}
+
+		if !named {
+			t.Errorf("%s/s1 is not answered as still being deleted: rcs %#v", rd, rcs)
+		}
+	}
+}
