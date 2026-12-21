@@ -419,3 +419,9 @@ func (s *stuckSnapshots) PatchSnapshotProps(
 ) error {
 	return s.inner.PatchSnapshotProps(ctx, rdName, snapName, mutate) //nolint:wrapcheck // test helper
 }
+
+func (s *stuckSnapshots) PatchOwnedSnapshotProps(
+	ctx context.Context, rdName, snapName string, owner store.SnapshotOwner, mutate func(map[string]string) error,
+) error {
+	return s.inner.PatchOwnedSnapshotProps(ctx, rdName, snapName, owner, mutate) //nolint:wrapcheck // test helper
+}

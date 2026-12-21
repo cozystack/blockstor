@@ -438,6 +438,14 @@ type SnapshotStore interface {
 	// of a prop another writer races, a reap's mark say, needs this. An
 	// error from mutate aborts with nothing written and is returned as is.
 	PatchSnapshotProps(ctx context.Context, rdName, snapName string, mutate func(props map[string]string) error) error
+
+	// PatchOwnedSnapshotProps is PatchSnapshotProps of the snapshot owner
+	// names only: it answers ErrNotOwned over any other one under that
+	// name, checked on the read the write is conditioned on, so a snapshot
+	// replaced in between is never written.
+	PatchOwnedSnapshotProps(
+		ctx context.Context, rdName, snapName string, owner SnapshotOwner, mutate func(props map[string]string) error,
+	) error
 }
 
 // PhysicalDeviceStore persists PhysicalDevice objects (Phase 10.7).
