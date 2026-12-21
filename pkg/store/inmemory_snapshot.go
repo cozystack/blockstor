@@ -152,36 +152,15 @@ func (s *inMemorySnapshots) Update(_ context.Context, snap *apiv1.Snapshot) erro
 func (s *inMemorySnapshots) PatchSnapshotProps(
 	_ context.Context, rdName, snapName string, mutate func(map[string]string) error,
 ) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	return s.patchProps(rdName, snapName, nil, mutate)
+}
 
-	key := snapshotKey(rdName, snapName)
-
-	snap, ok := s.m[key]
-	if !ok {
-		return errors.Wrapf(ErrNotFound, "snapshot %q on resource definition %q", snapName, rdName)
-	}
-
-	props := maps.Clone(snap.Props)
-	if props == nil {
-		props = map[string]string{}
-	}
-
-	err := mutate(props)
-	if err != nil {
-		return err
-	}
-
-	// Empty props read back as none, the way the API server drops an empty
-	// map.
-	if len(props) == 0 {
-		props = nil
-	}
-
-	snap.Props = props
-	s.m[key] = snap
-
-	return nil
+// PatchOwnedSnapshotProps is PatchSnapshotProps with the owner checked under
+// the same lock.
+func (s *inMemorySnapshots) PatchOwnedSnapshotProps(
+	_ context.Context, rdName, snapName string, owner SnapshotOwner, mutate func(map[string]string) error,
+) error {
+	return s.patchProps(rdName, snapName, &owner, mutate)
 }
 
 // DeleteOwned is Delete of the snapshot owner names; the lock makes the
@@ -216,6 +195,45 @@ func (s *inMemorySnapshots) Delete(_ context.Context, rdName, snapName string) e
 	}
 
 	delete(s.m, key)
+
+	return nil
+}
+
+func (s *inMemorySnapshots) patchProps(
+	rdName, snapName string, owner *SnapshotOwner, mutate func(map[string]string) error,
+) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	key := snapshotKey(rdName, snapName)
+
+	snap, ok := s.m[key]
+	if !ok {
+		return errors.Wrapf(ErrNotFound, "snapshot %q on resource definition %q", snapName, rdName)
+	}
+
+	if owner != nil && !owner.Owns(snap.UUID, snap.GroupID) {
+		return errors.Wrapf(ErrNotOwned, "snapshot %q on resource definition %q", snapName, rdName)
+	}
+
+	props := maps.Clone(snap.Props)
+	if props == nil {
+		props = map[string]string{}
+	}
+
+	err := mutate(props)
+	if err != nil {
+		return err
+	}
+
+	// Empty props read back as none, the way the API server drops an empty
+	// map.
+	if len(props) == 0 {
+		props = nil
+	}
+
+	snap.Props = props
+	s.m[key] = snap
 
 	return nil
 }

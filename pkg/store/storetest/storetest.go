@@ -546,6 +546,7 @@ func RunSnapshotStore(t *testing.T, newStore Factory) {
 		}
 	})
 	t.Run("DeleteOwned", func(t *testing.T) { testSnapshotDeleteOwned(t, newStore) })
+	t.Run("PatchOwnedProps", func(t *testing.T) { testSnapshotPatchOwnedProps(t, newStore) })
 	t.Run("GetMissing", func(t *testing.T) {
 		_, err := newStore(t).Snapshots().Get(t.Context(), "pvc-1", "ghost")
 		if !errors.Is(err, store.ErrNotFound) {
@@ -2620,6 +2621,56 @@ func waitForProps(t *testing.T, st store.Store, rdName string, want map[string]s
 	}
 
 	t.Fatalf("RD props\n got %v\nwant %v", got, want)
+}
+
+// testSnapshotPatchOwnedProps pins PatchOwnedSnapshotProps: it writes the
+// props of the snapshot the owner names, by UID or by group id, and over any
+// other one under the name answers ErrNotOwned without running mutate.
+func testSnapshotPatchOwnedProps(t *testing.T, newStore Factory) {
+	t.Helper()
+
+	s := newStore(t).Snapshots()
+	ctx := t.Context()
+
+	snap := apiv1.Snapshot{Name: "s1", ResourceName: "pvc-1", GroupID: "mine"}
+	if err := s.Create(ctx, &snap); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	set := func(key string) func(map[string]string) error {
+		return func(props map[string]string) error {
+			props[key] = "x"
+
+			return nil
+		}
+	}
+
+	for _, owner := range []store.SnapshotOwner{{UID: "another"}, {GroupID: "theirs"}, {}} {
+		err := s.PatchOwnedSnapshotProps(ctx, "pvc-1", "s1", owner, set("not-mine"))
+		if !errors.Is(err, store.ErrNotOwned) {
+			t.Errorf("owner %+v: got %v, want ErrNotOwned", owner, err)
+		}
+	}
+
+	for key, owner := range map[string]store.SnapshotOwner{"by-uid": {UID: snap.UUID}, "by-group": {GroupID: "mine"}} {
+		if err := s.PatchOwnedSnapshotProps(ctx, "pvc-1", "s1", owner, set(key)); err != nil {
+			t.Errorf("owner %+v: %v", owner, err)
+		}
+	}
+
+	got, err := s.Get(ctx, "pvc-1", "s1")
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+
+	if got.Props["by-uid"] != "x" || got.Props["by-group"] != "x" || got.Props["not-mine"] != "" {
+		t.Errorf("props: got %v, want by-uid and by-group only", got.Props)
+	}
+
+	err = s.PatchOwnedSnapshotProps(ctx, "pvc-1", "ghost", store.SnapshotOwner{GroupID: "mine"}, set("x"))
+	if !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("missing snapshot: got %v, want ErrNotFound", err)
+	}
 }
 
 // testSnapshotDeleteOwned pins DeleteOwned: it deletes the snapshot the

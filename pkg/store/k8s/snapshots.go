@@ -264,47 +264,15 @@ func (s *snapshots) Update(ctx context.Context, in *apiv1.Snapshot) error {
 func (s *snapshots) PatchSnapshotProps(
 	ctx context.Context, rdName, snapName string, mutate func(map[string]string) error,
 ) error {
-	reader := ctrlclient.Reader(s.c)
-	if s.apiReader != nil {
-		reader = s.apiReader
-	}
+	return s.patchProps(ctx, rdName, snapName, nil, mutate)
+}
 
-	key := types.NamespacedName{Name: snapshotCRDName(rdName, snapName)}
-
-	var mutateErr error
-
-	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		var crd crdv1alpha1.Snapshot
-
-		getErr := reader.Get(ctx, key, &crd)
-		if apierrors.IsNotFound(getErr) {
-			return errors.Wrapf(store.ErrNotFound, "snapshot %q on RD %q", snapName, rdName)
-		}
-
-		if getErr != nil {
-			return errors.Wrapf(getErr, "get Snapshot %s/%s", rdName, snapName)
-		}
-
-		props := maps.Clone(crd.Spec.Props)
-		if props == nil {
-			props = map[string]string{}
-		}
-
-		mutateErr = mutate(props)
-		if mutateErr != nil {
-			return nil //nolint:nilerr // mutate's refusal is returned below, not retried
-		}
-
-		crd.Spec.Props = props
-
-		return s.c.Update(ctx, &crd)
-	})
-
-	if mutateErr != nil {
-		return mutateErr
-	}
-
-	return errors.Wrapf(err, "patch the props of Snapshot %s/%s", rdName, snapName)
+// PatchOwnedSnapshotProps is PatchSnapshotProps with the owner checked on
+// each read the update is conditioned on.
+func (s *snapshots) PatchOwnedSnapshotProps(
+	ctx context.Context, rdName, snapName string, owner store.SnapshotOwner, mutate func(map[string]string) error,
+) error {
+	return s.patchProps(ctx, rdName, snapName, &owner, mutate)
 }
 
 func (s *snapshots) Delete(ctx context.Context, rdName, snapName string) error {
@@ -880,4 +848,54 @@ func resourceCRDsNamedAnyOf(ctx context.Context, reader ctrlclient.Reader, spell
 	}
 
 	return out, nil
+}
+
+func (s *snapshots) patchProps(
+	ctx context.Context, rdName, snapName string, owner *store.SnapshotOwner, mutate func(map[string]string) error,
+) error {
+	reader := ctrlclient.Reader(s.c)
+	if s.apiReader != nil {
+		reader = s.apiReader
+	}
+
+	key := types.NamespacedName{Name: snapshotCRDName(rdName, snapName)}
+
+	var mutateErr error
+
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var crd crdv1alpha1.Snapshot
+
+		getErr := reader.Get(ctx, key, &crd)
+		if apierrors.IsNotFound(getErr) {
+			return errors.Wrapf(store.ErrNotFound, "snapshot %q on RD %q", snapName, rdName)
+		}
+
+		if getErr != nil {
+			return errors.Wrapf(getErr, "get Snapshot %s/%s", rdName, snapName)
+		}
+
+		if owner != nil && !owner.Owns(string(crd.UID), crd.Spec.GroupID) {
+			return errors.Wrapf(store.ErrNotOwned, "snapshot %q on RD %q", snapName, rdName)
+		}
+
+		props := maps.Clone(crd.Spec.Props)
+		if props == nil {
+			props = map[string]string{}
+		}
+
+		mutateErr = mutate(props)
+		if mutateErr != nil {
+			return nil //nolint:nilerr // mutate's refusal is returned below, not retried
+		}
+
+		crd.Spec.Props = props
+
+		return s.c.Update(ctx, &crd)
+	})
+
+	if mutateErr != nil {
+		return mutateErr
+	}
+
+	return errors.Wrapf(err, "patch the props of Snapshot %s/%s", rdName, snapName)
 }
