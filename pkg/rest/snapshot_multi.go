@@ -420,7 +420,7 @@ func (s *Server) prepareOneFromMulti(
 	}
 
 	if err != nil {
-		rc := multiSnapshotEntryErr(entry, err)
+		rc := multiSnapshotDefinitionErr(entry, err)
 
 		return apiv1.Snapshot{}, &rc
 	}
@@ -473,6 +473,18 @@ func (s *Server) prepareOneFromMulti(
 // scrubbed — only the underlying err string is rewritten, so an
 // already-scrubbed literal ("snapshot already exists") passes
 // through byte-for-byte.
+// multiSnapshotDefinitionErr is multiSnapshotEntryErr for the read of the
+// entry's definition: a missing one is LINSTOR's FAIL_NOT_FOUND_RSC_DFN,
+// which it answers with 404, as the single snapshot create answers it.
+func multiSnapshotDefinitionErr(entry *multiSnapshotCreateEntry, err error) apiv1.APICallRc {
+	callRc := multiSnapshotEntryErr(entry, err)
+	if errors.Is(err, store.ErrNotFound) {
+		callRc.RetCode |= apiCallRcFailNotFoundRscDfn
+	}
+
+	return callRc
+}
+
 func multiSnapshotEntryErr(entry *multiSnapshotCreateEntry, err error) apiv1.APICallRc {
 	return apiv1.APICallRc{
 		RetCode: apiCallRcError,
