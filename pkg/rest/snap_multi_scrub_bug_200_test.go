@@ -378,6 +378,6 @@ func (s *errInjectingSnapshots) PatchSnapshotProps(
 
 func (s *errInjectingSnapshots) PatchOwnedSnapshotProps(
 	ctx context.Context, rdName, snapName string, owner store.SnapshotOwner, mutate func(map[string]string) error,
-) error {
+) (string, error) {
 	return s.inner.PatchOwnedSnapshotProps(ctx, rdName, snapName, owner, mutate) //nolint:wrapcheck // test helper
 }

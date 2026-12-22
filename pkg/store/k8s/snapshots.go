@@ -264,14 +264,16 @@ func (s *snapshots) Update(ctx context.Context, in *apiv1.Snapshot) error {
 func (s *snapshots) PatchSnapshotProps(
 	ctx context.Context, rdName, snapName string, mutate func(map[string]string) error,
 ) error {
-	return s.patchProps(ctx, rdName, snapName, nil, mutate)
+	_, err := s.patchProps(ctx, rdName, snapName, nil, mutate)
+
+	return err
 }
 
 // PatchOwnedSnapshotProps is PatchSnapshotProps with the owner checked on
 // each read the update is conditioned on.
 func (s *snapshots) PatchOwnedSnapshotProps(
 	ctx context.Context, rdName, snapName string, owner store.SnapshotOwner, mutate func(map[string]string) error,
-) error {
+) (string, error) {
 	return s.patchProps(ctx, rdName, snapName, &owner, mutate)
 }
 
@@ -852,7 +854,7 @@ func resourceCRDsNamedAnyOf(ctx context.Context, reader ctrlclient.Reader, spell
 
 func (s *snapshots) patchProps(
 	ctx context.Context, rdName, snapName string, owner *store.SnapshotOwner, mutate func(map[string]string) error,
-) error {
+) (string, error) {
 	reader := ctrlclient.Reader(s.c)
 	if s.apiReader != nil {
 		reader = s.apiReader
@@ -860,7 +862,10 @@ func (s *snapshots) patchProps(
 
 	key := types.NamespacedName{Name: snapshotCRDName(rdName, snapName)}
 
-	var mutateErr error
+	var (
+		mutateErr error
+		written   string
+	)
 
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		var crd crdv1alpha1.Snapshot
@@ -889,13 +894,18 @@ func (s *snapshots) patchProps(
 		}
 
 		crd.Spec.Props = props
+		written = string(crd.UID)
 
 		return s.c.Update(ctx, &crd)
 	})
 
 	if mutateErr != nil {
-		return mutateErr
+		return "", mutateErr
 	}
 
-	return errors.Wrapf(err, "patch the props of Snapshot %s/%s", rdName, snapName)
+	if err != nil {
+		return "", errors.Wrapf(err, "patch the props of Snapshot %s/%s", rdName, snapName)
+	}
+
+	return written, nil
 }
