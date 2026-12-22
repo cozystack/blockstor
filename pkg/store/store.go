@@ -442,10 +442,12 @@ type SnapshotStore interface {
 	// PatchOwnedSnapshotProps is PatchSnapshotProps of the snapshot owner
 	// names only: it answers ErrNotOwned over any other one under that
 	// name, checked on the read the write is conditioned on, so a snapshot
-	// replaced in between is never written.
+	// replaced in between is never written. It answers the UID of the
+	// snapshot it wrote: an owner named by group id names any snapshot of
+	// that group, and the caller acting on the one written goes on by it.
 	PatchOwnedSnapshotProps(
 		ctx context.Context, rdName, snapName string, owner SnapshotOwner, mutate func(props map[string]string) error,
-	) error
+	) (string, error)
 }
 
 // PhysicalDeviceStore persists PhysicalDevice objects (Phase 10.7).

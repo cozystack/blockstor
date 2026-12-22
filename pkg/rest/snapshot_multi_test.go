@@ -130,7 +130,8 @@ func TestSnapshotCreateMultiFansOut(t *testing.T) {
 // TestSnapshotCreateMultiPartialFailure pins the batch as LINSTOR's
 // transaction: an invalid entry refuses the whole batch, no entry is
 // created, and the answer is LINSTOR's status for the error rc, naming
-// the refused entry.
+// the refused entry: FAIL_NOT_FOUND_RSC_DFN and 404 for an entry naming no
+// definition.
 func TestSnapshotCreateMultiPartialFailure(t *testing.T) {
 	st := store.NewInMemory()
 	ctx := context.Background()
@@ -159,8 +160,8 @@ func TestSnapshotCreateMultiPartialFailure(t *testing.T) {
 
 	// LINSTOR answers a batch with an error entry by the status of that
 	// error, not 201: golinstor reads only the status.
-	if resp.StatusCode != http.StatusInternalServerError {
-		t.Errorf("status %d, want 500", resp.StatusCode)
+	if resp.StatusCode != http.StatusNotFound {
+		t.Errorf("status %d, want 404", resp.StatusCode)
 	}
 
 	var rcs []apiv1.APICallRc
@@ -170,8 +171,9 @@ func TestSnapshotCreateMultiPartialFailure(t *testing.T) {
 		t.Fatalf("decode body: %v", err)
 	}
 
-	if len(rcs) != 1 || rcs[0].RetCode&apiCallRcError == 0 || !strings.Contains(rcs[0].Message, "pvc-gone/snap-gone") {
-		t.Fatalf("want one error rc naming the refused entry, got %#v", rcs)
+	if len(rcs) != 1 || rcs[0].RetCode != apiCallRcError|apiCallRcFailNotFoundRscDfn ||
+		!strings.Contains(rcs[0].Message, "pvc-gone/snap-gone") {
+		t.Fatalf("want one FAIL_NOT_FOUND_RSC_DFN rc naming the refused entry, got %#v", rcs)
 	}
 
 	if _, err := st.Snapshots().Get(ctx, "pvc-ok", "snap-ok"); err == nil {

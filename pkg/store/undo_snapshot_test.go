@@ -145,7 +145,7 @@ func (m markWatchingSnapshots) PatchSnapshotProps(
 
 func (m markWatchingSnapshots) PatchOwnedSnapshotProps(
 	ctx context.Context, rdName, snapName string, owner SnapshotOwner, mutate func(map[string]string) error,
-) error {
+) (string, error) {
 	//nolint:wrapcheck // test double
 	return m.SnapshotStore.PatchOwnedSnapshotProps(ctx, rdName, snapName, owner, m.watch(mutate))
 }

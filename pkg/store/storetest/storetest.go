@@ -2665,7 +2665,8 @@ func waitForProps(t *testing.T, st store.Store, rdName string, want map[string]s
 
 // testSnapshotPatchOwnedProps pins PatchOwnedSnapshotProps: it writes the
 // props of the snapshot the owner names, by UID or by group id, and over any
-// other one under the name answers ErrNotOwned without running mutate.
+// other one under the name answers ErrNotOwned without running mutate; it
+// answers the UID of the snapshot it wrote.
 func testSnapshotPatchOwnedProps(t *testing.T, newStore Factory) {
 	t.Helper()
 
@@ -2686,15 +2687,20 @@ func testSnapshotPatchOwnedProps(t *testing.T, newStore Factory) {
 	}
 
 	for _, owner := range []store.SnapshotOwner{{UID: "another"}, {GroupID: "theirs"}, {}} {
-		err := s.PatchOwnedSnapshotProps(ctx, "pvc-1", "s1", owner, set("not-mine"))
+		_, err := s.PatchOwnedSnapshotProps(ctx, "pvc-1", "s1", owner, set("not-mine"))
 		if !errors.Is(err, store.ErrNotOwned) {
 			t.Errorf("owner %+v: got %v, want ErrNotOwned", owner, err)
 		}
 	}
 
 	for key, owner := range map[string]store.SnapshotOwner{"by-uid": {UID: snap.UUID}, "by-group": {GroupID: "mine"}} {
-		if err := s.PatchOwnedSnapshotProps(ctx, "pvc-1", "s1", owner, set(key)); err != nil {
+		uid, err := s.PatchOwnedSnapshotProps(ctx, "pvc-1", "s1", owner, set(key))
+		if err != nil {
 			t.Errorf("owner %+v: %v", owner, err)
+		}
+
+		if uid != snap.UUID {
+			t.Errorf("owner %+v: answered UID %q, want the one written, %q", owner, uid, snap.UUID)
 		}
 	}
 
@@ -2707,7 +2713,7 @@ func testSnapshotPatchOwnedProps(t *testing.T, newStore Factory) {
 		t.Errorf("props: got %v, want by-uid and by-group only", got.Props)
 	}
 
-	err = s.PatchOwnedSnapshotProps(ctx, "pvc-1", "ghost", store.SnapshotOwner{GroupID: "mine"}, set("x"))
+	_, err = s.PatchOwnedSnapshotProps(ctx, "pvc-1", "ghost", store.SnapshotOwner{GroupID: "mine"}, set("x"))
 	if !errors.Is(err, store.ErrNotFound) {
 		t.Errorf("missing snapshot: got %v, want ErrNotFound", err)
 	}

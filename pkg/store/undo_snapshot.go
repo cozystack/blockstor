@@ -90,7 +90,10 @@ func StartSnapshotUndo(
 
 	mark := rand.Text() + "@" + time.Now().UTC().Format(time.RFC3339)
 
-	err = setOwnedDeletingMark(ctx, st, rdName, snapName, owner, mark)
+	// From the mark on, the undo goes by the snapshot the mark went on: an
+	// owner named by group id names any snapshot of the group, and one
+	// replaced by another of it in between is not the one marked.
+	uid, err := setOwnedDeletingMark(ctx, st, rdName, snapName, owner, mark)
 	if errors.Is(err, ErrNotFound) {
 		return nil, nil //nolint:nilnil // gone already: nothing to wait for
 	}
@@ -104,7 +107,7 @@ func StartSnapshotUndo(
 		return nil, keepSnapshot(ctx, st, rdName, snapName, mark, err)
 	}
 
-	err = st.Snapshots().DeleteOwned(ctx, rdName, snapName, owner)
+	err = st.Snapshots().DeleteOwned(ctx, rdName, snapName, SnapshotOwner{UID: uid})
 	if errors.Is(err, ErrNotFound) {
 		return nil, nil //nolint:nilnil // gone already: nothing to wait for
 	}
@@ -112,13 +115,6 @@ func StartSnapshotUndo(
 	if err != nil {
 		return nil, keepSnapshot(ctx, st, rdName, snapName, mark,
 			fmt.Errorf("delete snapshot %s of %s: %w", snapName, rdName, err))
-	}
-
-	// The mark went only on the snapshot the owner names, so the one read
-	// above was it whenever the owner had no UID to check.
-	uid := owner.UID
-	if uid == "" {
-		uid = snap.UUID
 	}
 
 	return &PendingSnapshotDelete{rdName: rdName, snapName: snapName, uid: uid}, nil
@@ -136,7 +132,10 @@ func (p *PendingSnapshotDelete) Wait(ctx context.Context, st Store, poll time.Du
 // name it answers ErrNotOwned, and over the live mark of another delete
 // ErrSnapshotDeleteInProgress, writing nothing. A mark past its TTL belongs
 // to a delete that can no longer issue one and is replaced.
-func setOwnedDeletingMark(ctx context.Context, st Store, rdName, snapName string, owner SnapshotOwner, mark string) error {
+// It answers the UID of the snapshot it marked.
+func setOwnedDeletingMark(
+	ctx context.Context, st Store, rdName, snapName string, owner SnapshotOwner, mark string,
+) (string, error) {
 	//nolint:wrapcheck // the caller wraps with the snapshot it names
 	return st.Snapshots().PatchOwnedSnapshotProps(ctx, rdName, snapName, owner, func(props map[string]string) error {
 		if deletingMarkIsLive(props[SnapshotDeletingProp], time.Now()) {

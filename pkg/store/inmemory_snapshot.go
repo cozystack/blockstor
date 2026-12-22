@@ -159,14 +159,16 @@ func (s *inMemorySnapshots) Update(_ context.Context, snap *apiv1.Snapshot) erro
 func (s *inMemorySnapshots) PatchSnapshotProps(
 	_ context.Context, rdName, snapName string, mutate func(map[string]string) error,
 ) error {
-	return s.patchProps(rdName, snapName, nil, mutate)
+	_, err := s.patchProps(rdName, snapName, nil, mutate)
+
+	return err
 }
 
 // PatchOwnedSnapshotProps is PatchSnapshotProps with the owner checked under
 // the same lock.
 func (s *inMemorySnapshots) PatchOwnedSnapshotProps(
 	_ context.Context, rdName, snapName string, owner SnapshotOwner, mutate func(map[string]string) error,
-) error {
+) (string, error) {
 	return s.patchProps(rdName, snapName, &owner, mutate)
 }
 
@@ -210,7 +212,7 @@ func (s *inMemorySnapshots) Delete(_ context.Context, rdName, snapName string) e
 
 func (s *inMemorySnapshots) patchProps(
 	rdName, snapName string, owner *SnapshotOwner, mutate func(map[string]string) error,
-) error {
+) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -218,11 +220,11 @@ func (s *inMemorySnapshots) patchProps(
 
 	snap, ok := s.m[key]
 	if !ok {
-		return errors.Wrapf(ErrNotFound, "snapshot %q on resource definition %q", snapName, rdName)
+		return "", errors.Wrapf(ErrNotFound, "snapshot %q on resource definition %q", snapName, rdName)
 	}
 
 	if owner != nil && !owner.Owns(snap.UUID, snap.GroupID) {
-		return errors.Wrapf(ErrNotOwned, "snapshot %q on resource definition %q", snapName, rdName)
+		return "", errors.Wrapf(ErrNotOwned, "snapshot %q on resource definition %q", snapName, rdName)
 	}
 
 	props := maps.Clone(snap.Props)
@@ -232,7 +234,7 @@ func (s *inMemorySnapshots) patchProps(
 
 	err := mutate(props)
 	if err != nil {
-		return err
+		return "", err
 	}
 
 	// Empty props read back as none, the way the API server drops an empty
@@ -244,5 +246,5 @@ func (s *inMemorySnapshots) patchProps(
 	snap.Props = props
 	s.m[key] = snap
 
-	return nil
+	return snap.UUID, nil
 }
