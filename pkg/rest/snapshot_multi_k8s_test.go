@@ -357,12 +357,12 @@ func TestSnapshotCreateMultiUndoWaitsForTheSatellite(t *testing.T) {
 	}
 }
 
-// The undo of a refused batch issues the delete of every snapshot it wrote
-// before it waits for any: one the satellite holds past the budget does not
-// leave the next one without a delete at all, and both are answered as
-// still being deleted.
-func TestSnapshotCreateMultiUndoIssuesEveryDeleteFirst(t *testing.T) {
-	t.Parallel()
+// postMultiOverHeldSnapshots posts a batch of pvc-a, pvc-b and pvc-c whose
+// last write is refused, over a fake API server where the satellite holds
+// every snapshot written; it lets go of the one of released as soon as its
+// delete is issued. It answers the batch's rcs and the snapshots left.
+func postMultiOverHeldSnapshots(t *testing.T, released string) ([]apiv1.APICallRc, []crdv1alpha1.Snapshot) {
+	t.Helper()
 
 	base := fake.NewClientBuilder().WithScheme(crScheme(t)).Build()
 
@@ -397,7 +397,21 @@ func TestSnapshotCreateMultiUndoIssuesEveryDeleteFirst(t *testing.T) {
 				return err //nolint:wrapcheck // the API server answers the context error as is
 			}
 
-			return c.Delete(ctx, obj, opts...)
+			err := c.Delete(ctx, obj, opts...)
+
+			snap, ok := obj.(*crdv1alpha1.Snapshot)
+			if err != nil || !ok || snap.Spec.ResourceDefinitionName != released {
+				return err //nolint:wrapcheck // pass-through test double
+			}
+
+			var held crdv1alpha1.Snapshot
+			if err := c.Get(ctx, ctrlclient.ObjectKeyFromObject(snap), &held); err != nil {
+				return nil //nolint:nilerr // gone already
+			}
+
+			held.Finalizers = nil
+
+			return c.Update(ctx, &held)
 		},
 	})
 
@@ -435,21 +449,59 @@ func TestSnapshotCreateMultiUndoIssuesEveryDeleteFirst(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for i := range left.Items {
-		if left.Items[i].DeletionTimestamp.IsZero() {
-			t.Errorf("%s was left without a delete", left.Items[i].Spec.ResourceDefinitionName)
+	return rcs, left.Items
+}
+
+// pendingIn reports whether rcs answer rd/s1 as still being deleted.
+func pendingIn(rcs []apiv1.APICallRc, rd string) bool {
+	for i := range rcs {
+		if strings.Contains(rcs[i].Message, rd+"/s1") && strings.Contains(rcs[i].Message, "has not finished") {
+			return true
+		}
+	}
+
+	return false
+}
+
+// The undo of a refused batch issues the delete of every snapshot it wrote
+// before it waits for any: one the satellite holds past the budget does not
+// leave the next one without a delete at all, and both are answered as
+// still being deleted.
+func TestSnapshotCreateMultiUndoIssuesEveryDeleteFirst(t *testing.T) {
+	t.Parallel()
+
+	rcs, left := postMultiOverHeldSnapshots(t, "")
+
+	for i := range left {
+		if left[i].DeletionTimestamp.IsZero() {
+			t.Errorf("%s was left without a delete", left[i].Spec.ResourceDefinitionName)
 		}
 	}
 
 	for _, rd := range []string{"pvc-a", "pvc-b"} {
-		named := false
-
-		for i := range rcs {
-			named = named || (strings.Contains(rcs[i].Message, rd+"/s1") && strings.Contains(rcs[i].Message, "has not finished"))
-		}
-
-		if !named {
+		if !pendingIn(rcs, rd) {
 			t.Errorf("%s/s1 is not answered as still being deleted: rcs %#v", rd, rcs)
 		}
+	}
+}
+
+// The undo waits for its deletes side by side: the satellite holding one
+// past the budget does not have the next, gone in time, answered as still
+// being deleted.
+func TestSnapshotCreateMultiUndoWaitsForEveryDeleteAtOnce(t *testing.T) {
+	t.Parallel()
+
+	rcs, left := postMultiOverHeldSnapshots(t, "pvc-b")
+
+	if len(left) != 1 || left[0].Spec.ResourceDefinitionName != "pvc-a" {
+		t.Fatalf("want only pvc-a held, got %#v", left)
+	}
+
+	if !pendingIn(rcs, "pvc-a") {
+		t.Errorf("pvc-a/s1, still held, is not answered as being deleted: rcs %#v", rcs)
+	}
+
+	if pendingIn(rcs, "pvc-b") {
+		t.Errorf("pvc-b/s1 is gone but answered as still being deleted: rcs %#v", rcs)
 	}
 }

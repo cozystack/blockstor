@@ -25,6 +25,7 @@ import (
 	"math"
 	"net/http"
 	"strings"
+	"sync"
 
 	"github.com/cockroachdb/errors"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -248,10 +249,11 @@ func (s *Server) createMulti(ctx context.Context, entries []multiSnapshotCreateE
 // A snapshot is undone as an operator's delete would take it: one a restore
 // that is not finished reads from is kept, and answered, and so is one
 // another delete is already under way on. The undo issues every delete
-// before it waits for any, then waits for them all under the one budget, as
-// the name stays taken until the satellite lets go of the snapshot; one
-// snapshot held long so does not keep the next from being deleted at all.
-// One still being deleted when the budget ran out is answered.
+// before it waits for any, then waits for them all at once under the one
+// budget, as the name stays taken until the satellite lets go of the
+// snapshot; one snapshot held long so neither keeps the next from being
+// deleted nor has it answered as still being deleted once it is gone. One
+// still being deleted when the budget ran out is answered.
 //
 // It deletes a snapshot only while it is the one the batch wrote: one
 // deleted and created again under the name by another request since, or
@@ -303,8 +305,21 @@ func (s *Server) undoMulti(ctx context.Context, written []writtenSnapshot) []api
 		}
 	}
 
+	// The waits run side by side under the one budget: one after the
+	// other, a snapshot held long would leave the next one read on an
+	// expired context and answered as pending although it is gone.
+	waited := make([]error, len(pending))
+
+	var wg sync.WaitGroup
+
 	for i := range pending {
-		undoFailed(refs[i], pending[i].Wait(ctx, s.Store, snapshotTakePollInterval))
+		wg.Go(func() { waited[i] = pending[i].Wait(ctx, s.Store, snapshotTakePollInterval) })
+	}
+
+	wg.Wait()
+
+	for i := range pending {
+		undoFailed(refs[i], waited[i])
 	}
 
 	return failed
