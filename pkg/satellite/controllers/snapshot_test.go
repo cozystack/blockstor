@@ -744,10 +744,16 @@ func TestSnapshotReconcileStampsNodeStatusOnSuccess(t *testing.T) {
 		},
 	}
 
+	seven, fifteen := int32(7), int32(15)
+	source := &blockstoriov1alpha1.Resource{
+		ObjectMeta: metav1.ObjectMeta{Name: "pvc-1.n1"},
+		Spec:       blockstoriov1alpha1.ResourceSpec{ResourceDefinitionName: "pvc-1", NodeName: "n1", PeerSlots: &fifteen},
+		Status:     blockstoriov1alpha1.ResourceStatus{MetadataPeerSlots: &seven},
+	}
 	cli := fake.NewClientBuilder().
 		WithScheme(scheme).
 		WithStatusSubresource(&blockstoriov1alpha1.Snapshot{}).
-		WithObjects(snap).
+		WithObjects(snap, source).
 		Build()
 
 	fx := storage.NewFakeExec()
@@ -807,6 +813,10 @@ func TestSnapshotReconcileStampsNodeStatusOnSuccess(t *testing.T) {
 
 	if !entry.Ready {
 		t.Errorf("Status.NodeStatus[0].Ready: got false, want true (Bug 106: success not visible to apiserver)")
+	}
+
+	if entry.PeerSlots != seven {
+		t.Errorf("peer slots recorded with the copy = %d, want the superblock's %d", entry.PeerSlots, seven)
 	}
 
 	if entry.CreateTimestamp == 0 {

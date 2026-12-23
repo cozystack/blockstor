@@ -386,6 +386,12 @@ type SnapshotPerNodeStatus struct {
 	// the pool on each snapshot volume.
 	// +optional
 	StoragePool string `json:"storagePool,omitempty"`
+
+	// PeerSlots is the DRBD peer-slot count of this node's copied replica.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=31
+	// +optional
+	PeerSlots int32 `json:"peerSlots,omitempty"`
 }
 
 // +kubebuilder:object:root=true
