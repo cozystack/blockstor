@@ -20,6 +20,7 @@ package store
 
 import (
 	"context"
+	"crypto/rand"
 	"maps"
 	"sort"
 	"sync"
@@ -106,12 +107,15 @@ func (s *inMemorySnapshots) Create(_ context.Context, snap *apiv1.Snapshot) erro
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	k := snapshotKey(snap.ResourceName, snap.Name)
-	if _, exists := s.m[k]; exists {
+	key := snapshotKey(snap.ResourceName, snap.Name)
+	if _, exists := s.m[key]; exists {
 		return errors.Wrapf(ErrAlreadyExists, "snapshot %q on resource definition %q", snap.Name, snap.ResourceName)
 	}
 
-	s.m[k] = *snap
+	// The identity the API server gives a CR, answered as the snapshot's
+	// UUID by every read, as the k8s store answers its UID.
+	snap.UUID = rand.Text()
+	s.m[key] = *snap
 
 	return nil
 }
@@ -132,6 +136,9 @@ func (s *inMemorySnapshots) Update(_ context.Context, snap *apiv1.Snapshot) erro
 	}
 
 	next := *snap
+	// The identity is the store's, kept across updates as the API server
+	// keeps a CR's UID.
+	next.UUID = prev.UUID
 	// Bug-021: nil wire annotations = "untouched"; empty = "clear".
 	// Mirrors the k8s store's mergeUserAnnotationsInto contract.
 	next.Annotations = carryAnnotationsOnNil(next.Annotations, prev.Annotations)
@@ -145,6 +152,58 @@ func (s *inMemorySnapshots) Update(_ context.Context, snap *apiv1.Snapshot) erro
 func (s *inMemorySnapshots) PatchSnapshotProps(
 	_ context.Context, rdName, snapName string, mutate func(map[string]string) error,
 ) error {
+	_, err := s.patchProps(rdName, snapName, nil, mutate)
+
+	return err
+}
+
+// PatchOwnedSnapshotProps is PatchSnapshotProps with the owner checked under
+// the same lock.
+func (s *inMemorySnapshots) PatchOwnedSnapshotProps(
+	_ context.Context, rdName, snapName string, owner SnapshotOwner, mutate func(map[string]string) error,
+) (string, error) {
+	return s.patchProps(rdName, snapName, &owner, mutate)
+}
+
+// DeleteOwned is Delete of the snapshot owner names; the lock makes the
+// check and the delete one.
+func (s *inMemorySnapshots) DeleteOwned(_ context.Context, rdName, snapName string, owner SnapshotOwner) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	key := snapshotKey(rdName, snapName)
+
+	snap, exists := s.m[key]
+	if !exists {
+		return errors.Wrapf(ErrNotFound, "snapshot %q on resource definition %q", snapName, rdName)
+	}
+
+	if !owner.Owns(snap.UUID, snap.GroupID) {
+		return errors.Wrapf(ErrNotOwned, "snapshot %q on resource definition %q", snapName, rdName)
+	}
+
+	delete(s.m, key)
+
+	return nil
+}
+
+func (s *inMemorySnapshots) Delete(_ context.Context, rdName, snapName string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	key := snapshotKey(rdName, snapName)
+	if _, exists := s.m[key]; !exists {
+		return errors.Wrapf(ErrNotFound, "snapshot %q on resource definition %q", snapName, rdName)
+	}
+
+	delete(s.m, key)
+
+	return nil
+}
+
+func (s *inMemorySnapshots) patchProps(
+	rdName, snapName string, owner *SnapshotOwner, mutate func(map[string]string) error,
+) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -152,7 +211,11 @@ func (s *inMemorySnapshots) PatchSnapshotProps(
 
 	snap, ok := s.m[key]
 	if !ok {
-		return errors.Wrapf(ErrNotFound, "snapshot %q on resource definition %q", snapName, rdName)
+		return "", errors.Wrapf(ErrNotFound, "snapshot %q on resource definition %q", snapName, rdName)
+	}
+
+	if owner != nil && !owner.Owns(snap.UUID, snap.GroupID) {
+		return "", errors.Wrapf(ErrNotOwned, "snapshot %q on resource definition %q", snapName, rdName)
 	}
 
 	props := maps.Clone(snap.Props)
@@ -162,7 +225,7 @@ func (s *inMemorySnapshots) PatchSnapshotProps(
 
 	err := mutate(props)
 	if err != nil {
-		return err
+		return "", err
 	}
 
 	// Empty props read back as none, the way the API server drops an empty
@@ -174,19 +237,5 @@ func (s *inMemorySnapshots) PatchSnapshotProps(
 	snap.Props = props
 	s.m[key] = snap
 
-	return nil
-}
-
-func (s *inMemorySnapshots) Delete(_ context.Context, rdName, snapName string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	k := snapshotKey(rdName, snapName)
-	if _, exists := s.m[k]; !exists {
-		return errors.Wrapf(ErrNotFound, "snapshot %q on resource definition %q", snapName, rdName)
-	}
-
-	delete(s.m, k)
-
-	return nil
+	return snap.UUID, nil
 }

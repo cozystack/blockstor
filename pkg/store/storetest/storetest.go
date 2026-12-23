@@ -545,6 +545,8 @@ func RunSnapshotStore(t *testing.T, newStore Factory) {
 			t.Errorf("dup: got %v, want ErrAlreadyExists", err)
 		}
 	})
+	t.Run("DeleteOwned", func(t *testing.T) { testSnapshotDeleteOwned(t, newStore) })
+	t.Run("PatchOwnedProps", func(t *testing.T) { testSnapshotPatchOwnedProps(t, newStore) })
 	t.Run("GetMissing", func(t *testing.T) {
 		_, err := newStore(t).Snapshots().Get(t.Context(), "pvc-1", "ghost")
 		if !errors.Is(err, store.ErrNotFound) {
@@ -2619,4 +2621,131 @@ func waitForProps(t *testing.T, st store.Store, rdName string, want map[string]s
 	}
 
 	t.Fatalf("RD props\n got %v\nwant %v", got, want)
+}
+
+// testSnapshotPatchOwnedProps pins PatchOwnedSnapshotProps: it writes the
+// props of the snapshot the owner names, by UID or by group id, and over any
+// other one under the name answers ErrNotOwned without running mutate; it
+// answers the UID of the snapshot it wrote.
+func testSnapshotPatchOwnedProps(t *testing.T, newStore Factory) {
+	t.Helper()
+
+	s := newStore(t).Snapshots()
+	ctx := t.Context()
+
+	snap := apiv1.Snapshot{Name: "s1", ResourceName: "pvc-1", GroupID: "mine"}
+	if err := s.Create(ctx, &snap); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	set := func(key string) func(map[string]string) error {
+		return func(props map[string]string) error {
+			props[key] = "x"
+
+			return nil
+		}
+	}
+
+	for _, owner := range []store.SnapshotOwner{{UID: "another"}, {GroupID: "theirs"}, {}} {
+		_, err := s.PatchOwnedSnapshotProps(ctx, "pvc-1", "s1", owner, set("not-mine"))
+		if !errors.Is(err, store.ErrNotOwned) {
+			t.Errorf("owner %+v: got %v, want ErrNotOwned", owner, err)
+		}
+	}
+
+	for key, owner := range map[string]store.SnapshotOwner{"by-uid": {UID: snap.UUID}, "by-group": {GroupID: "mine"}} {
+		uid, err := s.PatchOwnedSnapshotProps(ctx, "pvc-1", "s1", owner, set(key))
+		if err != nil {
+			t.Errorf("owner %+v: %v", owner, err)
+		}
+
+		if uid != snap.UUID {
+			t.Errorf("owner %+v: answered UID %q, want the one written, %q", owner, uid, snap.UUID)
+		}
+	}
+
+	got, err := s.Get(ctx, "pvc-1", "s1")
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+
+	if got.Props["by-uid"] != "x" || got.Props["by-group"] != "x" || got.Props["not-mine"] != "" {
+		t.Errorf("props: got %v, want by-uid and by-group only", got.Props)
+	}
+
+	_, err = s.PatchOwnedSnapshotProps(ctx, "pvc-1", "ghost", store.SnapshotOwner{GroupID: "mine"}, set("x"))
+	if !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("missing snapshot: got %v, want ErrNotFound", err)
+	}
+}
+
+// testSnapshotDeleteOwned pins DeleteOwned: it deletes the snapshot the
+// owner names, by the UID Create filled in or by its group id, and leaves
+// any other one under the name, one deleted and created again included.
+func testSnapshotDeleteOwned(t *testing.T, newStore Factory) {
+	t.Helper()
+
+	s := newStore(t).Snapshots()
+	ctx := t.Context()
+
+	snaps := map[string]*apiv1.Snapshot{}
+
+	for _, snap := range []apiv1.Snapshot{
+		{Name: "by-uid", ResourceName: "pvc-1"},
+		{Name: "by-group", ResourceName: "pvc-1", GroupID: "mine"},
+		{Name: "theirs", ResourceName: "pvc-1", GroupID: "theirs"},
+		{Name: "none", ResourceName: "pvc-1"},
+		{Name: "again", ResourceName: "pvc-1", GroupID: "mine"},
+	} {
+		if err := s.Create(ctx, &snap); err != nil {
+			t.Fatalf("Create %s: %v", snap.Name, err)
+		}
+
+		if snap.UUID == "" {
+			t.Fatalf("Create %s filled in no UUID", snap.Name)
+		}
+
+		snaps[snap.Name] = &snap
+	}
+
+	if err := s.DeleteOwned(ctx, "pvc-1", "by-uid", store.SnapshotOwner{UID: snaps["by-uid"].UUID}); err != nil {
+		t.Errorf("DeleteOwned by UID: %v", err)
+	}
+
+	if err := s.DeleteOwned(ctx, "pvc-1", "by-group", store.SnapshotOwner{GroupID: "mine"}); err != nil {
+		t.Errorf("DeleteOwned by group: %v", err)
+	}
+
+	// Deleted and created again under the name, with the same group even:
+	// the old UID names the old snapshot only.
+	if err := s.Delete(ctx, "pvc-1", "again"); err != nil {
+		t.Fatalf("Delete again: %v", err)
+	}
+
+	again := apiv1.Snapshot{Name: "again", ResourceName: "pvc-1", GroupID: "mine"}
+	if err := s.Create(ctx, &again); err != nil {
+		t.Fatalf("Create again: %v", err)
+	}
+
+	for name, owner := range map[string]store.SnapshotOwner{
+		"theirs": {GroupID: "mine"},
+		"none":   {GroupID: "mine"},
+		"again":  {UID: snaps["again"].UUID, GroupID: "mine"},
+	} {
+		if err := s.DeleteOwned(ctx, "pvc-1", name, owner); !errors.Is(err, store.ErrNotOwned) {
+			t.Errorf("DeleteOwned of %s: got %v, want ErrNotOwned", name, err)
+		}
+
+		if _, err := s.Get(ctx, "pvc-1", name); err != nil {
+			t.Errorf("%s was deleted: %v", name, err)
+		}
+	}
+
+	if err := s.DeleteOwned(ctx, "pvc-1", "none", store.SnapshotOwner{}); !errors.Is(err, store.ErrNotOwned) {
+		t.Errorf("DeleteOwned with no owner: got %v, want ErrNotOwned", err)
+	}
+
+	if err := s.DeleteOwned(ctx, "pvc-1", "ghost", store.SnapshotOwner{GroupID: "mine"}); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("DeleteOwned of a missing snapshot: got %v, want ErrNotFound", err)
+	}
 }
