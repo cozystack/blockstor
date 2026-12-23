@@ -40,6 +40,8 @@ import (
 	"context"
 	"errors"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -544,8 +546,11 @@ func TestIncompleteSnapshotReceiveWaitsForPeer(t *testing.T) {
 
 	prov := &fakeShipperProvider{kind: "LVM_THIN", restoreErr: storage.ErrSnapshotReceiveIncomplete}
 	fetcher := &fakeFetcher{err: storage.ErrNotFound}
+	dir := t.TempDir()
 	rec := satellite.NewReconciler(satellite.ReconcilerConfig{
 		Providers: map[string]storage.Provider{"thin1": prov},
+		StateDir:  dir,
+		NodeName:  "n1",
 	})
 	rec.SetCrossNodeFetcher(fetcher)
 	desired := []*intent.DesiredResource{{
@@ -563,11 +568,20 @@ func TestIncompleteSnapshotReceiveWaitsForPeer(t *testing.T) {
 		t.Fatalf("apply without a peer: create=%d, receive=%d, fetch=%d", len(prov.createCalls), len(prov.recvCalls), len(fetcher.calls))
 	}
 
+	marker := filepath.Join(dir, "pvc-clone-thin_00000.cloned")
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unfinished receive must not record a clone: %v", err)
+	}
+
 	fetcher.err = nil
 	fetcher.body = "snapshot data"
-	_, err = rec.Apply(t.Context(), desired)
-	if err != nil {
-		t.Fatal(err)
+	results, err = rec.Apply(t.Context(), desired)
+	if err != nil || len(results) != 1 || !results[0].GetOk() {
+		t.Fatalf("apply with a peer = %v, %v; want a completed restore", results, err)
+	}
+
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("completed receive did not record clone proof: %v", err)
 	}
 	if len(prov.recvCalls) != 1 || prov.recvCalls[0].Body != fetcher.body || len(prov.createCalls) != 0 {
 		t.Fatalf("retry should receive the snapshot without blank creation: receive=%v, create=%v", prov.recvCalls, prov.createCalls)
