@@ -73,12 +73,7 @@ func (f *SnapshotFetcher) Fetch(ctx context.Context, srcRD, snapName string, vol
 
 	var snap blockstoriov1alpha1.Snapshot
 
-	name, err := snapshotCRName(ctx, f.Client, srcRD, snapName)
-	if err != nil {
-		return nil, "", err
-	}
-
-	err = f.Client.Get(ctx, client.ObjectKey{Name: name}, &snap)
+	err := readNamedSnapshot(ctx, f.Client, srcRD, snapName, &snap)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
 			return nil, "", errors.Wrapf(storage.ErrNotFound, "snapshot CRD %s/%s", srcRD, snapName)

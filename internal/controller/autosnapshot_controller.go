@@ -98,7 +98,7 @@ const (
 	// auto-created snapshots from operator-created ones. The
 	// scenario doc is explicit: manual snapshots are NOT counted
 	// against the Keep budget.
-	LabelAutoSnapshot = "blockstor.org/auto-snapshot"
+	LabelAutoSnapshot = k8s.LabelAutoSnapshot
 
 	// labelResourceDefinition tags the Snapshot CRD with the parent RD
 	// name so the prune step can match by RD without a full Spec walk.
@@ -604,9 +604,11 @@ func (r *AutoSnapshotRunnable) createAutoSnapshot(
 	snapName string,
 	target *autoSnapshotTarget,
 ) error {
+	registeredRD := k8s.OriginalName(&rd.ObjectMeta)
+
 	snap := &blockstoriov1alpha1.Snapshot{
 		ObjectMeta: metav1.ObjectMeta{
-			Name: rd.Name + "." + snapName,
+			Name: k8s.SnapshotCRName(rd.Name, snapName),
 			Labels: map[string]string{
 				labelResourceDefinition:       rd.Name,
 				"blockstor.org/snapshot-name": snapName,
@@ -624,6 +626,10 @@ func (r *AutoSnapshotRunnable) createAutoSnapshot(
 			VolumeDefinitions: volumeRefsFromRD(rd),
 			LUKSKeys:          target.luksKeys,
 		},
+	}
+
+	if registeredRD != rd.Name {
+		snap.Annotations = map[string]string{k8s.AnnotationLinstorRDName: registeredRD}
 	}
 
 	err := r.Client.Create(ctx, snap)
