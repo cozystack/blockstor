@@ -103,6 +103,7 @@ type Result struct {
 	Resources           []crdv1alpha1.Resource
 	Snapshots           []crdv1alpha1.Snapshot
 	Warnings            []string
+	orphanSnapshots     []orphanSnapshot
 }
 
 // Options tunes a Convert run.
@@ -185,7 +186,9 @@ type converter struct {
 	// referential-integrity sets, populated as each kind converts so
 	// later kinds can drop rows that would dangle (a replica of a
 	// skipped/absent RD, a replica on an unknown node, ...).
-	convertedRD map[string]bool // by resource_name (UPPERCASE key)
+	convertedRD     map[string]bool // by resource_name (UPPERCASE key)
+	volumelessRD    map[string]bool
+	orphanSnapshots map[orphanSnapshotKey]*orphanSnapshot
 	// remappedPools names the ZFS pools carried over as ZFS_THIN, so the
 	// resource groups that could place on one can learn about the new
 	// kind — and, just as importantly, so the ones that could not are
@@ -277,6 +280,8 @@ func ConvertWithOptions(dump *Dump, opts Options) (*Result, error) {
 		chained:           map[replicaKey]bool{},
 		metaPoolDropped:   map[string]bool{},
 		convertedRD:       map[string]bool{},
+		volumelessRD:      map[string]bool{},
+		orphanSnapshots:   map[orphanSnapshotKey]*orphanSnapshot{},
 		convertedNode:     map[string]bool{},
 		convertedRG:       map[string]bool{},
 		remappedPools:     map[string]bool{},
@@ -303,18 +308,22 @@ func ConvertWithOptions(dump *Dump, opts Options) (*Result, error) {
 		Snapshots:           conv.convertSnapshots(),
 	}
 
-	conv.reportRemotes()
-	conv.reportUnmatchedPortNodes()
-	conv.reportDroppedProps()
-
 	err = checkPortCollisions(res.Resources)
 	if err != nil {
 		return nil, err
 	}
 
-	res.Warnings = conv.warnings
+	conv.populateReport(res)
 
 	return res, nil
+}
+
+func (c *converter) populateReport(res *Result) {
+	c.reportRemotes()
+	c.reportUnmatchedPortNodes()
+	c.reportDroppedProps()
+	res.Warnings = c.warnings
+	res.orphanSnapshots = c.orphanSnapshotReport()
 }
 
 // preflight refuses a dump before anything is converted. A dump the API
@@ -1421,6 +1430,7 @@ func (c *converter) rdConvertible(row *ResourceDefinitionRow, dsp string) bool {
 	}
 
 	if reason := c.volumelessReason(row.ResourceName); reason != "" {
+		c.volumelessRD[row.ResourceName] = true
 		c.warnf("resource definition %s: %s — skipped; there is no volume to adopt, and migrating it leaves the controller placing replicas the satellite can never bring up", dsp, reason)
 
 		return false
@@ -2356,6 +2366,13 @@ func (c *converter) convertSnapshots() []crdv1alpha1.Snapshot {
 
 			continue
 		case !c.convertedRD[row.ResourceName]:
+			if c.volumelessRD[row.ResourceName] {
+				c.orphanSnapshots[orphanSnapshotKey{rd: row.ResourceName, snap: row.SnapshotName}] = &orphanSnapshot{
+					rd: rdDsp, name: snapDsp, locations: map[string][]string{},
+					pathInferred: rdDsp == row.ResourceName || row.SnapshotDspName == "",
+				}
+			}
+
 			c.warnf("snapshot %s: parent resource definition was not migrated — skipped", name)
 
 			continue
