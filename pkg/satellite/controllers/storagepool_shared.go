@@ -33,6 +33,7 @@ import (
 	blockstoriov1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/qsd/permit"
+	"github.com/cozystack/blockstor/pkg/sharedlun/attacher"
 	"github.com/cozystack/blockstor/pkg/sharedlun/coordinator"
 	"github.com/cozystack/blockstor/pkg/sharedlun/member"
 	"github.com/cozystack/blockstor/pkg/sharedlun/reservation"
@@ -52,6 +53,10 @@ const sharedRunnerInterval = 10 * time.Second
 func wireSharedDefaults(cfg *Config) {
 	if cfg.SharedLVM == nil {
 		cfg.SharedLVM = &vg.Commands{Exec: cfg.Exec}
+	}
+
+	if cfg.SharedGuards == nil {
+		cfg.SharedGuards = &attacher.Guards{}
 	}
 
 	if cfg.SharedDevices == nil {
@@ -114,7 +119,11 @@ func (r *StoragePoolReconciler) writeSharedCapacity(ctx context.Context, pool *b
 		missing = missing || faulty
 	}
 
-	if !changed && pool.Status.PoolMissing == missing &&
+	// A qcow2 pool takes snapshots as layers on the LUN; a raw pool takes
+	// none (docs/shared-lun-snapshots.md 13.1, D16).
+	snapshots := pool.Spec.ProviderKind == apiv1.StoragePoolKindSharedLVMQcow2
+
+	if !changed && pool.Status.PoolMissing == missing && pool.Status.SupportsSnapshots == snapshots &&
 		pool.Status.FreeCapacity == state.FreeKib && pool.Status.TotalCapacity == state.TotalKib {
 		return
 	}
@@ -122,7 +131,7 @@ func (r *StoragePoolReconciler) writeSharedCapacity(ctx context.Context, pool *b
 	pool.Status.PoolMissing = missing
 	pool.Status.FreeCapacity = state.FreeKib
 	pool.Status.TotalCapacity = state.TotalKib
-	pool.Status.SupportsSnapshots = false
+	pool.Status.SupportsSnapshots = snapshots
 
 	err := r.Status().Update(ctx, pool)
 	if err != nil {

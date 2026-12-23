@@ -20,8 +20,12 @@ package validate_test
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/validate"
 )
@@ -37,6 +41,57 @@ func guardPools() []apiv1.StoragePool {
 		{NodeName: "n3", StoragePoolName: "thin", ProviderKind: apiv1.StoragePoolKindLVMThin, SharedSpaceID: "label"},
 		{NodeName: "n1", StoragePoolName: "DfltDisklessStorPool", ProviderKind: apiv1.StoragePoolKindDiskless},
 	}
+}
+
+// S10, review r2 M11: an autoplace of a definition whose shared volumes
+// exist must reach a pool of their space and format.
+func TestAutoplaceIntoVolumes(t *testing.T) {
+	t.Parallel()
+
+	pools := guardPools()
+
+	vol := func(space string, format crdv1alpha1.SharedVolumeFormat) []crdv1alpha1.SharedVolume {
+		return []crdv1alpha1.SharedVolume{{Spec: crdv1alpha1.SharedVolumeSpec{SharedSpaceID: space, Format: format}}}
+	}
+
+	raw, qcow2 := crdv1alpha1.SharedVolumeFormatRaw, crdv1alpha1.SharedVolumeFormatQcow2
+	byName := func(names ...string) *apiv1.AutoSelectFilter { return &apiv1.AutoSelectFilter{StoragePoolList: names} }
+	byKind := &apiv1.AutoSelectFilter{ProviderList: []string{apiv1.StoragePoolKindSharedLVMQcow2}}
+
+	for name, tc := range map[string]struct {
+		filter *apiv1.AutoSelectFilter
+		vols   []crdv1alpha1.SharedVolume
+		want   error
+	}{
+		"no volumes":                {byName("thin"), nil, nil},
+		"raw into its space":        {byName("san"), vol("san-a", raw), nil},
+		"raw into another space":    {byName("san"), vol("san-c", raw), validate.ErrSharedPoolMix},
+		"qcow2 into its pool":       {byName("san-thin"), vol("san-a", qcow2), nil},
+		"qcow2 by kind":             {byKind, vol("san-a", qcow2), nil},
+		"qcow2 into the raw pool":   {byName("san"), vol("san-a", qcow2), validate.ErrSharedPoolMix},
+		"into a local pool":         {byName("thin"), vol("san-a", raw), validate.ErrSharedPoolMix},
+		"into what the filter lets": {&apiv1.AutoSelectFilter{}, vol("san-a", raw), validate.ErrSharedPoolMix},
+		"past a deleted one":        {byName("san"), deleting(vol("san-c", raw)), validate.ErrSharedPoolMix},
+		"into a deleted one":        {byName("san"), deleting(vol("san-a", raw)), nil},
+	} {
+		err := validate.AutoplaceIntoVolumes(tc.filter, pools, tc.vols)
+		if !errors.Is(err, tc.want) || (tc.want == nil && err != nil) {
+			t.Errorf("%s: got %v, want %v", name, err, tc.want)
+		}
+
+		if deleted := err != nil && strings.Contains(err.Error(), "being deleted"); deleted != (name == "past a deleted one") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+// deleting marks the volumes deleted (review r3 MINOR 6).
+func deleting(vols []crdv1alpha1.SharedVolume) []crdv1alpha1.SharedVolume {
+	for i := range vols {
+		vols[i].DeletionTimestamp = &metav1.Time{}
+	}
+
+	return vols
 }
 
 func replica(node, pool string, flags ...string) apiv1.Resource {
@@ -203,6 +258,60 @@ func TestSharedNodeInSpace(t *testing.T) {
 	for name, check := range checks {
 		if !errors.Is(check.err, check.want) || (check.want == nil && check.err != nil) {
 			t.Errorf("%s: got %v, want %v", name, check.err, check.want)
+		}
+	}
+}
+
+// S10, review r1 M11: a replica of a definition whose shared volumes
+// exist, made by a restore before any replica, goes only into a pool of
+// their space and format.
+func TestSharedVolumesInPool(t *testing.T) {
+	t.Parallel()
+
+	pools := guardPools()
+	san, _ := validate.PoolNamed(pools, "n1", "san")
+	sanThin, _ := validate.PoolNamed(pools, "n1", "san-thin")
+	sanB, _ := validate.PoolNamed(pools, "n3", "san")
+	thin, _ := validate.PoolNamed(pools, "n1", "thin")
+
+	vol := func(space string, format crdv1alpha1.SharedVolumeFormat) []crdv1alpha1.SharedVolume {
+		return []crdv1alpha1.SharedVolume{{Spec: crdv1alpha1.SharedVolumeSpec{SharedSpaceID: space, Format: format}}}
+	}
+
+	raw, qcow2 := crdv1alpha1.SharedVolumeFormatRaw, crdv1alpha1.SharedVolumeFormatQcow2
+
+	checks := map[string]struct {
+		err  error
+		want error
+	}{
+		"no volumes":             {validate.SharedVolumesInPool(&thin, nil), nil},
+		"raw in its pool":        {validate.SharedVolumesInPool(&san, vol("san-a", raw)), nil},
+		"qcow2 in its pool":      {validate.SharedVolumesInPool(&sanThin, vol("san-a", qcow2)), nil},
+		"another space":          {validate.SharedVolumesInPool(&sanB, vol("san-a", raw)), validate.ErrSharedPoolMix},
+		"qcow2 in a raw pool":    {validate.SharedVolumesInPool(&san, vol("san-a", qcow2)), validate.ErrSharedPoolMix},
+		"raw in a qcow2 pool":    {validate.SharedVolumesInPool(&sanThin, vol("san-a", raw)), validate.ErrSharedPoolMix},
+		"a local pool":           {validate.SharedVolumesInPool(&thin, vol("san-a", raw)), validate.ErrSharedPoolMix},
+		"no pool, with a volume": {validate.SharedVolumesInPool(nil, vol("san-a", raw)), validate.ErrSharedPoolMix},
+		"a deleted one":          {validate.SharedVolumesInPool(&sanB, deleting(vol("san-a", raw))), validate.ErrSharedPoolMix},
+		"in a deleted one":       {validate.SharedVolumesInPool(&san, deleting(vol("san-a", raw))), nil},
+	}
+
+	for name, check := range checks {
+		if !errors.Is(check.err, check.want) || (check.want == nil && check.err != nil) {
+			t.Errorf("%s: got %v, want %v", name, check.err, check.want)
+		}
+	}
+
+	if err := checks["a deleted one"].err; err == nil || !strings.Contains(err.Error(), "being deleted") {
+		t.Errorf("a deleted volume is not named so: %v", err)
+	}
+
+	// Review r4 MINOR 9: a live volume elsewhere wins over one being
+	// deleted, in either order.
+	mixed := append(deleting(vol("san-b", raw)), vol("san-a", qcow2)...)
+	for _, vols := range [][]crdv1alpha1.SharedVolume{mixed, {mixed[1], mixed[0]}} {
+		if err := validate.SharedVolumesInPool(&san, vols); err == nil || strings.Contains(err.Error(), "being deleted") {
+			t.Errorf("a live volume elsewhere is not named first: %v", err)
 		}
 	}
 }

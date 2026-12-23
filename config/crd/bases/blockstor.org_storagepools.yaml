@@ -78,6 +78,30 @@ spec:
           spec:
             description: spec defines the desired state of StoragePool
             properties:
+              lost:
+                description: |-
+                  lost records that the pool's storage was declared lost with
+                  `sp lost` (docs/storage-pool-lost.md). Only the REST handler of
+                  that call sets it, after its checks; once set it never changes.
+                properties:
+                  at:
+                    description: at is when the storage was declared lost.
+                    format: date-time
+                    type: string
+                  pool:
+                    description: |-
+                      pool is the pool the call named, as <node>/<pool>; on a shared
+                      space it tells which pool row declared the space lost.
+                    maxLength: 253
+                    type: string
+                  requester:
+                    description: requester is who made the call, as the REST layer
+                      knows it.
+                    maxLength: 253
+                    type: string
+                required:
+                - at
+                type: object
               nodeName:
                 description: |-
                   nodeName is the name of the satellite hosting this pool. Same as the
@@ -146,6 +170,8 @@ spec:
               rule: '!(oldSelf.providerKind in [''SHARED_LVM'', ''SHARED_LVM_QCOW2''])
                 || (has(self.sharedSpaceID) && has(oldSelf.sharedSpaceID) && self.sharedSpaceID
                 == oldSelf.sharedSpaceID)'
+            - message: lost is set once and never cleared or changed (docs/storage-pool-lost.md)
+              rule: '!has(oldSelf.lost) || (has(self.lost) && self.lost == oldSelf.lost)'
           status:
             description: status defines the observed state of StoragePool
             properties:
@@ -225,6 +251,51 @@ spec:
                   out-of-band. While true, the placer skips this pool and the REST
                   wire view emits state="Faulty" instead of "Ok".
                 type: boolean
+              probe:
+                description: |-
+                  probe is the satellite's answer to the last probe request, the
+                  token of the annotation blockstor.org/probe-requested.
+                properties:
+                  active:
+                    description: |-
+                      active lists what of the backing is still active on the node: a
+                      DRBD volume with a disk attached, a device-mapper device of the
+                      VG, a zvol of the zpool, a mapping of the space.
+                    items:
+                      maxLength: 512
+                      type: string
+                    maxItems: 64
+                    type: array
+                    x-kubernetes-list-type: atomic
+                  backingPresent:
+                    description: |-
+                      backingPresent: the backing was found (the VG, the zpool, the
+                      directory; on a shared pool a VG with the space's UUID).
+                    type: boolean
+                  observedAt:
+                    description: observedAt is when the satellite looked.
+                    format: date-time
+                    type: string
+                  token:
+                    description: token is the token of the request this answers.
+                    maxLength: 64
+                    type: string
+                  unknown:
+                    description: |-
+                      unknown says why the satellite could not tell, as when a read of
+                      a device did not return. A probe that cannot tell counts as one
+                      that found the backing.
+                    maxLength: 1024
+                    type: string
+                  vgUUID:
+                    description: vgUUID is the UUID of the VG found under the pool's
+                      VG name.
+                    maxLength: 64
+                    type: string
+                required:
+                - observedAt
+                - token
+                type: object
               staticTraits:
                 additionalProperties:
                   type: string

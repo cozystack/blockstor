@@ -54,6 +54,9 @@ type Monitor interface {
 // suspended for growth must stay suspended. The supervisor keeps it in
 // a file of the state directory.
 type WatchState struct {
+	// Image is the top the state is of (S21); empty in a state written
+	// before tops changed under a running volume.
+	Image string `json:"image,omitempty"`
 	// Highest is the highest written offset ever seen on the LV.
 	Highest int64 `json:"highest"`
 	// Requested is the largest LV size asked for.
@@ -74,6 +77,10 @@ type WatchState struct {
 type Watcher struct {
 	Policy  Policy
 	Monitor Monitor
+	// Node is the protocol node of the top the watcher watches; empty
+	// means daemon.NodeProtocol, the top's node in a daemon that has
+	// not switched (docs/shared-lun-snapshots.md 5.2).
+	Node string
 	// LVSize returns the current size of the LV, from the device
 	// (BLKGETSIZE64), without an LVM call.
 	LVSize func() (int64, error)
@@ -110,9 +117,11 @@ type Watcher struct {
 // Seed sets the state the watcher starts from: what the supervisor
 // recorded, and allocated, the allocation the satellite last reported,
 // which is all that is left after a reboot (7.4).
-func (w *Watcher) Seed(state WatchState, allocated int64) {
+func (w *Watcher) Seed(seed *WatchState, allocated int64) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+
+	state := *seed
 
 	state.Highest = max(state.Highest, allocated)
 	if state.Last.At.IsZero() {
@@ -181,7 +190,7 @@ func (w *Watcher) Run(ctx context.Context, events <-chan qmp.Event) error {
 				return nil
 			}
 
-			seen = thresholdHighest(ev)
+			seen = thresholdHighest(ev, w.node())
 			if seen < 0 {
 				continue
 			}
@@ -234,7 +243,7 @@ func (w *Watcher) Observe(ctx context.Context, seen int64) error {
 	now := Sample{Highest: max(w.state.Highest, seen), At: w.now()}
 
 	for i := range stats {
-		if stats[i].NodeName == daemon.NodeProtocol {
+		if stats[i].NodeName == w.node() {
 			now.Highest = max(now.Highest, stats[i].Stats.WrHighestOffset)
 		}
 	}
@@ -249,7 +258,7 @@ func (w *Watcher) Observe(ctx context.Context, seen int64) error {
 	if hold != w.state.Suspended {
 		err = w.Suspend(ctx, hold)
 		if err != nil {
-			return w.save(before, errors.Wrap(err, "qsd: suspend for growth"))
+			return w.save(&before, errors.Wrap(err, "qsd: suspend for growth"))
 		}
 
 		w.state.Suspended = hold
@@ -262,7 +271,7 @@ func (w *Watcher) Observe(ctx context.Context, seen int64) error {
 		}
 	}
 
-	return w.save(before, w.arm(qctx, now.Highest, size))
+	return w.save(&before, w.arm(qctx, now.Highest, size))
 }
 
 // answered records whether the daemon answered a QMP call of the
@@ -332,7 +341,7 @@ func (w *Watcher) arm(ctx context.Context, highest, size int64) error {
 		return nil
 	}
 
-	err := w.Monitor.SetWriteThreshold(ctx, daemon.NodeProtocol, threshold)
+	err := w.Monitor.SetWriteThreshold(ctx, w.node(), threshold)
 	if err != nil {
 		// Its deadline is QMPTimeout's: the watcher's own end cancels.
 		if errors.Is(err, context.DeadlineExceeded) && w.silentSince.IsZero() {
@@ -349,8 +358,8 @@ func (w *Watcher) arm(ctx context.Context, highest, size int64) error {
 
 // save persists the state when it changed; called with mu held. The
 // error of the observation, if any, wins.
-func (w *Watcher) save(before WatchState, err error) error {
-	if w.state != before && w.Save != nil {
+func (w *Watcher) save(before *WatchState, err error) error {
+	if w.state != *before && w.Save != nil {
 		saveErr := w.Save(w.state)
 		if err == nil && saveErr != nil {
 			err = errors.Wrap(saveErr, "qsd: record the watch state")
@@ -376,13 +385,22 @@ func orDefault(d, def time.Duration) time.Duration {
 	return def
 }
 
-func thresholdHighest(ev qmp.Event) int64 {
+// node is the protocol node the watcher watches.
+func (w *Watcher) node() string {
+	if w.Node != "" {
+		return w.Node
+	}
+
+	return daemon.NodeProtocol
+}
+
+func thresholdHighest(ev qmp.Event, node string) int64 {
 	if ev.Name != qmp.EventBlockWriteThreshold {
 		return -1
 	}
 
 	var data qmp.WriteThresholdEvent
-	if json.Unmarshal(ev.Data, &data) != nil || data.NodeName != daemon.NodeProtocol {
+	if json.Unmarshal(ev.Data, &data) != nil || data.NodeName != node {
 		return -1
 	}
 

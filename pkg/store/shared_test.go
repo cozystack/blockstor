@@ -297,3 +297,49 @@ func TestForgetSharedNodeLeavesSpacesWithReservations(t *testing.T) {
 		t.Fatalf("the verified fence was not written: %+v", got.Spec.Attach)
 	}
 }
+
+// docs/shared-lun-snapshots.md S9: the write that grants a writer under a
+// new epoch clears a pristine top; a write without a writer or without a
+// new epoch leaves it.
+func TestApplyAttachClearsPristineOnGrant(t *testing.T) {
+	t.Parallel()
+
+	vol := sharedVolume("pvc-1", 0)
+	vol.Spec.Format = crdv1alpha1.SharedVolumeFormatQcow2
+	vol.Spec.Attach = crdv1alpha1.SharedVolumeAttach{Epoch: 1}
+	vol.Spec.Top = &crdv1alpha1.SharedVolumeTop{ID: "0000000b", LVName: "bsl_0000000b", PhysicalSizeKib: 1, Pristine: true}
+
+	for name, tc := range map[string]struct {
+		next     crdv1alpha1.SharedVolumeAttach
+		pristine bool
+	}{
+		"a writer":  {next: crdv1alpha1.SharedVolumeAttach{Epoch: 2, Nodes: []string{"node-a"}, WriterNode: "node-a"}},
+		"no writer": {next: crdv1alpha1.SharedVolumeAttach{Epoch: 2, Nodes: []string{"node-a"}}, pristine: true},
+	} {
+		got, err := store.ApplyAttach(vol, &tc.next)
+		if err != nil {
+			t.Errorf("%s: %v", name, err)
+
+			continue
+		}
+
+		if got.Spec.Top.Pristine != tc.pristine {
+			t.Errorf("%s: pristine %v, want %v", name, got.Spec.Top.Pristine, tc.pristine)
+		}
+	}
+
+	if !vol.Spec.Top.Pristine {
+		t.Fatal("ApplyAttach changed its argument")
+	}
+
+	// A write at the same epoch, to a volume whose writer is set, leaves
+	// the flag: changing it there would break the epoch rule.
+	held := vol.DeepCopy()
+	held.Spec.Attach = crdv1alpha1.SharedVolumeAttach{Epoch: 2, Nodes: []string{"node-a"}, WriterNode: "node-a"}
+	same := held.Spec.Attach
+
+	got, err := store.ApplyAttach(held, &same)
+	if err != nil || !got.Spec.Top.Pristine {
+		t.Fatalf("same epoch: %v, pristine %v", err, got.Spec.Top.Pristine)
+	}
+}

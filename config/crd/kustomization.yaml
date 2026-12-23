@@ -10,6 +10,7 @@ resources:
 - bases/blockstor.org_snapshots.yaml
 - bases/blockstor.org_sharedspaces.yaml
 - bases/blockstor.org_sharedvolumes.yaml
+- bases/blockstor.org_sharedlayers.yaml
 # +kubebuilder:scaffold:crdkustomizeresource
 
 patches:

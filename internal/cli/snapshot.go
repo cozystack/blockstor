@@ -29,6 +29,7 @@ import (
 
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/drbd"
+	"github.com/cozystack/blockstor/pkg/sharedlun/take"
 	"github.com/cozystack/blockstor/pkg/store"
 	"github.com/cozystack/blockstor/pkg/validate"
 
@@ -79,36 +80,27 @@ func snapshotCreateMultiple(ctx context.Context, run *runContext) error {
 	// written. A group whose members are fewer than its declared
 	// GroupSize is one the controller waits on forever, since it opens
 	// the suspend-io barrier only once the whole group has landed.
-	for _, pair := range pairs {
-		_, err = run.Store.ResourceDefinitions().Get(ctx, pair.resource)
-		if err != nil {
-			return fmt.Errorf("get resource definition %s: %w", pair.resource, err)
-		}
-
-		err = refuseSharedSnapshot(ctx, run, pair.resource)
-		if err != nil {
-			return err
-		}
+	spaces, err := batchSpaces(ctx, run, pairs)
+	if err != nil {
+		return err
 	}
 
-	groupID := uuid.NewString()
-	created := make([]snapshotPair, 0, len(pairs))
+	snaps, err := batchSnapshots(ctx, run, pairs, spaces)
+	if err != nil {
+		return err
+	}
 
-	for _, pair := range pairs {
-		snap := &apiv1.Snapshot{
-			ResourceName: pair.resource,
-			Name:         pair.snapshot,
-			Nodes:        run.Flags.Nodes,
-			GroupID:      groupID,
-			GroupSize:    int32(len(pairs)), //nolint:gosec // bounded by the argument count
-		}
+	// The shared entries are written last: the controller starts the take
+	// of a shared snapshot once its batch is whole, and a rollback of a
+	// failed write of another entry would delete it under a live take.
+	slices.SortStableFunc(snaps, func(a, b apiv1.Snapshot) int {
+		return boolOrder(a.SharedSpaceID != "", b.SharedSpaceID != "")
+	})
 
-		err = hydrateSnapshot(ctx, run, snap)
-		if err != nil {
-			rollbackSnapshots(ctx, run, created)
+	created := make([]snapshotPair, 0, len(snaps))
 
-			return err
-		}
+	for i := range snaps {
+		snap := &snaps[i]
 
 		err = run.Store.Snapshots().Create(ctx, snap)
 		if err != nil {
@@ -120,10 +112,120 @@ func snapshotCreateMultiple(ctx context.Context, run *runContext) error {
 			return fmt.Errorf("create snapshot %s of %s: %w", snap.Name, snap.ResourceName, err)
 		}
 
-		created = append(created, pair)
+		created = append(created, snapshotPair{resource: snap.ResourceName, snapshot: snap.Name})
 	}
 
-	return nil
+	var shared []snapshotPair
+
+	for i := range snaps {
+		if snaps[i].SharedSpaceID != "" {
+			shared = append(shared, snapshotPair{resource: snaps[i].ResourceName, snapshot: snaps[i].Name})
+		}
+	}
+
+	if len(shared) == 0 {
+		return nil
+	}
+
+	// The batch is answered once its shared takes end, as the REST door
+	// answers it: a refusal leaves no snapshot of the batch.
+	takes, err := awaitSharedTakes(ctx, run, shared)
+	if err != nil {
+		return err
+	}
+
+	return sharedTakesOutcome(ctx, run, takes, created, "")
+}
+
+// boolOrder orders false before true.
+func boolOrder(a, b bool) int {
+	switch {
+	case a == b:
+		return 0
+	case a:
+		return 1
+	default:
+		return -1
+	}
+}
+
+// batchSpaces checks every definition of a batch and returns the shared
+// space of each in a qcow2 shared pool by definition name, refusing a
+// batch with a running qcow2 volume beside entries of other pools.
+func batchSpaces(ctx context.Context, run *runContext, pairs []snapshotPair) (map[string]string, error) {
+	spaces := map[string]string{}
+
+	var sharedRDs []string
+
+	for _, pair := range pairs {
+		_, err := run.Store.ResourceDefinitions().Get(ctx, pair.resource)
+		if err != nil {
+			return nil, fmt.Errorf("get resource definition %s: %w", pair.resource, err)
+		}
+
+		space, err := sharedSnapshotSpace(ctx, run, pair.resource)
+		if err != nil {
+			return nil, err
+		}
+
+		if space != "" {
+			spaces[pair.resource] = space
+			sharedRDs = append(sharedRDs, pair.resource)
+		}
+	}
+
+	err := refuseMixedBatch(ctx, run, sharedRDs, len(sharedRDs) < len(pairs))
+	if err != nil {
+		return nil, err
+	}
+
+	return spaces, nil
+}
+
+// batchSnapshots builds the snapshots of a batch without writing any.
+// Every entry outside a qcow2 shared pool is stamped with one group id so
+// the controller opens a single suspend-io barrier across them; the
+// shared entries are layers on the LUN, taken outside it, and record the
+// batch among themselves when there are several (S46).
+func batchSnapshots(
+	ctx context.Context, run *runContext, pairs []snapshotPair, spaces map[string]string,
+) ([]apiv1.Snapshot, error) {
+	groupID := uuid.NewString()
+	groupSize := int32(len(pairs) - len(spaces)) //nolint:gosec // bounded by the argument count
+	snaps := make([]apiv1.Snapshot, 0, len(pairs))
+
+	for _, pair := range pairs {
+		snap := apiv1.Snapshot{
+			ResourceName: pair.resource,
+			Name:         pair.snapshot,
+			Nodes:        run.Flags.Nodes,
+			GroupID:      groupID,
+			GroupSize:    groupSize,
+		}
+
+		err := hydrateSnapshot(ctx, run, &snap)
+		if err != nil {
+			return nil, err
+		}
+
+		if space := spaces[pair.resource]; space != "" {
+			store.PrepareSharedSnapshot(&snap, space)
+		}
+
+		snaps = append(snaps, snap)
+	}
+
+	if len(spaces) > 0 && len(run.Flags.Nodes) > 0 {
+		fmt.Fprintln(run.Err, "the node list was ignored for the snapshots of a shared pool: "+
+			"each is one copy on the LUN, listed on every node of its shared space that is not fenced")
+	}
+
+	// Under an id of their own: a batch sharing the suspend group's id is
+	// what a kubectl group mixing pools looks like, which the controller
+	// fails (S47).
+	store.SetSharedBatch(snaps, uuid.NewString())
+
+	return snaps, nil
 }
 
 // rollbackSnapshots removes the members of a batch that did land, so a
@@ -304,13 +406,21 @@ func readRestoreArgs(run *runContext) (restoreArgs, error) {
 
 // snapshotRestoreResource implements `snapshot resource restore` and
 // its resource-definition spelling: a NEW definition is materialised
-// from the snapshot, its volumes hydrated, and replicas stamped.
+// from the snapshot, its volumes hydrated, and replicas stamped. The
+// volumes from a shared snapshot declare their restore, and the
+// controller restores their shared volumes before any replica is placed
+// (S47).
 func snapshotRestoreResource(ctx context.Context, run *runContext) error {
 	args, err := readRestoreArgs(run)
 	if err != nil {
 		return err
 	}
 
+	return restoreResource(ctx, run, args)
+}
+
+// restoreResource restores args from its snapshot.
+func restoreResource(ctx context.Context, run *runContext, args restoreArgs) error {
 	// A definition already under the name is judged before anything about
 	// the source is read or planned: a finished restore is left alone even
 	// once the source or its snapshot is gone.
@@ -577,7 +687,18 @@ func readRestoreSource(ctx context.Context, run *runContext, args restoreArgs) (
 		return src, snap, fmt.Errorf("get snapshot %s of %s: %w", args.fromSnapshot, args.fromResource, err)
 	}
 
-	return src, snap, nil
+	// A shared snapshot is restorable on the nodes of its space, computed
+	// when read (S12).
+	if snap.SharedSpaceID == "" {
+		return src, snap, nil
+	}
+
+	err = refuseLostSpace(ctx, run, snap.SharedSpaceID, "restore of "+snap.Name+" onto "+args.toResource)
+	if err == nil {
+		err = showSharedNodes(ctx, run, &snap)
+	}
+
+	return src, snap, err
 }
 
 // sayAlreadyRestored reports a re-run over a finished restore. Said out loud:
@@ -736,6 +857,7 @@ func hydrateMissingVolumes(ctx context.Context, run *runContext, rdName string, 
 		err := run.Store.VolumeDefinitions().Create(ctx, rdName, &apiv1.VolumeDefinition{
 			VolumeNumber: svd.VolumeNumber,
 			SizeKib:      svd.SizeKib,
+			Props:        take.MarkRestore(nil, snap),
 		})
 		if errors.Is(err, store.ErrAlreadyExists) {
 			err = volumeAlreadyRestored(ctx, run, rdName, svd)
@@ -746,7 +868,7 @@ func hydrateMissingVolumes(ctx context.Context, run *runContext, rdName string, 
 		}
 	}
 
-	return nil
+	return awaitSharedRestore(ctx, run, rdName, snap)
 }
 
 // errVolumeGoneOnReadBack reports a volume the create said exists and the
@@ -1081,6 +1203,7 @@ func hydrateVolumes(ctx context.Context, run *runContext, rdName string, snap *a
 		err := run.Store.VolumeDefinitions().Create(ctx, rdName, &apiv1.VolumeDefinition{
 			VolumeNumber: svd.VolumeNumber,
 			SizeKib:      svd.SizeKib,
+			Props:        take.MarkRestore(nil, snap),
 		})
 		if err != nil {
 			// This variant restores onto a definition it does not own,
@@ -1104,7 +1227,14 @@ func hydrateVolumes(ctx context.Context, run *runContext, rdName string, snap *a
 		added = append(added, svd.VolumeNumber)
 	}
 
-	return nil
+	// The controller restores the shared volumes they declare, or refuses
+	// and takes back the ones it made; the volumes are taken back then.
+	err := awaitSharedRestore(ctx, run, rdName, snap)
+	if err != nil {
+		unwindVolumes(ctx, run, rdName, added)
+	}
+
+	return err
 }
 
 // unwindVolumes removes the volumes a failed restore had already

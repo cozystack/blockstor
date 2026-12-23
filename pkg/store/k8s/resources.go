@@ -1433,6 +1433,43 @@ func (s *resources) dropConnectionProps(ctx context.Context, rdName, node string
 	return nil
 }
 
+// sharedCutFromStatus mirrors a report's cut.
+func sharedCutFromStatus(in *crdv1alpha1.ResourceSharedCut) *apiv1.SharedCut {
+	if in == nil {
+		return nil
+	}
+
+	return &apiv1.SharedCut{ID: in.ID, Result: string(in.Result), Message: in.Message}
+}
+
+// sharedLayersFromStatus mirrors a report's layers.
+func sharedLayersFromStatus(in []crdv1alpha1.ResourceSharedLayerStatus) []apiv1.SharedLayerReport {
+	if len(in) == 0 {
+		return nil
+	}
+
+	out := make([]apiv1.SharedLayerReport, 0, len(in))
+	for _, l := range in {
+		out = append(out, apiv1.SharedLayerReport{
+			ID: l.ID, RequestedPhysicalSizeKib: l.RequestedPhysicalSizeKib, AllocatedKib: l.AllocatedKib,
+			RefreshedSizeKib: l.RefreshedSizeKib,
+		})
+	}
+
+	return out
+}
+
+// sharedMergeFromStatus mirrors a report's merge job.
+func sharedMergeFromStatus(in *crdv1alpha1.ResourceSharedMerge) *apiv1.SharedMerge {
+	if in == nil {
+		return nil
+	}
+
+	return &apiv1.SharedMerge{
+		Kind: string(in.Kind), Layer: in.Layer, Into: in.Into, State: string(in.State), Message: in.Message,
+	}
+}
+
 // sharedFromStatus mirrors Status.Shared for the attach gate.
 func sharedFromStatus(in []crdv1alpha1.ResourceSharedStatus) []apiv1.SharedAttachment {
 	if len(in) == 0 {
@@ -1448,7 +1485,8 @@ func sharedFromStatus(in []crdv1alpha1.ResourceSharedStatus) []apiv1.SharedAttac
 			ReleasedEpoch: st.ReleasedEpoch, ImageOpenEpoch: st.ImageOpenEpoch,
 			ForwardStoppedEpoch: st.ForwardStoppedEpoch, RefreshedSizeKib: st.RefreshedSizeKib,
 			RequestedPhysicalSizeKib: st.RequestedPhysicalSizeKib, ForwardEndpoint: st.ForwardEndpoint,
-			Waiting: st.Waiting, Holder: string(st.Holder),
+			Waiting: st.Waiting, Holder: string(st.Holder), TopID: st.TopID, Cut: sharedCutFromStatus(st.Cut),
+			Layers: sharedLayersFromStatus(st.Layers), Merge: sharedMergeFromStatus(st.Merge),
 		})
 	}
 

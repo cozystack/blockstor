@@ -186,6 +186,16 @@ func (c *Client) Format(ctx context.Context, path string, virtualBytes int64) er
 	return c.call(ctx, http.MethodPost, "/v1/images", server.Image{Path: path, VirtualBytes: virtualBytes}, nil)
 }
 
+// Allocation is how many bytes of the image's virtual range the image
+// at path allocates itself, data and zero clusters alike.
+func (c *Client) Allocation(ctx context.Context, path string) (int64, error) {
+	var out server.Allocated
+
+	err := c.call(ctx, http.MethodPost, "/v1/images/allocation", server.Image{Path: path}, &out)
+
+	return out.Bytes, err
+}
+
 func (c *Client) call(ctx context.Context, method, path string, body, out any) error {
 	var reader io.Reader
 

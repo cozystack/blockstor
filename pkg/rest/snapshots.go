@@ -161,6 +161,13 @@ func (s *Server) handleSnapshotsView(w http.ResponseWriter, r *http.Request) {
 	// Bug 115's RD-side redaction at the REST boundary.
 	redactSnapshotsInPlace(snaps)
 
+	err = s.showSharedSnapshotNodes(r.Context(), snaps)
+	if err != nil {
+		writeStoreError(w, err)
+
+		return
+	}
+
 	// Bug-hunt v0.1.3 Finding 2: strip controller-internal annotations
 	// from every snapshot. The reconcilers stamp the same
 	// `blockstor.org/*` + `bug<N>.blockstor.org/*` keys on
@@ -257,6 +264,13 @@ func (s *Server) handleSnapshotList(w http.ResponseWriter, r *http.Request) {
 	// all carry the canary on the wire without this sweep.
 	redactSnapshotsInPlace(snaps)
 
+	err = s.showSharedSnapshotNodes(r.Context(), snaps)
+	if err != nil {
+		writeStoreError(w, err)
+
+		return
+	}
+
 	// Bug-hunt v0.1.3 Finding 2: strip controller-internal annotations
 	// — mirrors the cluster-wide view path.
 	stripInternalAnnotationsFromSnapshots(snaps)
@@ -288,6 +302,13 @@ func (s *Server) handleSnapshotGet(w http.ResponseWriter, r *http.Request) {
 	// this response — the store cache stays un-redacted for the
 	// satellite-side LUKS reads which need the real value.
 	redactSnapshotsInPlace(single)
+
+	err = s.showSharedSnapshotNodes(r.Context(), single)
+	if err != nil {
+		writeStoreError(w, err)
+
+		return
+	}
 
 	// Bug-hunt v0.1.3 Finding 2: strip controller-internal annotations
 	// on the single-snapshot wire shape — mirrors the bulk paths.
@@ -325,12 +346,22 @@ func (s *Server) handleSnapshotCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	asked := len(snap.Nodes) > 0
 	snap.ResourceName = rd
 
 	err := s.hydrateSnapshotFromRD(r.Context(), &snap, rd)
 	if err != nil {
 		writeStoreError(w, err)
 
+		return
+	}
+
+	// A snapshot of a definition in a shared qcow2 pool is a layer on the
+	// LUN, taken by the controller alone: no node is suspended or takes a
+	// copy, so the per-node checks below do not apply
+	// (docs/shared-lun-snapshots.md 13.1, S32).
+	space, notes, ok := s.sharedSnapshotTarget(w, r, rd, &snap, asked)
+	if !ok {
 		return
 	}
 
@@ -341,7 +372,7 @@ func (s *Server) handleSnapshotCreate(w http.ResponseWriter, r *http.Request) {
 	// ack the suspend or take the snapshot) is exactly the indefinite-
 	// freeze outage this work closes — so refuse up front rather than
 	// freeze the others.
-	if !s.refuseSnapshotOnOfflineTargets(w, r, snap.Nodes) {
+	if space == "" && !s.refuseSnapshotOnOfflineTargets(w, r, snap.Nodes) {
 		return
 	}
 
@@ -354,7 +385,7 @@ func (s *Server) handleSnapshotCreate(w http.ResponseWriter, r *http.Request) {
 	// provider would actually `lvcreate --snapshot` a 25%ORIGIN COW
 	// overlay that silently invalidates on overflow (Bug 245 footgun),
 	// so we refuse at the API edge BEFORE any Store mutation.
-	if !s.refuseSnapshotOnNonSnapshotPool(w, r, rd, snap.Nodes) {
+	if space == "" && !s.refuseSnapshotOnNonSnapshotPool(w, r, rd, snap.Nodes) {
 		return
 	}
 
@@ -422,21 +453,36 @@ func (s *Server) handleSnapshotCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.answerSnapshotCreate(w, r, rd, snap.Name)
+	s.answerSnapshotCreate(w, r, rd, snap.Name, snap.UUID, notes...)
 }
 
 // answerSnapshotCreate answers a single snapshot create once the
 // snapshot reads back from this server's cache and its take is over:
 // the same answer point as the multi create, and LINSTOR's.
-func (s *Server) answerSnapshotCreate(w http.ResponseWriter, r *http.Request, rd, name string) {
+//
+// notes follow the answer's first entry.
+func (s *Server) answerSnapshotCreate(
+	w http.ResponseWriter, r *http.Request, rd, name, uid string, notes ...apiv1.APICallRc,
+) {
 	s.waitForSnapshotCreateVisible(r.Context(), rd, name)
 
 	refs := []snapshotRef{{rd: rd, name: name}}
+	outcomes := s.waitSnapshotsSettled(r.Context(), refs)
 
-	writeSnapshotCreateAnswer(w, []apiv1.APICallRc{{
+	// A shared snapshot the controller refused before its take's first
+	// write is answered as the door answered its own check, and leaves
+	// nothing (S47).
+	if refusal, ok := sharedRefusal(refs, outcomes); ok {
+		s.dropRefused(r.Context(), []writtenSnapshot{{refs[0], store.SnapshotOwner{UID: uid}}})
+		answerSharedRefusal(w, rd, "snapshot of resource definition '"+rd+"'", refusal)
+
+		return
+	}
+
+	writeSnapshotCreateAnswer(w, append([]apiv1.APICallRc{{
 		RetCode: maskInfo,
 		Message: "snapshot created: " + name,
-	}}, takeFailureRcs(refs, s.waitSnapshotsSettled(r.Context(), refs)))
+	}}, notes...), takeFailureRcs(refs, outcomes))
 }
 
 // writeSnapshotExistsConflict emits the Bug-hunt 2026-05-30 Finding 4
@@ -674,30 +720,7 @@ func paginateSnapshots(r *http.Request, in []apiv1.Snapshot) []apiv1.Snapshot {
 // slot so the upstream `linstor s l` CLI renders the per-node
 // volume_number column without an empty list.
 func makeSnapshotPerNode(name string, nodes []string, vds []apiv1.SnapshotVolumeDef) []apiv1.SnapshotPerNode {
-	out := make([]apiv1.SnapshotPerNode, 0, len(nodes))
-
-	vols := make([]apiv1.SnapshotVolume, 0, len(vds))
-	for i := range vds {
-		vols = append(vols, apiv1.SnapshotVolume{VolumeNumber: vds[i].VolumeNumber})
-	}
-
-	for _, node := range nodes {
-		entry := apiv1.SnapshotPerNode{
-			SnapshotName: name,
-			NodeName:     node,
-		}
-
-		if len(vols) > 0 {
-			// Defensive copy — per-node entries must not share the
-			// same backing array (a future per-node `State` mutation
-			// would race across SnapshotPerNode siblings otherwise).
-			entry.SnapshotVolumes = append([]apiv1.SnapshotVolume(nil), vols...)
-		}
-
-		out = append(out, entry)
-	}
-
-	return out
+	return store.SnapshotPerNode(name, nodes, vds)
 }
 
 // hydrateSnapshotFromRD fills in the per-snapshot fields the
@@ -1116,11 +1139,7 @@ func (s *Server) handleSnapshotDelete(w http.ResponseWriter, r *http.Request) {
 	rd := r.PathValue("rd")
 	snapName := r.PathValue("snap")
 
-	if nodes := multiValueQuery(r, "nodes"); len(nodes) > 0 {
-		writeError(w, http.StatusNotImplemented,
-			"deleting snapshot '"+snapName+"' of '"+rd+"' on some nodes only is not supported: "+
-				"leave out the node list to delete it everywhere")
-
+	if nodes := multiValueQuery(r, "nodes"); len(nodes) > 0 && !s.snapshotDeleteCoversEveryNode(w, r, rd, snapName, nodes) {
 		return
 	}
 

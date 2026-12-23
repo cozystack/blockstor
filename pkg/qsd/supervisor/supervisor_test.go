@@ -46,6 +46,8 @@ type rig struct {
 	daemonStall, qmpTimeout time.Duration
 	// retry overrides the retry period of the actors.
 	retry time.Duration
+	// cutHold is the supervisor's CutHold.
+	cutHold time.Duration
 	// handoverWait is the HandoverWait of the pods of bootPod.
 	handoverWait time.Duration
 	// log, when set, is the supervisor's Log.
@@ -103,6 +105,8 @@ func (r *rig) boot() {
 	if r.retry != 0 {
 		sup.Retry = r.retry
 	}
+
+	sup.CutHold, sup.CutPoll = r.cutHold, tick
 	r.sup = sup
 
 	// The actors are gone before the state directory is removed.

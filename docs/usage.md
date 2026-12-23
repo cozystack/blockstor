@@ -291,7 +291,7 @@ A bound PVC plus an `UpToDate` resource in `linstor resource list` confirms the 
 
 A shared-LUN pool is one LVM volume group on a block device that several nodes see at once: a SAN LUN, or a cloud volume attached to several instances. There is one copy of the data, no DRBD, and a volume can be attached on any node of the pool. This is what KubeVirt VM disks on a SAN need: an RWX block volume that live-migrates between nodes. The design, with the reasons behind every rule below, is [`shared-lun.md`](shared-lun.md).
 
-Volumes of a `SHARED_LVM` pool are thick (raw LVs). Thin volumes are qcow2 images in a `SHARED_LVM_QCOW2` pool over the same volume group ([`shared-lun-qcow2.md`](shared-lun-qcow2.md)). Snapshots, clones, LUKS and DRBD on a shared pool are not available.
+Volumes of a `SHARED_LVM` pool are thick (raw LVs). Thin volumes are qcow2 images in a `SHARED_LVM_QCOW2` pool over the same volume group ([`shared-lun-qcow2.md`](shared-lun-qcow2.md)); they have snapshots, restores and clones ([below](#snapshots-restores-and-clones), [`shared-lun-snapshots.md`](shared-lun-snapshots.md)). A raw `SHARED_LVM` pool has no snapshots and no clones, as a local thick LVM pool. LUKS and DRBD on a shared pool are not available.
 
 ### Requirements
 
@@ -381,6 +381,54 @@ A volume has one row per node that has attached it at some point. Rows of nodes 
 - Resize waits until every node with the volume attached has refreshed its mapping.
 - The LV is removed when the resource definition is deleted, on a truncate (linstor-csi's DeleteVolume), or when the last replica is deleted with `linstor resource delete`. Deleting one of several replicas, `node lost` and eviction never remove it.
 - Deleting the last pool of a space (`linstor storage-pool delete <node> san` on every node) ends the space, as in LINSTOR: the volume group on the LUN is left as it is, and blockstor removes only what it made for the space, that is each node's reservation key, the reservation, the coordinator Lease, the metadata copies under `/var/lib/blockstor/shared/<space>/` and the node property. The delete of the last pool is refused while a volume of the space is left. A node that is offline is waited for up to 10 minutes; what it keeps is then named in a Warning Event `TeardownLeftBehind` on the SharedSpace, and its copies are removed when it comes back. `kubectl delete sharedspace` of a space that still has pools is held until the last pool is gone. The same volume group can be registered again afterwards with `blockstor storage-pool create shared-lvm`, under the old space id or a new one.
+
+### Snapshots, restores and clones
+
+On a `SHARED_LVM_QCOW2` pool a snapshot is an external qcow2 snapshot: the volume's image is frozen as a layer, one small LV on the LUN, and the volume goes on writing into a new top. It is taken while the volume is attached and written, by the daemon of the node that has the image open, and costs the same whatever the size of the volume. Every door takes it the same way: `linstor snapshot create`, the native CLI, a `Snapshot` object applied with `kubectl`, CSI `CreateSnapshot` (a `VolumeSnapshot`) and KubeVirt `VirtualMachineSnapshot`. For CSI the cluster needs a VolumeSnapshotClass for `linstor.csi.linbit.com` with no parameters.
+
+```sh
+blockstor snapshot create pvc-1 snap1
+blockstor snapshot resource restore --from-resource pvc-1 --from-snapshot snap1 --to-resource pvc-2
+blockstor resource-definition clone pvc-1 pvc-3
+blockstor snapshot create-multiple snap2 pvc-1 pvc-4    # one cut of both volumes
+```
+
+- A restore or a clone is a new volume at once, with no copy of data: it reads through the snapshot's layers and writes into its own top. It can be attached on any node of the space. The definition shows the condition `SharedVolumesRestored` once its volumes exist. CSI `CreateVolume` from a snapshot or from a volume, KubeVirt `VirtualMachineRestore` and `VirtualMachineClone`, and CDI's `snapshot` and `csi-clone` strategies use the same path.
+- The native `snapshot resource restore` places a replica on every node of the snapshot. Through the `linstor` client a restore follows LINSTOR's steps (`resource-definition create --layer-list storage`, `snapshot volume-definition restore`, `snapshot resource restore`) and places no replica until `resource create`.
+- Snapshots and volumes are deleted independently, in any order. A layer that something still needs stays on the LUN until nothing does; a running volume merges the layers it no longer needs online.
+- A volume whose chain is deeper than eight layers carries the condition `ChainDeep` on its `SharedVolume` and shows in `blockstor_shared_volume_chain_depth`; nothing is flattened automatically. A rollback in place is not served.
+- A snapshot is refused with `FAIL_IN_USE` while the volume is attached on two nodes (a live migration) or another change of its chain is pending; retry later. A volume whose chain is full (64 entries) and whose every layer a snapshot names is refused with `FAIL_SNAPSHOTS_NOT_SUPPORTED`: delete snapshots of it. A group snapshot of running volumes written on several nodes, and a batch that has a running qcow2 volume beside volumes of other pools, answer 501. A refused `Snapshot` object ends with the condition `SnapshotComplete=False` and the reason (`InUse`, `ChainSealed`, `GroupAcrossNodes`, `NotSupported`, `MixedBatch`).
+
+On a raw `SHARED_LVM` pool `snapshot create`, `resource-definition clone` and CSI snapshots are refused with `FAIL_SNAPSHOTS_NOT_SUPPORTED`. CDI therefore clones a raw StorageClass only with its host-assisted copy. Once a VolumeSnapshotClass for linstor-csi exists, CDI picks the `snapshot` strategy for every linstor-csi class, which fails on a raw pool, as `csi-clone` does, and the PVC stays `Pending` with the refusal in its events. Set the copy strategy on the raw class, on its StorageProfile:
+
+```sh
+kubectl patch storageprofile blockstor-shared --type merge -p '{"spec":{"cloneStrategy":"copy"}}'
+```
+
+or on the StorageClass, with the annotation `cdi.kubevirt.io/clone-strategy: copy`.
+
+## Declaring a pool's storage lost
+
+When the storage behind a pool is gone for good, its replicas cannot be deleted, because the satellite waits for the storage to answer. Examples: a failed disk with its VG, a destroyed zpool, a LUN that was deleted on the array. `blockstor storage-pool lost` declares it lost (`docs/storage-pool-lost.md`):
+
+```sh
+blockstor storage-pool lost worker-1 data     # or: blockstor sp lost worker-1 data
+```
+
+The call checks first and refuses in these cases:
+
+- the node is not `ONLINE`;
+- the satellite still sees the backing, or still has a device of it active;
+- for a shared pool, any online member still sees the volume group;
+- for a shared pool, a member that is not `ONLINE` and not fenced may still map a volume (set the `node.kubernetes.io/out-of-service` taint on it, or run `linstor node lost`, once it is powered off).
+
+A device left active is often a device-mapper device of a volume whose DRBD already detached from the failed disk by itself: the refusal names it, and its correction gives the node and the exact command, for example "on node worker-1 run `dmsetup remove data-pvc-1_00000`". The call never removes such a device itself, because it cannot tell one nobody uses from one a process still holds. Run the command on that node (from a debug pod with the host's `/dev`, or the node's shell); if `dmsetup` answers that the device is busy, find and stop its holder first (`dmsetup info -c`, `ls /sys/block/dm-*/holders`). Then call `sp lost` again.
+
+When the checks pass, the call marks the pool lost, or the whole shared space with all its pools. It cannot be undone. It deletes nothing itself. Delete the replicas as usual (`linstor resource delete`, or the PVCs); they now complete without the storage. Once the pool is empty, the controller removes the pool row, and a pool of the same name can be created again. A Warning Event `StorageLost` on each pool records who called and what the satellites answered; like every blockstor Event on a cluster-scoped object it is in namespace `default`, with the REST server that took the call as its reporter, `blockstor-apiserver` or `blockstor-controller` (`kubectl get events -n default --field-selector reason=StorageLost`).
+
+The client reaches the REST apiserver with a port-forward from your kubeconfig, or through `--controllers` with the client-certificate flags.
+
+`spec.lost` is admitted only from the apiserver's service account. The `ValidatingAdmissionPolicy` `blockstor-storage-lost` enforces that. Deleting that policy lets anyone with `update` on the pools set the field by hand and skip every check above.
 
 ## Cleanup
 

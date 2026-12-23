@@ -79,6 +79,7 @@ linters:
           - LVUUID
           - KeyID
           - DeleteID
+          - TopID
     dupl:
       threshold: 100
     goconst:

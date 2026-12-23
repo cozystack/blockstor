@@ -111,7 +111,7 @@ func DeleteSnapshot(ctx context.Context, st Store, srcRD, snapName string) error
 	// is written from the stored snapshot.
 	srcRD, snapName = snap.ResourceName, snap.Name
 
-	err = releaseRestoreSource(ctx, st, srcRD, snapName)
+	err = releaseRestoreSource(ctx, st, srcRD, snapName, snap.SharedSpaceID != "")
 	if err != nil {
 		return keepSnapshot(ctx, st, srcRD, snapName, mark, err)
 	}
@@ -129,7 +129,11 @@ func DeleteSnapshot(ctx context.Context, st Store, srcRD, snapName string) error
 // srcRD:snapName, or refuses with ErrRestoreSourceInUse; see DeleteSnapshot.
 // The definitions are listed past the cache: one created a moment ago is
 // exactly the one a cache misses.
-func releaseRestoreSource(ctx context.Context, st Store, srcRD, snapName string) error {
+//
+// A shared snapshot's restores depend on its layer, not on the snapshot
+// (docs/shared-lun-snapshots.md S11, S22), so none of them keeps it: their
+// markers are taken off unchecked.
+func releaseRestoreSource(ctx context.Context, st Store, srcRD, snapName string, shared bool) error {
 	marker := srcRD + ":" + snapName
 
 	rds, err := st.ResourceDefinitions().ListUncached(ctx)
@@ -146,7 +150,7 @@ func releaseRestoreSource(ctx context.Context, st Store, srcRD, snapName string)
 			continue
 		}
 
-		err = releaseRestoreMarker(ctx, st, rds[i].Name, marker)
+		err = releaseRestoreMarker(ctx, st, rds[i].Name, marker, shared)
 		if err != nil {
 			return err
 		}
@@ -219,8 +223,12 @@ func deletingMarkIsLive(mark string, now time.Time) bool {
 	return now.Sub(written) < snapshotDeletingMarkTTL
 }
 
-func releaseRestoreMarker(ctx context.Context, st Store, rdName, marker string) error {
-	refusal := RestoreMarkerClearRefusal(ctx, st, rdName)
+func releaseRestoreMarker(ctx context.Context, st Store, rdName, marker string, unchecked bool) error {
+	var refusal error
+	if !unchecked {
+		refusal = RestoreMarkerClearRefusal(ctx, st, rdName)
+	}
+
 	if errors.Is(refusal, ErrRestoreUnfinished) {
 		return fmt.Errorf("%w: %q is still being restored from it (%w)", ErrRestoreSourceInUse, rdName, refusal)
 	}

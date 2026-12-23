@@ -21,6 +21,7 @@ package thin_test
 import (
 	"context"
 	"errors"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -100,6 +101,12 @@ func (p *pod) List(context.Context) ([]supervisor.Status, error) {
 	return out, p.fail
 }
 
+func (p *pod) Allocation(_ context.Context, path string) (int64, error) {
+	p.log = append(p.log, "allocation "+path)
+
+	return 3 * gib, p.fail
+}
+
 func (p *pod) held(name string) string {
 	ok, _ := p.perms.Held(name)
 	if ok {
@@ -142,6 +149,28 @@ func TestAttachGrantsThePermitFirst(t *testing.T) {
 	got := p.specs[0]
 	if got.Name != name || got.DMName != "bs-pvc-1_00000" || got.Size != 10*gib || got.Allocated != 3*gib ||
 		got.Policy != pol || got.Driver != daemon.DriverHostDevice {
+		t.Fatalf("spec %+v", got)
+	}
+}
+
+// 8.2, S25: the merge the writer runs, the seed of its base's growth
+// and the layers' generations reach the pod.
+func TestAttachHandsOnTheMerge(t *testing.T) {
+	t.Parallel()
+
+	exp, p := setup(t)
+	merge := &supervisor.MergeSpec{Kind: supervisor.MergeCommit, Layer: "0000000a", Into: "0000000b"}
+
+	_, err := exp.Attach(t.Context(), &thin.Volume{
+		Definition: "pvc-1", Number: 0, Image: "/dev/san_a/pvc-1_00000", VirtualBytes: 10 * gib,
+		Merge: merge, MergeAllocated: gib, Generations: map[string]int64{"0000000a": 2},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got := p.specs[0]
+	if got.Merge == nil || *got.Merge != *merge || got.MergeAllocated != gib || got.Generations["0000000a"] != 2 {
 		t.Fatalf("spec %+v", got)
 	}
 }
@@ -366,6 +395,104 @@ func TestRefuseKeptArmed(t *testing.T) {
 
 	if err := exp.Refuse(t.Context(), "pvc-1", 0); err == nil || errors.Is(err, thin.ErrNotRefused) {
 		t.Fatalf("unavailable: %v", err)
+	}
+}
+
+// docs/storage-pool-lost.md 4.2: Purge kills the volume without its
+// permit and reports the record the pod still has, also once the
+// consumer's device is gone; without a record, nothing is left.
+func TestPurgeReportsTheRecord(t *testing.T) {
+	t.Parallel()
+
+	exp, p := setup(t)
+
+	if err := p.perms.Grant(name); err != nil {
+		t.Fatal(err)
+	}
+
+	p.status[name] = supervisor.Status{Name: name, Kind: supervisor.KindTeardown}
+
+	left, err := exp.Purge(t.Context(), "pvc-1", 0)
+	if err != nil || !left {
+		t.Fatalf("left %v, %v with the record", left, err)
+	}
+
+	if !slices.Equal(p.log, []string{"kill (no permit)"}) {
+		t.Fatalf("pod calls %v", p.log)
+	}
+
+	delete(p.status, name)
+
+	left, err = exp.Purge(t.Context(), "pvc-1", 0)
+	if err != nil || left {
+		t.Fatalf("left %v, %v without the record", left, err)
+	}
+}
+
+// 8.2, before the job: the pod reads the allocation of a frozen layer.
+func TestAllocationAsksThePod(t *testing.T) {
+	t.Parallel()
+
+	exp, p := setup(t)
+
+	got, err := exp.Allocation(t.Context(), "/dev/san_a/bsl_0000000b")
+	if err != nil || got != 3*gib || !slices.Equal(p.log, []string{"allocation /dev/san_a/bsl_0000000b"}) {
+		t.Fatalf("allocation %d, %v, log %v", got, err, p.log)
+	}
+
+	p.fail = errPodDown
+
+	if _, err := exp.Allocation(t.Context(), "/dev/san_a/bsl_0000000b"); err == nil {
+		t.Fatal("a failed read was not an error")
+	}
+}
+
+var errPodDown = errors.New("the pod is down")
+
+// C4, C5: the records name every volume and unite the layers of every
+// graph the pod recorded; the pod's failure is an error.
+func TestRecordsUniteThePodsGraphs(t *testing.T) {
+	t.Parallel()
+
+	exp, p := setup(t)
+	p.status[name] = supervisor.Status{Name: name, Recorded: []string{"/dev/san_a/bsl_0000000a", "/dev/san_a/bsl_0000000b"}}
+	p.status["Other"] = supervisor.Status{Name: "Other", Recorded: []string{"/dev/san_a/bsl_0000000d"}}
+
+	got, err := exp.Records(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	want := map[string]bool{"/dev/san_a/bsl_0000000a": true, "/dev/san_a/bsl_0000000b": true, "/dev/san_a/bsl_0000000d": true}
+	volumes := []string{name, "Other"}
+	slices.Sort(volumes)
+	slices.Sort(got.Volumes)
+
+	if !maps.Equal(got.Layers, want) || !slices.Equal(got.Volumes, volumes) {
+		t.Fatalf("records %+v", got)
+	}
+
+	// Review r4 MINOR 4: each volume's own, by the key of its name.
+	if !maps.Equal(got.Of(name), map[string]bool{"/dev/san_a/bsl_0000000a": true, "/dev/san_a/bsl_0000000b": true}) ||
+		!maps.Equal(got.Of("other"), map[string]bool{"/dev/san_a/bsl_0000000d": true}) {
+		t.Fatalf("by volume %+v", got.ByVolume)
+	}
+
+	p.fail = errDown
+
+	if _, err := exp.Records(t.Context()); !errors.Is(err, errDown) {
+		t.Fatalf("err %v", err)
+	}
+}
+
+// Review r5 MINOR 5: a Resource keeps the spelling of the definition's
+// name its client sent, the SharedVolume the one it was created with;
+// both name the same daemon.
+func TestTheDaemonsNameIgnoresTheSpelling(t *testing.T) {
+	t.Parallel()
+
+	if a, b := thin.VDUSEName("PVC-Q", 3), thin.VDUSEName("pvc-q", 3); a != b {
+		t.Fatalf("%s != %s", a, b)
 	}
 }
 

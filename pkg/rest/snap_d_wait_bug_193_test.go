@@ -90,6 +90,10 @@ func (s *stuckSnapshots) Update(ctx context.Context, snap *apiv1.Snapshot) error
 	return s.inner.Update(ctx, snap) //nolint:wrapcheck // test helper
 }
 
+func (s *stuckSnapshots) DeleteOwned(ctx context.Context, rdName, snapName string, owner store.SnapshotOwner) error {
+	return s.inner.DeleteOwned(ctx, rdName, snapName, owner) //nolint:wrapcheck // test helper
+}
+
 // Delete confirms the row exists right now (so genuinely-absent
 // snapshots still surface NotFound to the caller) but does NOT remove
 // it from the inner store synchronously. When `clearAfter` is zero
@@ -414,4 +418,10 @@ func (s *stuckSnapshots) PatchSnapshotProps(
 	ctx context.Context, rdName, snapName string, mutate func(map[string]string) error,
 ) error {
 	return s.inner.PatchSnapshotProps(ctx, rdName, snapName, mutate) //nolint:wrapcheck // test helper
+}
+
+func (s *stuckSnapshots) PatchOwnedSnapshotProps(
+	ctx context.Context, rdName, snapName string, owner store.SnapshotOwner, mutate func(map[string]string) error,
+) (string, error) {
+	return s.inner.PatchOwnedSnapshotProps(ctx, rdName, snapName, owner, mutate) //nolint:wrapcheck // test helper
 }

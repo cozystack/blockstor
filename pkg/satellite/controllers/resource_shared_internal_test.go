@@ -28,9 +28,11 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	blockstoriov1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	"github.com/cozystack/blockstor/pkg/sharedlun/attacher"
+	"github.com/cozystack/blockstor/pkg/sharedlun/member"
 	"github.com/cozystack/blockstor/pkg/sharedlun/vg"
 )
 
@@ -224,4 +226,93 @@ func TestThinPathFollowsTheQSDStateDir(t *testing.T) {
 	if att := sharedAttacher(nil, &Config{QSDStateDir: t.TempDir()}); att.Thin == nil {
 		t.Fatal("no thin path with a qsd pod")
 	}
+}
+
+// D23, review r1 MINOR 17: the reconciler's attacher and the sweep's
+// share one guard, made once before the reconcilers copy the config.
+func TestTheSweepAndTheSyncsShareTheGuard(t *testing.T) {
+	t.Parallel()
+
+	cfg := &Config{}
+	wireSharedDefaults(cfg)
+
+	copied := *cfg
+
+	sweeper, syncer := sharedAttacher(nil, cfg), sharedAttacher(nil, &copied)
+	if sweeper.Guards == nil || sweeper.Guards != syncer.Guards {
+		t.Fatalf("guards %p and %p", sweeper.Guards, syncer.Guards)
+	}
+}
+
+// skippingSweeper skips the pass of one space and sweeps the others.
+type skippingSweeper struct{ skip string }
+
+func (skippingSweeper) ReportLostLeftovers(context.Context) error { return nil }
+
+func (s skippingSweeper) Sweep(_ context.Context, spaceID string) error {
+	if spaceID == s.skip {
+		return attacher.ErrSweepSkipped
+	}
+
+	return nil
+}
+
+// D23, review r3 B1: a skipped pass leaves its space unmarked, so the
+// node does not register its key while an orphan of the space may
+// still be mapped; a pass that ran marks it.
+func TestASkippedSweepLeavesItsSpaceUnswept(t *testing.T) {
+	t.Parallel()
+
+	r, _ := sharedTestReconciler(t)
+	swept := &member.Swept{}
+
+	sweepShared(t.Context(), r.Client, skippingSweeper{skip: "san-a"}, "node-a", swept)
+
+	if swept.Done("san-a") {
+		t.Fatal("a skipped pass marked its space swept")
+	}
+
+	// Review r5: the passes in a row that did not sweep the space are
+	// counted, and a pass that ran resets the count.
+	sweepShared(t.Context(), r.Client, skippingSweeper{skip: "san-a"}, "node-a", swept)
+
+	if got := unswept(t, "san-a"); got != 2 {
+		t.Fatalf("unswept passes %v, want 2", got)
+	}
+
+	sweepShared(t.Context(), r.Client, skippingSweeper{}, "node-a", swept)
+
+	if !swept.Done("san-a") {
+		t.Fatal("a pass that ran left its space unmarked")
+	}
+
+	if got := unswept(t, "san-a"); got != 0 {
+		t.Fatalf("unswept passes %v after a sweep", got)
+	}
+}
+
+// unswept reads the unswept passes of space from the satellite's metrics.
+func unswept(t *testing.T, space string) float64 {
+	t.Helper()
+
+	families, err := metrics.Registry.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, family := range families {
+		if family.GetName() != "blockstor_shared_sweep_unswept_passes" {
+			continue
+		}
+
+		for _, metric := range family.GetMetric() {
+			for _, label := range metric.GetLabel() {
+				if label.GetName() == "space" && label.GetValue() == space {
+					return metric.GetGauge().GetValue()
+				}
+			}
+		}
+	}
+
+	return -1
 }

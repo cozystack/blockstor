@@ -239,6 +239,7 @@ func main() {
 	if err := (&controller.StoragePoolReconciler{
 		Client: mgr.GetClient(),
 		Scheme: mgr.GetScheme(),
+		Store:  st,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "storagepool")
 		os.Exit(1)
@@ -293,6 +294,7 @@ func main() {
 	if err := (&controller.SnapshotReconciler{
 		Client: mgr.GetClient(),
 		Scheme: mgr.GetScheme(),
+		Store:  st,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "snapshot")
 		os.Exit(1)
@@ -388,6 +390,44 @@ func setupSharedVolumes(mgr ctrl.Manager, st store.Store, namespace string) {
 		setupLog.Error(err, "Failed to create controller", "controller", "shared-attach")
 		os.Exit(1)
 	}
+
+	shared, ok := st.(store.SharedStore)
+	if !ok {
+		return
+	}
+
+	err = (&controller.SharedSnapshotReconciler{
+		SnapshotReconciler: controller.SnapshotReconciler{Client: mgr.GetClient(), Scheme: mgr.GetScheme(), Store: st},
+		Shared:             shared,
+	}).SetupWithManager(mgr)
+	if err != nil {
+		setupLog.Error(err, "Failed to create controller", "controller", "shared-snapshot")
+		os.Exit(1)
+	}
+
+	err = (&controller.SharedRestoreReconciler{Client: mgr.GetClient(), Store: st, Shared: shared}).SetupWithManager(mgr)
+	if err != nil {
+		setupLog.Error(err, "Failed to create controller", "controller", "shared-restore")
+		os.Exit(1)
+	}
+
+	err = (&controller.SharedLayerReconciler{Client: mgr.GetClient(), Shared: shared, Store: st}).SetupWithManager(mgr)
+	if err != nil {
+		setupLog.Error(err, "Failed to create controller", "controller", "shared-layer")
+		os.Exit(1)
+	}
+
+	err = (&controller.SharedMergeReconciler{Client: mgr.GetClient(), Shared: shared, Store: st}).SetupWithManager(mgr)
+	if err != nil {
+		setupLog.Error(err, "Failed to create controller", "controller", "shared-merge")
+		os.Exit(1)
+	}
+
+	err = (&controller.SharedSpaceLostReconciler{Client: mgr.GetClient()}).SetupWithManager(mgr)
+	if err != nil {
+		setupLog.Error(err, "Failed to create controller", "controller", "shared-space-lost")
+		os.Exit(1)
+	}
 }
 
 func resolveControllerNamespace(flagValue string) string {
@@ -473,6 +513,7 @@ func addRESTServer(mgr ctrl.Manager, st *storek8s.Store, ready *readyState, rest
 		ResourceReadyWait:  rest.DefaultResourceReadyWait,
 		ResourceDeployWait: rest.DefaultResourceDeployWait,
 		SharedProbeWait:    rest.DefaultSharedProbeWait,
+		Events:             mgr.GetEventRecorder("blockstor-controller"),
 	}); err != nil {
 		setupLog.Error(err, "Failed to register REST API server")
 		os.Exit(1)

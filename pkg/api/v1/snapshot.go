@@ -75,11 +75,32 @@ type Snapshot struct {
 	// field, so it never reaches the wire.
 	AbortReason string `json:"-"`
 
+	// AbortCode is the kind of refusal of a shared snapshot refused
+	// before its take's first write, the reason of its SnapshotComplete
+	// condition (docs/shared-lun-snapshots.md S47); a door answers it as
+	// it answered its own check. Internal.
+	AbortCode string `json:"-"`
+
 	// DeleteFailures carries the per-node errors the satellites hit
 	// deleting their copies of a deleting snapshot, so the delete call
 	// can answer with them. Internal: LINSTOR has no such field and
 	// reports the error only in the answer to the delete.
 	DeleteFailures []SnapshotDeleteFailure `json:"-"`
+
+	// SharedSpaceID is the shared space of a snapshot of a definition in
+	// a shared qcow2 pool (docs/shared-lun-snapshots.md S32): it has no
+	// per-node copies and is taken by the controller alone. Internal.
+	SharedSpaceID string `json:"-"`
+
+	// SharedLayers are the layers such a snapshot names, per volume, once
+	// it is taken. Internal.
+	SharedLayers []SnapshotSharedLayer `json:"-"`
+}
+
+// SnapshotSharedLayer is the layer a shared snapshot names for a volume.
+type SnapshotSharedLayer struct {
+	VolumeNumber int32
+	Layer        string
 }
 
 // SnapshotDeleteFailure is the error one node hit deleting its copy

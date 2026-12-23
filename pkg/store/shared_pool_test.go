@@ -78,3 +78,42 @@ func TestRegisterSharedPoolRollsBack(t *testing.T) {
 		t.Fatalf("the pool stayed without the node property: %v", err)
 	}
 }
+
+// docs/storage-pool-lost.md 4.2: a space declared lost takes no pool
+// again; a new LUN is a new space.
+func TestRegisterSharedPoolRefusesALostSpace(t *testing.T) {
+	t.Parallel()
+
+	mem := store.NewInMemory()
+	node := &apiv1.Node{Name: "node-a", ServedProviders: []string{apiv1.StoragePoolKindSharedLVM}}
+
+	err := mem.Nodes().Create(t.Context(), node)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = mem.SharedSpaces().Create(t.Context(), &crdv1alpha1.SharedSpace{
+		ObjectMeta: metav1.ObjectMeta{Name: "san-a"},
+		Spec: crdv1alpha1.SharedSpaceSpec{VGName: "san_a", Lost: &crdv1alpha1.StorageLost{
+			At: metav1.Now(), Requester: "admin", Pool: "node-b/san",
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pool := &apiv1.StoragePool{
+		NodeName: "node-a", StoragePoolName: "san", ProviderKind: apiv1.StoragePoolKindSharedLVM,
+		SharedSpaceID: "san-a", Props: map[string]string{"StorDriver/LvmVg": "san_a"},
+	}
+
+	err = store.RegisterSharedPool(t.Context(), mem, node, pool, nil)
+	if !errors.Is(err, store.ErrSharedSpaceLost) {
+		t.Fatalf("got %v", err)
+	}
+
+	_, err = mem.StoragePools().Get(t.Context(), "node-a", "san")
+	if !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("a pool of the lost space was created: %v", err)
+	}
+}

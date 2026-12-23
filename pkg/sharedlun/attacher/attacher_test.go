@@ -103,7 +103,8 @@ func newEnv(t *testing.T, cur crdv1alpha1.SharedVolumeAttach, funcs *interceptor
 	}
 
 	builder := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).
-		WithStatusSubresource(&crdv1alpha1.Resource{}, &crdv1alpha1.SharedVolume{})
+		WithStatusSubresource(&crdv1alpha1.Resource{}, &crdv1alpha1.SharedVolume{}, &crdv1alpha1.SharedSpace{},
+			&crdv1alpha1.SharedLayer{})
 	if funcs != nil {
 		builder = builder.WithInterceptorFuncs(*funcs)
 	}
@@ -147,6 +148,24 @@ func (e *env) setReport(t *testing.T, node string, report crdv1alpha1.ResourceSh
 	res.Status.Shared = []crdv1alpha1.ResourceSharedStatus{report}
 
 	err := e.cli.Status().Update(t.Context(), res)
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (e *env) setVolumeStatus(t *testing.T, mutate func(*crdv1alpha1.SharedVolumeStatus)) {
+	t.Helper()
+
+	var vol crdv1alpha1.SharedVolume
+
+	err := e.cli.Get(t.Context(), client.ObjectKey{Name: volKey}, &vol)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mutate(&vol.Status)
+
+	err = e.cli.Status().Update(t.Context(), &vol)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -433,20 +452,18 @@ func TestSyncKillsWhenFenced(t *testing.T) {
 		t.Fatalf("report %+v while the LV is still open", got)
 	}
 
-	// The next pass finds the killed LV still held: it is not released,
-	// so a replica being deleted keeps its finalizer.
-	e.setLV(func(lv *vg.LVInfo) { lv.Killed = true })
-
+	// Review r5 MINOR 1: the next pass finds the killed LV still held
+	// and does not release the replica.
 	result, err := e.sync(t)
 	if err != nil || result.Released {
-		t.Fatalf("killed and held: %+v %v", result, err)
+		t.Fatalf("the next pass with the killed LV held: %+v %v", result, err)
 	}
 
 	e.setLV(func(lv *vg.LVInfo) { lv.Open = false })
 
 	result, err = e.sync(t)
 	if err != nil || !result.Released {
-		t.Fatalf("killed and closed: %+v %v", result, err)
+		t.Fatalf("once closed: %+v %v", result, err)
 	}
 
 	if got := sharedOf(e.replica(t, self)); got.State != crdv1alpha1.ResourceSharedStateInactive || got.ReleasedEpoch != 6 {

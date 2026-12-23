@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"slices"
 
+	crdv1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/naming"
 )
@@ -249,6 +250,40 @@ func SharedReplicaCreate(replica *apiv1.Resource, pool *apiv1.StoragePool, stack
 	return nil
 }
 
+// SharedVolumesInPool refuses a replica in pool, nil when it names none,
+// of a definition whose shared volumes already exist in another space or
+// format: a restore creates them before any replica (S10), so there is
+// no sibling to compare with. A definition without shared volumes passes.
+// A live volume elsewhere is named before one being deleted: waiting for
+// the deletion would not let the replica in (review r4 MINOR 9).
+func SharedVolumesInPool(pool *apiv1.StoragePool, vols []crdv1alpha1.SharedVolume) error {
+	var deleting *crdv1alpha1.SharedVolume
+
+	for i := range vols {
+		vol := &vols[i]
+
+		switch {
+		case volumeInPool(vol, pool):
+		case vol.DeletionTimestamp != nil:
+			if deleting == nil {
+				deleting = vol
+			}
+		case pool == nil:
+			return fmt.Errorf("%w: shared volume %s is in shared space %s, the new replica names no pool",
+				ErrSharedPoolMix, vol.Name, vol.Spec.SharedSpaceID)
+		default:
+			return fmt.Errorf("%w: shared volume %s is %s in %q, the new replica %s in %q", ErrSharedPoolMix,
+				vol.Name, vol.Spec.Format, vol.Spec.SharedSpaceID, pool.ProviderKind, pool.SharedSpaceID)
+		}
+	}
+
+	if deleting != nil {
+		return deletingVolume(deleting)
+	}
+
+	return nil
+}
+
 // AutoplaceShared reports whether an autoplace with filter places into
 // shared pools. Shared pools are picked only when the filter names them,
 // by pool name or by kind (the placer skips them otherwise), so only the
@@ -256,12 +291,76 @@ func SharedReplicaCreate(replica *apiv1.Resource, pool *apiv1.StoragePool, stack
 // refused; pools of several spaces are fine, the placer keeps the
 // definition in one of them.
 func AutoplaceShared(filter *apiv1.AutoSelectFilter, pools []apiv1.StoragePool) (bool, error) {
+	shared, local := autoplacePools(filter, pools)
+
+	if len(shared) == 0 {
+		return false, nil
+	}
+
+	if len(local) > 0 {
+		return false, fmt.Errorf("%w: the filter names shared pools %v and local pools %v",
+			ErrSharedPoolMix, poolNames(shared), poolNames(local))
+	}
+
+	return true, nil
+}
+
+// AutoplaceIntoVolumes refuses an autoplace of a definition whose shared
+// volumes already exist, a restore's (S10), when no pool the filter
+// reaches can hold them: only a pool of their space and format can. The
+// placer then keeps to those pools. A definition without shared volumes
+// passes.
+func AutoplaceIntoVolumes(filter *apiv1.AutoSelectFilter, pools []apiv1.StoragePool,
+	vols []crdv1alpha1.SharedVolume,
+) error {
+	if len(vols) == 0 {
+		return nil
+	}
+
+	shared, local := autoplacePools(filter, pools)
+
+	for i := range shared {
+		if SharedVolumesInPool(&shared[i], vols) == nil {
+			return nil
+		}
+	}
+
+	for i := range vols {
+		if vols[i].DeletionTimestamp != nil {
+			return deletingVolume(&vols[i])
+		}
+	}
+
+	return fmt.Errorf("%w: shared volume %s is %s in shared space %q; the autoplace reaches pools %v of none of them",
+		ErrSharedPoolMix, vols[0].Name, vols[0].Spec.Format, vols[0].Spec.SharedSpaceID,
+		poolNames(append(shared, local...)))
+}
+
+// volumeInPool reports whether pool is of vol's space and format.
+func volumeInPool(vol *crdv1alpha1.SharedVolume, pool *apiv1.StoragePool) bool {
+	return pool != nil && vol.Spec.SharedSpaceID == pool.SharedSpaceID &&
+		(vol.Spec.Format == crdv1alpha1.SharedVolumeFormatQcow2) == (pool.ProviderKind == apiv1.StoragePoolKindSharedLVMQcow2)
+}
+
+// deletingVolume refuses a replica outside the space or format of a
+// shared volume of its definition that is being deleted: the volume
+// holds the definition there until its LV is removed (review r3
+// MINOR 6).
+func deletingVolume(vol *crdv1alpha1.SharedVolume) error {
+	return fmt.Errorf("%w: shared volume %s is being deleted from shared space %q; retry once it is gone",
+		ErrSharedPoolMix, vol.Name, vol.Spec.SharedSpaceID)
+}
+
+// autoplacePools splits the pools an autoplace with filter reaches into
+// shared and local ones. Shared pools are reached only when the filter
+// names them, by pool name or by kind (the placer skips them otherwise).
+func autoplacePools(filter *apiv1.AutoSelectFilter, pools []apiv1.StoragePool) ([]apiv1.StoragePool, []apiv1.StoragePool) {
 	named := slices.Clone(filter.StoragePoolList)
 	if filter.StoragePool != "" {
 		named = append(named, filter.StoragePool)
 	}
 
-	var shared, local []string
+	var shared, local []apiv1.StoragePool
 
 	for i := range pools {
 		pool := &pools[i]
@@ -272,22 +371,22 @@ func AutoplaceShared(filter *apiv1.AutoSelectFilter, pools []apiv1.StoragePool) 
 		switch {
 		case pool.ProviderKind == apiv1.StoragePoolKindDiskless:
 		case apiv1.IsSharedPoolKind(pool.ProviderKind) && (byName || byKind):
-			shared = append(shared, pool.StoragePoolName)
+			shared = append(shared, *pool)
 		case byName || (len(named) == 0 && (len(filter.ProviderList) == 0 || byKind)):
-			local = append(local, pool.StoragePoolName)
+			local = append(local, *pool)
 		}
 	}
 
-	if len(shared) == 0 {
-		return false, nil
+	return shared, local
+}
+
+func poolNames(pools []apiv1.StoragePool) []string {
+	names := make([]string, 0, len(pools))
+	for i := range pools {
+		names = append(names, pools[i].StoragePoolName)
 	}
 
-	if len(local) > 0 {
-		return false, fmt.Errorf("%w: the filter names shared pools %v and local pools %v",
-			ErrSharedPoolMix, compactSorted(shared), compactSorted(local))
-	}
-
-	return true, nil
+	return compactSorted(names)
 }
 
 func compactSorted(names []string) []string {
