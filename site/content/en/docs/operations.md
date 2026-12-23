@@ -2,7 +2,7 @@
 title: "Day-2 operations"
 linkTitle: "Operations"
 weight: 65
-description: "Reading health, adding and removing nodes, growing and moving volumes, snapshots, backups and upgrades."
+description: "Reading health, adding and removing nodes, growing and moving volumes, lost storage, snapshots, backups and upgrades."
 ---
 
 Everything on this page can be done with the `blockstor` CLI or by editing the custom resources with `kubectl`. The CLI commands are shown; [Resources](../resources/) has the matching YAML.
@@ -76,6 +76,8 @@ The new node shows `ONLINE` within a minute, and the pool reports its capacity o
 
 A pool is one `StoragePool` per node, named `<pool>.<node>`. Use the same pool name on every node that should take replicas of the same StorageClass, because CSI selects by pool name. The providers are `lvm`, `lvmthin`, `zfs`, `zfsthin`, `file`, `filethin` and `diskless`. Snapshots need a provider with copy-on-write: ZFS, LVM thin and thin file pools support them, thick LVM does not. `blockstor storage-pool list` shows this in the `CanSnapshots` column.
 
+Pools on a SAN LUN that several nodes see, `shared-lvm` and `shared-lvm-qcow2`, are registered on a volume group you create once; see [Shared-LUN storage](../shared-lun/setup/).
+
 ## Taking a node out of service
 
 To drain a node for maintenance:
@@ -125,6 +127,52 @@ blockstor resource-definition auto-place my-volume --place-count 3
 ```
 
 `resource delete` refuses to remove the last complete copy while another replica is still syncing from it, unless you pass `--force`. The new replica syncs from the remaining `UpToDate` peers while the volume stays in use.
+
+## Declaring a pool's storage lost
+
+When the storage behind a pool is gone for good, its replicas cannot be deleted, because the satellite waits for the storage to answer before it confirms a delete. Examples: a failed disk with its volume group, a destroyed zpool, a LUN that was deleted on the array. Declare the storage lost:
+
+```sh
+blockstor storage-pool lost worker-1 data     # or: blockstor sp lost worker-1 data
+```
+
+The command writes a request on the pool's `StoragePool` in your name and waits, up to 40 seconds, for the controller's answer. The controller asks the satellites for fresh probes and refuses in these cases:
+
+- the node is not `ONLINE`; for a node that is gone, use `node lost`;
+- the satellite still sees the backing, or still has a device of it active;
+- for a shared pool, any online member still sees the volume group;
+- for a shared pool, a member that is not `ONLINE` and not fenced may still map a volume. Set the `node.kubernetes.io/out-of-service` taint on it, or run `linstor node lost`, once it is powered off.
+
+A device left active is often a device-mapper device of a volume whose DRBD already detached from the failed disk. The refusal names it, and its correction gives the node and the exact command, for example "on node worker-1 run `dmsetup remove data-pvc-1_00000`". The call never removes such a device itself, because it cannot tell one nobody uses from one a process still holds. Run the command on that node, from a debug pod with the host's `/dev` or from the node's shell. If `dmsetup` answers that the device is busy, find and stop its holder first (`dmsetup info -c`, `ls /sys/block/dm-*/holders`). Then call `sp lost` again.
+
+When the checks pass, the pool is marked lost, or for a shared pool the whole shared space with all its pools. The mark cannot be undone, and it deletes nothing itself:
+
+- the pool turns `Faulty` with the condition `StorageLost`, and nothing is placed on it again;
+- delete the replicas as usual, with `resource delete` or by deleting the PVCs, and delete the snapshots of the pool's volumes; they now complete without the storage;
+- once the pool is empty, the controller removes the pool row, and a pool of the same name can be created again.
+
+The rest of the node is not affected. A replica of a lost pool that is in use is left as it is, and its delete is refused as on any pool until its consumer stops. Storage that comes back after the call is not used again.
+
+A Warning Event `StorageLost` on each pool records who asked and what the satellites answered, with `blockstor-controller` as its reporter. Like every blockstor Event on a cluster-scoped object it is in namespace `default`:
+
+```sh
+kubectl get events -n default --field-selector reason=StorageLost
+```
+
+The same request can be written with kubectl, or through the REST endpoint `DELETE /v1/nodes/{node}/storage-pools/{pool}/lost`, which answers as the command prints. The `linstor` client has no such command. With kubectl, name yourself as `kubectl auth whoami` reports it, and read the answer from the status:
+
+```sh
+me=$(kubectl auth whoami -o jsonpath='{.status.userInfo.username}')
+kubectl patch storagepool data.worker-1 --type merge \
+  -p "{\"spec\":{\"lostRequest\":{\"requester\":\"$me\",\"at\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"}}}"
+kubectl get storagepool data.worker-1 -o jsonpath='{.status.lostRequest}'
+```
+
+The answer names the request it answers by its `at`, to the second. Its `result` is `Declared`, `AlreadyLost`, `Refused` or `Failed`. To try again after a refusal, write a request with a later `at`. A request is decided only within 2 minutes of its write, counted by the API server's clock. `Failed` means the controller could not read or write the cluster state; call again. Writing a request needs `get` and `patch` on `storagepools`. The command needs Kubernetes 1.28 or later and the CRDs of its own version.
+
+The `ValidatingAdmissionPolicy` `blockstor-storage-lost` admits the record of the loss, `spec.lost`, only from the controller's service account, a request only in the writer's own name (the apiserver and the controller write the REST caller's), and the answer in `status.lostRequest` only from the controller. Deleting that policy lets anyone with `update` on the pools set `spec.lost` by hand and skip every check above.
+
+For what a lost shared space means for its volumes, snapshots and a replacement LUN, see [Shared-LUN storage](../shared-lun/operations/#a-lun-that-is-gone).
 
 ## Growing a volume
 

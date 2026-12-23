@@ -16,6 +16,9 @@ Everything blockstor manages is a cluster-scoped custom resource in the `blockst
 | `ResourceDefinition` | One volume set: sizes, layers, policy | any |
 | `Resource` | One replica of a definition on one node | `<definition>.<node>` |
 | `Snapshot` | A snapshot of a definition | `<definition>.<snapshot>` |
+| `SharedSpace` | A shared LUN and its volume group | the shared space id |
+| `SharedVolume` | One volume of a shared-LUN pool, and the nodes that may map it | set by blockstor |
+| `SharedLayer` | One frozen layer of a qcow2 volume's chain | set by blockstor |
 | `ControllerConfig` | Cluster-wide settings | always `default` |
 
 The naming rules are enforced by the API server, so a `Resource` or `StoragePool` with a name that does not match its spec is refused. Each kind has printer columns, so `kubectl get resources` or `kubectl get storagepools` gives a useful table.
@@ -169,6 +172,10 @@ spec:
 ```
 
 Restore it as a new volume with `blockstor snapshot resource-definition restore`, see [Using the CLI](../cli/#snapshots).
+
+## Shared-LUN objects
+
+A [shared-LUN pool](../shared-lun/) adds three kinds. `SharedSpace` is created by the first pool of a space and holds the identity and capacity of the volume group, the reservation state and, in `spec.qcow2`, the growth policy of qcow2 volumes. You may change `spec.reservations`, `spec.targetDrainSeconds` and `spec.qcow2`; blockstor writes the rest. `SharedVolume` and `SharedLayer` are written by blockstor only. Read them with `kubectl get sharedspaces`, `kubectl get sharedvolumes` and `kubectl get sharedlayers`.
 
 ## ControllerConfig
 

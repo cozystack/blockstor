@@ -33,7 +33,11 @@ What works today:
 - [x] Intra-cluster snapshot shipping (`zfs send`/`recv`, `thin-send-recv`) for clone / add-replica
 - [x] Online volume resize
 - [x] Device-pool creation from physical disks (`physical-storage create-device-pool`)
+- [x] [**Shared-LUN pools**](https://github.com/oVirt/vdsm/blob/master/doc/thin-provisioning.md): one LVM volume group on a SAN LUN that several nodes see, no DRBD and no filesystem layer. Thick volumes (`SHARED_LVM`) and thin qcow2 volumes (`SHARED_LVM_QCOW2`), live migration of RWX block volumes, and snapshots and clones of qcow2 volumes ([`docs/shared-lun.md`](docs/shared-lun.md))
+- [x] [VDUSE backend](https://blog.deckhouse.io/lvm-qcow-csi-driver-shared-san-kubernetes-81455201590e) via `qemu-storage-daemon`, which serves the qcow2 volumes of a shared LUN ([`docs/shared-lun-qcow2.md`](docs/shared-lun-qcow2.md))
+- [x] Declaring a pool's storage lost (`blockstor storage-pool lost`), so the replicas of a failed disk or a deleted LUN can be deleted ([`docs/storage-pool-lost.md`](docs/storage-pool-lost.md))
 - [x] LINSTOR-compatible REST API for the whole client ecosystem, served over mTLS
+- [x] **Migration from LINSTOR** (`linstor-migrate`): take over an existing LINSTOR cluster in place, adopting its volumes and DRBD metadata without copying or resyncing data ([`docs/linstor-migration.md`](docs/linstor-migration.md))
 
 Not implemented — the API answers these with `501 Not Implemented`:
 
@@ -46,9 +50,6 @@ Not implemented — the API answers these with `501 Not Implemented`:
 On the roadmap:
 
 - [ ] **Bring-your-own-key encryption** — operator-managed Secret references in the spec, instead of a controller-owned passphrase bag
-- [ ] **Migration tool from LINSTOR** — adopt an existing LINSTOR cluster's resources into blockstor in place
-- [ ] [Shared-LUN provisioning](https://github.com/oVirt/vdsm/blob/master/doc/thin-provisioning.md) — thick LVM plus thin qcow2-on-LVM, no filesystem layer
-- [ ] [VDUSE backend](https://blog.deckhouse.io/lvm-qcow-csi-driver-shared-san-kubernetes-81455201590e) via `qemu-storage-daemon`, for shared-SAN Kubernetes
 
 ## Getting started
 
