@@ -848,6 +848,11 @@ func (s *state) tryPlace(ctx context.Context, st store.Store, rdName string, poo
 		return false, nil
 	}
 
+	available, err := poolAvailableForPlacement(ctx, st, pool)
+	if err != nil || !available {
+		return false, err
+	}
+
 	created, err := s.writeReplica(ctx, st, rdName, pool)
 	if errors.Is(err, errReplicaTerminating) {
 		return false, nil
@@ -900,6 +905,21 @@ func (s *state) tryPlace(ctx context.Context, st store.Store, rdName string, poo
 	}
 
 	return true, nil
+}
+
+// Confirm the selected pool's health with a single direct read. Ranking
+// uses the cache, so placing a replica never requires an uncached pool list.
+func poolAvailableForPlacement(ctx context.Context, st store.Store, pool *apiv1.StoragePool) (bool, error) {
+	live, err := st.StoragePools().GetUncached(ctx, pool.NodeName, pool.StoragePoolName)
+	if errors.Is(err, store.ErrNotFound) {
+		return false, nil
+	}
+
+	if err != nil {
+		return false, errors.Wrapf(err, "confirm storage pool %s on node %s", pool.StoragePoolName, pool.NodeName)
+	}
+
+	return !live.PoolMissing, nil
 }
 
 // writeReplica lands the diskful replica tryPlace chose on pool.

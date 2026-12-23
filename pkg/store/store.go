@@ -121,6 +121,8 @@ type StoragePoolStore interface {
 	List(ctx context.Context) ([]apiv1.StoragePool, error)
 	ListByNode(ctx context.Context, node string) ([]apiv1.StoragePool, error)
 	Get(ctx context.Context, node, pool string) (apiv1.StoragePool, error)
+	// GetUncached confirms the selected pool before automatic placement.
+	GetUncached(ctx context.Context, node, pool string) (apiv1.StoragePool, error)
 	Create(ctx context.Context, sp *apiv1.StoragePool) error
 	Update(ctx context.Context, sp *apiv1.StoragePool) error
 	Delete(ctx context.Context, node, pool string) error
