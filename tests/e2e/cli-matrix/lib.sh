@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Shared helpers for tests/e2e/cli-matrix/*.sh — the L6 mandatory
-# operator-CLI e2e wave. Every cell here runs the real `linstor`
-# CLI on the stand and asserts Status convergence via
+# operator-CLI e2e wave. Cells default to the upstream `linstor` CLI
+# and can use the native binary via BLOCKSTOR_CLI_MATRIX_BINARY.
+# Both runs assert Status convergence via
 # observer-stamped Status + kernel probe (NOT just "200 OK"). See
 # the L6 section (post-mortem of Bugs 326-330) for why this
 # layer exists.
@@ -42,11 +43,19 @@ LCTL_PF_PID=""
 LCTL=()
 
 linstor_cli_setup() {
-    if ! command -v linstor >/dev/null 2>&1; then
+    local native_binary=${BLOCKSTOR_CLI_MATRIX_BINARY:-}
+    if [[ -n "$native_binary" ]]; then
+        if ! native_binary=$(command -v -- "$native_binary"); then
+            echo "BLOCKSTOR_CLI_MATRIX_BINARY does not name an executable: $BLOCKSTOR_CLI_MATRIX_BINARY" >&2
+            exit 1
+        fi
+    elif ! command -v linstor >/dev/null 2>&1; then
         echo "SKIP: linstor CLI not in PATH (apt install linstor-client)"
         exit 0
     fi
 
+    # Native CLI commands use KUBECONFIG from the stand. Some cells also
+    # assert the REST contract directly, so both modes need the forward.
     LCTL_PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')
 
     kubectl -n "$NS" port-forward deploy/blockstor-apiserver "$LCTL_PORT":3370 \
@@ -60,7 +69,12 @@ linstor_cli_setup() {
         sleep 0.5
     done
 
-    LCTL=(linstor --controllers "http://localhost:$LCTL_PORT")
+    if [[ -n "$native_binary" ]]; then
+        export BLOCKSTOR_NAMESPACE="$NS"
+        LCTL=("$native_binary")
+    else
+        LCTL=(linstor --controllers "http://localhost:$LCTL_PORT")
+    fi
 }
 
 linstor_cli_teardown() {
