@@ -72,7 +72,7 @@ func measureHeartbeatScale(t *testing.T, count int) {
 		t.Fatal(err)
 	}
 
-	before := readHeartbeatMetrics(t, ctx, metricsClient, cfg.Host)
+	before := readControlPlaneMetrics(t, ctx, metricsClient, cfg.Host, "nodes")
 	started := time.Now()
 
 	for i := range nodes.Items {
@@ -90,7 +90,7 @@ func measureHeartbeatScale(t *testing.T, count int) {
 	}
 
 	elapsed := time.Since(started)
-	after := readHeartbeatMetrics(t, ctx, metricsClient, cfg.Host)
+	after := readControlPlaneMetrics(t, ctx, metricsClient, cfg.Host, "nodes")
 	storageRequests := after.storageCount - before.storageCount
 	if storageRequests < float64(count) {
 		t.Fatalf("kube-apiserver reported %.0f etcd Node requests for %d heartbeats", storageRequests, count)
@@ -163,13 +163,13 @@ func countHeartbeatEvents(events <-chan watch.Event, count int) int {
 	return len(seen)
 }
 
-type heartbeatMetrics struct {
+type controlPlaneMetrics struct {
 	cpu            float64
 	storageCount   float64
 	storageSeconds float64
 }
 
-func readHeartbeatMetrics(t *testing.T, ctx context.Context, metrics *http.Client, host string) heartbeatMetrics {
+func readControlPlaneMetrics(t *testing.T, ctx context.Context, metrics *http.Client, host, resource string) controlPlaneMetrics {
 	t.Helper()
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(host, "/")+"/metrics", http.NoBody)
@@ -187,10 +187,10 @@ func readHeartbeatMetrics(t *testing.T, ctx context.Context, metrics *http.Clien
 		t.Fatalf("read kube-apiserver metrics: %s", resp.Status)
 	}
 
-	var sampled heartbeatMetrics
+	var sampled controlPlaneMetrics
 	scanner := bufio.NewScanner(resp.Body)
 	for scanner.Scan() {
-		sampleHeartbeatMetric(&sampled, scanner.Text())
+		sampleControlPlaneMetric(&sampled, scanner.Text(), resource)
 	}
 
 	if err := scanner.Err(); err != nil {
@@ -200,7 +200,7 @@ func readHeartbeatMetrics(t *testing.T, ctx context.Context, metrics *http.Clien
 	return sampled
 }
 
-func sampleHeartbeatMetric(sampled *heartbeatMetrics, line string) {
+func sampleControlPlaneMetric(sampled *controlPlaneMetrics, line, resource string) {
 	name, value, ok := strings.Cut(line, " ")
 	if !ok {
 		return
@@ -211,7 +211,11 @@ func sampleHeartbeatMetric(sampled *heartbeatMetrics, line string) {
 		return
 	}
 
-	if !strings.Contains(name, `group="blockstor.org"`) || !strings.Contains(name, `resource="nodes"`) {
+	if !strings.Contains(name, `group="blockstor.org"`) {
+		return
+	}
+
+	if resource != "" && !strings.Contains(name, "resource="+strconv.Quote(resource)) {
 		return
 	}
 

@@ -39,6 +39,7 @@ import (
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	kuberest "k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/config"
@@ -58,10 +59,11 @@ import (
 )
 
 const (
-	burstPool    = "zfs"
-	burstRG      = "burst"
-	burstVolKib  = 1 << 20
-	burstWorkers = 10 // csi-provisioner --worker-threads
+	burstPool     = "zfs"
+	burstRG       = "burst"
+	burstVolKib   = 1 << 20
+	burstWorkers  = 10 // csi-provisioner --worker-threads
+	burstReplicas = 3
 )
 
 // burstProvider is a storage pool whose every call takes a while, so a
@@ -141,6 +143,7 @@ func (e *slowExec) RunWithStdin(ctx context.Context, stdin io.Reader, name strin
 // burstStack is the controller, the REST server and one real satellite
 // resource reconciler per node, each with its own cache, on envtest.
 type burstStack struct {
+	kube    *kuberest.Config
 	cli     client.Client
 	watch   client.WithWatch
 	restURL string
@@ -240,7 +243,7 @@ func startBurstStackWith(t *testing.T, nodes []string, latency burstLatency) *bu
 		t.Fatalf("watch client: %v", err)
 	}
 
-	s := &burstStack{cli: env.Client, watch: watch, restURL: "http://" + addr, nodes: nodes}
+	s := &burstStack{kube: env.Cfg, cli: env.Client, watch: watch, restURL: "http://" + addr, nodes: nodes}
 	s.seed(ctx, t)
 
 	wg.Go(func() { s.kernel(ctx) })
@@ -322,7 +325,7 @@ func (s *burstStack) seed(ctx context.Context, t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: burstRG},
 		Spec: blockstoriov1alpha1.ResourceGroupSpec{
 			SelectFilter: blockstoriov1alpha1.ResourceGroupSelectFilter{
-				PlaceCount: int32(len(s.nodes)), StoragePoolList: []string{burstPool},
+				PlaceCount: burstReplicas, StoragePoolList: []string{burstPool},
 			},
 		},
 	})
@@ -598,7 +601,7 @@ func (s *burstStack) createVolume(ctx context.Context, name, preferred string) (
 
 	for _, filter := range []apiv1.AutoSelectFilter{
 		{PlaceCount: 1, NodeNameList: []string{preferred}, StoragePool: burstPool},
-		{PlaceCount: apiv1.LaxInt32(len(s.nodes)), StoragePool: burstPool},
+		{PlaceCount: burstReplicas, StoragePool: burstPool},
 	} {
 		callStart := time.Now()
 
@@ -631,8 +634,8 @@ func (s *burstStack) createVolume(ctx context.Context, name, preferred string) (
 //
 // It is a benchmark and takes minutes, so it runs only when
 // BURST_BENCH is set. BURST_EXISTING sets how many volumes the nodes
-// carry before the burst, BURST_DRBDADM_MS how long each drbdadm call
-// takes, and BURST_BUDGET_MS the budget. A field cluster with about
+// carry before the burst, BURST_NODES the number of satellite managers,
+// BURST_DRBDADM_MS the time per drbdadm call, and BURST_BUDGET_MS the budget. A field cluster with about
 // four hundred replicas is BURST_EXISTING=137; GOMAXPROCS stands in for
 // the CPU limits the pods run under.
 func TestBurstProvisioningLatency(t *testing.T) {
@@ -646,7 +649,17 @@ func TestBurstProvisioningLatency(t *testing.T) {
 	passDelay := time.Duration(envInt("BURST_DRBDADM_MS", 100)) * time.Millisecond
 	budget := time.Duration(envInt("BURST_BUDGET_MS", 20000)) * time.Millisecond
 
-	s := startBurstStack(t, []string{"n1", "n2", "n3"}, passDelay)
+	nodeCount := envInt("BURST_NODES", 3)
+	if nodeCount < 3 || nodeCount > 30 {
+		t.Fatalf("BURST_NODES must be between 3 and 30, got %d", nodeCount)
+	}
+
+	nodes := make([]string, nodeCount)
+	for i := range nodes {
+		nodes[i] = fmt.Sprintf("n%d", i+1)
+	}
+
+	s := startBurstStack(t, nodes, passDelay)
 	ctx := t.Context()
 
 	for i := range existing {
@@ -680,6 +693,12 @@ func TestBurstProvisioningLatency(t *testing.T) {
 		})
 	}
 
+	metrics, err := kuberest.HTTPClientFor(s.kube)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	before := readControlPlaneMetrics(t, ctx, metrics, s.kube.Host, "")
 	start := time.Now()
 
 	for i := range burst {
@@ -691,6 +710,15 @@ func TestBurstProvisioningLatency(t *testing.T) {
 	close(results)
 
 	total := time.Since(start)
+	after := readControlPlaneMetrics(t, ctx, metrics, s.kube.Host, "")
+	storageRequests := after.storageCount - before.storageCount
+	if storageRequests <= 0 {
+		t.Fatal("kube-apiserver reported no etcd requests for Blockstor objects during the burst")
+	}
+
+	t.Logf("nodes=%d existing_volumes=%d burst=%d elapsed=%s apiserver_cpu_seconds=%.3f etcd_requests=%.0f etcd_seconds=%.3f",
+		nodeCount, existing, burst, total.Round(time.Millisecond),
+		after.cpu-before.cpu, storageRequests, after.storageSeconds-before.storageSeconds)
 
 	var slow []string
 
