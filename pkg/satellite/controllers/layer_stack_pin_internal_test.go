@@ -22,11 +22,14 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 
 	"github.com/go-logr/logr"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
@@ -130,6 +133,10 @@ func TestCheckLayerStackPinned(t *testing.T) {
 	mixedCase := groupMemberRD()
 	mixedCase.Spec.ResourceGroupName = "RG-LUKS"
 
+	// Written straight to the CRD before admission checked the order.
+	luksAboveGroup := luksGroup()
+	luksAboveGroup.Spec.SelectFilter.LayerStack = []string{"LUKS", "DRBD", "STORAGE"}
+
 	cases := []struct {
 		name string
 		rd   *blockstoriov1alpha1.ResourceDefinition
@@ -142,6 +149,11 @@ func TestCheckLayerStackPinned(t *testing.T) {
 		{name: "RD in no group", rd: outsideGroup},
 		{name: "group gone", rd: groupMemberRD()},
 		{name: "group sets no stack", rd: groupMemberRD(), objs: []client.Object{noStackGroup}},
+		{
+			name: "RD carries a stack the satellite cannot build", rd: groupMemberRD("LUKS", "DRBD", "STORAGE"),
+			objs: []client.Object{luksGroup()}, want: errLayerStackRefused,
+		},
+		{name: "group stack the controller will not pin", rd: groupMemberRD(), objs: []client.Object{luksAboveGroup}, want: errLayerStackRefused},
 	}
 
 	for _, tc := range cases {
@@ -215,5 +227,56 @@ func TestRunApplyWaitsForTheLayerStackPin(t *testing.T) {
 
 	if cmds := exec.CommandLines(); len(cmds) != 0 {
 		t.Errorf("commands run before the pin: %v, want none", cmds)
+	}
+}
+
+// A stored stack the validator refuses is not rebuilt in the satellite's own
+// order. LUKS,DRBD,STORAGE used to come up as DRBD,LUKS,STORAGE, with no
+// LUKS on a diskless replica, and nothing said so. The replica is left as
+// it is, a warning Event names the stack, and the pass does not requeue on
+// a timer: only a write to the definition or the group can change it.
+func TestRunApplyRefusesAStackItCannotBuild(t *testing.T) {
+	t.Parallel()
+
+	rd := groupMemberRD("LUKS", "DRBD", "STORAGE")
+	res := memberReplica()
+	r := newPassphraseTestReconciler(t, luksGroup(), rd, res)
+
+	recorder := events.NewFakeRecorder(4)
+	r.Config.Recorder = recorder
+
+	provider := &flakyCreateProvider{}
+	exec := storage.NewFakeExec()
+	r.Config.Exec = exec
+	r.Config.Apply = satellite.NewReconciler(satellite.ReconcilerConfig{
+		Providers: map[string]storage.Provider{"pool-a": provider},
+		NodeName:  "node-a",
+	})
+
+	result, err := r.runApply(t.Context(), res, logr.Discard())
+	if err != nil {
+		t.Fatalf("runApply: %v", err)
+	}
+
+	if result.RequeueAfter != 0 {
+		t.Errorf("requeue after %v, want none", result.RequeueAfter)
+	}
+
+	if n := atomic.LoadInt32(&provider.created); n != 0 {
+		t.Errorf("%d volumes created for a refused stack, want none", n)
+	}
+
+	if cmds := exec.CommandLines(); len(cmds) != 0 {
+		t.Errorf("commands run for a refused stack: %v, want none", cmds)
+	}
+
+	select {
+	case ev := <-recorder.Events:
+		if !strings.HasPrefix(ev, corev1.EventTypeWarning+" "+layerStackRefusedReason+" ") ||
+			!strings.Contains(ev, "LUKS,DRBD,STORAGE") || !strings.Contains(ev, "pvc-member") {
+			t.Errorf("event %q, want a %s warning naming the stack and the definition", ev, layerStackRefusedReason)
+		}
+	default:
+		t.Error("no Event for a refused stack")
 	}
 }

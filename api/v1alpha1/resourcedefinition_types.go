@@ -81,7 +81,11 @@ type ResourceDefinitionSpec struct {
 	// the parent ResourceGroup's stack for a definition that holds no
 	// data, and the satellite builds nothing until it is set. Once set it
 	// is never emptied. See docs/layer-stack.md.
+	// Accepted stacks, top-down: STORAGE; LUKS,STORAGE; DRBD,STORAGE;
+	// DRBD,LUKS,STORAGE. Any other order is refused, as the REST and CLI
+	// doors refuse it.
 	// +optional
+	// +kubebuilder:validation:XValidation:rule="self.size() == 0 || (self.size() == 1 && self[0].trim().upperAscii() == 'STORAGE') || (self.size() == 2 && self[0].trim().upperAscii() in ['DRBD', 'LUKS'] && self[1].trim().upperAscii() == 'STORAGE') || (self.size() == 3 && self[0].trim().upperAscii() == 'DRBD' && self[1].trim().upperAscii() == 'LUKS' && self[2].trim().upperAscii() == 'STORAGE')",message="invalid layer stack: blockstor builds only STORAGE, LUKS,STORAGE, DRBD,STORAGE and DRBD,LUKS,STORAGE, listed top-down with DRBD first when present and STORAGE last; LUKS above DRBD is refused, as in LINSTOR"
 	LayerStack []string `json:"layerStack,omitempty"`
 
 	// drbdOptions is the typed DRBD configuration applied to this

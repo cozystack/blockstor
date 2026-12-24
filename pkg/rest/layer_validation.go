@@ -19,6 +19,8 @@ limitations under the License.
 package rest
 
 import (
+	"net/http"
+
 	"github.com/cozystack/blockstor/pkg/validate"
 )
 
@@ -77,15 +79,24 @@ func canonicalizeLayerStack(layers *[]string) error {
 	return nil
 }
 
-// storedLayerStack is the stack an autoplace stores on a definition that
-// has none: the canonical spelling of a valid stack, so exact readers see
-// the same value every other write path stores, or a copy of the input as
-// given when it does not validate, which these paths never refused.
-func storedLayerStack(layers []string) []string {
+// canonicalLayerList validates a CSI-style layer_list (autoplace, explicit
+// resource create, make-available) the way the definition and group doors
+// validate a stack, and returns it in canonical case. A list the validator
+// refuses is answered with the same 400 those doors give, and false.
+//
+// These calls used to store an invalid list as given. Nothing downstream
+// refuses it: the satellite asks whether a stack contains a layer and
+// applies the layers in its own fixed order, so `LUKS,DRBD,STORAGE` came up
+// as `DRBD,LUKS,STORAGE` and the caller never learned that the order it
+// asked for was not the one it got. LINSTOR refuses that list on every path
+// that creates a resource, and so does blockstor now.
+func canonicalLayerList(w http.ResponseWriter, layers []string) ([]string, bool) {
 	canonical, err := validate.CanonicalLayerStack(layers)
-	if err == nil && canonical != nil {
-		return canonical
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+
+		return nil, false
 	}
 
-	return append([]string(nil), layers...)
+	return canonical, true
 }

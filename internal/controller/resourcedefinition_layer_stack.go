@@ -37,11 +37,16 @@ import (
 	blockstoriov1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/naming"
+	"github.com/cozystack/blockstor/pkg/validate"
 )
 
 // layerStackNotInheritedReason is the Event reason for an RD that kept
 // the default stack because it already held data under it.
 const layerStackNotInheritedReason = "LayerStackNotInherited"
+
+// layerStackRefusedReason is the Event reason for an RD left unpinned
+// because its group's stack is one the validator refuses.
+const layerStackRefusedReason = "LayerStackRefused"
 
 // layerStackPinAction is the Event action: the controller fixing the
 // RD's layer stack.
@@ -85,6 +90,10 @@ func (r *ResourceDefinitionReconciler) pinLayerStack(ctx context.Context, rd *bl
 		return err
 	}
 
+	if r.refusePin(rd, rg, stack) {
+		return nil
+	}
+
 	base := rd.DeepCopy()
 	rd.Spec.LayerStack = slices.Clone(stack)
 
@@ -112,6 +121,30 @@ func (r *ResourceDefinitionReconciler) pinLayerStack(ctx context.Context, rd *bl
 	}
 
 	return nil
+}
+
+// refusePin reports whether stack, the one pinLayerStack would write, is
+// one the layer-stack validator refuses, and says so in a warning Event.
+// A group written before admission checked the order may carry such a
+// stack; admission refuses it on the definition too, so pinning it would
+// only fail on every pass, and the satellite would not build it anyway.
+// The definition is left unpinned. An RD that already holds data is
+// pinned to the stack it has and never gets here with the group's.
+func (r *ResourceDefinitionReconciler) refusePin(
+	rd *blockstoriov1alpha1.ResourceDefinition, rg *blockstoriov1alpha1.ResourceGroup, stack []string,
+) bool {
+	err := validate.LayerStack(stack)
+	if err == nil {
+		return false
+	}
+
+	if r.Recorder != nil {
+		r.Recorder.Eventf(rd, nil, corev1.EventTypeWarning, layerStackRefusedReason, layerStackPinAction,
+			"the layer stack %s of resource group %s was not pinned: %v; set a supported stack on the group or on this definition",
+			strings.Join(rg.Spec.SelectFilter.LayerStack, ","), rg.Name, err)
+	}
+
+	return true
 }
 
 // readGroup reads the RD's resource group, nil when it does not exist. The
