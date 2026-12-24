@@ -65,11 +65,11 @@ func TestSnapshotDeleteFailureIsRecorded(t *testing.T) {
 		Build()
 
 	fx := storage.NewFakeExec()
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/rdfail_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/rdfail_00000",
 		storage.FakeResponse{Stdout: []byte("")})
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/rdfail_snap_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/rdfail_snap_00000",
 		storage.FakeResponse{Stdout: []byte("rdfail_snap_00000\n")})
-	fx.Expect("lvremove --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --force vg/rdfail_snap_00000",
+	fx.Expect("lvremove --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --force vg/rdfail_snap_00000",
 		storage.FakeResponse{Err: errors.New("logical volume vg/rdfail_snap_00000 in use")})
 
 	reconciler := &controllers.SnapshotReconciler{

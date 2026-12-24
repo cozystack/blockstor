@@ -72,7 +72,7 @@ func TestDeleteResourceWithAFailingProbeIsNotOk(t *testing.T) {
 	t.Parallel()
 
 	fx := storage.NewFakeExec()
-	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg/pvc-a_00000",
+	fx.Expect("lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg/pvc-a_00000",
 		storage.FakeResponse{Err: errVGBusy})
 
 	rec := satellite.NewReconciler(satellite.ReconcilerConfig{
@@ -142,7 +142,7 @@ func TestDisklessToggleWithAnUnregisteredPoolFails(t *testing.T) {
 	}
 }
 
-const snapLVLookupVG1 = "lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } --noheadings -o lv_name vg1/pvc-a_s1_00000"
+const snapLVLookupVG1 = "lvs --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] use_devicesfile=0 } --noheadings -o lv_name vg1/pvc-a_s1_00000"
 
 // A replica that moved to another pool on this node left its snapshot in the
 // pool it moved from. The snapshot delete looks in every pool of the node,
