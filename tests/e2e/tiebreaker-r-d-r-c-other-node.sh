@@ -61,6 +61,14 @@ N1=$WORKER_1
 N2=$WORKER_2
 N3=$WORKER_3
 
+POOL=stand
+PROBE_PID=""
+PROBE_LOG=""
+PROBE_FLAG=""
+if [[ ${BLOCKSTOR_MEASURE_RELOCATE_WRITES:-0} == 1 ]]; then
+    POOL=zfs-thin
+fi
+
 # Per-step convergence budget. Worst observed re-converge after
 # the wedge fix is ~25s on a healthy QEMU stand (del-peer +
 # forget-peer + adjust + handshake + bitmap-no acceptance); 90s gives 3x
@@ -92,8 +100,89 @@ dump_diag() {
         | grep -E "(bitmap|StandAlone|del-peer|adjust|test)" | tail -40 || true
 }
 
+start_write_probe() {
+    on_node "$N1" drbdadm primary "$RD"
+    PROBE_LOG=$(mktemp "$WORK_DIR/relocate-writes.XXXXXX")
+    PROBE_FLAG="/tmp/blockstor-$(basename "$PROBE_LOG").run"
+    echo ">> write latency samples: $PROBE_LOG"
+
+    # Measure write + fsync on the primary itself so one kubectl round
+    # trip per sample does not dominate the result.
+    on_node_stdin "$N1" timeout --kill-after=5s 330s bash -s -- "$RD" "$PROBE_FLAG" >>"$PROBE_LOG" 2>&1 <<'PROBE' &
+set -euo pipefail
+rd=$1
+flag=$2
+device=$(drbdadm sh-dev "$rd/0" 2>/dev/null || drbdadm sh-dev "$rd")
+device=$(readlink -f -- "$device")
+if [[ ! "$device" =~ ^/dev/drbd[0-9]+$ || ! -b "$device" ]]; then
+    echo "invalid DRBD device for $rd: $device" >&2
+    exit 1
+fi
+: > "$flag"
+trap 'rm -f -- "$flag"' EXIT
+while [[ -f "$flag" ]]; do
+    start=${EPOCHREALTIME/./}
+    dd if=/dev/urandom of="$device" bs=4096 count=1 conv=fsync status=none
+    end=${EPOCHREALTIME/./}
+    printf 'write\t%s\t%s\n' "$start" "$((end - start))"
+    sleep 0.04
+done
+PROBE
+    PROBE_PID=$!
+
+    # Ensure the writer is running before the first topology change. In
+    # particular, do not race stop_write_probe with creation of its flag.
+    local attempt
+    for ((attempt=0; attempt<50; attempt++)); do
+        if grep -q $'^write\t' "$PROBE_LOG"; then
+            return 0
+        fi
+        kill -0 "$PROBE_PID" 2>/dev/null || break
+        sleep 0.2
+    done
+    echo "FAIL: no initial write sample; see $PROBE_LOG" >&2
+    return 1
+}
+
+stop_write_probe() {
+    [[ -n "$PROBE_PID" ]] || return 0
+    local result=0
+    on_node "$N1" rm -f -- "$PROBE_FLAG" || return
+    wait "$PROBE_PID" || result=$?
+    PROBE_PID=""
+    return "$result"
+}
+
+mark_write_probe() {
+    local timestamp
+    timestamp=$(on_node "$N1" bash -c 'printf "%s\n" "${EPOCHREALTIME/./}"')
+    printf 'event\t%s\t%s\n' "$1" "$timestamp" >> "$PROBE_LOG"
+}
+
+summarize_write_probe() {
+    awk '
+        $1 == "event" { marker[$2] = $3 }
+        $1 == "write" && $3 >= 0 { start[NR] = $2; duration[NR] = $3 }
+        END {
+            if (!("baseline" in marker) || !("create" in marker) || !("uptodate" in marker)) exit 1
+            for (i in start) {
+                if (start[i] < marker["baseline"] || start[i] >= marker["uptodate"]) continue
+                phase = start[i] < marker["create"] ? "baseline" : "reattach"
+                count[phase]++
+                if (duration[i] > maximum[phase]) maximum[phase] = duration[i]
+            }
+            if (!count["baseline"] || !count["reattach"]) exit 1
+            printf "baseline: %d writes, max %.3f ms\n", count["baseline"], maximum["baseline"] / 1000
+            printf "reattach: %d writes, max %.3f ms\n", count["reattach"], maximum["reattach"] / 1000
+        }
+    ' "$PROBE_LOG"
+}
+
 cleanup() {
     local rc=$?
+    if ! stop_write_probe; then
+        echo "could not stop write probe; see $PROBE_LOG" >&2
+    fi
     if (( rc != 0 )); then
         dump_diag
     fi
@@ -149,8 +238,8 @@ assert_no_standalone() {
 echo ">> create RD $RD with 2 diskful on $N1, $N2 (auto-place=2 picks the TB host)"
 "${LCTL[@]}" resource-definition create "$RD"
 "${LCTL[@]}" volume-definition create "$RD" 64M
-"${LCTL[@]}" resource create "$N1" "$RD" --storage-pool stand
-"${LCTL[@]}" resource create "$N2" "$RD" --storage-pool stand
+"${LCTL[@]}" resource create "$N1" "$RD" --storage-pool "$POOL"
+"${LCTL[@]}" resource create "$N2" "$RD" --storage-pool "$POOL"
 
 echo ">> wait both diskful replicas UpToDate (<=180s)"
 wait_disk_state "$RD" "$N1" UpToDate 180 0
@@ -169,8 +258,14 @@ echo "   baseline OK: 2 diskful + 1 TB, all peers connected"
 
 # ---- STEP 2: r d worker-2 → 1 diskful left + (transient) TB --------
 
+delete_flags=()
+if [[ ${BLOCKSTOR_MEASURE_RELOCATE_WRITES:-0} == 1 ]]; then
+    start_write_probe
+    delete_flags+=(--keep-tiebreaker)
+fi
+
 echo ">> linstor r d $N2 $RD (delete the second diskful)"
-"${LCTL[@]}" resource delete "$N2" "$RD"
+"${LCTL[@]}" resource delete "${delete_flags[@]}" "$N2" "$RD"
 
 # Allow the controller to reach the post-r-d steady state. We
 # don't pin a specific tiebreaker shape here — the post-r-d
@@ -233,10 +328,21 @@ while (( $(date +%s) < deadline )); do
     sleep 1
 done
 
+if [[ -n "$PROBE_PID" ]]; then
+    flags=$(kubectl get "resources.blockstor.org/${RD}.${N3}" -o jsonpath='{.spec.flags[*]}')
+    if [[ " $flags " != *" TIE_BREAKER "* ]]; then
+        echo "FAIL: the write latency probe requires a witness on $N3 before re-add" >&2
+        exit 1
+    fi
+    mark_write_probe baseline
+    sleep 5
+    mark_write_probe create
+fi
+
 echo ">> linstor r c $N3 $RD (relocate diskful onto the old TIE_BREAKER host)"
 # Retry on Bug 359 503 envelope (witness-collapse race).
 for attempt in 1 2 3 4 5; do
-    if "${LCTL[@]}" resource create "$N3" "$RD" --storage-pool stand 2>&1 | tee /tmp/rc-attempt-$attempt.out; then
+    if "${LCTL[@]}" resource create "$N3" "$RD" --storage-pool "$POOL" 2>&1 | tee /tmp/rc-attempt-$attempt.out; then
         rc_status=0
     else
         rc_status=$?
@@ -261,6 +367,15 @@ fi
 
 echo ">> wait $N3 UpToDate after relocate (<=180s)"
 wait_disk_state "$RD" "$N3" UpToDate 180 0
+
+if [[ -n "$PROBE_PID" ]]; then
+    mark_write_probe uptodate
+    stop_write_probe
+    if ! summarize_write_probe; then
+        echo "FAIL: missing write samples around replica re-add; see $PROBE_LOG" >&2
+        exit 1
+    fi
+fi
 
 # This is the assertion the bug fails: the surviving diskful
 # (N1) must NOT have a StandAlone slot toward the returning
