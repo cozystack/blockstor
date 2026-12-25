@@ -217,6 +217,13 @@ var errSourceNotUpToDate = errors.New("a replica of the source is not UpToDate")
 // so that cloning again takes a new one, and says so.
 func checkCloneSnapshotNotAbandoned(ctx context.Context, run *runContext, snap *apiv1.Snapshot, target string) error {
 	dropped, err := store.DropAbandonedCloneSnapshot(ctx, run.Store, snap, target)
+	if errors.Is(err, store.ErrCloneSnapshotInUse) {
+		// What was restored from a taken snapshot can be a volume in use, so
+		// deleting it is not the way out to name.
+		return fmt.Errorf("%w; the snapshot %s was kept: %w; clone under a different name",
+			errAbandonedCloneSnapshot, snap.Name, err)
+	}
+
 	if err != nil {
 		return fmt.Errorf("%w; the snapshot %s was kept: %w", errAbandonedCloneSnapshot, snap.Name, err)
 	}

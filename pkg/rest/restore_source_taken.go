@@ -127,8 +127,10 @@ func (s *Server) cloneSnapshotIsTaken(
 	return false
 }
 
-// correcDeleteRestoredFirst is the way out of a clone stopped by a snapshot
-// that something was already restored from.
+// correcDeleteRestoredFirst is the way out of a clone stopped by a FAILED
+// snapshot something was already restored from: what came out of it holds no
+// data. It must not be given for a snapshot that was taken, where the
+// definition named can be a volume in use.
 const correcDeleteRestoredFirst = "delete the resource definition restored from it, named in the details, " +
 	"then clone again"
 
@@ -159,7 +161,7 @@ func (s *Server) cloneSnapshotIsNotAbandoned(
 
 	if errors.Is(err, store.ErrCloneSnapshotInUse) {
 		status = http.StatusConflict
-		callRc.Correc = correcDeleteRestoredFirst
+		callRc.Correc = "clone '" + srcName + "' under a different name"
 	}
 
 	writeCloneRefused(w, status, srcName, cloneName, callRc)
