@@ -192,7 +192,7 @@ func (s *Server) snapshotTakeOutcome(ctx context.Context, ref snapshotRef, seen 
 		return takeOutcome{end: takeSucceeded}
 	}
 
-	if i := slices.IndexFunc(snap.Flags, isFailedSnapshotFlag); i >= 0 {
+	if i := slices.IndexFunc(snap.Flags, store.IsFailedSnapshotFlag); i >= 0 {
 		end := takeFailed
 		if blockstoriov1alpha1.IsSnapshotAbortNotUpToDate(snap.AbortReason) {
 			end = takeRefused
@@ -260,19 +260,3 @@ func writeSnapshotCreateAnswer(w http.ResponseWriter, rcs, failures []apiv1.APIC
 
 	writeJSON(w, http.StatusCreated, rcs)
 }
-
-// isFailedSnapshotFlag reports whether a served flag records a failed take.
-func isFailedSnapshotFlag(flag string) bool {
-	switch flag {
-	case apiv1.SnapshotFlagFailedDeployment,
-		apiv1.SnapshotFlagFailedDisconnect,
-		snapshotFlagFailed:
-		return true
-	}
-
-	return false
-}
-
-// snapshotFlagFailed is the controller's terminal failure flag, the CRD's
-// SnapshotStatusFlagFailed, served as stored.
-const snapshotFlagFailed = "FAILED"

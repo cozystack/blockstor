@@ -1,0 +1,307 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/*
+Copyright 2026 Cozystack contributors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package rest
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	blockstoriov1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
+	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
+	"github.com/cozystack/blockstor/pkg/store"
+)
+
+// takeEnding is how the stand-in controller ends the take of one snapshot.
+type takeEnding int
+
+const (
+	endSuccessful takeEnding = iota
+	// endRefused records the refusal over a non-UpToDate replica and then
+	// deletes the snapshot, as the controller does.
+	endRefused
+	// endDeleted deletes the snapshot with no record, which is what a wait
+	// sees of a refusal the controller followed up between two polls.
+	endDeleted
+	// endFailed records a failure and keeps the snapshot.
+	endFailed
+)
+
+// playController ends the take of each snapshot of rdName that shows up, the
+// first with the first ending and so on; the last ending repeats.
+func playController(t *testing.T, st store.Store, rdName string, endings ...takeEnding) {
+	t.Helper()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+
+	go func() {
+		defer close(done)
+
+		for ; ctx.Err() == nil; time.Sleep(10 * time.Millisecond) {
+			snaps, err := st.Snapshots().ListByDefinition(ctx, rdName)
+			if err != nil {
+				continue
+			}
+
+			for i := range snaps {
+				if len(snaps[i].Flags) > 0 {
+					continue
+				}
+
+				endTake(ctx, st, &snaps[i], endings[0])
+
+				if len(endings) > 1 {
+					endings = endings[1:]
+				}
+			}
+		}
+	}()
+}
+
+func endTake(ctx context.Context, st store.Store, snap *apiv1.Snapshot, ending takeEnding) {
+	switch ending {
+	case endDeleted:
+		_ = st.Snapshots().Delete(ctx, snap.ResourceName, snap.Name)
+
+		return
+	case endSuccessful:
+		snap.Flags = []string{apiv1.SnapshotFlagSuccessful}
+	case endRefused:
+		snap.Flags = []string{blockstoriov1alpha1.SnapshotStatusFlagFailed}
+		snap.AbortReason = "snapshot aborted: replica on node 'node-a" +
+			blockstoriov1alpha1.SnapshotAbortNotUpToDateMark + "resume of I/O requested"
+	case endFailed:
+		snap.Flags = []string{blockstoriov1alpha1.SnapshotStatusFlagFailedDisconnect}
+		snap.AbortReason = "snapshot aborted: suspend/take exceeded the deadline"
+	}
+
+	_ = st.Snapshots().Update(ctx, snap)
+
+	if ending == endRefused {
+		time.Sleep(takeDelay)
+
+		_ = st.Snapshots().Delete(ctx, snap.ResourceName, snap.Name)
+	}
+}
+
+func startCloneTakeServer(t *testing.T, st store.Store, wait time.Duration) string {
+	t.Helper()
+
+	seedDeployedCloneSource(t, st, "src")
+	seedDefaultGroup(t, st)
+
+	base, stop := startServerCustom(t, &Server{
+		Addr:             pickFreeAddr(t),
+		Store:            st,
+		Client:           newFakeRESTClient(t),
+		Namespace:        testRESTNamespace,
+		SnapshotTakeWait: wait,
+	})
+	t.Cleanup(stop)
+
+	return base
+}
+
+func mustNotExist(t *testing.T, st store.Store, rdName string) {
+	t.Helper()
+
+	_, err := st.ResourceDefinitions().Get(t.Context(), rdName)
+	if !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("definition %s after the refusal: err = %v, want not found", rdName, err)
+	}
+
+	replicas, err := st.Resources().ListByDefinition(t.Context(), rdName)
+	if err != nil || len(replicas) != 0 {
+		t.Errorf("replicas of %s after the refusal = %d (err %v), want none", rdName, len(replicas), err)
+	}
+}
+
+// A clone whose internal snapshot is refused, over a source replica that is not
+// UpToDate, used to answer 201 before the take ended. The clone then had
+// nothing to restore from: every replica came up blank and Inconsistent, and
+// the status poll told linstor-csi COMPLETE.
+func TestRDCloneIsRefusedWhenItsSnapshotIsNotTaken(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		ending  takeEnding
+		retCode int64
+	}{
+		"refused on a replica that is not UpToDate": {endRefused, apiCallRcFailSnapshotNotUpToDate},
+		"deleted": {endDeleted, 0},
+		"failed":  {endFailed, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			st := store.NewInMemory()
+			base := startCloneTakeServer(t, st, postDeadline)
+			playController(t, st, "src", tc.ending, endSuccessful)
+
+			resp := postClone(t, base, "src", map[string]any{"name": "dst", "use_zfs_clone": true})
+			defer func() { _ = resp.Body.Close() }()
+
+			if resp.StatusCode != http.StatusServiceUnavailable {
+				t.Fatalf("clone over a take that did not succeed = %d, want 503", resp.StatusCode)
+			}
+
+			var refusal cloneStartedResponse
+			if err := json.NewDecoder(resp.Body).Decode(&refusal); err != nil || refusal.Messages == nil {
+				t.Fatalf("decode the refusal: %v", err)
+			}
+
+			if code := (*refusal.Messages)[0].RetCode; code != apiCallRcError|tc.retCode {
+				t.Errorf("ret_code = %#x, want an error carrying %d", code, tc.retCode)
+			}
+
+			mustNotExist(t, st, "dst")
+
+			// linstor-csi issues the clone again only on a 404 here.
+			statusURL := base + "/v1/resource-definitions/src/clone/dst"
+			if code, _ := cloneStatusOnce(t, statusURL); code != http.StatusNotFound {
+				t.Errorf("clone status after the refusal = %d, want 404", code)
+			}
+
+			if code := cloneOnce(t, base, "src", "dst", nil); code != http.StatusCreated {
+				t.Fatalf("retry with the source UpToDate = %d, want 201", code)
+			}
+
+			if code, status := cloneStatusOnce(t, statusURL); code != http.StatusOK || status != "COMPLETE" {
+				t.Errorf("clone status after the retry = %d %q, want 200 COMPLETE", code, status)
+			}
+		})
+	}
+}
+
+// A take still open when the wait ends is neither a success nor a failure: the
+// snapshot is kept, and the retry goes on from it.
+func TestRDCloneWaitsForAnOpenTakeAcrossRetries(t *testing.T) {
+	t.Parallel()
+
+	st := store.NewInMemory()
+	base := startCloneTakeServer(t, st, 300*time.Millisecond)
+
+	if code := cloneOnce(t, base, "src", "dst", nil); code != http.StatusServiceUnavailable {
+		t.Fatalf("clone over an open take = %d, want 503", code)
+	}
+
+	mustNotExist(t, st, "dst")
+
+	first, err := st.Snapshots().Get(t.Context(), "src", "clone-dst")
+	if err != nil {
+		t.Fatalf("the open snapshot was not kept: %v", err)
+	}
+
+	playController(t, st, "src", endSuccessful)
+
+	deadline := time.Now().Add(postDeadline)
+	for cloneOnce(t, base, "src", "dst", nil) != http.StatusCreated {
+		if time.Now().After(deadline) {
+			t.Fatal("the retry never finished the clone")
+		}
+	}
+
+	second, err := st.Snapshots().Get(t.Context(), "src", "clone-dst")
+	if err != nil || second.UUID != first.UUID {
+		t.Errorf("the retry took another snapshot: %q, then %q (err %v)", first.UUID, second.UUID, err)
+	}
+}
+
+// A failed snapshot under the clone's name that the clone path did not take is
+// an operator's, and is not the clone's to delete.
+func TestRDCloneKeepsAFailedSnapshotItDidNotTake(t *testing.T) {
+	t.Parallel()
+
+	st := store.NewInMemory()
+	base := startCloneTakeServer(t, st, postDeadline)
+
+	err := st.Snapshots().Create(t.Context(), &apiv1.Snapshot{
+		Name: "clone-dst", ResourceName: "src", Nodes: []string{"node-a"},
+		Flags:             []string{apiv1.SnapshotFlagFailedDisconnect},
+		VolumeDefinitions: []apiv1.SnapshotVolumeDef{{VolumeNumber: 0, SizeKib: 64 * 1024}},
+	})
+	if err != nil {
+		t.Fatalf("seed the snapshot: %v", err)
+	}
+
+	if code := cloneOnce(t, base, "src", "dst", nil); code != http.StatusConflict {
+		t.Errorf("clone over somebody else's failed snapshot = %d, want 409", code)
+	}
+
+	mustNotExist(t, st, "dst")
+
+	if _, err = st.Snapshots().Get(t.Context(), "src", "clone-dst"); err != nil {
+		t.Errorf("the operator's snapshot: %v, want it kept", err)
+	}
+}
+
+// The restore door reads the same kind of snapshot and came up just as blank.
+func TestSnapshotRestoreNeedsATakenSnapshot(t *testing.T) {
+	t.Parallel()
+
+	for flag, want := range map[string]int{
+		apiv1.SnapshotFlagSuccessful:       http.StatusCreated,
+		apiv1.SnapshotFlagFailedDisconnect: http.StatusConflict,
+		"":                                 http.StatusServiceUnavailable,
+	} {
+		t.Run("flag "+flag, func(t *testing.T) {
+			t.Parallel()
+
+			st := store.NewInMemory()
+			base := startCloneTakeServer(t, st, 300*time.Millisecond)
+
+			snap := &apiv1.Snapshot{
+				Name: "snap", ResourceName: "src", Nodes: []string{"node-a"},
+				VolumeDefinitions: []apiv1.SnapshotVolumeDef{{VolumeNumber: 0, SizeKib: 64 * 1024}},
+			}
+			if flag != "" {
+				snap.Flags = []string{flag}
+			}
+
+			if err := st.Snapshots().Create(t.Context(), snap); err != nil {
+				t.Fatalf("seed the snapshot: %v", err)
+			}
+
+			resp, err := http.Post(base+"/v1/resource-definitions/src/snapshot-restore-resource/snap", //nolint:noctx // test
+				"application/json", strings.NewReader(`{"to_resource":"dst"}`))
+			if err != nil {
+				t.Fatalf("restore: %v", err)
+			}
+			defer func() { _ = resp.Body.Close() }()
+
+			if resp.StatusCode != want {
+				t.Fatalf("restore from a snapshot flagged %q = %d, want %d", flag, resp.StatusCode, want)
+			}
+
+			if want != http.StatusCreated {
+				mustNotExist(t, st, "dst")
+			}
+		})
+	}
+}

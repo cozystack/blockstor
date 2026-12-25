@@ -618,7 +618,8 @@ func cloneSnapshotNameIsUsable(w http.ResponseWriter, srcName, cloneName string)
 //
 //  1. take (or reuse) an internal snapshot `clone-<target>` of the
 //     source — same guards as the operator-facing snapshot create
-//     (source deployed, targets online, snapshot-capable pools);
+//     (source deployed, targets online, snapshot-capable pools), and
+//     wait for its take to succeed (cloneSnapshotIsTaken);
 //  2. materialise the target RD from it via materializeRestoredRD —
 //     VDs hydrated from the snapshot's recorded layout, the
 //     `BlockstorRestoreFromSnapshot` marker stamped so satellites
@@ -685,6 +686,10 @@ func (s *Server) cloneWithData(w http.ResponseWriter, r *http.Request, src *apiv
 	// never to one already made, which is why the finished question is asked
 	// at the top rather than here.
 	if reusedSnapshot && !s.cloneSnapshotIsCurrent(ctx, w, src, snap, req.Name) {
+		return
+	}
+
+	if !s.cloneSnapshotIsTaken(ctx, w, src.Name, snap, req.Name) {
 		return
 	}
 
