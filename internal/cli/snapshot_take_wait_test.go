@@ -203,3 +203,28 @@ func TestResourceDefinitionCloneOrdersNoSnapshotOverAResync(t *testing.T) {
 		t.Errorf("clone snapshot: err = %v, want none ordered", err)
 	}
 }
+
+// A volume restored from an abandoned clone snapshot can be in use, so the
+// refusal must not send the operator to delete it.
+func TestResourceDefinitionCloneOverAnAbandonedSnapshotInUse(t *testing.T) {
+	t.Parallel()
+
+	app, _, errBuf := newApp(t, seedSnapshotSource)
+	backend := appStore(t, app)
+	seedCLICloneSnapshot(t, backend, "pvc-clone", apiv1.SnapshotFlagSuccessful, 24*time.Hour)
+
+	err := backend.ResourceDefinitions().Create(t.Context(), &apiv1.ResourceDefinition{
+		Name: "other", Props: map[string]string{store.RestoreFromSnapshotProp: "pvc-x:clone-pvc-clone"},
+	})
+	if err != nil {
+		t.Fatalf("seed the restored volume: %v", err)
+	}
+
+	if got := app.Run(t.Context(), []string{"rd", "clone", "pvc-x", "pvc-clone"}); got != 10 {
+		t.Fatalf("clone exit = %d, want 10", got)
+	}
+
+	if out := errBuf.String(); !strings.Contains(out, "clone under a different name") || strings.Contains(out, "delete") {
+		t.Errorf("stderr = %q, want it to advise another name and no delete", out)
+	}
+}

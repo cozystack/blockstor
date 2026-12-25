@@ -306,13 +306,13 @@ func TestSnapshotRestoreNeedsATakenSnapshot(t *testing.T) {
 	}
 }
 
-func seedCloneSnapshot(t *testing.T, st store.Store, flag string, age time.Duration) {
+func seedCloneSnapshot(t *testing.T, st store.Store, owner, flag string, age time.Duration) {
 	t.Helper()
 
 	err := st.Snapshots().Create(t.Context(), &apiv1.Snapshot{
 		Name: "clone-dst", ResourceName: "src", Nodes: []string{"node-a"},
 		Flags:             []string{flag},
-		Props:             map[string]string{store.CloneSnapshotOwnerProp: "dst"},
+		Props:             map[string]string{store.CloneSnapshotOwnerProp: owner},
 		VolumeDefinitions: []apiv1.SnapshotVolumeDef{{VolumeNumber: 0, SizeKib: 64 * 1024}},
 		Snapshots:         []apiv1.SnapshotPerNode{{NodeName: "node-a", CreateTimestamp: time.Now().Add(-age).UnixMilli()}},
 	})
@@ -339,7 +339,7 @@ func TestRDCloneRetakesASnapshotGivenUpLongAgo(t *testing.T) {
 
 			st := store.NewInMemory()
 			base := startCloneTakeServer(t, st, postDeadline)
-			seedCloneSnapshot(t, st, apiv1.SnapshotFlagSuccessful, tc.age)
+			seedCloneSnapshot(t, st, "dst", apiv1.SnapshotFlagSuccessful, tc.age)
 
 			if code := cloneOnce(t, base, "src", "dst", nil); code != tc.want {
 				t.Fatalf("clone over a snapshot %s old = %d, want %d", tc.age, code, tc.want)
@@ -416,7 +416,7 @@ func TestRDCloneOverAFailedSnapshotInUseNamesTheWayOut(t *testing.T) {
 
 	st := store.NewInMemory()
 	base := startCloneTakeServer(t, st, postDeadline)
-	seedCloneSnapshot(t, st, apiv1.SnapshotFlagFailedDisconnect, time.Minute)
+	seedCloneSnapshot(t, st, "dst", apiv1.SnapshotFlagFailedDisconnect, time.Minute)
 
 	err := st.ResourceDefinitions().Create(t.Context(), &apiv1.ResourceDefinition{
 		Name: "dst", Props: map[string]string{store.RestoreFromSnapshotProp: "src:clone-dst"},
@@ -437,5 +437,64 @@ func TestRDCloneOverAFailedSnapshotInUseNamesTheWayOut(t *testing.T) {
 	if resp.StatusCode != http.StatusConflict || got.Correc != correcDeleteRestoredFirst ||
 		!strings.Contains(got.Details, "dst was restored from") {
 		t.Errorf("refusal = %d %+v, want 409 naming dst as what to delete", resp.StatusCode, got)
+	}
+}
+
+// A volume an operator restored from an abandoned clone snapshot can be in use.
+// The refusal keeps the snapshot and must not send anyone to delete the volume.
+func TestRDCloneOverAnAbandonedSnapshotInUseAdvisesAnotherName(t *testing.T) {
+	t.Parallel()
+
+	st := store.NewInMemory()
+	base := startCloneTakeServer(t, st, postDeadline)
+	seedCloneSnapshot(t, st, "dst", apiv1.SnapshotFlagSuccessful, 24*time.Hour)
+
+	err := st.ResourceDefinitions().Create(t.Context(), &apiv1.ResourceDefinition{
+		Name: "other", Props: map[string]string{store.RestoreFromSnapshotProp: "src:clone-dst"},
+	})
+	if err != nil {
+		t.Fatalf("seed the restored volume: %v", err)
+	}
+
+	resp := postClone(t, base, "src", map[string]any{"name": "dst"})
+	defer func() { _ = resp.Body.Close() }()
+
+	var refusal cloneStartedResponse
+	if err := json.NewDecoder(resp.Body).Decode(&refusal); err != nil || refusal.Messages == nil {
+		t.Fatalf("decode the refusal: %v", err)
+	}
+
+	got := (*refusal.Messages)[0]
+	if resp.StatusCode != http.StatusConflict || !strings.Contains(got.Correc, "under a different name") ||
+		strings.Contains(got.Correc, "delete") {
+		t.Errorf("refusal = %d %+v, want 409 advising another name and no delete", resp.StatusCode, got)
+	}
+
+	if _, err := st.Snapshots().Get(t.Context(), "src", "clone-dst"); err != nil {
+		t.Errorf("the snapshot in use: %v, want it kept", err)
+	}
+}
+
+// Only a snapshot tagged as this clone's own is dropped for its age: one an
+// operator made, or one tagged for another clone, is not the clone's to delete.
+func TestRDCloneKeepsAnOldSnapshotItDidNotTake(t *testing.T) {
+	t.Parallel()
+
+	for _, owner := range []string{"", "another"} {
+		t.Run("owner "+owner, func(t *testing.T) {
+			t.Parallel()
+
+			st := store.NewInMemory()
+			base := startCloneTakeServer(t, st, postDeadline)
+			seedCloneSnapshot(t, st, owner, apiv1.SnapshotFlagSuccessful, 24*time.Hour)
+
+			if code := cloneOnce(t, base, "src", "dst", nil); code != http.StatusCreated {
+				t.Errorf("clone = %d, want 201", code)
+			}
+
+			if _, err := st.Snapshots().Get(t.Context(), "src", "clone-dst"); err != nil {
+				t.Errorf("the snapshot: %v, want it kept", err)
+			}
+		})
 	}
 }
