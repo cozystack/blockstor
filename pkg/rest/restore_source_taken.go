@@ -167,6 +167,33 @@ func (s *Server) cloneSnapshotIsNotAbandoned(
 	return false
 }
 
+// cloneSourceIsUpToDate refuses a clone over a replica that is not UpToDate
+// before its snapshot is ordered, which suspends I/O on the source. False
+// means a refusal has been written.
+func (s *Server) cloneSourceIsUpToDate(
+	ctx context.Context, w http.ResponseWriter, srcName string, nodes []string, cloneName string,
+) bool {
+	node, state, err := store.ReplicaNotUpToDate(ctx, s.Store, srcName, nodes)
+	if err != nil {
+		writeCloneStoreError(w, srcName, cloneName, err)
+
+		return false
+	}
+
+	if node == "" {
+		return true
+	}
+
+	callRc := restoreSourceNotTakenRc("clone of resource definition '"+srcName+"' refused: ",
+		cloneSnapshotName(cloneName), takeOutcome{end: takeRefused})
+	callRc.Cause = "the replica on node '" + node + "' is " + state
+	callRc.Correc = correcRetryOnceUpToDate(srcName)
+
+	writeCloneRefused(w, http.StatusServiceUnavailable, srcName, cloneName, callRc)
+
+	return false
+}
+
 func correcRetryOnceUpToDate(srcName string) string {
 	return "retry the clone once every replica of '" + srcName + "' is UpToDate"
 }

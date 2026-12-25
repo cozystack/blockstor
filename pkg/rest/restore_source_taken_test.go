@@ -365,6 +365,50 @@ func TestRDCloneRetakesASnapshotGivenUpLongAgo(t *testing.T) {
 	}
 }
 
+// Ordering the snapshot suspends I/O on the source, and linstor-csi retries for
+// as long as a resync lasts.
+func TestRDCloneOrdersNoSnapshotOverAResync(t *testing.T) {
+	t.Parallel()
+
+	st := store.NewInMemory()
+	base := startCloneTakeServer(t, st, postDeadline)
+	setSourceDisk(t, st, "SyncTarget")
+
+	if code := cloneOnce(t, base, "src", "dst", nil); code != http.StatusServiceUnavailable {
+		t.Fatalf("clone over a SyncTarget replica = %d, want 503", code)
+	}
+
+	mustNotExist(t, st, "dst")
+
+	snaps, err := st.Snapshots().ListByDefinition(t.Context(), "src")
+	if err != nil || len(snaps) != 0 {
+		t.Fatalf("snapshots of the source = %d (err %v), want none", len(snaps), err)
+	}
+
+	setSourceDisk(t, st, "UpToDate")
+	playController(t, st, "src", endSuccessful)
+
+	if code := cloneOnce(t, base, "src", "dst", nil); code != http.StatusCreated {
+		t.Errorf("clone once the resync is over = %d, want 201", code)
+	}
+}
+
+func setSourceDisk(t *testing.T, st store.Store, state string) {
+	t.Helper()
+
+	res, err := st.Resources().Get(t.Context(), "src", "node-a")
+	if err != nil {
+		t.Fatalf("read the source replica: %v", err)
+	}
+
+	res.Volumes = []apiv1.Volume{{VolumeNumber: 0, State: apiv1.VolumeState{DiskState: state}}}
+
+	err = st.Resources().Update(t.Context(), &res)
+	if err != nil {
+		t.Fatalf("set the disk state: %v", err)
+	}
+}
+
 // Deleting the snapshot is refused while a leftover of the clone is restored
 // from it, so the refusal must not advise that.
 func TestRDCloneOverAFailedSnapshotInUseNamesTheWayOut(t *testing.T) {

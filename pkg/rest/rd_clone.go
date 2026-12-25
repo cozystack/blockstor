@@ -2064,7 +2064,8 @@ func (s *Server) cloneSnapshotPreconditionsHold(ctx context.Context, w http.Resp
 		return false
 	}
 
-	return s.cloneSnapshotNodesAreUsable(ctx, w, src, snap, cloneName)
+	return s.cloneSnapshotNodesAreUsable(ctx, w, src, snap, cloneName) &&
+		s.cloneSourceIsUpToDate(ctx, w, src.Name, snap.Nodes, cloneName)
 }
 
 // cloneSnapshotNodesAreUsable is the half of the preconditions that a REUSED
