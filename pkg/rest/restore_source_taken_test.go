@@ -305,3 +305,93 @@ func TestSnapshotRestoreNeedsATakenSnapshot(t *testing.T) {
 		})
 	}
 }
+
+func seedCloneSnapshot(t *testing.T, st store.Store, flag string, age time.Duration) {
+	t.Helper()
+
+	err := st.Snapshots().Create(t.Context(), &apiv1.Snapshot{
+		Name: "clone-dst", ResourceName: "src", Nodes: []string{"node-a"},
+		Flags:             []string{flag},
+		Props:             map[string]string{store.CloneSnapshotOwnerProp: "dst"},
+		VolumeDefinitions: []apiv1.SnapshotVolumeDef{{VolumeNumber: 0, SizeKib: 64 * 1024}},
+		Snapshots:         []apiv1.SnapshotPerNode{{NodeName: "node-a", CreateTimestamp: time.Now().Add(-age).UnixMilli()}},
+	})
+	if err != nil {
+		t.Fatalf("seed the snapshot: %v", err)
+	}
+}
+
+// A caller that gives up waiting leaves the snapshot, and it is taken all the
+// same. The provisioner's retry has to go on from it; a clone issued under the
+// same name long after used to come out with the source's old data.
+func TestRDCloneRetakesASnapshotGivenUpLongAgo(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		age  time.Duration
+		want int
+	}{
+		"the retry of a timed out request": {7 * time.Minute, http.StatusCreated},
+		"a new clone the next day":         {24 * time.Hour, http.StatusServiceUnavailable},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			st := store.NewInMemory()
+			base := startCloneTakeServer(t, st, postDeadline)
+			seedCloneSnapshot(t, st, apiv1.SnapshotFlagSuccessful, tc.age)
+
+			if code := cloneOnce(t, base, "src", "dst", nil); code != tc.want {
+				t.Fatalf("clone over a snapshot %s old = %d, want %d", tc.age, code, tc.want)
+			}
+
+			if tc.want == http.StatusCreated {
+				return
+			}
+
+			mustNotExist(t, st, "dst")
+
+			_, err := st.Snapshots().Get(t.Context(), "src", "clone-dst")
+			if !errors.Is(err, store.ErrNotFound) {
+				t.Fatalf("the abandoned snapshot: err = %v, want not found", err)
+			}
+
+			playController(t, st, "src", endSuccessful)
+
+			if code := cloneOnce(t, base, "src", "dst", nil); code != http.StatusCreated {
+				t.Errorf("clone again = %d, want 201", code)
+			}
+		})
+	}
+}
+
+// Deleting the snapshot is refused while a leftover of the clone is restored
+// from it, so the refusal must not advise that.
+func TestRDCloneOverAFailedSnapshotInUseNamesTheWayOut(t *testing.T) {
+	t.Parallel()
+
+	st := store.NewInMemory()
+	base := startCloneTakeServer(t, st, postDeadline)
+	seedCloneSnapshot(t, st, apiv1.SnapshotFlagFailedDisconnect, time.Minute)
+
+	err := st.ResourceDefinitions().Create(t.Context(), &apiv1.ResourceDefinition{
+		Name: "dst", Props: map[string]string{store.RestoreFromSnapshotProp: "src:clone-dst"},
+	})
+	if err != nil {
+		t.Fatalf("seed the leftover: %v", err)
+	}
+
+	resp := postClone(t, base, "src", map[string]any{"name": "dst"})
+	defer func() { _ = resp.Body.Close() }()
+
+	var refusal cloneStartedResponse
+	if err := json.NewDecoder(resp.Body).Decode(&refusal); err != nil || refusal.Messages == nil {
+		t.Fatalf("decode the refusal: %v", err)
+	}
+
+	got := (*refusal.Messages)[0]
+	if resp.StatusCode != http.StatusConflict || got.Correc != correcDeleteRestoredFirst ||
+		!strings.Contains(got.Details, "dst was restored from") {
+		t.Errorf("refusal = %d %+v, want 409 naming dst as what to delete", resp.StatusCode, got)
+	}
+}

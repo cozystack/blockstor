@@ -114,3 +114,59 @@ func TestResourceDefinitionCloneNeedsATakenSnapshot(t *testing.T) {
 		})
 	}
 }
+
+func seedCLICloneSnapshot(t *testing.T, st store.Store, owner, flag string, age time.Duration) {
+	t.Helper()
+
+	err := st.Snapshots().Create(t.Context(), &apiv1.Snapshot{
+		Name: "clone-pvc-clone", ResourceName: "pvc-x", Nodes: []string{"node-1", "node-2"},
+		Flags:             []string{flag},
+		Props:             map[string]string{store.CloneSnapshotOwnerProp: owner},
+		VolumeDefinitions: []apiv1.SnapshotVolumeDef{{VolumeNumber: 0, SizeKib: 1 << 20}},
+		Snapshots:         []apiv1.SnapshotPerNode{{NodeName: "node-1", CreateTimestamp: time.Now().Add(-age).UnixMilli()}},
+	})
+	if err != nil {
+		t.Fatalf("seed the clone snapshot: %v", err)
+	}
+}
+
+// What a clone does with the snapshot it finds under its name, and what it
+// tells the operator to do about one it cannot use.
+func TestResourceDefinitionCloneOverALeftoverSnapshot(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		owner, flag string
+		age         time.Duration
+		want        int
+		says        string
+		kept        bool
+	}{
+		"just taken":      {"pvc-clone", apiv1.SnapshotFlagSuccessful, time.Minute, 0, "", true},
+		"given up":        {"pvc-clone", apiv1.SnapshotFlagSuccessful, 24 * time.Hour, 10, "clone again", false},
+		"operator's, bad": {"", apiv1.SnapshotFlagFailedDisconnect, 0, 10, "delete the snapshot clone-pvc-clone", true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			app, _, errBuf := newApp(t, seedSnapshotSource)
+			app.SnapshotTakeWait = 10 * time.Second
+
+			backend := appStore(t, app)
+			seedCLICloneSnapshot(t, backend, tc.owner, tc.flag, tc.age)
+
+			if got := app.Run(t.Context(), []string{"rd", "clone", "pvc-x", "pvc-clone"}); got != tc.want {
+				t.Fatalf("clone exit = %d, want %d (stderr: %s)", got, tc.want, errBuf.String())
+			}
+
+			if !strings.Contains(errBuf.String(), tc.says) {
+				t.Errorf("stderr = %q, want it to say %q", errBuf.String(), tc.says)
+			}
+
+			_, err := backend.Snapshots().Get(t.Context(), "pvc-x", "clone-pvc-clone")
+			if kept := err == nil; kept != tc.kept {
+				t.Errorf("snapshot kept = %v (err %v), want %v", kept, err, tc.kept)
+			}
+		})
+	}
+}

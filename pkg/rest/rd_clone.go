@@ -812,7 +812,8 @@ func (s *Server) cloneSnapshotIsReusable(
 		return false
 	}
 
-	return s.cloneSnapshotNodesAreUsable(ctx, w, src, existing, cloneName)
+	return s.cloneSnapshotIsNotAbandoned(ctx, w, src.Name, existing, cloneName) &&
+		s.cloneSnapshotNodesAreUsable(ctx, w, src, existing, cloneName)
 }
 
 // leftoverFitsARetake refuses, before a new snapshot is taken, a leftover

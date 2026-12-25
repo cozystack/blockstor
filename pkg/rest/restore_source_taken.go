@@ -22,6 +22,8 @@ import (
 	"context"
 	"net/http"
 
+	"github.com/cockroachdb/errors"
+
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/store"
 )
@@ -100,7 +102,7 @@ func (s *Server) cloneSnapshotIsTaken(
 	case takeRefused, takeDeleted:
 		// The controller deletes a refused snapshot at once, so the wait can
 		// miss the refusal and see only the delete.
-		callRc.Correc = "retry the clone once every replica of '" + srcName + "' is UpToDate"
+		callRc.Correc = correcRetryOnceUpToDate(srcName)
 	case takeFailed:
 		dropped, err := store.DropFailedCloneSnapshot(ctx, s.Store, srcName, snap.Name, cloneName)
 		if err != nil {
@@ -111,12 +113,62 @@ func (s *Server) cloneSnapshotIsTaken(
 			status = http.StatusConflict
 			callRc.Correc = "delete the snapshot '" + snap.Name + "' of '" + srcName + "', then clone again"
 		}
+
+		// The snapshot cannot be deleted while a definition restored from it
+		// exists; the clone's own takes the snapshot with it.
+		if errors.Is(err, store.ErrCloneSnapshotInUse) {
+			callRc.Correc = correcDeleteRestoredFirst
+		}
 	case takeOpen, takeSucceeded:
 	}
 
 	writeCloneRefused(w, status, srcName, cloneName, callRc)
 
 	return false
+}
+
+// correcDeleteRestoredFirst is the way out of a clone stopped by a snapshot
+// that something was already restored from.
+const correcDeleteRestoredFirst = "delete the resource definition restored from it, named in the details, " +
+	"then clone again"
+
+// cloneSnapshotIsNotAbandoned refuses a clone that would reuse the snapshot of
+// an attempt given up long ago, and drops that snapshot so the retry takes a
+// new one; see store.DropAbandonedCloneSnapshot. False means a refusal has
+// been written.
+func (s *Server) cloneSnapshotIsNotAbandoned(
+	ctx context.Context, w http.ResponseWriter, srcName string, snap *apiv1.Snapshot, cloneName string,
+) bool {
+	dropped, err := store.DropAbandonedCloneSnapshot(ctx, s.Store, snap, cloneName)
+	if err == nil && !dropped {
+		return true
+	}
+
+	callRc := &apiv1.APICallRc{
+		RetCode: apiCallRcError,
+		Message: "clone of resource definition '" + srcName + "' refused: snapshot '" + snap.Name +
+			"' was left by an earlier attempt that was given up",
+		Cause:  "the clone would be made of the source as it was then",
+		Correc: correcRetryClone,
+	}
+	status := http.StatusServiceUnavailable
+
+	if err != nil {
+		callRc.Details = "the snapshot was kept: " + scrubImplDetails(err.Error())
+	}
+
+	if errors.Is(err, store.ErrCloneSnapshotInUse) {
+		status = http.StatusConflict
+		callRc.Correc = correcDeleteRestoredFirst
+	}
+
+	writeCloneRefused(w, status, srcName, cloneName, callRc)
+
+	return false
+}
+
+func correcRetryOnceUpToDate(srcName string) string {
+	return "retry the clone once every replica of '" + srcName + "' is UpToDate"
 }
 
 // restoreSnapshotIsTaken is cloneSnapshotIsTaken for the restore door. The
