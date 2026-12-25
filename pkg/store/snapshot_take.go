@@ -21,7 +21,9 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
+	"time"
 
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
 	"github.com/cozystack/blockstor/pkg/naming"
@@ -71,6 +73,57 @@ func DropFailedCloneSnapshot(ctx context.Context, st Store, source, snapName, cl
 
 	if !SnapshotTakeFailed(&snap) || !naming.Same(snap.Props[CloneSnapshotOwnerProp], clone) {
 		return false, nil
+	}
+
+	err = ReapClonedSnapshot(ctx, st, ClonedSnapshotRef{Source: snap.ResourceName, Snapshot: snap.Name, Clone: clone})
+	if err != nil {
+		return false, err
+	}
+
+	return true, nil
+}
+
+// CloneSnapshotRetryWindow is how long the internal snapshot of a clone waits
+// for the clone to be issued again. A caller that times out waiting for the
+// take comes back for the same snapshot: linstor-csi's requests are cut after
+// a minute and repeated by the provisioner at most five minutes apart. One
+// that is not back by then gave the clone up.
+const CloneSnapshotRetryWindow = 15 * time.Minute
+
+// DropAbandonedCloneSnapshot deletes the internal snapshot of clone when an
+// earlier attempt took it and never came back: it was taken longer than
+// CloneSnapshotRetryWindow ago and there is no definition named clone. The
+// name is derived from the clone's, so a later clone of that name would
+// otherwise be made of the source as it was then, with nothing to say so. It
+// reports whether the snapshot was dropped.
+//
+// A cancelled request cannot drop it on its way out instead: a provisioner
+// that timed out and a caller that gave up look the same from here, and the
+// first needs the snapshot kept.
+//
+// ErrCloneSnapshotInUse means another definition was restored from it.
+func DropAbandonedCloneSnapshot(ctx context.Context, st Store, snap *apiv1.Snapshot, clone string) (bool, error) {
+	if !slices.Contains(snap.Flags, apiv1.SnapshotFlagSuccessful) ||
+		!naming.Same(snap.Props[CloneSnapshotOwnerProp], clone) {
+		return false, nil
+	}
+
+	var takenMs int64
+	for i := range snap.Snapshots {
+		takenMs = max(takenMs, snap.Snapshots[i].CreateTimestamp)
+	}
+
+	if takenMs == 0 || time.Since(time.UnixMilli(takenMs)) < CloneSnapshotRetryWindow {
+		return false, nil
+	}
+
+	_, err := st.ResourceDefinitions().GetUncached(ctx, clone)
+	if err == nil {
+		return false, nil
+	}
+
+	if !errors.Is(err, ErrNotFound) {
+		return false, fmt.Errorf("read %s to tell whether its snapshot was abandoned: %w", clone, err)
 	}
 
 	err = ReapClonedSnapshot(ctx, st, ClonedSnapshotRef{Source: snap.ResourceName, Snapshot: snap.Name, Clone: clone})
