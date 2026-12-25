@@ -263,7 +263,7 @@ func TestSnapshotCreateAnswersOnEveryEndOfTheTake(t *testing.T) {
 		flag string
 		text string
 	}{
-		"failed":            {snapshotFlagFailed, testAbortReason},
+		"failed":            {store.SnapshotFlagFailed, testAbortReason},
 		"failed-deployment": {apiv1.SnapshotFlagFailedDeployment, testAbortReason},
 		"failed-disconnect": {apiv1.SnapshotFlagFailedDisconnect, testAbortReason},
 		"deleted":           {"", "deleted before its take ended"},

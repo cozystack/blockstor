@@ -367,9 +367,11 @@ func (s *Server) handleSnapshotRestore(w http.ResponseWriter, r *http.Request) {
 	// bad placement is rejected BEFORE any Store mutation, matching upstream
 	// LINSTOR (restoring to a snapshot-less node errors clearly rather than
 	// silently placing an empty replica).
-	// Nor onto a node with no storage pool to restore into.
+	// Nor onto a node with no storage pool to restore into, nor from a
+	// snapshot that was not taken.
 	if !validateRestoreNodesHoldSnapshot(w, srcRD, snapName, &req, &snap) ||
-		!s.validateRestorePools(r.Context(), w, &req, &snap) {
+		!s.validateRestorePools(r.Context(), w, &req, &snap) ||
+		!s.restoreSnapshotIsTaken(r.Context(), w, srcRD, &snap, req.ToResource) {
 		return
 	}
 
@@ -1833,22 +1835,16 @@ func (s *Server) placeRestoredResources(ctx context.Context, newRD *apiv1.Resour
 		nodes = snap.Nodes
 	}
 
-	// Bug 038: stamp the restore-marked replicas SYNCHRONOUSLY and
-	// return promptly — the HTTP handler must never block on async
-	// reconciler state. The restore data plane is a node-local
-	// RestoreVolumeFromSnapshot, but the per-node `@snap` is created
-	// ASYNCHRONOUSLY by the satellite SnapshotReconciler, so a replica
-	// can reconcile before its co-located `@snap` exists. That race is
-	// absorbed entirely on the SATELLITE side: materializeVolume REQUEUES
-	// the reconcile (restoreSnapshotMissingBudget passes, ~5s backoff
-	// each) on RestoreVolumeFromSnapshot ErrNotFound BEFORE conceding to
-	// the terminal blank CreateVolume, giving the local snapshot time to
-	// land. Blocking the POST here on a satellite-set CreateTimestamp
-	// would hang the restore until the client deadline whenever the
-	// snapshot is slow / never Ready (and deadlocks envtest, which has no
-	// satellite to stamp the timestamp at all) — so the handler does NOT
-	// wait for the snapshot. The bounded wait for the replica to be built
-	// comes after placement (materializeRestore), as a create's does.
+	// Bug 038: stamp the restore-marked replicas without looking at the
+	// satellites. The restore data plane is a node-local
+	// RestoreVolumeFromSnapshot, and a replica that reconciles before its
+	// co-located `@snap` exists retries for restoreSnapshotMissingBudget
+	// passes and then concedes to a blank CreateVolume. That budget is
+	// seconds and says nothing about a take that was refused, so both doors
+	// wait for the take to succeed before they get here, bounded by
+	// SnapshotTakeWait (restoreSourceTaken). The bounded wait for the
+	// replica to be built comes after placement (materializeRestore), as a
+	// create's does.
 	return s.stampRestoredResourcesOnNodes(ctx, snap, newRD.Name, nodes)
 }
 

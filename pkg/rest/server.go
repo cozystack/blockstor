@@ -88,8 +88,9 @@ type Server struct {
 
 	// SnapshotTakeWait bounds how long a snapshot create holds its answer
 	// for the take to settle, as LINSTOR's does; see the constant of the
-	// same name. Zero answers at once, which tests without a controller
-	// rely on.
+	// same name. A clone or a restore waits as long for the take of the
+	// snapshot it reads (restoreSourceTaken). Zero answers at once, which
+	// tests without a controller rely on.
 	SnapshotTakeWait time.Duration
 
 	// StateReader reads the ControllerConfig and the Secrets the

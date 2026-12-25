@@ -170,7 +170,69 @@ func resourceDefinitionClone(ctx context.Context, run *runContext) error {
 	run.Flags.Values["from-snapshot"] = snapName
 	run.Flags.Values["to-resource"] = target
 
-	return snapshotRestoreResource(ctx, run)
+	err = snapshotRestoreResource(ctx, run)
+	if errors.Is(err, errSnapshotNotTaken) {
+		return dropFailedCloneSnapshot(ctx, run, srcName, snapName, target, err)
+	}
+
+	return err
+}
+
+// dropFailedCloneSnapshot clears the way for the next attempt at a clone whose
+// snapshot was not taken, as the REST door does, and returns why this one
+// stopped and what to do next. A snapshot whose take is still open is kept:
+// the retry waits for it.
+func dropFailedCloneSnapshot(
+	ctx context.Context, run *runContext, srcName, snapName, target string, why error,
+) error {
+	if errors.Is(why, context.DeadlineExceeded) {
+		return fmt.Errorf("clone %s: %w; clone again to go on waiting for it", srcName, why)
+	}
+
+	dropped, err := store.DropFailedCloneSnapshot(ctx, run.Store, srcName, snapName, target)
+
+	switch {
+	case errors.Is(err, store.ErrCloneSnapshotInUse):
+		return fmt.Errorf("clone %s: %w; the snapshot %s was kept: %w; delete that definition, then clone again",
+			srcName, why, snapName, err)
+	case err != nil:
+		return fmt.Errorf("clone %s: %w; the snapshot %s was kept: %w", srcName, why, snapName, err)
+	case !dropped:
+		return fmt.Errorf("clone %s: %w; delete the snapshot %s of %s, then clone again",
+			srcName, why, snapName, srcName)
+	}
+
+	return fmt.Errorf("clone %s: %w; clone again, with every replica of the source UpToDate", srcName, why)
+}
+
+// errAbandonedCloneSnapshot stops a clone that would reuse the snapshot of an
+// attempt given up long ago; see store.DropAbandonedCloneSnapshot.
+var errAbandonedCloneSnapshot = errors.New("the clone snapshot was left by an earlier attempt that was given up")
+
+// errSourceNotUpToDate stops a clone before its snapshot suspends I/O on a
+// source the controller would refuse to snapshot.
+var errSourceNotUpToDate = errors.New("a replica of the source is not UpToDate")
+
+// checkCloneSnapshotNotAbandoned drops a snapshot an earlier attempt gave up,
+// so that cloning again takes a new one, and says so.
+func checkCloneSnapshotNotAbandoned(ctx context.Context, run *runContext, snap *apiv1.Snapshot, target string) error {
+	dropped, err := store.DropAbandonedCloneSnapshot(ctx, run.Store, snap, target)
+	if errors.Is(err, store.ErrCloneSnapshotInUse) {
+		// What was restored from a taken snapshot can be a volume in use, so
+		// deleting it is not the way out to name.
+		return fmt.Errorf("%w; the snapshot %s was kept: %w; clone under a different name",
+			errAbandonedCloneSnapshot, snap.Name, err)
+	}
+
+	if err != nil {
+		return fmt.Errorf("%w; the snapshot %s was kept: %w", errAbandonedCloneSnapshot, snap.Name, err)
+	}
+
+	if dropped {
+		return fmt.Errorf("%w: %s was deleted, clone again to take a new one", errAbandonedCloneSnapshot, snap.Name)
+	}
+
+	return nil
 }
 
 // ensureCloneSnapshot takes the internal snapshot, tolerating one that
@@ -241,6 +303,11 @@ func ensureCloneSnapshot(
 ) error {
 	existing, err := run.Store.Snapshots().Get(ctx, src.Name, snapName)
 	if err == nil {
+		err = checkCloneSnapshotNotAbandoned(ctx, run, &existing, target)
+		if err != nil {
+			return err
+		}
+
 		return checkCloneSnapshotIsCurrent(ctx, run, src, &existing)
 	}
 
@@ -257,6 +324,15 @@ func ensureCloneSnapshot(
 	err = hydrateSnapshot(ctx, run, snap)
 	if err != nil {
 		return err
+	}
+
+	node, state, err := store.ReplicaNotUpToDate(ctx, run.Store, src.Name, snap.Nodes)
+	if err != nil {
+		return fmt.Errorf("check the replicas of %s: %w", src.Name, err)
+	}
+
+	if node != "" {
+		return fmt.Errorf("clone of %s refused: %w: the one on %s is %s", src.Name, errSourceNotUpToDate, node, state)
 	}
 
 	// Stamped as the clone's own, the way the REST door stamps it, so that
