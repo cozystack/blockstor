@@ -209,6 +209,10 @@ func dropFailedCloneSnapshot(
 // attempt given up long ago; see store.DropAbandonedCloneSnapshot.
 var errAbandonedCloneSnapshot = errors.New("the clone snapshot was left by an earlier attempt that was given up")
 
+// errSourceNotUpToDate stops a clone before its snapshot suspends I/O on a
+// source the controller would refuse to snapshot.
+var errSourceNotUpToDate = errors.New("a replica of the source is not UpToDate")
+
 // checkCloneSnapshotNotAbandoned drops a snapshot an earlier attempt gave up,
 // so that cloning again takes a new one, and says so.
 func checkCloneSnapshotNotAbandoned(ctx context.Context, run *runContext, snap *apiv1.Snapshot, target string) error {
@@ -313,6 +317,15 @@ func ensureCloneSnapshot(
 	err = hydrateSnapshot(ctx, run, snap)
 	if err != nil {
 		return err
+	}
+
+	node, state, err := store.ReplicaNotUpToDate(ctx, run.Store, src.Name, snap.Nodes)
+	if err != nil {
+		return fmt.Errorf("check the replicas of %s: %w", src.Name, err)
+	}
+
+	if node != "" {
+		return fmt.Errorf("clone of %s refused: %w: the one on %s is %s", src.Name, errSourceNotUpToDate, node, state)
 	}
 
 	// Stamped as the clone's own, the way the REST door stamps it, so that

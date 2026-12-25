@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
@@ -132,4 +133,35 @@ func DropAbandonedCloneSnapshot(ctx context.Context, st Store, snap *apiv1.Snaps
 	}
 
 	return true, nil
+}
+
+// ReplicaNotUpToDate names the first of nodes whose replica of rdName reports
+// a volume that is not UpToDate, and the state it reports; both are empty when
+// there is none. The controller refuses a take over such a replica, but only
+// once I/O on the source is suspended, so a clone asks first: a caller that
+// retries all through a resync would freeze the source on every attempt. A
+// volume with no state reported does not count, as in the controller's check,
+// which stays the one that decides.
+func ReplicaNotUpToDate(ctx context.Context, st Store, rdName string, nodes []string) (string, string, error) {
+	replicas, err := st.Resources().ListByDefinition(ctx, rdName)
+	if err != nil {
+		return "", "", fmt.Errorf("list replicas of %s: %w", rdName, err)
+	}
+
+	for i := range replicas {
+		if !slices.ContainsFunc(nodes, func(n string) bool { return naming.Same(n, replicas[i].NodeName) }) ||
+			slices.Contains(replicas[i].Flags, apiv1.ResourceFlagDiskless) ||
+			slices.Contains(replicas[i].Flags, apiv1.ResourceFlagTieBreaker) {
+			continue
+		}
+
+		for j := range replicas[i].Volumes {
+			state := replicas[i].Volumes[j].State.DiskState
+			if state != "" && state != diskStateUpToDate && !strings.HasPrefix(state, diskStateUpToDate+"(") {
+				return replicas[i].NodeName, state, nil
+			}
+		}
+	}
+
+	return "", "", nil
 }

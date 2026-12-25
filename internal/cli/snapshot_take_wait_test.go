@@ -170,3 +170,36 @@ func TestResourceDefinitionCloneOverALeftoverSnapshot(t *testing.T) {
 		})
 	}
 }
+
+// Ordering the snapshot suspends I/O on the source.
+func TestResourceDefinitionCloneOrdersNoSnapshotOverAResync(t *testing.T) {
+	t.Parallel()
+
+	app, _, errBuf := newApp(t, seedSnapshotSource)
+	backend := appStore(t, app)
+
+	res, err := backend.Resources().Get(t.Context(), "pvc-x", "node-2")
+	if err != nil {
+		t.Fatalf("read the replica: %v", err)
+	}
+
+	res.Volumes = []apiv1.Volume{{State: apiv1.VolumeState{DiskState: "Inconsistent"}}}
+
+	err = backend.Resources().Update(t.Context(), &res)
+	if err != nil {
+		t.Fatalf("set the disk state: %v", err)
+	}
+
+	if got := app.Run(t.Context(), []string{"rd", "clone", "pvc-x", "pvc-clone"}); got != 10 {
+		t.Fatalf("clone exit = %d, want 10", got)
+	}
+
+	if !strings.Contains(errBuf.String(), "node-2 is Inconsistent") {
+		t.Errorf("stderr = %q, want it to name the replica", errBuf.String())
+	}
+
+	_, err = backend.Snapshots().Get(t.Context(), "pvc-x", "clone-pvc-clone")
+	if !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("clone snapshot: err = %v, want none ordered", err)
+	}
+}
