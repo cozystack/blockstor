@@ -560,7 +560,7 @@ func finishConcurrentRestore(
 }
 
 // readRestoreSource reads the definition and the snapshot a restore is taken
-// from.
+// from, and returns once that snapshot is taken.
 func readRestoreSource(ctx context.Context, run *runContext, args restoreArgs) (apiv1.ResourceDefinition, apiv1.Snapshot, error) {
 	src, err := run.Store.ResourceDefinitions().Get(ctx, args.fromResource)
 	if err != nil {
@@ -572,7 +572,9 @@ func readRestoreSource(ctx context.Context, run *runContext, args restoreArgs) (
 		return src, snap, fmt.Errorf("get snapshot %s of %s: %w", args.fromSnapshot, args.fromResource, err)
 	}
 
-	return src, snap, nil
+	err = awaitSnapshotTaken(ctx, run, &snap)
+
+	return src, snap, err
 }
 
 // sayAlreadyRestored reports a re-run over a finished restore. Said out loud:

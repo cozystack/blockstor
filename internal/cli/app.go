@@ -27,6 +27,7 @@ import (
 	"io"
 	"os"
 	"sort"
+	"time"
 
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -72,6 +73,11 @@ type App struct {
 	// in a Secret — need it, so it may be nil and those commands then
 	// say why they cannot run rather than failing obscurely.
 	KubeFor func(ctx context.Context) (ctrlclient.Client, string, error)
+
+	// SnapshotTakeWait bounds how long a clone or a restore waits for the
+	// take of the snapshot it reads. Zero does not wait, which tests
+	// without a controller rely on.
+	SnapshotTakeWait time.Duration
 }
 
 // handler runs one command.
@@ -89,6 +95,9 @@ type runContext struct {
 	// Kube is nil unless the invocation was wired with cluster
 	// access beyond the CRD surface.
 	Kube func(ctx context.Context) (ctrlclient.Client, string, error)
+
+	// SnapshotTakeWait is App.SnapshotTakeWait.
+	SnapshotTakeWait time.Duration
 }
 
 // Run executes argv and returns the process exit code.
@@ -206,6 +215,8 @@ func (a *App) dispatch(ctx context.Context, cmd command.Command, run handler, fl
 		Flags: flags,
 		Color: color.New(color.EnabledFor(mode, a.tty())),
 		Kube:  a.KubeFor,
+
+		SnapshotTakeWait: a.SnapshotTakeWait,
 	})
 	if err != nil {
 		return a.fail(err)

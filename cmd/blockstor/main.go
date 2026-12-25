@@ -84,6 +84,8 @@ func main() {
 		In:       os.Stdin,
 		StoreFor: openStore,
 		KubeFor:  openKube,
+
+		SnapshotTakeWait: cli.SnapshotTakeWait,
 	}
 
 	os.Exit(app.Run(context.Background(), os.Args[1:]))
