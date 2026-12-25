@@ -170,7 +170,26 @@ func resourceDefinitionClone(ctx context.Context, run *runContext) error {
 	run.Flags.Values["from-snapshot"] = snapName
 	run.Flags.Values["to-resource"] = target
 
-	return snapshotRestoreResource(ctx, run)
+	err = snapshotRestoreResource(ctx, run)
+	if errors.Is(err, errSnapshotNotTaken) {
+		return dropFailedCloneSnapshot(ctx, run, srcName, snapName, target, err)
+	}
+
+	return err
+}
+
+// dropFailedCloneSnapshot clears the way for the next attempt at a clone whose
+// snapshot was not taken, as the REST door does, and returns why this one
+// stopped. A snapshot whose take is still open is kept: the retry waits for it.
+func dropFailedCloneSnapshot(
+	ctx context.Context, run *runContext, srcName, snapName, target string, why error,
+) error {
+	_, err := store.DropFailedCloneSnapshot(ctx, run.Store, srcName, snapName, target)
+	if err != nil {
+		return fmt.Errorf("clone %s: %w; the snapshot %s was kept: %w", srcName, why, snapName, err)
+	}
+
+	return fmt.Errorf("clone %s: %w; clone again, with every replica of the source UpToDate", srcName, why)
 }
 
 // ensureCloneSnapshot takes the internal snapshot, tolerating one that
