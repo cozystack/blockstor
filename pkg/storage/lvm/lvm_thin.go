@@ -70,6 +70,11 @@ func volumeLVName(vol storage.Volume) string {
 	return fmt.Sprintf("%s_%05d", vol.ResourceName, vol.VolumeNumber)
 }
 
+// VolumeDevicePath returns the expected device path of a logical volume.
+func VolumeDevicePath(volumeGroup string, vol storage.Volume) string {
+	return "/dev/" + volumeGroup + "/" + volumeLVName(vol)
+}
+
 // snapshotLVName for `lvcreate -s` of a Volume's first volume (#0). LINSTOR
 // snapshots are per-resource, so the LV name is `<rd>_<snap>_00000`.
 func snapshotLVName(snap storage.Snapshot) string {
