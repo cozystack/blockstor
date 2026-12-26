@@ -396,6 +396,12 @@ func (t *Thick) RestoreVolumeFromSnapshot(ctx context.Context, target storage.Vo
 	return t.copyAndClearSentinel(ctx, srcName, tgtName)
 }
 
+// RestoreUnfinished reports whether the LV still carries the tag a restore
+// creates it with and takes off once the copy is complete.
+func (t *Thick) RestoreUnfinished(ctx context.Context, target storage.Volume, _ storage.Snapshot) (bool, error) {
+	return lvHasRestoreIncompleteTag(ctx, t.exec, t.cfg.VolumeGroup, volumeLVName(target))
+}
+
 // copyAndClearSentinel runs the dd byte-copy and, on success, clears
 // the completion sentinel (Bug 257). Failure of the dd leaves the
 // sentinel in place so the next reconcile re-runs the sequence; failure

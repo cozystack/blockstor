@@ -219,6 +219,18 @@ type SnapshotShipper interface {
 	RecvSnapshot(ctx context.Context, target Volume, source Snapshot, src io.Reader) error
 }
 
+// RestoreProber is the optional "did a restore stop half way here" capability.
+// A restore that created the volume and then failed is retried on a later
+// pass, which finds the volume on disk like any other. Only the backend can
+// tell it from a volume that was there before the restore, such as the blank
+// one a replica without the snapshot creates. A provider without it finishes
+// a restore in one step, or cannot tell.
+type RestoreProber interface {
+	// RestoreUnfinished reports whether target is on disk because a restore
+	// of source created it, and that restore still has steps to do.
+	RestoreUnfinished(ctx context.Context, target Volume, source Snapshot) (bool, error)
+}
+
 // ResizeZeroFiller is the optional "grown region reads back as zeros"
 // capability (Bug 395, P1 data integrity). A provider implements it to
 // declare whether the bytes exposed by a grow (the region

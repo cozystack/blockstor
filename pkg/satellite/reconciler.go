@@ -2555,13 +2555,14 @@ func (r *Reconciler) materializeVolume(ctx context.Context, provider storage.Pro
 		return errors.Errorf("SourceSnapshot %q must be <srcRD>:<snapName>", src)
 	}
 
-	onDisk := r.restoreTargetOnDisk(ctx, provider, rdName, target)
-
-	err := provider.RestoreVolumeFromSnapshot(ctx, target, storage.Snapshot{
+	source := storage.Snapshot{
 		ResourceName: srcRD,
 		SnapshotName: snapName,
 		PoolName:     vol.GetStoragePool(),
-	})
+	}
+	onDisk := r.restoreTargetOnDisk(ctx, provider, target, source)
+
+	err := provider.RestoreVolumeFromSnapshot(ctx, target, source)
 	if err == nil {
 		return r.recordMaterializedRestore(rdName, vol.GetVolumeNumber(), !onDisk)
 	}
@@ -2629,9 +2630,14 @@ func (r *Reconciler) restoreWithoutFetcher(ctx context.Context, provider storage
 // (storage.ErrNotFound, how LVM answers) reads as on disk. Once this
 // process has recorded where the volume came from, the record stands and
 // the probe is skipped.
-func (r *Reconciler) restoreTargetOnDisk(ctx context.Context, provider storage.Provider, rdName string, target storage.Volume) bool {
+//
+// A volume an earlier pass, or an earlier process, created from source and
+// did not finish is not one that was there before: this pass completes the
+// copy (storage.RestoreProber). Without that every replica whose first pass
+// failed would count as holding no data, and none could be the source.
+func (r *Reconciler) restoreTargetOnDisk(ctx context.Context, provider storage.Provider, target storage.Volume, source storage.Snapshot) bool {
 	r.mu.Lock()
-	_, known := r.restoreClonedHere[restoreSeedKey(rdName, target.VolumeNumber)]
+	_, known := r.restoreClonedHere[restoreSeedKey(target.ResourceName, target.VolumeNumber)]
 	r.mu.Unlock()
 
 	if known {
@@ -2647,7 +2653,18 @@ func (r *Reconciler) restoreTargetOnDisk(ctx context.Context, provider storage.P
 		return true
 	}
 
-	return status.State != storage.StateNotProvisioned
+	if status.State == storage.StateNotProvisioned {
+		return false
+	}
+
+	prober, ok := provider.(storage.RestoreProber)
+	if !ok {
+		return true
+	}
+
+	unfinished, err := prober.RestoreUnfinished(ctx, target, source)
+
+	return err != nil || !unfinished
 }
 
 // recordRestoreClonedHere records, once, whether this process cloned or
