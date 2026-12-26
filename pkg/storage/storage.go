@@ -146,7 +146,9 @@ type Provider interface {
 	ResizeVolume(ctx context.Context, vol Volume) error
 
 	// VolumeStatus reports observed state. DevicePath empty + State
-	// NOT_PROVISIONED means the volume hasn't been created yet.
+	// NOT_PROVISIONED means the volume hasn't been created yet; a backend
+	// may answer ErrNotFound for that instead. Any other error says
+	// nothing about whether the volume is there.
 	VolumeStatus(ctx context.Context, vol Volume) (VolumeStatus, error)
 
 	// CreateSnapshot captures the volume at a point in time. The
