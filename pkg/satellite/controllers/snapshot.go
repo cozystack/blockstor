@@ -213,8 +213,14 @@ func (r *SnapshotReconciler) suspendWithoutCopy(
 	}
 
 	loaded, err := r.resourceInKernel(ctx, snap)
-	if err != nil || !loaded {
+	if err != nil {
 		return ctrl.Result{}, err
+	}
+
+	// The volume may be attached here while the others suspend. Nothing
+	// tells this controller when the device is up, so look again.
+	if !loaded {
+		return ctrl.Result{RequeueAfter: snapshotBusyRetry}, nil
 	}
 
 	return r.openAndAck(ctx, snap)
