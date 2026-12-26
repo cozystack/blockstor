@@ -33,7 +33,7 @@ var errActivate = errors.New("exit status 5: Volume group vg is locked by anothe
 const sentSnapshotLV = "pvc-1_snap-1_00000"
 
 func activateSnapshot() string {
-	return "lvchange " + strings.Join(lvm.Args("--activate", "y", "--ignoreactivationskip", "vg/"+sentSnapshotLV), " ")
+	return "lvchange " + strings.Join(lvm.ArgsUdevless("--activate", "y", "--ignoreactivationskip", "vg/"+sentSnapshotLV), " ")
 }
 
 func sendFixture() (*storage.FakeExec, *lvm.Thin) {
@@ -63,7 +63,8 @@ func TestThinSendSnapshotActivatesIt(t *testing.T) {
 }
 
 // A snapshot that cannot be activated fails the send before any byte of it is
-// on the wire. It is not ErrNotFound, which would send the peer elsewhere.
+// on the wire. It is not ErrNotFound: a peer that hears that from every node
+// takes the snapshot for gone and creates a blank volume.
 func TestThinSendSnapshotActivationFailureIsAnError(t *testing.T) {
 	t.Parallel()
 

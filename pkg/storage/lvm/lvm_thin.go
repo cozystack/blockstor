@@ -306,9 +306,11 @@ func (t *Thin) SendSnapshot(ctx context.Context, snap storage.Snapshot) (io.Read
 
 	// LVM creates a thin snapshot inactive and flagged to be skipped by
 	// activation, so there is no device to read until it is asked for by
-	// name with the flag ignored. A no-op on an active one.
+	// name with the flag ignored. A no-op on an active one. It stays
+	// active: two peers can fetch it at once, and the one that is done
+	// first must not take the device from the other.
 	_, err := t.exec.Run(ctx, "lvchange",
-		Args("--activate", "y",
+		ArgsUdevless("--activate", "y",
 			"--ignoreactivationskip",
 			t.cfg.VolumeGroup+"/"+srcName)...)
 	if err != nil {
