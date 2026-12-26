@@ -104,15 +104,12 @@ func (t *Thin) CreateVolume(ctx context.Context, vol storage.Volume) error {
 // `lvextend --size` is a no-op when the requested size matches, so
 // the call stays idempotent.
 //
-// Bug 269 (P1, @drbd_ru #17589/#13568): inherits the same udev-less
-// workaround CreateVolume uses. The satellite container has no
-// udev daemon; without `activation{udev_sync=0 udev_rules=0}` the
-// post-resize `/dev/<vg>/<lv>` symlink races the next reconcile's
-// `blockdev --getsize64`, leaving the volume stuck in `Resizing`
-// state until the operator runs `vgmknodes` + restarts satellite.
+// Bug 269 (P1, @drbd_ru #17589/#13568): lvextend must not wait for udev
+// and must not lose the `/dev/<vg>/<lv>` symlink, or the volume stays in
+// `Resizing` until the operator runs `vgmknodes`. See resizeActivation.
 //
-// Bug 305 (P1): the udev-less activation section MUST share the same
-// single `--config` as the device filter — ArgsUdevless merges both.
+// Bug 305 (P1): the activation section MUST share the same
+// single `--config` as the device filter — ArgsResize merges both.
 // A separate `--config activation{…}` produced a repeated `--config`,
 // which the LVM CLI rejects ("Option --config may not be repeated."),
 // so lvextend never ran and the resize hot-looped forever.
@@ -120,7 +117,7 @@ func (t *Thin) ResizeVolume(ctx context.Context, vol storage.Volume) error {
 	size := storage.SizeArg(vol.SizeKib)
 
 	_, err := t.exec.Run(ctx, "lvextend",
-		ArgsUdevless("--size", size,
+		ArgsResize("--size", size,
 			t.cfg.VolumeGroup+"/"+volumeLVName(vol))...)
 	if err != nil {
 		return errors.Wrapf(err, "lvextend %s", volumeLVName(vol))

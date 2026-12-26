@@ -45,8 +45,8 @@ type resizer interface {
 //
 // The fix must produce EXACTLY ONE `--config` whose single value
 // carries BOTH the device filter (the /dev/drbd and /dev/zd reject
-// rules) AND the udev-less `activation{udev_sync=0 udev_rules=0}`
-// section (Bug 269 — dropping either is a regression).
+// rules) AND `activation{udev_sync=0}` (Bug 269). The udev rules must stay
+// on: with them off udev on the host removes the links of the LV.
 //
 // This test FAILS against the pre-fix double-`--config` code and PASSES
 // after it; it covers Thin AND Thick.
@@ -100,9 +100,8 @@ func TestResizeVolumeSingleConfig(t *testing.T) {
 				t.Errorf("--config value must keep the device filter (/dev/drbd, /dev/zd); got %q", cfg)
 			}
 
-			if !strings.Contains(cfg, "udev_sync=0") || !strings.Contains(cfg, "udev_rules=0") {
-				t.Errorf("--config value must keep the udev-less activation settings "+
-					"(udev_sync=0 udev_rules=0); got %q", cfg)
+			if !strings.Contains(cfg, "udev_sync=0") || strings.Contains(cfg, "udev_rules=0") {
+				t.Errorf("--config value must not wait for udev and must leave its rules on; got %q", cfg)
 			}
 		})
 	}

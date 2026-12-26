@@ -164,7 +164,7 @@ func TestApplyGrowsBackingThatHeldOnlyTheNetSize(t *testing.T) {
 
 	lines, _ := gf.pass(t)
 
-	want := "lvextend --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } activation { udev_sync=0 udev_rules=0 } --size " +
+	want := "lvextend --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } activation { udev_sync=0 } --size " +
 		strconv.FormatInt(growGrossKib(), 10) + "k vg/" + growPendingRD + "_00000"
 	if got := linesWithPrefix(lines, "lvextend "); !slices.Equal(got, []string{want}) {
 		t.Fatalf("lvextend calls: %v, want %q", got, want)
