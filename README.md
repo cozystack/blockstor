@@ -63,6 +63,7 @@ The three images are published to GHCR on every release:
 ## Documentation
 
 - [`docs/usage.md`](docs/usage.md) — install and operate blockstor with the `linstor` client + piraeus/linstor-csi.
+- [`docs/native-csi.md`](docs/native-csi.md) — try the native CSI driver for local raw block volumes.
 - [`docs/architecture.md`](docs/architecture.md) — the load-bearing design decisions.
 - [`docs/layer-stack.md`](docs/layer-stack.md) — DRBD / LUKS / STORAGE compositions.
 - [`AGENTS.md`](AGENTS.md) — repository layout and the local Talos+QEMU dev stand, for contributors.

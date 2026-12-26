@@ -1,0 +1,102 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: blockstor-csi-controller
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: blockstor-csi-node
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: blockstor-csi-controller
+rules:
+  - apiGroups: ["blockstor.org"]
+    resources: ["nodes", "storagepools"]
+    verbs: ["get"]
+  - apiGroups: ["blockstor.org"]
+    resources: ["snapshots"]
+    verbs: ["list"]
+  - apiGroups: ["blockstor.org"]
+    resources: ["resourcedefinitions"]
+    verbs: ["get", "create", "patch", "delete"]
+  - apiGroups: ["blockstor.org"]
+    resources: ["resourcedefinitions/finalizers"]
+    verbs: ["update"]
+  - apiGroups: ["blockstor.org"]
+    resources: ["resources"]
+    verbs: ["get", "create"]
+  - apiGroups: [""]
+    resources: ["persistentvolumes"]
+    verbs: ["get", "list", "watch", "create", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["persistentvolumeclaims"]
+    verbs: ["get", "list", "watch", "update"]
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["list", "watch", "create", "update", "patch"]
+  - apiGroups: ["storage.k8s.io"]
+    resources: ["storageclasses", "csinodes", "volumeattachments"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: blockstor-csi-controller
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: blockstor-csi-controller
+subjects:
+  - kind: ServiceAccount
+    name: blockstor-csi-controller
+    namespace: blockstor-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: blockstor-csi-node
+rules:
+  - apiGroups: ["blockstor.org"]
+    resources: ["resourcedefinitions", "resources", "nodes", "storagepools"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: blockstor-csi-node
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: blockstor-csi-node
+subjects:
+  - kind: ServiceAccount
+    name: blockstor-csi-node
+    namespace: blockstor-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: blockstor-csi-provisioner
+rules:
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "watch", "list", "delete", "update", "create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: blockstor-csi-provisioner
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: blockstor-csi-provisioner
+subjects:
+  - kind: ServiceAccount
+    name: blockstor-csi-controller
+    namespace: blockstor-system

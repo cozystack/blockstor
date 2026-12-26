@@ -42,6 +42,37 @@ type ThinConfig struct {
 	ThinPool    string
 }
 
+// ThinConfigFromProps resolves the same backing pool for newly registered
+// and adopted LINSTOR pools. The kind-specific properties take precedence.
+func ThinConfigFromProps(props map[string]string) (ThinConfig, error) {
+	const (
+		vgKey      = "StorDriver/LvmVg"
+		thinKey    = "StorDriver/ThinPool"
+		genericKey = "StorDriver/StorPoolName"
+	)
+
+	genericVG, genericThin, _ := strings.Cut(props[genericKey], "/")
+
+	config := ThinConfig{VolumeGroup: props[vgKey], ThinPool: props[thinKey]}
+	if config.VolumeGroup == "" {
+		config.VolumeGroup = genericVG
+	}
+
+	if config.ThinPool == "" {
+		config.ThinPool = genericThin
+	}
+
+	if config.VolumeGroup == "" {
+		return ThinConfig{}, errors.Errorf("LVM_THIN provider requires %q or %q in props", vgKey, genericKey)
+	}
+
+	if config.ThinPool == "" {
+		return ThinConfig{}, errors.Errorf("LVM_THIN provider requires %q, or %q as \"<vg>/<thinpool>\"", thinKey, genericKey)
+	}
+
+	return config, nil
+}
+
 // Thin implements storage.Provider for LINSTOR's `LVM_THIN` kind.
 type Thin struct {
 	cfg  ThinConfig
@@ -68,6 +99,11 @@ func (*Thin) ResizeZeroFills() bool { return true }
 // We zero-pad the volume number to keep lexical sort meaningful.
 func volumeLVName(vol storage.Volume) string {
 	return fmt.Sprintf("%s_%05d", vol.ResourceName, vol.VolumeNumber)
+}
+
+// VolumeDevicePath returns the expected device path of a logical volume.
+func VolumeDevicePath(volumeGroup string, vol storage.Volume) string {
+	return "/dev/" + volumeGroup + "/" + volumeLVName(vol)
 }
 
 // snapshotLVName for `lvcreate -s` of a Volume's first volume (#0). LINSTOR
