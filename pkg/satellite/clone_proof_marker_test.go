@@ -20,6 +20,7 @@ package satellite
 
 import (
 	"context"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -29,6 +30,12 @@ import (
 	"github.com/cozystack/blockstor/pkg/drbd"
 	intent "github.com/cozystack/blockstor/pkg/satellite/intent"
 	"github.com/cozystack/blockstor/pkg/storage"
+	"github.com/cozystack/blockstor/pkg/storage/lvm"
+)
+
+var (
+	errLVNotFound = errors.New(`exit status 5: Failed to find logical volume "vg/pvc-clone_00000"`)
+	errVGBusy     = errors.New("exit status 5: Volume group vg is locked by another process")
 )
 
 // TestCloneProofMarkerSurvivesRestart proves a genuine local clone keeps
@@ -79,6 +86,62 @@ func TestCloneProofMarkerSurvivesRestart(t *testing.T) {
 	seed, ok := restarted.resolveVolumeSeed(t.Context(), "pvc-clone", vol, false, false, &skip)
 	if !ok || !seed.UpToDate || !seed.Consistent {
 		t.Fatalf("genuine clone after restart should keep the restore seed, got %+v ok=%v", seed, ok)
+	}
+}
+
+// TestCloneProofOnLVM runs a local clone through the real LVM providers: lvs
+// fails for a target LV that is not there yet, and the clone must still count
+// as made here, or every replica comes up Inconsistent. A probe that fails for
+// another reason proves nothing.
+func TestCloneProofOnLVM(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		thin  bool
+		probe error
+		want  bool
+	}{
+		{name: "thin", thin: true, probe: errLVNotFound, want: true},
+		{name: "thick", probe: errLVNotFound, want: true},
+		{name: "thin, probe failed", thin: true, probe: errVGBusy},
+		{name: "thick, probe failed", probe: errVGBusy},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			name := func(lv string) string {
+				return "lvs " + strings.Join(lvm.Args("--noheadings", "-o", "lv_name", "vg/"+lv), " ")
+			}
+			status := func(lv string) string {
+				return "lvs " + strings.Join(lvm.Args("--noheadings", "--separator", "|",
+					"-o", "lv_path,lv_size", "--units", "k", "--nosuffix", "vg/"+lv), " ")
+			}
+
+			fx := storage.NewFakeExec()
+			fx.Expect(status("pvc-clone_00000"), storage.FakeResponse{Err: tc.probe})
+			fx.Expect(name("pvc-clone_00000"), storage.FakeResponse{Err: errLVNotFound})
+			fx.Expect(name("pvc-src_snap-1_00000"), storage.FakeResponse{Stdout: []byte("pvc-src_snap-1_00000\n")})
+			fx.Expect(status("pvc-src_snap-1_00000"),
+				storage.FakeResponse{Stdout: []byte("/dev/vg/pvc-src_snap-1_00000|1048576.00\n")})
+
+			var prov storage.Provider = lvm.NewThick(lvm.ThickConfig{VolumeGroup: "vg"}, fx)
+			if tc.thin {
+				prov = lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "thin"}, fx)
+			}
+
+			rec := NewReconciler(ReconcilerConfig{
+				Providers: map[string]storage.Provider{"pool": prov},
+				StateDir:  t.TempDir(),
+				NodeName:  "n1",
+			})
+			vol := &intent.DesiredVolume{SizeKib: 1024 * 1024, StoragePool: "pool", SourceSnapshot: "pvc-src:snap-1"}
+
+			err := rec.materializeVolume(t.Context(), prov, "pvc-clone", vol, vol.GetSizeKib())
+			if err != nil {
+				t.Fatalf("materializeVolume: %v", err)
+			}
+
+			if got := rec.isRestoredFromSnapshot("pvc-clone", 0); got != tc.want {
+				t.Fatalf("clone proof = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }
 

@@ -2576,9 +2576,10 @@ func (r *Reconciler) restoreWithoutFetcher(ctx context.Context, provider storage
 // materialise is already on disk, the first time this process sees it.
 // The provider treats a restore onto an existing volume as done, which
 // says nothing about what is in it: it may be a blank fallback from before
-// a restart. A failed probe reads as on disk. Once this process has
-// recorded where the volume came from, the record stands and the probe is
-// skipped.
+// a restart. A probe that fails for any reason but a missing volume
+// (storage.ErrNotFound, how LVM answers) reads as on disk. Once this
+// process has recorded where the volume came from, the record stands and
+// the probe is skipped.
 func (r *Reconciler) restoreTargetOnDisk(ctx context.Context, provider storage.Provider, rdName string, target storage.Volume) bool {
 	r.mu.Lock()
 	_, known := r.restoreClonedHere[restoreSeedKey(rdName, target.VolumeNumber)]
@@ -2589,6 +2590,10 @@ func (r *Reconciler) restoreTargetOnDisk(ctx context.Context, provider storage.P
 	}
 
 	status, err := provider.VolumeStatus(ctx, target)
+	if errors.Is(err, storage.ErrNotFound) {
+		return false
+	}
+
 	if err != nil {
 		return true
 	}

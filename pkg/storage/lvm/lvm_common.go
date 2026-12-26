@@ -184,6 +184,10 @@ func lvHasRestoreIncompleteTag(ctx context.Context, ex storage.Exec, vg, lvName 
 	return false, nil
 }
 
+// lvMissingMessage is what LVM prints when it is asked for an LV that does
+// not exist, together with exit status 5.
+const lvMissingMessage = "Failed to find logical volume"
+
 // volumeStatusViaLVS runs `lvs <vg>/<lv>` and parses the resulting
 // (path, size) pair into a storage.VolumeStatus. Empty output → the
 // LV doesn't exist; surface NOT_PROVISIONED so the satellite reconciler's
@@ -200,6 +204,12 @@ func volumeStatusViaLVS(ctx context.Context, exec storage.Exec, vgLV string) (st
 			"--nosuffix",
 			vgLV)...)
 	if err != nil {
+		// Told apart from a probe that failed: a restore asks before it
+		// creates the LV and has to know that nothing is there yet.
+		if strings.Contains(err.Error(), lvMissingMessage) {
+			return storage.VolumeStatus{}, errors.Wrapf(storage.ErrNotFound, "lvs %s", vgLV)
+		}
+
 		return storage.VolumeStatus{}, errors.Wrap(err, "lvs")
 	}
 
@@ -244,7 +254,7 @@ func lvPresent(ctx context.Context, ex storage.Exec, vg, lvName string) (bool, e
 			"-o", "lv_name",
 			vg+"/"+lvName)...)
 	if err != nil {
-		if strings.Contains(err.Error(), "Failed to find logical volume") {
+		if strings.Contains(err.Error(), lvMissingMessage) {
 			return false, nil
 		}
 
