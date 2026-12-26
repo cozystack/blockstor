@@ -5,7 +5,9 @@ weight: 20
 description: "Prepare the nodes, deploy blockstor, and check that it is up."
 ---
 
-Blockstor installs onto an existing Kubernetes cluster. You need the storage nodes prepared, cert-manager in the cluster, and the blockstor manifests from the release you want to run.
+Blockstor installs onto an existing Kubernetes cluster. Follow the
+[Quickstart](../quickstart/) for the commands from a release checkout to the
+first PVC. This page covers host requirements and alternative pool providers.
 
 ## Prerequisites
 
@@ -27,18 +29,18 @@ In the cluster:
 The CRDs and workload manifests are in the blockstor repository. Check out the tag of the release you are installing:
 
 ```sh
-git clone https://github.com/cozystack/blockstor.git
+release=v0.4.1
+git clone --branch "$release" --depth 1 https://github.com/cozystack/blockstor.git
 cd blockstor
-git checkout v<VERSION>
 ```
 
 The workload manifests carry an `__REGISTRY__/<image>:dev` placeholder used by the development stand. Point them at the published images for your version:
 
 ```sh
-TAG=<VERSION>
+image_tag=${release#v}
 mkdir -p rendered
 for f in blockstor-deploy.yaml blockstor-apiserver-tls.yaml blockstor-apiserver-deploy.yaml blockstor-satellite-daemonset.yaml; do
-  sed -e "s#__REGISTRY__/\(blockstor-[a-z]*\):dev#ghcr.io/cozystack/\1:${TAG}#" "stand/$f" > "rendered/$f"
+  sed -e "s#__REGISTRY__/\(blockstor-[a-z]*\):dev#ghcr.io/cozystack/\1:${image_tag}#g" "stand/$f" > "rendered/$f"
 done
 ```
 
@@ -64,6 +66,8 @@ Apply the pieces in this order.
 
    ```sh
    kubectl apply -f rendered/blockstor-apiserver-tls.yaml
+   kubectl -n blockstor-system wait --for=condition=Ready --timeout=3m \
+     certificate/blockstor-apiserver-server certificate/blockstor-satellite-stream
    ```
 
 4. The API server and the satellites:
@@ -85,10 +89,12 @@ kubectl -n blockstor-system rollout status daemonset/blockstor-satellite
 
 Each storage node is a cluster-scoped `Node` resource named after the Kubernetes node, and each pool on a node is a `StoragePool`. You can create them as YAML (see [Resources](../resources/)) or with the CLI.
 
-Install the CLI from the release tag. It needs Go and reads your kubeconfig, so it talks to the cluster the same way `kubectl` does. No release up to v0.1.17 has it; with those, create the objects as YAML:
+Download the CLI for your operating system and architecture from the matching
+[release](https://github.com/cozystack/blockstor/releases), or build it with
+Go. The CLI uses the same kubeconfig as `kubectl`.
 
 ```sh
-go install github.com/cozystack/blockstor/cmd/blockstor@v<VERSION>
+go install "github.com/cozystack/blockstor/cmd/blockstor@$release"
 ```
 
 Register the nodes. The address is the one DRBD uses for replication traffic between nodes:

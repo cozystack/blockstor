@@ -7,6 +7,10 @@ description: "Connect linstor-csi to blockstor and provision PersistentVolumes."
 
 Kubernetes provisions blockstor volumes through the LINSTOR CSI driver, `linstor-csi`. The driver speaks the LINSTOR REST API, and blockstor serves that API, so you point the driver at the blockstor API server instead of a LINSTOR controller.
 
+For a fresh cluster, follow [the Quickstart](../quickstart/#3-install-csi-in-external-controller-mode)
+to install Piraeus, issue CSI client certificates and schedule only the CSI
+pods on the storage workers.
+
 ## What to deploy
 
 Piraeus normally ships a whole LINSTOR distribution. With blockstor you take only the client side:
@@ -72,7 +76,9 @@ kubectl apply --server-side -k piraeus-operator
 kubectl -n blockstor-system wait deploy/piraeus-operator-controller-manager --for=condition=Available --timeout=5m
 ```
 
-Then create the `LinstorCluster` as in [With piraeus-operator](#with-piraeus-operator), with the `blockstor-api-ca` Issuer of `blockstor-system`. blockstor's own test installation keeps the operator in `piraeus-datastore` instead, with the mirrored CA described below.
+Then use the [Quickstart's LinstorCluster](../quickstart/#3-install-csi-in-external-controller-mode)
+with the `blockstor-api-ca` Issuer of `blockstor-system`. The test stand
+keeps the operator in `piraeus-datastore` with the mirrored CA described below.
 
 The rest of this section is for a driver that has to run elsewhere.
 
@@ -102,23 +108,9 @@ The copy carries the CA's private key. Anyone who can read Secrets in that names
 
 ## With piraeus-operator
 
-If you install `linstor-csi` with the piraeus operator, set `LinstorCluster.spec.externalController.url` to `https://blockstor-apiserver.blockstor-system.svc:3371`. That turns off the operator's own LINSTOR controller and points the CSI driver at blockstor.
+If you install `linstor-csi` with the Piraeus operator, set `LinstorCluster.spec.externalController.url` to `https://blockstor-apiserver.blockstor-system.svc:3371`. That turns off the operator's LINSTOR controller and points the CSI driver at blockstor. Piraeus v2.10.0 still selects nodes for its own satellites in external-controller mode. Use the [Quickstart's node selectors](../quickstart/#3-install-csi-in-external-controller-mode) to keep those satellites off the blockstor workers while scheduling CSI on them.
 
 For the client certificate, point `spec.apiTLS.certManager` at the `blockstor-api-ca` Issuer when the operator runs in `blockstor-system`. In any other namespace, mirror the CA into it as shown above and point `spec.apiTLS.certManager` at the `Issuer` you created there. The operator then creates, in its own namespace and from that Issuer, the client Certificates for itself, for the CSI pods and for its other components:
-
-```yaml
-apiVersion: piraeus.io/v1
-kind: LinstorCluster
-metadata:
-  name: linstorcluster
-spec:
-  externalController:
-    url: https://blockstor-apiserver.blockstor-system.svc:3371
-  apiTLS:
-    certManager:
-      name: blockstor-api-ca
-      kind: Issuer
-```
 
 To use copied Secrets instead, leave out `certManager` and provide a client Secret for every component the operator runs, not only for the CSI driver. The operator itself connects to the API server to configure the cluster, and the LinstorCluster does not become available without its Secret:
 

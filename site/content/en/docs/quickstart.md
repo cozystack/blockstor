@@ -2,170 +2,306 @@
 title: "Quickstart"
 linkTitle: "Quickstart"
 weight: 15
-description: "From an empty cluster to a pod writing to a replicated volume."
+description: "Install blockstor and verify that a Kubernetes volume keeps its data."
 ---
 
-This page is the shortest path from a Kubernetes cluster with DRBD-capable nodes to a pod writing to a replicated volume. It leaves out the choices. [Installation](../installation/) and [Provisioning volumes with CSI](../csi/) explain them.
+Install blockstor on an existing Kubernetes cluster, provision a 1 GiB
+persistent volume, and read a file from it after replacing the pod. Use a
+test cluster without a LINSTOR or Piraeus installation, since the example
+installs the cluster-wide `linstor.csi.linbit.com` driver.
 
 ## Before you start
 
-The `blockstor` CLI this page uses is in no release up to v0.1.17. It ships in the release after that, so pick that one or a newer one for `<VERSION>`.
+- Use Bash with `kubectl`, `git`, `curl`, and `sha256sum`. Check the current
+  context with `kubectl config current-context`. Your account needs permission
+  to install CRDs, RBAC and workloads.
+- Use three schedulable Linux workers with DRBD 9 loaded. Two will hold data
+  and the third can hold a diskless quorum vote. Use the standard kubelet root
+  directory, `/var/lib/kubelet`, for this example. See
+  [Networking and ports](../networking/) for the required node connectivity.
+- Prepare an existing LVM thin pool on each of the three workers. Check the
+  volume group, thin-pool name, and available space with `sudo lvs` on each
+  worker. The example uses `vg_data/thin` and registers that backing pool as
+  `data` in blockstor. See [Installation](../installation/) for other backends.
+- Use a cluster that permits privileged CSI and satellite pods in
+  `blockstor-system`. Check that [cert-manager](https://cert-manager.io/docs/installation/)
+  is installed and that its webhook is ready. It issues the API server's
+  serving certificate and the CSI client's certificates.
 
-You need:
+## 1. Install the release
 
-- Three or more worker nodes with the DRBD 9 kernel module loaded, and the ZFS module if you want ZFS pools. On Talos Linux both come from the `siderolabs/drbd` and `siderolabs/zfs` system extensions.
-- One spare block device on each of those nodes. The example below uses `/dev/sdb`.
-- [cert-manager](https://cert-manager.io/) in the cluster. It issues the certificates for the API.
-- `kubectl` with cluster-admin access, and Go to install the `blockstor` CLI.
+If cert-manager is missing, install a release supported by your Kubernetes
+version. The following command installs cert-manager v1.22.0 on Kubernetes 1.35.
 
-The satellite image carries `drbd-utils`, `lvm2`, `cryptsetup` and `zfsutils`. Only the kernel modules come from the host.
-
-## 1. Deploy blockstor
-
-Check out the release tag and point the manifests at the published images:
-
-```sh
-git clone https://github.com/cozystack/blockstor.git
-cd blockstor
-git checkout v<VERSION>
-
-TAG=<VERSION>
-mkdir -p rendered
-for f in blockstor-deploy.yaml blockstor-apiserver-tls.yaml blockstor-apiserver-deploy.yaml blockstor-satellite-daemonset.yaml; do
-  sed -e "s#__REGISTRY__/\(blockstor-[a-z]*\):dev#ghcr.io/cozystack/\1:${TAG}#" "stand/$f" > "rendered/$f"
-done
+```bash
+kubectl apply -f https://github.com/cert-manager/cert-manager/releases/download/v1.22.0/cert-manager.yaml
 ```
 
-Apply the pieces in this order:
+See the [cert-manager release matrix](https://cert-manager.io/docs/releases/)
+for other Kubernetes versions. Reuse an existing installation when present.
 
-```sh
+Use the same release for the manifest checkout, images, and CLI. This example
+uses [v0.4.1](https://github.com/cozystack/blockstor/releases/tag/v0.4.1).
+
+```bash
+set -euo pipefail
+release=v0.4.1
+git clone --branch "$release" --depth 1 https://github.com/cozystack/blockstor.git
+cd blockstor
+
+kubectl -n cert-manager rollout status deployment/cert-manager-webhook --timeout=2m
 kubectl apply -f config/crd/bases/
+kubectl wait --for=condition=Established --timeout=2m \
+  crd/nodes.blockstor.org crd/storagepools.blockstor.org
+
+image_tag=${release#v}
+mkdir -p rendered
+for kind in deploy apiserver-deploy satellite-daemonset; do
+  sed "s#__REGISTRY__/\(blockstor-[a-z]*\):dev#ghcr.io/cozystack/\1:${image_tag}#g" \
+    "stand/blockstor-${kind}.yaml" > "rendered/blockstor-${kind}.yaml"
+done
+
 kubectl apply -f rendered/blockstor-deploy.yaml
-kubectl apply -f rendered/blockstor-apiserver-tls.yaml
+kubectl apply -f stand/blockstor-apiserver-tls.yaml
+kubectl -n blockstor-system wait --for=condition=Ready --timeout=3m \
+  certificate/blockstor-apiserver-server certificate/blockstor-satellite-stream
 kubectl apply -f rendered/blockstor-apiserver-deploy.yaml
 kubectl apply -f rendered/blockstor-satellite-daemonset.yaml
+
+kubectl -n blockstor-system rollout status deployment/blockstor-controller --timeout=5m
+kubectl -n blockstor-system rollout status deployment/blockstor-apiserver --timeout=5m
+kubectl -n blockstor-system rollout status daemonset/blockstor-satellite --timeout=5m
 ```
 
-Wait until everything is running. The satellite DaemonSet lands on every node that is not a control-plane node:
+If cert-manager runs in a different namespace, use that namespace for its
+webhook check. All blockstor workloads run in `blockstor-system`.
 
-```sh
-kubectl -n blockstor-system rollout status deploy/blockstor-controller
-kubectl -n blockstor-system rollout status deploy/blockstor-apiserver
-kubectl -n blockstor-system rollout status daemonset/blockstor-satellite
+## 2. Register the three workers and their pools
+
+Download the Linux CLI for your workstation's architecture. Use `arm64`
+instead of `amd64` on Linux ARM64, or pick the asset for your OS from the
+[release](https://github.com/cozystack/blockstor/releases/tag/v0.4.1).
+
+```bash
+cli=blockstor-linux-amd64
+release_url="https://github.com/cozystack/blockstor/releases/download/${release}"
+curl -fsSLO "${release_url}/${cli}"
+curl -fsSLO "${release_url}/SHA256SUMS"
+grep -F "  ${cli}" SHA256SUMS | sha256sum -c -
+mkdir -p "$HOME/.local/bin"
+install -m 0755 "$cli" "$HOME/.local/bin/blockstor"
+export PATH="$HOME/.local/bin:$PATH"
+
+kubectl get nodes -o wide
 ```
 
-## 2. Register nodes and pools
+Replace `worker-1` through `worker-3` below with the Kubernetes node names.
+This example uses their IPv4 `InternalIP` addresses for replication. If your
+cluster has a dedicated storage network, use its corresponding reachable
+addresses instead.
 
-Install the CLI. It reads your kubeconfig and needs no port-forward:
+```bash
+workers=(worker-1 worker-2 worker-3)
+for worker in "${workers[@]}"; do
+  address=$(kubectl get node "$worker" \
+    -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}')
+  blockstor node create "$worker" "$address"
+  blockstor node set-property "$worker" Aux/topology/linbit.com/hostname "$worker"
+  blockstor storage-pool create lvmthin "$worker" data vg_data/thin
+done
 
-```sh
-go install github.com/cozystack/blockstor/cmd/blockstor@v<VERSION>
-```
-
-Register each storage node under its Kubernetes node name. The address is the node's own IP, the one other nodes can reach, and it is what DRBD replicates over. `kubectl get nodes -o wide` shows it as `INTERNAL-IP`:
-
-```sh
-blockstor node create worker-1 10.0.0.11
-blockstor node create worker-2 10.0.0.12
-blockstor node create worker-3 10.0.0.13
-```
-
-Turn the spare disk on each node into a pool called `data`. This wipes the disk, creates the ZFS pool and registers it in one step:
-
-```sh
-blockstor physical-storage create-device-pool zfs worker-1 /dev/sdb --pool-name data
-blockstor physical-storage create-device-pool zfs worker-2 /dev/sdb --pool-name data
-blockstor physical-storage create-device-pool zfs worker-3 /dev/sdb --pool-name data
-```
-
-Check the result. Every node should be `ONLINE` and every pool should show free and total capacity:
-
-```sh
 blockstor node list
 blockstor storage-pool list
 ```
 
-## 3. Connect the CSI driver
+Wait for all three nodes to show as online and for the three `data` pools to
+show free and total capacity. The CLI uses your kubeconfig, just like
+`kubectl`. Node and pool registration in this example is for a fresh cluster.
+The hostname property keeps Piraeus's topology checks aligned with the CSI
+node registration on v0.4.1.
 
-Kubernetes provisions blockstor volumes through `linstor-csi`. Deploy the driver's controller and node plugin, and point them at the blockstor API server with the client certificate the installation created:
+## 3. Install CSI in external-controller mode
 
-- Endpoint: `https://blockstor-apiserver.blockstor-system.svc:3371`
-- Client certificate: the Secret `blockstor-apiserver-client-tls` in `blockstor-system`, with `tls.crt`, `tls.key` and `ca.crt`
+Install Piraeus in `blockstor-system` so it can issue CSI client certificates
+using the existing `blockstor-api-ca` Issuer. Run these commands from the
+release checkout. The CSI manifests are pinned to Piraeus v2.10.0.
 
-The exact environment variables and volume mounts, and the piraeus-operator alternative, are in [Provisioning volumes with CSI](../csi/#point-the-driver-at-blockstor).
+```bash
+mkdir -p rendered/piraeus
+cat > rendered/piraeus/kustomization.yaml <<'EOF'
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: blockstor-system
+resources:
+  - https://github.com/piraeusdatastore/piraeus-operator//config/default?ref=v2.10.0
+patches:
+  - target:
+      kind: Namespace
+    patch: |-
+      $patch: delete
+      apiVersion: v1
+      kind: Namespace
+      metadata:
+        name: unused
+EOF
+kubectl apply --server-side -k rendered/piraeus
+kubectl wait --for=condition=Established --timeout=2m crd/linstorclusters.piraeus.io
+kubectl -n blockstor-system rollout status \
+  deployment/piraeus-operator-controller-manager --timeout=5m
 
-Then create a StorageClass that places two replicas with data in the `data` pool:
+kubectl label node "${workers[@]}" blockstor.org/csi-worker=true
+kubectl get nodes -l blockstor.org/piraeus-satellite=enabled
+```
 
-```yaml
+The last command should return no nodes. This unused selector keeps Piraeus
+satellites off the cluster. The CSI workloads override it with the label on
+the three workers. Blockstor's own satellites provide the data path.
+
+```bash
+kubectl apply -f - <<'EOF'
+apiVersion: piraeus.io/v1
+kind: LinstorCluster
+metadata:
+  name: linstorcluster
+spec:
+  externalController:
+    url: https://blockstor-apiserver.blockstor-system.svc:3371
+  apiTLS:
+    certManager:
+      name: blockstor-api-ca
+      kind: Issuer
+  nodeSelector:
+    blockstor.org/piraeus-satellite: enabled
+  csiController:
+    enabled: true
+    podTemplate:
+      spec:
+        nodeSelector:
+          $patch: replace
+          blockstor.org/csi-worker: "true"
+  csiNode:
+    enabled: true
+    podTemplate:
+      spec:
+        nodeSelector:
+          $patch: replace
+          blockstor.org/csi-worker: "true"
+  highAvailabilityController:
+    enabled: false
+  affinityController:
+    enabled: false
+  nfsServer:
+    enabled: false
+EOF
+
+kubectl wait --for=condition=Available linstorcluster/linstorcluster --timeout=5m
+kubectl -n blockstor-system rollout status deployment/linstor-csi-controller --timeout=5m
+kubectl -n blockstor-system rollout status daemonset/linstor-csi-node --timeout=5m
+kubectl get csidriver linstor.csi.linbit.com
+kubectl get linstorsatellites.piraeus.io
+```
+
+The CSI driver should be registered and the Piraeus satellite list empty.
+
+## 4. Provision a volume and verify persistence
+
+Create a StorageClass for two diskful replicas, a PVC, and a pod that writes
+to the volume. The sample pod runs on one of the nodes with the CSI plugin.
+With `WaitForFirstConsumer`, the PVC can stay `Pending` until the scheduler
+assigns the first pod to a worker.
+
+```bash
+kubectl create namespace blockstor-demo --dry-run=client -o yaml | kubectl apply -f -
+cat > rendered/demo-volume.yaml <<'EOF'
 apiVersion: storage.k8s.io/v1
 kind: StorageClass
 metadata:
-  name: blockstor-replicated
+  name: blockstor-demo
 provisioner: linstor.csi.linbit.com
 parameters:
-  linstor.csi.linbit.com/storagePool: "data"
+  linstor.csi.linbit.com/storagePool: data
   linstor.csi.linbit.com/placementCount: "2"
+reclaimPolicy: Delete
 volumeBindingMode: WaitForFirstConsumer
-allowVolumeExpansion: true
-```
-
-Two replicas is an even number, so blockstor adds a tiebreaker on a third node.
-
-## 4. Create a volume and write to it
-
-```yaml
+---
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
-  name: quickstart
+  name: demo-data
+  namespace: blockstor-demo
 spec:
   accessModes: [ReadWriteOnce]
-  storageClassName: blockstor-replicated
+  storageClassName: blockstor-demo
   resources:
     requests:
       storage: 1Gi
----
+EOF
+kubectl apply -f rendered/demo-volume.yaml
+
+cat > rendered/demo-pod.yaml <<'EOF'
 apiVersion: v1
 kind: Pod
 metadata:
-  name: quickstart
+  name: demo
+  namespace: blockstor-demo
 spec:
+  nodeSelector:
+    blockstor.org/csi-worker: "true"
   containers:
-    - name: writer
-      image: busybox
-      command: ["sh", "-c", "echo hello from blockstor > /data/hello && sleep 3600"]
+    - name: shell
+      image: busybox:1.36
+      command: ["sleep", "3600"]
       volumeMounts:
         - name: data
           mountPath: /data
   volumes:
     - name: data
       persistentVolumeClaim:
-        claimName: quickstart
-```
-
-With `WaitForFirstConsumer`, the volume is created when the pod is scheduled.
-
-## 5. Check that it worked
-
-```sh
-kubectl get pvc quickstart
-kubectl get pv
+        claimName: demo-data
+EOF
+kubectl apply -f rendered/demo-pod.yaml
+kubectl -n blockstor-demo wait --for=condition=Ready pod/demo --timeout=5m
+kubectl -n blockstor-demo get pvc demo-data
+pv=$(kubectl -n blockstor-demo get pvc demo-data -o jsonpath='{.spec.volumeName}')
+volume=$(kubectl get pv "$pv" -o jsonpath='{.spec.csi.volumeHandle}')
+kubectl get resourcedefinitions.blockstor.org "$volume"
 blockstor resource list
-kubectl exec quickstart -- cat /data/hello
+
+kubectl -n blockstor-demo exec demo -- sh -c 'echo hello-from-blockstor > /data/hello; sync'
+kubectl -n blockstor-demo delete pod demo --timeout=2m
+kubectl apply -f rendered/demo-pod.yaml
+kubectl -n blockstor-demo wait --for=condition=Ready pod/demo --timeout=5m
+kubectl -n blockstor-demo exec demo -- cat /data/hello
 ```
 
-What you should see:
+The PVC should be `Bound`. Once replication converges, the resource list
+shows two `UpToDate` diskful replicas and a diskless tiebreaker. The last
+command prints `hello-from-blockstor`. Only the first pod wrote the file.
 
-- The PVC is `Bound`.
-- The PersistentVolume has the same name as a blockstor resource definition.
-- `blockstor resource list` shows two replicas in `UpToDate` and one `TieBreaker`, on three different nodes.
-- The file reads back.
+## If a step stalls
 
-Delete the pod and the PVC when you are done. The CSI driver deletes the definition and its replicas with the PVC.
+| What you see | Where to look |
+|---|---|
+| An API server or CSI pod reports a missing TLS Secret | Run `kubectl -n blockstor-system get certificate,issuer` and describe the Certificate that is not ready. |
+| The CSI node DaemonSet has no ready pods | Check its rollout and the worker labels with `kubectl get nodes -l blockstor.org/csi-worker=true`. |
+| The PVC is still Pending after scheduling | Run `kubectl -n blockstor-demo describe pvc demo-data`. Check that the `data` pools have room for two replicas on different nodes. |
+| The pod is stuck mounting the volume | Run `kubectl -n blockstor-demo describe pod demo`. Start with its mount or attach event and check the CSI node pod on that worker. |
 
-## Where next
+## Clean up the example
 
-- [Networking and ports](../networking/) for what a firewall between nodes must allow.
-- [Using the CLI](../cli/) and [Resources](../resources/) for day-to-day work.
-- [Day-2 operations](../operations/) for adding nodes, moving replicas and upgrading.
-- [Troubleshooting](../troubleshooting/) when something does not converge.
+Delete the pod before the claim. With the example's `Delete` reclaim policy,
+deleting the claim also deletes its PV and the blockstor volume, including the
+test data. Look for its removal before deleting the test StorageClass.
+
+```bash
+kubectl -n blockstor-demo delete pod demo --timeout=2m
+kubectl -n blockstor-demo delete pvc demo-data --timeout=2m
+kubectl wait --for=delete --timeout=3m "pv/$pv"
+kubectl wait --for=delete --timeout=3m "resourcedefinitions.blockstor.org/$volume"
+kubectl delete storageclass blockstor-demo
+kubectl delete namespace blockstor-demo
+```
+
+Continue with [CSI and StorageClasses](../csi/) for other provisioning
+options, [Day-2 operations](../operations/) for common cluster tasks, and
+[Troubleshooting](../troubleshooting/) for diagnostics.
