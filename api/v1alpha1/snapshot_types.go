@@ -50,8 +50,8 @@ type SnapshotSpec struct {
 	// +optional
 	VolumeDefinitions []SnapshotVolumeRef `json:"volumeDefinitions,omitempty"`
 
-	// suspendIO, when true, signals every satellite that hosts a
-	// diskful replica of the parent ResourceDefinition to call
+	// suspendIO, when true, signals every satellite that hosts the
+	// parent ResourceDefinition, with a disk or without, to call
 	// `drbdsetup suspend-io <rd>` before taking the local backing
 	// snapshot. Bug 351: two diskful replicas snapshotting
 	// independently would otherwise capture divergent bytes while

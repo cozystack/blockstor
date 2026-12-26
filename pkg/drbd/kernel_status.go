@@ -470,6 +470,19 @@ func (r *KernelResource) NotCurrent(peers []string) string {
 	return ""
 }
 
+// Writers lists the connected nodes on which the resource is Primary.
+func (r *KernelResource) Writers() []string {
+	var writers []string
+
+	for i := range r.Connections {
+		if r.Connections[i].connected() && Role(r.Connections[i].PeerRole) == RolePrimary {
+			writers = append(writers, r.Connections[i].Name)
+		}
+	}
+
+	return writers
+}
+
 // Away lists the nodes this one is not connected to.
 func (r *KernelResource) Away() []string {
 	var away []string
