@@ -427,9 +427,11 @@ func (a *Adm) kernelStatus(ctx context.Context, args ...string) ([]KernelResourc
 // The disk state alone does not answer that. A replica cut off from its
 // peers stays UpToDate for as long as it is alone, whatever they write
 // meanwhile, and only the handshake after it reconnects tells it that it
-// is behind. So every one of peers has to be connected with the handshake
-// behind it, and none may be a source this replica is still to copy from.
-// A peer outside the list may be away, as long as this side has quorum.
+// is behind. So every one of peers has to be connected, and no connected
+// node, one of peers or not, may still have the handshake ahead of it or
+// be a source this replica is to copy from. A node that is not one of
+// peers may be away as long as this side has quorum; with quorum off that
+// says nothing, see DataPeersWithoutQuorum.
 func (r *KernelResource) NotCurrent(peers []string) string {
 	if len(r.Devices) == 0 {
 		return "the kernel reports no volume"
@@ -448,12 +450,19 @@ func (r *KernelResource) NotCurrent(peers []string) string {
 	}
 
 	for _, peer := range peers {
-		idx := slices.IndexFunc(r.Connections, func(c KernelConnection) bool { return naming.Same(c.Name, peer) })
-		if idx < 0 {
+		if !slices.ContainsFunc(r.Connections, func(c KernelConnection) bool { return naming.Same(c.Name, peer) }) {
 			return "no connection to node '" + peer + "'"
 		}
+	}
 
-		if reason := r.Connections[idx].behind(); reason != "" {
+	for i := range r.Connections {
+		conn := &r.Connections[i]
+
+		if !conn.connected() && !slices.ContainsFunc(peers, func(p string) bool { return naming.Same(p, conn.Name) }) {
+			continue
+		}
+
+		if reason := conn.behind(); reason != "" {
 			return reason
 		}
 	}
@@ -461,10 +470,27 @@ func (r *KernelResource) NotCurrent(peers []string) string {
 	return ""
 }
 
+// Away lists the nodes this one is not connected to.
+func (r *KernelResource) Away() []string {
+	var away []string
+
+	for i := range r.Connections {
+		if !r.Connections[i].connected() {
+			away = append(away, r.Connections[i].Name)
+		}
+	}
+
+	return away
+}
+
+func (c *KernelConnection) connected() bool {
+	return ConnectionState(c.ConnectionState) == ConnectionStateConnected
+}
+
 // behind says why the local replica may lack data this peer has, or ""
 // when the handshake with it settled that it does not.
 func (c *KernelConnection) behind() string {
-	if ConnectionState(c.ConnectionState) != ConnectionStateConnected {
+	if !c.connected() {
 		return "connection to node '" + c.Name + "' is " + c.ConnectionState
 	}
 

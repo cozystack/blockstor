@@ -19,8 +19,12 @@ limitations under the License.
 package drbd_test
 
 import (
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/cozystack/blockstor/pkg/drbd"
+	"github.com/cozystack/blockstor/pkg/storage"
 )
 
 func TestKernelStatusNotCurrent(t *testing.T) {
@@ -45,6 +49,8 @@ func TestKernelStatusNotCurrent(t *testing.T) {
 		"single replica":             {upToDate, "", nil, ""},
 		"no quorum reported":         {`{"volume":0,"disk-state":"UpToDate"}`, n2, []string{"n2"}, ""},
 		"a peer outside the take":    {upToDate, n2 + "," + n3("Connecting", "Off"), []string{"n2"}, ""},
+		"outside peer, handshake":    {upToDate, n2 + "," + n3("Connected", "Off"), []string{"n2"}, "volume 0 is Off"},
+		"outside peer has more data": {upToDate, n2 + "," + n3("Connected", "WFBitMapT"), []string{"n2"}, "WFBitMapT"},
 		"cut off, still UpToDate":    {`{"volume":0,"disk-state":"UpToDate","quorum":false}`, n2, []string{"n2"}, "no quorum"},
 		"peer not connected":         {upToDate, n2 + "," + n3("Connecting", "Off"), []string{"n2", "n3"}, "'N3' is Connecting"},
 		"handshake not over":         {upToDate, n2 + "," + n3("Connected", "Off"), []string{"n2", "n3"}, "volume 0 is Off"},
@@ -62,5 +68,33 @@ func TestKernelStatusNotCurrent(t *testing.T) {
 				t.Errorf("NotCurrent = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+// TestDataPeersWithoutQuorum: only a resource that does not enforce quorum
+// has peers whose absence the quorum flag does not answer for, and a peer
+// configured without a disk is not one of them.
+func TestDataPeersWithoutQuorum(t *testing.T) {
+	t.Parallel()
+
+	const connections = `"connections":[` +
+		`{"net":{"_name":"n2"},"volumes":[{"volume_nr":0,"disk":{"bitmap":true}}]},` +
+		`{"net":{"_name":"n3"},"volumes":[{"volume_nr":0,"disk":{"bitmap":false}}]},` +
+		`{"net":{"_name":"n4"},"volumes":[{"volume_nr":0,"disk":{}}]}]`
+
+	for quorum, want := range map[string][]string{"majority": nil, "off": {"n2", "n4"}} {
+		fx := storage.NewFakeExec()
+		fx.Expect("drbdsetup show pvc-1 --json", storage.FakeResponse{
+			Stdout: []byte(`[{"resource":"pvc-1","options":{"quorum":"` + quorum + `"},` + connections + `}]`),
+		})
+
+		got, err := drbd.NewAdm(fx).DataPeersWithoutQuorum(t.Context(), "pvc-1")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if !slices.Equal(got, want) {
+			t.Errorf("quorum %s: peers = %v, want %v", quorum, got, want)
+		}
 	}
 }

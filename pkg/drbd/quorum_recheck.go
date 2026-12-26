@@ -361,3 +361,28 @@ func (a *Adm) quorumConfig(ctx context.Context, resource string) (*drbdsetupShow
 
 	return &show[0], nil
 }
+
+// DataPeersWithoutQuorum lists the peers of resource that are configured
+// with a disk when the resource does not enforce quorum, and none when it
+// does. Without quorum the kernel reports that every volume has it, so
+// such a peer that is away may be taking writes this node knows nothing of.
+func (a *Adm) DataPeersWithoutQuorum(ctx context.Context, resource string) ([]string, error) {
+	show, err := a.quorumConfig(ctx, resource)
+	if err != nil || show == nil || quorumEnabled(show) {
+		return nil, err
+	}
+
+	var peers []string
+
+	for i := range show.Connections {
+		for _, vol := range show.Connections[i].Volumes {
+			if vol.Disk.Bitmap == nil || *vol.Disk.Bitmap {
+				peers = append(peers, show.Connections[i].Net.Name)
+
+				break
+			}
+		}
+	}
+
+	return peers, nil
+}
