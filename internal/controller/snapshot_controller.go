@@ -204,8 +204,8 @@ func (r *SnapshotReconciler) ReconcilePass(ctx context.Context, req ctrl.Request
 	// that is the pass of whichever sibling got the last resume ack;
 	// a sibling whose own acks landed earlier was reconciled while
 	// the group was still incomplete and gets no further event.
-	if takeCompleted(siblings) {
-		return ctrl.Result{}, r.markGroupSuccessful(ctx, siblings)
+	if takeOver(siblings) {
+		return r.recordSuccess(ctx, siblings)
 	}
 
 	next := r.nextPhase(&snap, siblings)
@@ -287,22 +287,70 @@ func (r *SnapshotReconciler) backfillAdoptedSnapshot(
 	return nil
 }
 
-// takeCompleted reports whether the orchestration of the batch has
-// finished successfully: every sibling's every targeted node took its
-// snapshot and has confirmed the resume. LINSTOR marks the snapshot
-// definitions SUCCESSFUL only once every satellite answered the
-// resume update; clearing Spec.SuspendIO is only the order, and a
-// node whose resume-io keeps failing is still frozen.
-// A failed node or an aborted take never gets here: the abort path
-// runs first and covers both.
-func takeCompleted(siblings []blockstoriov1alpha1.Snapshot) bool {
+// takeOver reports whether the orchestration of the batch has finished: no
+// sibling is being suspended or taken any more and every targeted node took
+// its snapshot. A failed node or an aborted take never gets here: the abort
+// path runs first and covers both.
+func takeOver(siblings []blockstoriov1alpha1.Snapshot) bool {
 	for i := range siblings {
 		if siblings[i].Spec.SuspendIO || siblings[i].Spec.TakeSnapshot {
 			return false
 		}
 	}
 
-	return allSiblingsReady(siblings) && len(siblingNodesSuspended(siblings)) == 0
+	return allSiblingsReady(siblings)
+}
+
+// recordSuccess marks the batch SUCCESSFUL once every node has confirmed
+// the resume. LINSTOR marks the snapshot definitions SUCCESSFUL only once
+// every satellite answered the resume update; clearing Spec.SuspendIO is
+// only the order, and a node whose resume-io keeps failing is still frozen.
+//
+// A node the snapshot takes no copy on is waited for only while it is
+// online: the copies are good without it, and one that died after it
+// suspended would leave the snapshot without an outcome. A node that goes
+// offline is no event for this controller, so it looks again.
+func (r *SnapshotReconciler) recordSuccess(
+	ctx context.Context, siblings []blockstoriov1alpha1.Snapshot,
+) (ctrl.Result, error) {
+	for i := range siblings {
+		for _, entry := range siblings[i].Status.NodeStatus {
+			if !entry.SuspendIOAcked {
+				continue
+			}
+
+			if slices.ContainsFunc(siblings[i].Spec.Nodes, func(n string) bool { return naming.Same(n, entry.NodeName) }) {
+				return ctrl.Result{}, nil
+			}
+
+			offline, err := r.nodeOffline(ctx, entry.NodeName)
+			if err != nil {
+				return ctrl.Result{}, err
+			}
+
+			if !offline {
+				return ctrl.Result{RequeueAfter: resumeConfirmRequeueAfter}, nil
+			}
+		}
+	}
+
+	return ctrl.Result{}, r.markGroupSuccessful(ctx, siblings)
+}
+
+// resumeConfirmRequeueAfter is how often the controller looks whether a node
+// that still has to confirm its resume went offline.
+const resumeConfirmRequeueAfter = 5 * time.Second
+
+// nodeOffline reports whether the node is registered and offline.
+func (r *SnapshotReconciler) nodeOffline(ctx context.Context, node string) (bool, error) {
+	var obj blockstoriov1alpha1.Node
+
+	err := r.Get(ctx, client.ObjectKey{Name: naming.Key(node)}, &obj)
+	if err != nil {
+		return false, errors.Wrapf(client.IgnoreNotFound(err), "get Node %q", node)
+	}
+
+	return isNodeOffline(&obj), nil
 }
 
 // withSuccessfulFlag adds SUCCESSFUL to a Snapshot's status flags.
@@ -729,14 +777,12 @@ func (r *SnapshotReconciler) writersNotSuspended(
 				continue
 			}
 
-			var obj blockstoriov1alpha1.Node
-
-			err := r.Get(ctx, client.ObjectKey{Name: naming.Key(node)}, &obj)
-			if client.IgnoreNotFound(err) != nil {
-				return nil, errors.Wrapf(err, "get Node %q", node)
+			offline, err := r.nodeOffline(ctx, node)
+			if err != nil {
+				return nil, err
 			}
 
-			if err == nil && isNodeOffline(&obj) {
+			if offline {
 				continue
 			}
 
