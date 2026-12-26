@@ -1,0 +1,72 @@
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: blockstor-csi-node
+spec:
+  selector:
+    matchLabels:
+      app: blockstor-csi-node
+  template:
+    metadata:
+      labels:
+        app: blockstor-csi-node
+    spec:
+      serviceAccountName: blockstor-csi-node
+      nodeSelector:
+        kubernetes.io/os: linux
+        blockstor.org/native-csi: "true"
+      containers:
+        - name: csi
+          image: blockstor-csi:dev
+          args: [--mode=node, --node-name=$(NODE_NAME)]
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+          securityContext:
+            privileged: true
+            runAsUser: 0
+            runAsGroup: 0
+            readOnlyRootFilesystem: true
+          volumeMounts:
+            - name: socket
+              mountPath: /csi
+            - name: device-publish
+              mountPath: /var/lib/kubelet/plugins/kubernetes.io/csi/volumeDevices
+              mountPropagation: Bidirectional
+            - name: devices
+              mountPath: /dev
+        - name: node-driver-registrar
+          image: registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.15.0
+          args:
+            - --csi-address=/csi/csi.sock
+            - --kubelet-registration-path=/var/lib/kubelet/plugins/csi.blockstor.org/csi.sock
+          securityContext:
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: socket
+              mountPath: /csi
+            - name: registration
+              mountPath: /registration
+      volumes:
+        - name: socket
+          hostPath:
+            path: /var/lib/kubelet/plugins/csi.blockstor.org
+            type: DirectoryOrCreate
+        - name: registration
+          hostPath:
+            path: /var/lib/kubelet/plugins_registry
+            type: DirectoryOrCreate
+        - name: device-publish
+          hostPath:
+            path: /var/lib/kubelet/plugins/kubernetes.io/csi/volumeDevices
+            type: DirectoryOrCreate
+        - name: devices
+          hostPath:
+            path: /dev
+            type: Directory
