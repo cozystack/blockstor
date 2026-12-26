@@ -115,6 +115,17 @@ RUN echo "${LINBIT_KEYRING_SHA256}  /tmp/linbit-keyring.deb" | sha256sum -c - &&
         iptables \
         e2fsprogs xfsprogs && \
     rm -rf /var/lib/apt/lists/*
+# LVM starts dmeventd with the first thin volume it activates, and dmeventd
+# reads this file, not the --config the satellite passes to its own
+# commands. Once the pool fills up it scans every block device and keeps
+# /dev/drbdN open, so the volume can neither become Primary on another node
+# nor be deleted here. Nothing uses it: thin pool autoextend is off.
+RUN printf '%s\n' \
+    'activation { monitoring = 0 }' \
+    'devices { global_filter = [ "r|^/dev/drbd|", "r|^/dev/zd|" ] }' \
+    > /etc/lvm/lvmlocal.conf && \
+    lvmconfig --type full activation/monitoring | grep -qx 'monitoring=0' && \
+    lvmconfig --type full devices/global_filter | grep -q drbd
 WORKDIR /
 COPY --from=builder /workspace/satellite /usr/local/bin/satellite
 ENTRYPOINT ["/usr/local/bin/satellite"]
