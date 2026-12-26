@@ -7512,9 +7512,14 @@ func (r *Reconciler) resolveVolumeSeed(ctx context.Context, resourceName string,
 	// !RD.Initialized and does not decide remote-source placement here.
 	// The legitimate all-clone fast path is preserved while the positive
 	// clone record stands.
-	if skipAllowed && vol.GetSourceSnapshot() != "" &&
-		!r.isRestoredFromSnapshot(resourceName, vol.GetVolumeNumber()) {
-		skipAllowed = false
+	//
+	// It does not depend on the restore marker (SourceSnapshot): the marker
+	// is taken off once one replica is UpToDate, and a replica that was
+	// behind creates the volume blank after that. A generation copied from a
+	// peer (SeedFromGI) is refused too. The fresh metadata is left as it is,
+	// and DRBD copies the whole volume from a peer.
+	if vol.GetRestored() && !r.isRestoredFromSnapshot(resourceName, vol.GetVolumeNumber()) {
+		return drbd.GISeed{}, false
 	}
 
 	day0 := day0GiFor(resourceName, vol.GetVolumeNumber())

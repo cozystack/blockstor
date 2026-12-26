@@ -177,10 +177,18 @@ func (s *volumeDefinitions) Create(ctx context.Context, rdName string, vd *apiv1
 			}
 		}
 
+		forgetRestoredVolume(rd, vd.VolumeNumber)
 		rd.Spec.VolumeDefinitions = append(rd.Spec.VolumeDefinitions, wireToCRDVD(vd))
 
 		return s.c.Update(ctx, rd)
 	}), "update RD %q to add volume %d", rdName, vd.VolumeNumber)
+}
+
+// forgetRestoredVolume is store.ForgetRestoredVolume for a CRD, which keeps
+// the props that are no DRBD option in two bags.
+func forgetRestoredVolume(rd *crdv1alpha1.ResourceDefinition, volNum int32) {
+	store.ForgetRestoredVolume(rd.Spec.Props, volNum)
+	store.ForgetRestoredVolume(rd.Spec.ExtraProps, volNum)
 }
 
 // CreateAutoNumbered allocates the smallest free non-negative
@@ -230,6 +238,7 @@ func (s *volumeDefinitions) CreateAutoNumbered(ctx context.Context, rdName strin
 		entry := wireToCRDVD(vd)
 		entry.VolumeNumber = assigned
 
+		forgetRestoredVolume(rd, assigned)
 		rd.Spec.VolumeDefinitions = append(rd.Spec.VolumeDefinitions, entry)
 
 		updErr := s.c.Update(ctx, rd)

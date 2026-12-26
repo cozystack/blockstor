@@ -458,6 +458,12 @@ type DesiredVolume struct {
 	// the CSI clone + snapshot-restore-resource paths.
 	SourceSnapshot string
 
+	// Restored says that this volume's data came from a snapshot, also
+	// after SourceSnapshot is gone: the marker is taken off the definition
+	// when the snapshot is deleted, and a replica that was behind then
+	// creates the volume blank.
+	Restored bool
+
 	// MetaPool, when non-empty, names the storage pool the satellite
 	// must provision a SECOND backing volume on to hold this DRBD
 	// volume's activity-log + bitmap + GI state. Set by the
@@ -615,6 +621,11 @@ func (x *DesiredVolume) GetSourceSnapshot() string {
 	}
 
 	return x.SourceSnapshot
+}
+
+// GetRestored reports whether the volume's data came from a snapshot.
+func (x *DesiredVolume) GetRestored() bool {
+	return x != nil && (x.Restored || x.SourceSnapshot != "")
 }
 
 // GetMetaPool returns the external-metadata pool name (scenario

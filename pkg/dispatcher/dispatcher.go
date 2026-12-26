@@ -40,6 +40,7 @@ import (
 	"github.com/cozystack/blockstor/pkg/naming"
 	"github.com/cozystack/blockstor/pkg/passphrase"
 	intent "github.com/cozystack/blockstor/pkg/satellite/intent"
+	"github.com/cozystack/blockstor/pkg/store"
 )
 
 // drbdAddrAny is the placeholder address we put into the .res file
@@ -1048,6 +1049,7 @@ func buildVolumes(rd *blockstoriov1alpha1.ResourceDefinition, target *blockstori
 			ObservedGI:     observedGI(target, vd.VolumeNumber),
 			AppliedSizeKib: appliedSizeKib(target, vd.VolumeNumber),
 			SourceSnapshot: srcSnapshot,
+			Restored:       srcSnapshot != "" || store.VolumeWasRestored(rd.Spec.Props, vd.VolumeNumber),
 			MetaPool:       metaPool,
 			Minor:          minor,
 		})
