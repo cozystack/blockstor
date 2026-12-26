@@ -538,3 +538,25 @@ func TestThinRecvIdempotentSkipWithoutTagIsNoop(t *testing.T) {
 		}
 	}
 }
+
+// The tag is also how the satellite tells an LV a restore left half copied
+// from one that was there before the restore.
+func TestRestoreUnfinishedReadsTheTag(t *testing.T) {
+	t.Parallel()
+
+	for tags, want := range map[string]bool{lvm.RestoreIncompleteTag: true, "": false, "other": false} {
+		fx := storage.NewFakeExec()
+		fx.Expect("lvs --config "+lvm.ConfigFilter+" --noheadings -o lv_tags vg/pvc-clone_00000",
+			storage.FakeResponse{Stdout: []byte(tags + "\n")})
+
+		for _, prov := range []storage.RestoreProber{
+			lvm.NewThick(lvm.ThickConfig{VolumeGroup: "vg"}, fx),
+			lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "pool"}, fx),
+		} {
+			got, err := prov.RestoreUnfinished(t.Context(), storage.Volume{ResourceName: "pvc-clone"}, storage.Snapshot{})
+			if err != nil || got != want {
+				t.Errorf("%T, tags %q: RestoreUnfinished = %v, %v; want %v", prov, tags, got, err, want)
+			}
+		}
+	}
+}

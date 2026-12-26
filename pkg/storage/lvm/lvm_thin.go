@@ -286,6 +286,12 @@ func (t *Thin) RestoreVolumeFromSnapshot(ctx context.Context, target storage.Vol
 	return nil
 }
 
+// RestoreUnfinished reports whether the LV still carries the tag a restore
+// creates it with and takes off once the copy is complete.
+func (t *Thin) RestoreUnfinished(ctx context.Context, target storage.Volume, _ storage.Snapshot) (bool, error) {
+	return lvHasRestoreIncompleteTag(ctx, t.exec, t.cfg.VolumeGroup, volumeLVName(target))
+}
+
 // SendSnapshot streams the snapshot LV's raw bytes for a peer
 // satellite to pipe into its own RecvSnapshot. We use `dd
 // if=/dev/<vg>/<snap-lv>` rather than upstream's thin_send/thin_recv
