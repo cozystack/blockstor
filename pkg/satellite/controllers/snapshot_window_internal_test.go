@@ -58,6 +58,7 @@ const (
 var (
 	errFakeResume      = errors.New("resume-io: device busy")
 	errNoSuchResource  = errors.New("No such resource")
+	errFakeStatus      = errors.New("drbdsetup status: signal: killed")
 	errNotInYourConfig = errors.New("not defined in your config")
 )
 
@@ -86,6 +87,8 @@ type fakeKernel struct {
 	// its timeout does, and the suspend reach the kernel this much later.
 	suspendLandsLate  time.Duration
 	lateSuspendLanded bool
+	// statusFails makes `drbdsetup status` of one resource fail.
+	statusFails bool
 	// resumeHang makes resume-io of these resources wait for its context.
 	resumeHang map[string]bool
 }
@@ -93,6 +96,11 @@ type fakeKernel struct {
 type fakeKernelResource struct {
 	suspended bool
 	minors    []int32
+	// connections is the "connections" list `drbdsetup status --json`
+	// reports, none when empty.
+	connections string
+	// show is what `drbdsetup show --json` prints for the resource.
+	show string
 }
 
 func newFakeKernel() *fakeKernel {
@@ -142,7 +150,13 @@ func (k *fakeKernel) RunWithStdin(ctx context.Context, _ io.Reader, name string,
 		return nil, k.resume(ctx, args[1])
 	case len(args) == 2 && name == "drbdsetup" && args[0] == "resume-io":
 		return nil, k.resume(ctx, k.byMinor(args[1]))
+	case len(args) == 3 && name == "drbdsetup" && args[0] == "show":
+		return k.show(args[1]), nil
 	case len(args) == 3 && name == "drbdsetup" && args[0] == "status" && args[2] == "--json":
+		if k.failsStatus() {
+			return nil, errFakeStatus
+		}
+
 		out := k.status(args[1])
 		if out == nil {
 			return nil, errors.Wrap(errNoSuchResource, args[1])
@@ -152,6 +166,20 @@ func (k *fakeKernel) RunWithStdin(ctx context.Context, _ io.Reader, name string,
 	}
 
 	return nil, nil
+}
+
+func (k *fakeKernel) show(name string) []byte {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+
+	return []byte(k.res[name].show)
+}
+
+func (k *fakeKernel) failsStatus() bool {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+
+	return k.statusFails
 }
 
 // addResource loads another resource into the kernel.
@@ -208,11 +236,11 @@ func (k *fakeKernel) status(name string) []byte {
 
 		devices := make([]string, 0, len(r.minors))
 		for vol, minor := range r.minors {
-			devices = append(devices, fmt.Sprintf(`{"volume":%d,"minor":%d}`, vol, minor))
+			devices = append(devices, fmt.Sprintf(`{"volume":%d,"minor":%d,"disk-state":"UpToDate"}`, vol, minor))
 		}
 
-		entries = append(entries, fmt.Sprintf(`{"name":%q,"role":%q,"suspended-user":%t,"devices":[%s]}`,
-			n, k.role, r.suspended, strings.Join(devices, ",")))
+		entries = append(entries, fmt.Sprintf(`{"name":%q,"role":%q,"suspended-user":%t,"devices":[%s],"connections":[%s]}`,
+			n, k.role, r.suspended, strings.Join(devices, ","), r.connections))
 	}
 
 	return []byte("[" + strings.Join(entries, ",") + "]")

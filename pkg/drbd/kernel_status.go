@@ -22,12 +22,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/cockroachdb/errors"
+
+	"github.com/cozystack/blockstor/pkg/naming"
 )
 
 // KernelResource is one resource of `drbdsetup status --json`, reduced to
@@ -46,6 +49,8 @@ type KernelDevice struct {
 	Volume    int32  `json:"volume"`
 	DiskState string `json:"disk-state"`
 	Open      yesNo  `json:"open"`
+	// Quorum is nil when drbd-utils did not report it.
+	Quorum *yesNo `json:"quorum"`
 }
 
 // KernelConnection is one peer of a KernelResource. PeerNodeID is nil
@@ -413,4 +418,98 @@ func (a *Adm) kernelStatus(ctx context.Context, args ...string) ([]KernelResourc
 	}
 
 	return resources, nil
+}
+
+// NotCurrent says why this node's replica cannot be taken for a current
+// copy of the data, or "" when it can. peers are the nodes whose replicas
+// it has to agree with.
+//
+// The disk state alone does not answer that. A replica cut off from its
+// peers stays UpToDate for as long as it is alone, whatever they write
+// meanwhile, and only the handshake after it reconnects tells it that it
+// is behind. So every one of peers has to be connected, and no connected
+// node, one of peers or not, may still have the handshake ahead of it or
+// be a source this replica is to copy from. A node that is not one of
+// peers may be away as long as this side has quorum; with quorum off that
+// says nothing, see DataPeersWithoutQuorum.
+func (r *KernelResource) NotCurrent(peers []string) string {
+	if len(r.Devices) == 0 {
+		return "the kernel reports no volume"
+	}
+
+	for i := range r.Devices {
+		dev := &r.Devices[i]
+
+		if DiskState(dev.DiskState) != DiskStateUpToDate {
+			return fmt.Sprintf("volume %d is %s", dev.Volume, dev.DiskState)
+		}
+
+		if dev.Quorum != nil && !bool(*dev.Quorum) {
+			return fmt.Sprintf("volume %d has no quorum", dev.Volume)
+		}
+	}
+
+	for _, peer := range peers {
+		if !slices.ContainsFunc(r.Connections, func(c KernelConnection) bool { return naming.Same(c.Name, peer) }) {
+			return "no connection to node '" + peer + "'"
+		}
+	}
+
+	for i := range r.Connections {
+		conn := &r.Connections[i]
+
+		if !conn.connected() && !slices.ContainsFunc(peers, func(p string) bool { return naming.Same(p, conn.Name) }) {
+			continue
+		}
+
+		if reason := conn.behind(); reason != "" {
+			return reason
+		}
+	}
+
+	return ""
+}
+
+// Away lists the nodes this one is not connected to.
+func (r *KernelResource) Away() []string {
+	var away []string
+
+	for i := range r.Connections {
+		if !r.Connections[i].connected() {
+			away = append(away, r.Connections[i].Name)
+		}
+	}
+
+	return away
+}
+
+func (c *KernelConnection) connected() bool {
+	return ConnectionState(c.ConnectionState) == ConnectionStateConnected
+}
+
+// behind says why the local replica may lack data this peer has, or ""
+// when the handshake with it settled that it does not.
+func (c *KernelConnection) behind() string {
+	if !c.connected() {
+		return "connection to node '" + c.Name + "' is " + c.ConnectionState
+	}
+
+	if len(c.PeerDevices) == 0 {
+		return "node '" + c.Name + "' reports no volume"
+	}
+
+	for i := range c.PeerDevices {
+		dev := &c.PeerDevices[i]
+
+		//nolint:exhaustive // any other state, a new one included, leaves it open which side is behind
+		switch ReplicationState(dev.ReplicationState) {
+		case ReplicationStateEstablished, ReplicationStateSyncSource, ReplicationStatePausedSyncS,
+			ReplicationStateStartingSyncS, ReplicationStateWFBitMapS, ReplicationStateVerifyS,
+			ReplicationStateVerifyT, ReplicationStateAhead:
+		default:
+			return fmt.Sprintf("volume %d is %s with node '%s'", dev.Volume, dev.ReplicationState, c.Name)
+		}
+	}
+
+	return ""
 }

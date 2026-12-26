@@ -226,7 +226,8 @@ func TestSnapshotWithoutRecordFallsBackToDefinition(t *testing.T) {
 // TestCrdToWireSnapshotCarriesTheAbortReason: the snapshot create answers
 // a failed take with the abort the controller recorded, so the wire DTO
 // carries it, from Spec or, for a writer that predates the field, from the
-// annotation written beside it.
+// annotation written beside it, or from the condition a satellite records
+// its own refusal in.
 func TestCrdToWireSnapshotCarriesTheAbortReason(t *testing.T) {
 	t.Parallel()
 
@@ -249,6 +250,17 @@ func TestCrdToWireSnapshotCarriesTheAbortReason(t *testing.T) {
 
 	if got := crdToWireSnapshot(fromAnnotation, nil).AbortReason; got != reason {
 		t.Errorf("from the annotation: AbortReason %q, want %q", got, reason)
+	}
+
+	fromCondition := &crdv1alpha1.Snapshot{
+		Spec: crdv1alpha1.SnapshotSpec{ResourceDefinitionName: "src", SnapshotName: "snap"},
+		Status: crdv1alpha1.SnapshotStatus{Conditions: []metav1.Condition{{
+			Type: crdv1alpha1.SnapshotStatusConditionType, Status: metav1.ConditionFalse, Message: reason,
+		}}},
+	}
+
+	if got := crdToWireSnapshot(fromCondition, nil).AbortReason; got != reason {
+		t.Errorf("from the condition: AbortReason %q, want %q", got, reason)
 	}
 }
 

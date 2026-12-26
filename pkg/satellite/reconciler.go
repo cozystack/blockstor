@@ -858,6 +858,57 @@ func (r *Reconciler) ResourceSuspendState(ctx context.Context, resName string) (
 	return state, nil
 }
 
+// ReplicaNotCurrent says why the kernel cannot vouch for this node's
+// replica of resName holding the same data as the replicas on nodes, or
+// "" when it can. See drbd.KernelResource.NotCurrent. A satellite without
+// DRBD has no peers to be behind. suspended says the resource's I/O is
+// already suspended, so the kernel must have it; before that a missing one
+// is left for the suspend to fail on.
+func (r *Reconciler) ReplicaNotCurrent(
+	ctx context.Context, resName string, nodes []string, suspended bool,
+) (string, error) {
+	if r.cfg.Adm == nil {
+		return "", nil
+	}
+
+	resources, err := r.cfg.Adm.KernelResourceStatus(ctx, resName)
+	if err != nil {
+		return "", errors.Wrapf(err, "replica state %s", resName)
+	}
+
+	if len(resources) == 0 {
+		if suspended {
+			return "the kernel does not have the resource", nil
+		}
+
+		return "", nil
+	}
+
+	res := &resources[0]
+	peers := slices.DeleteFunc(slices.Clone(nodes), func(n string) bool { return naming.Same(n, r.cfg.NodeName) })
+
+	reason := res.NotCurrent(peers)
+	away := res.Away()
+
+	if reason != "" || len(away) == 0 {
+		return reason, nil
+	}
+
+	// Only nodes the caller did not ask about are away here.
+	data, err := r.cfg.Adm.DataPeersWithoutQuorum(ctx, resName)
+	if err != nil {
+		return "", errors.Wrapf(err, "quorum of %s", resName)
+	}
+
+	for _, node := range away {
+		if slices.Contains(data, node) {
+			return "node '" + node + "' is away and quorum is off", nil
+		}
+	}
+
+	return "", nil
+}
+
 // SuspendStates reads the kernel's suspend state for every resource in
 // one call. A satellite without DRBD reports none.
 func (r *Reconciler) SuspendStates(ctx context.Context) (map[string]drbd.SuspendState, error) {

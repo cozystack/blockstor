@@ -26,6 +26,7 @@ import (
 
 	"github.com/cockroachdb/errors"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/retry"
@@ -476,6 +477,14 @@ func crdToWireSnapshot(
 	// the annotation the controller writes beside it.
 	if out.AbortReason == "" {
 		out.AbortReason = crd.Annotations[crdv1alpha1.AnnotationSnapshotAbortReason]
+	}
+
+	// A take a satellite refused is on record in the condition alone.
+	if out.AbortReason == "" {
+		cond := meta.FindStatusCondition(crd.Status.Conditions, crdv1alpha1.SnapshotStatusConditionType)
+		if cond != nil && cond.Status == metav1.ConditionFalse {
+			out.AbortReason = cond.Message
+		}
 	}
 
 	// Parent-RD-derived fields — guarded by nil-check so an orphan
