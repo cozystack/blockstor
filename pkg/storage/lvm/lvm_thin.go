@@ -304,6 +304,17 @@ func (t *Thin) SendSnapshot(ctx context.Context, snap storage.Snapshot) (io.Read
 		return nil, errors.Wrapf(storage.ErrNotFound, "snapshot LV %s/%s for send", t.cfg.VolumeGroup, srcName)
 	}
 
+	// LVM creates a thin snapshot inactive and flagged to be skipped by
+	// activation, so there is no device to read until it is asked for by
+	// name with the flag ignored. A no-op on an active one.
+	_, err := t.exec.Run(ctx, "lvchange",
+		Args("--activate", "y",
+			"--ignoreactivationskip",
+			t.cfg.VolumeGroup+"/"+srcName)...)
+	if err != nil {
+		return nil, errors.Wrapf(err, "activate snapshot LV %s/%s for send", t.cfg.VolumeGroup, srcName)
+	}
+
 	devPath := "/dev/" + t.cfg.VolumeGroup + "/" + srcName
 
 	cmd := exec.CommandContext(ctx, "dd", "if="+devPath, "bs=1M", "status=none") //nolint:gosec // VG / LV names come from operator-owned StoragePool CRDs
