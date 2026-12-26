@@ -24,6 +24,7 @@ import (
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -282,5 +283,61 @@ func TestDeadlineAbortKeepsSnapshot(t *testing.T) {
 
 	if snapGone(t, cli, "pvc-1.snap-1") {
 		t.Error("snapshot aborted on its deadline was deleted; LINSTOR keeps it flagged FAILED")
+	}
+}
+
+// TestTakeRefusedBySatelliteDeletesSnapshot: a satellite that finds its
+// replica may be behind records the refusal in the condition. The published
+// state of every replica is UpToDate, so nothing else here would stop the
+// take. The snapshot goes the way of one the controller refused, once I/O is
+// running again.
+func TestTakeRefusedBySatelliteDeletesSnapshot(t *testing.T) {
+	t.Parallel()
+
+	scheme := newSnapshotControllerScheme(t)
+
+	snap := suspendedSnapshot("pvc-1.snap-1", "pvc-1", "snap-1",
+		2*time.Second, []string{"n1", "n2"}, false,
+		[]blockstoriov1alpha1.SnapshotPerNodeStatus{{NodeName: "n1", SuspendIOAcked: true}})
+	snap.Status.Conditions = []metav1.Condition{{
+		Type: blockstoriov1alpha1.SnapshotStatusConditionType, Status: metav1.ConditionFalse, Reason: "Aborted",
+		Message: "snapshot aborted: replica on node 'n2" + blockstoriov1alpha1.SnapshotAbortNotUpToDateMark +
+			"connection to node 'n1' is Connecting",
+	}}
+
+	cli := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&blockstoriov1alpha1.Snapshot{}).
+		WithObjects(snap,
+			resourceWithDiskState("pvc-1", "n1", "UpToDate"),
+			resourceWithDiskState("pvc-1", "n2", "UpToDate")).
+		Build()
+
+	r := &controller.SnapshotReconciler{Client: cli, Scheme: scheme}
+
+	reconcileSnap(t, r, "pvc-1.snap-1")
+
+	var got blockstoriov1alpha1.Snapshot
+
+	err := cli.Get(t.Context(), client.ObjectKey{Name: "pvc-1.snap-1"}, &got)
+	if err != nil {
+		t.Fatalf("the snapshot went before I/O was resumed: %v", err)
+	}
+
+	if got.Spec.SuspendIO || got.Spec.TakeSnapshot {
+		t.Error("a refused take still holds I/O or is still ordered")
+	}
+
+	got.Status.NodeStatus[0].SuspendIOAcked = false
+
+	err = cli.Status().Update(t.Context(), &got)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reconcileSnap(t, r, "pvc-1.snap-1")
+
+	if !snapGone(t, cli, "pvc-1.snap-1") {
+		t.Error("a snapshot refused by a satellite was kept")
 	}
 }

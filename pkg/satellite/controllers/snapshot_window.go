@@ -1114,6 +1114,21 @@ func (r *SnapshotReconciler) runTake(
 	logger := log.FromContext(parent).WithValues("snapshot", snap.Name)
 	ctx = log.IntoContext(ctx, logger)
 
+	// The connection may have dropped since the window opened.
+	refused, err := r.refuseNotCurrent(ctx, snap)
+	if refused {
+		if err != nil {
+			logger.Info("record the refused take; retrying", "error", err.Error())
+		}
+
+		set.mu.Lock()
+		run.transient = err != nil
+		run.finishedAt = time.Now()
+		set.mu.Unlock()
+
+		return
+	}
+
 	verdict, taken, err := r.takeVerdict(ctx, snap, false)
 	retry := verdict == takeTransient || err != nil
 

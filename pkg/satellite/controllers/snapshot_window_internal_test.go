@@ -93,6 +93,11 @@ type fakeKernel struct {
 type fakeKernelResource struct {
 	suspended bool
 	minors    []int32
+	// connections is the "connections" list `drbdsetup status --json`
+	// reports, none when empty.
+	connections string
+	// onSuspend runs once a suspend-io has landed.
+	onSuspend func()
 }
 
 func newFakeKernel() *fakeKernel {
@@ -208,11 +213,11 @@ func (k *fakeKernel) status(name string) []byte {
 
 		devices := make([]string, 0, len(r.minors))
 		for vol, minor := range r.minors {
-			devices = append(devices, fmt.Sprintf(`{"volume":%d,"minor":%d}`, vol, minor))
+			devices = append(devices, fmt.Sprintf(`{"volume":%d,"minor":%d,"disk-state":"UpToDate"}`, vol, minor))
 		}
 
-		entries = append(entries, fmt.Sprintf(`{"name":%q,"role":%q,"suspended-user":%t,"devices":[%s]}`,
-			n, k.role, r.suspended, strings.Join(devices, ",")))
+		entries = append(entries, fmt.Sprintf(`{"name":%q,"role":%q,"suspended-user":%t,"devices":[%s],"connections":[%s]}`,
+			n, k.role, r.suspended, strings.Join(devices, ","), r.connections))
 	}
 
 	return []byte("[" + strings.Join(entries, ",") + "]")
@@ -254,6 +259,10 @@ func (k *fakeKernel) suspend(name string) error {
 	}
 
 	r.suspended = true
+
+	if r.onSuspend != nil {
+		r.onSuspend()
+	}
 
 	return nil
 }
