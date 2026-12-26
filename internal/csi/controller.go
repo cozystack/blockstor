@@ -17,6 +17,7 @@ import (
 
 	blockstor "github.com/cozystack/blockstor/api/v1alpha1"
 	apiv1 "github.com/cozystack/blockstor/pkg/api/v1"
+	"github.com/cozystack/blockstor/pkg/naming"
 	storek8s "github.com/cozystack/blockstor/pkg/store/k8s"
 )
 
@@ -263,8 +264,10 @@ func replicaKey(definition *blockstor.ResourceDefinition) client.ObjectKey {
 func ownsReplica(definition *blockstor.ResourceDefinition, replica *blockstor.Resource) bool {
 	location := placementOf(definition)
 
-	return metav1.IsControlledBy(replica, definition) && replica.Spec.ResourceDefinitionName == definition.Name &&
-		replica.Spec.NodeName == location.node && replica.Spec.StoragePool == location.pool && len(replica.Spec.Flags) == 0
+	return metav1.IsControlledBy(replica, definition) &&
+		naming.Same(replica.Spec.ResourceDefinitionName, definition.Name) &&
+		naming.Same(replica.Spec.NodeName, location.node) &&
+		replica.Spec.StoragePool == location.pool && len(replica.Spec.Flags) == 0
 }
 
 func (s *Controller) ensureReplica(ctx context.Context, definition *blockstor.ResourceDefinition) (*blockstor.Resource, error) {
@@ -320,8 +323,8 @@ func (s *Controller) waitForReplica(ctx context.Context, replica *blockstor.Reso
 		}
 
 		if current.UID != replica.UID || !current.DeletionTimestamp.IsZero() ||
-			current.Spec.ResourceDefinitionName != replica.Spec.ResourceDefinitionName ||
-			current.Spec.NodeName != replica.Spec.NodeName || current.Spec.StoragePool != replica.Spec.StoragePool {
+			!naming.Same(current.Spec.ResourceDefinitionName, replica.Spec.ResourceDefinitionName) ||
+			!naming.Same(current.Spec.NodeName, replica.Spec.NodeName) || current.Spec.StoragePool != replica.Spec.StoragePool {
 			return false, rpcError(codes.Aborted, "local replica was removed or replaced")
 		}
 
