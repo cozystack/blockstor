@@ -137,14 +137,11 @@ func freshLVName(final string) string {
 	return final + ".bsnew"
 }
 
-// ResizeVolume grows the LV to vol.SizeKib. Bug 269 (P1): inherits
-// the udev-less workaround CreateVolume uses; satellite container
-// has no udev daemon so `activation{udev_sync=0 udev_rules=0}` keeps
-// `lvextend` from blocking on a sync that never completes (see
-// Thin.ResizeVolume doc for the @drbd_ru repro chain).
+// ResizeVolume grows the LV to vol.SizeKib. See
+// Thin.ResizeVolume for the udev settings (Bug 269).
 //
-// Bug 305 (P1): the udev-less activation section MUST share the same
-// single `--config` as the device filter — ArgsUdevless merges both.
+// Bug 305 (P1): the activation section MUST share the same
+// single `--config` as the device filter — ArgsResize merges both.
 // A separate `--config activation{…}` produced a repeated `--config`,
 // which the LVM CLI rejects ("Option --config may not be repeated."),
 // so lvextend never ran and the resize hot-looped forever.
@@ -152,7 +149,7 @@ func (t *Thick) ResizeVolume(ctx context.Context, vol storage.Volume) error {
 	size := storage.SizeArg(vol.SizeKib)
 
 	_, err := t.exec.Run(ctx, "lvextend",
-		ArgsUdevless("--size", size,
+		ArgsResize("--size", size,
 			t.cfg.VolumeGroup+"/"+volumeLVName(vol))...)
 	if err != nil {
 		return errors.Wrapf(err, "lvextend %s", volumeLVName(vol))
