@@ -1315,6 +1315,60 @@ func (a *Adm) AnyConnectedPeerHasDataForVolume(ctx context.Context, resource str
 	return false
 }
 
+// LocalVolumeUpToDate reports whether the local disk of the volume is UpToDate
+// in the kernel. False when the kernel does not answer.
+func (a *Adm) LocalVolumeUpToDate(ctx context.Context, resource string, volNumber int32) bool {
+	res, ok := a.kernelState(ctx, resource)
+
+	return ok && localVolumeState(res.Devices, volNumber) == DiskStateUpToDate
+}
+
+// NoReplicaHoldsVolume reports whether the kernel sees every replica of the
+// volume and none has its data: the local disk is Inconsistent, and each peer
+// is Connected with a disk that is Inconsistent or absent. A peer that is not
+// connected, or whose disk is still being attached, may hold the data, so it
+// answers false, as does a kernel that does not answer.
+func (a *Adm) NoReplicaHoldsVolume(ctx context.Context, resource string, volNumber int32) bool {
+	res, ok := a.kernelState(ctx, resource)
+	if !ok || localVolumeState(res.Devices, volNumber) != DiskStateInconsistent {
+		return false
+	}
+
+	for _, conn := range res.Connections {
+		if ConnectionState(conn.ConnectionStr) != ConnectionStateConnected || !peerVolumeIsBlank(conn.PeerDevices, volNumber) {
+			return false
+		}
+	}
+
+	return true
+}
+
+// peerVolumeIsBlank reports whether a peer has no data of the volume and will
+// not turn out to have any: its disk is Inconsistent, or it has none.
+func peerVolumeIsBlank(devices []drbdsetupStatusPeerDevice, volNumber int32) bool {
+	for _, dev := range devices {
+		if dev.VolumeNumber == volNumber {
+			state := DiskState(dev.PeerDiskState)
+
+			return state == DiskStateInconsistent || state == DiskStateDiskless
+		}
+	}
+
+	return false
+}
+
+// localVolumeState is the local disk state of the volume, "" when the kernel
+// has no such volume.
+func localVolumeState(devices []drbdsetupStatusDevice, volNumber int32) DiskState {
+	for _, dev := range devices {
+		if dev.VolumeNumber == volNumber {
+			return DiskState(dev.DiskState)
+		}
+	}
+
+	return ""
+}
+
 // SafeForMkfsRetryPromote probes `drbdsetup status <res> --json` and
 // reports whether a promote→mkfs→demote retry is provably safe to run
 // RIGHT NOW on this node without the dispatcher's auto-primary
@@ -2516,6 +2570,24 @@ var ErrMinorInUse = errors.New("DRBD device is in use")
 // a disk stops the removal before anything else runs.
 func (a *Adm) RemoveMinor(ctx context.Context, minor int32) error {
 	return a.removeMinor(ctx, minor, nil)
+}
+
+// kernelState reads the resource from `drbdsetup status --json`. ok is false
+// when the kernel does not answer or does not know the resource.
+func (a *Adm) kernelState(ctx context.Context, resource string) (drbdsetupStatusResource, bool) {
+	out, err := a.status(ctx, resource, "--json")
+	if err != nil {
+		return drbdsetupStatusResource{}, false
+	}
+
+	var status drbdsetupStatusRoot
+
+	err = json.Unmarshal(out, &status)
+	if err != nil || len(status) == 0 {
+		return drbdsetupStatusResource{}, false
+	}
+
+	return status[0], true
 }
 
 // removeMinor is RemoveMinor with a check run after the detach, right

@@ -1110,6 +1110,9 @@ func applyRefusals() []applyRefusal {
 	return append(append(luksRefusals(), metadataRefusals()...), applyRefusal{
 		errPeerDiskTooSmall, peerDiskTooSmallReason,
 		"the kernel refuses the connection to peers with a smaller disk",
+	}, applyRefusal{
+		satellite.ErrNoRestoredCopy, "NoRestoredCopy",
+		"the volume cannot be used; if this does not clear, delete it and restore the snapshot again",
 	})
 }
 
