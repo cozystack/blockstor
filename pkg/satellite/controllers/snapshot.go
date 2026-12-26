@@ -28,6 +28,8 @@ import (
 
 	"github.com/cockroachdb/errors"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
@@ -295,12 +297,17 @@ func (r *SnapshotReconciler) handleCreate(ctx context.Context, snap *blockstorio
 	return r.handleTakeSnapshotPhase(ctx, snap)
 }
 
-// snapshotTakeEnded reports whether the controller recorded an outcome
-// for snap's take: an abort reason, in the spec or in the annotation an
-// older writer cannot drop, or an outcome flag on the status. The
-// controller never orders a suspend for such a snapshot again.
+// snapshotTakeEnded reports whether an outcome is on record for snap's
+// take: an abort reason, in the spec or in the annotation an older
+// writer cannot drop, an outcome flag on the status, or a node's refusal
+// in the condition. The controller never orders a suspend for such a
+// snapshot again.
 func snapshotTakeEnded(snap *blockstoriov1alpha1.Snapshot) bool {
 	if snap.Spec.AbortReason != "" || snap.Annotations[blockstoriov1alpha1.AnnotationSnapshotAbortReason] != "" {
+		return true
+	}
+
+	if meta.IsStatusConditionFalse(snap.Status.Conditions, blockstoriov1alpha1.SnapshotStatusConditionType) {
 		return true
 	}
 
@@ -358,6 +365,14 @@ func (r *SnapshotReconciler) handleSuspendPhase(ctx context.Context, snap *block
 		}
 	}
 
+	// Asked before anything is suspended, so a replica that cannot be
+	// copied costs its own node no freeze, and again right before the
+	// take: see refuseNotCurrent.
+	refused, err := r.refuseNotCurrent(ctx, snap)
+	if err != nil || refused {
+		return ctrl.Result{}, err
+	}
+
 	err = r.openWindow(ctx, snap)
 
 	switch {
@@ -388,6 +403,66 @@ func (r *SnapshotReconciler) handleSuspendPhase(ctx context.Context, snap *block
 	// Don't fall through: wait for the controller to flip
 	// Spec.TakeSnapshot once every node has acked.
 	return ctrl.Result{}, r.stampSnapshotPerNodeSuspendAcked(ctx, snap)
+}
+
+// refuseNotCurrent refuses the take when the kernel cannot vouch for this
+// node's replica, and reports whether it did. The controller checks the
+// replicas too, but on the state they last published: a replica that was
+// cut off and has just come back is still UpToDate there, and for a moment
+// in the kernel as well, while it holds what the volume was before the cut.
+// The copy it would give is reported as good and serves old data without a
+// word to anyone.
+//
+// The refusal is recorded the way the controller records its own, so the
+// snapshot is removed and the caller told to try again. A state that cannot
+// be read refuses as well: waiting for it here would keep the other nodes
+// suspended.
+func (r *SnapshotReconciler) refuseNotCurrent(ctx context.Context, snap *blockstoriov1alpha1.Snapshot) (bool, error) {
+	reason, err := r.Config.Apply.ReplicaNotCurrent(ctx, naming.Key(snap.Spec.ResourceDefinitionName), snap.Spec.Nodes)
+	if err != nil {
+		reason = "its state is unknown: " + err.Error()
+	}
+
+	if reason == "" {
+		return false, nil
+	}
+
+	log.FromContext(ctx).Info("refusing to take a snapshot of a replica that may not be current",
+		"snapshot", snap.Spec.SnapshotName, "reason", reason)
+
+	return true, r.stampSnapshotNotUpToDate(ctx, snap, reason)
+}
+
+// stampSnapshotNotUpToDate records on snap that this node refused its take
+// because its replica may not be current. An outcome already on record
+// stays.
+func (r *SnapshotReconciler) stampSnapshotNotUpToDate(
+	ctx context.Context, snap *blockstoriov1alpha1.Snapshot, reason string,
+) error {
+	key := client.ObjectKeyFromObject(snap)
+
+	return errors.Wrap(retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var current blockstoriov1alpha1.Snapshot
+
+		err := r.snapshotAPIReader().Get(ctx, key, &current)
+		if err != nil {
+			return client.IgnoreNotFound(err)
+		}
+
+		if current.UID != snap.UID || snapshotTakeEnded(&current) {
+			return nil
+		}
+
+		meta.SetStatusCondition(&current.Status.Conditions, metav1.Condition{
+			Type:   blockstoriov1alpha1.SnapshotStatusConditionType,
+			Status: metav1.ConditionFalse,
+			Reason: "Aborted",
+			Message: "snapshot aborted: replica on node '" + r.Config.NodeName +
+				blockstoriov1alpha1.SnapshotAbortNotUpToDateMark + reason,
+		})
+
+		return client.IgnoreNotFound(r.Status().Update(ctx, &current))
+	}), "record the refused take")
 }
 
 // refuseReopen answers a suspend request for a snapshot whose window on

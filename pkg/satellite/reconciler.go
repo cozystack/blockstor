@@ -858,6 +858,30 @@ func (r *Reconciler) ResourceSuspendState(ctx context.Context, resName string) (
 	return state, nil
 }
 
+// ReplicaNotCurrent says why the kernel cannot vouch for this node's
+// replica of resName holding the same data as the replicas on nodes, or
+// "" when it can. See drbd.KernelResource.NotCurrent. A satellite without
+// DRBD has no peers to be behind, and a resource the kernel does not have
+// fails the suspend that comes before any take.
+func (r *Reconciler) ReplicaNotCurrent(ctx context.Context, resName string, nodes []string) (string, error) {
+	if r.cfg.Adm == nil {
+		return "", nil
+	}
+
+	resources, err := r.cfg.Adm.KernelResourceStatus(ctx, resName)
+	if err != nil {
+		return "", errors.Wrapf(err, "replica state %s", resName)
+	}
+
+	if len(resources) == 0 {
+		return "", nil
+	}
+
+	peers := slices.DeleteFunc(slices.Clone(nodes), func(n string) bool { return naming.Same(n, r.cfg.NodeName) })
+
+	return resources[0].NotCurrent(peers), nil
+}
+
 // SuspendStates reads the kernel's suspend state for every resource in
 // one call. A satellite without DRBD reports none.
 func (r *Reconciler) SuspendStates(ctx context.Context) (map[string]drbd.SuspendState, error) {

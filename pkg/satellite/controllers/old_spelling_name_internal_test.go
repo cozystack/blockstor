@@ -228,7 +228,7 @@ func TestAnOldMixedCaseSnapshotRowDrivesTheResourceByItsCRName(t *testing.T) {
 	// The kernel keeps reporting the resource Primary and suspended, so
 	// every phase reaches its command whatever ran before it.
 	fx.Expect("drbdsetup status pvc-mix --json", storage.FakeResponse{Stdout: []byte(
-		`[{"name":"pvc-mix","role":"Primary","suspended-user":true,"devices":[{"volume":0,"minor":1000}]}]`)})
+		`[{"name":"pvc-mix","role":"Primary","suspended-user":true,"devices":[{"volume":0,"minor":1000,"disk-state":"UpToDate"}]}]`)})
 
 	spec := blockstoriov1alpha1.SnapshotSpec{
 		ResourceDefinitionName: "Pvc-Mix",
