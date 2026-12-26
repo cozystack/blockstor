@@ -201,3 +201,96 @@ func TestTakeRefusedWhileAWriterIsNotSuspended(t *testing.T) {
 		})
 	}
 }
+
+// TestVolumeAttachedDuringTheSuspendIsSuspended: a pod is being attached to
+// this node while the snapshot starts. Its device comes up without an event
+// for this controller, and its writer has to be held too.
+func TestVolumeAttachedDuringTheSuspendIsSuspended(t *testing.T) {
+	t.Parallel()
+
+	rig := writerRig(t, false)
+
+	var saved *fakeKernelResource
+
+	rig.kernel.set(func() {
+		saved = rig.kernel.res[windowTestResource]
+		delete(rig.kernel.res, windowTestResource)
+	})
+
+	if res := rig.reconcileName(windowTestSnapshot); res.RequeueAfter == 0 {
+		t.Fatal("a resource that is not up yet is not looked at again")
+	}
+
+	rig.kernel.set(func() { rig.kernel.res[windowTestResource] = saved })
+	rig.reconcile()
+
+	if !rig.node().SuspendIOAcked || !rig.kernel.isSuspended() {
+		t.Error("the node did not suspend once the resource was up")
+	}
+}
+
+// TestNodeWithoutACopyKeepsOneWindow covers a window whose ack was lost, one
+// that has ended, and a take that ended while the order still stands.
+func TestNodeWithoutACopyKeepsOneWindow(t *testing.T) {
+	t.Parallel()
+
+	setStatus := func(t *testing.T, rig *windowRig, change func(*blockstoriov1alpha1.SnapshotStatus)) {
+		t.Helper()
+
+		snap := rig.snapshot()
+		change(&snap.Status)
+
+		err := rig.cli.Status().Update(t.Context(), &snap)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	dropAck := func(st *blockstoriov1alpha1.SnapshotStatus) { st.NodeStatus = nil }
+
+	t.Run("the ack is written again", func(t *testing.T) {
+		t.Parallel()
+
+		rig := writerRig(t, false)
+		rig.reconcile()
+		setStatus(t, rig, dropAck)
+		rig.reconcile()
+
+		if n := rig.kernel.count("drbdadm suspend-io " + windowTestResource); n != 1 || !rig.node().SuspendIOAcked {
+			t.Errorf("suspended %d times, acked %t; want once, true", n, rig.node().SuspendIOAcked)
+		}
+	})
+
+	t.Run("an ended window stays ended", func(t *testing.T) {
+		t.Parallel()
+
+		rig := writerRig(t, false)
+		rig.reconcile()
+
+		err := rig.r.closeWindow(t.Context(), windowTestSnapshot, false, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		setStatus(t, rig, dropAck)
+		rig.reconcile()
+
+		if rig.kernel.isSuspended() {
+			t.Error("I/O suspended again after the window ended")
+		}
+	})
+
+	t.Run("a take that ended resumes", func(t *testing.T) {
+		t.Parallel()
+
+		rig := writerRig(t, false)
+		rig.reconcile()
+		setStatus(t, rig, func(st *blockstoriov1alpha1.SnapshotStatus) {
+			st.Flags = []string{blockstoriov1alpha1.SnapshotStatusFlagFailed}
+		})
+		rig.reconcile()
+
+		if rig.kernel.isSuspended() {
+			t.Error("I/O still suspended after the snapshot failed")
+		}
+	})
+}

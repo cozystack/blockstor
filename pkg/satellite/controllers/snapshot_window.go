@@ -106,7 +106,8 @@ const (
 	snapshotResumeRetry = 2 * time.Second
 
 	// snapshotBusyRetry is the requeue of a suspend that waits for
-	// another snapshot of the same resource.
+	// another snapshot of the same resource, or for the resource itself on
+	// a node the snapshot takes no copy on.
 	snapshotBusyRetry = time.Second
 
 	// snapshotTakeRetry is the pause before a take that failed
