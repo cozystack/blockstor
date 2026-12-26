@@ -275,8 +275,8 @@ spec:
             type: object
             x-kubernetes-validations:
             - message: luksKeys is set once, when the snapshot is created
-              rule: '!has(oldSelf.luksKeys) || (has(self.luksKeys) && self.luksKeys
-                == oldSelf.luksKeys)'
+              rule: '!has(oldSelf.luksKeys) || size(oldSelf.luksKeys) == 0 || (has(self.luksKeys)
+                && self.luksKeys == oldSelf.luksKeys)'
           status:
             description: status defines the observed state of Snapshot
             properties:
