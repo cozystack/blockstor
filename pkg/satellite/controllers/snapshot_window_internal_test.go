@@ -58,6 +58,7 @@ const (
 var (
 	errFakeResume      = errors.New("resume-io: device busy")
 	errNoSuchResource  = errors.New("No such resource")
+	errFakeStatus      = errors.New("drbdsetup status: signal: killed")
 	errNotInYourConfig = errors.New("not defined in your config")
 )
 
@@ -86,6 +87,8 @@ type fakeKernel struct {
 	// its timeout does, and the suspend reach the kernel this much later.
 	suspendLandsLate  time.Duration
 	lateSuspendLanded bool
+	// statusFails makes `drbdsetup status` of one resource fail.
+	statusFails bool
 	// resumeHang makes resume-io of these resources wait for its context.
 	resumeHang map[string]bool
 }
@@ -96,8 +99,8 @@ type fakeKernelResource struct {
 	// connections is the "connections" list `drbdsetup status --json`
 	// reports, none when empty.
 	connections string
-	// onSuspend runs once a suspend-io has landed.
-	onSuspend func()
+	// show is what `drbdsetup show --json` prints for the resource.
+	show string
 }
 
 func newFakeKernel() *fakeKernel {
@@ -147,7 +150,13 @@ func (k *fakeKernel) RunWithStdin(ctx context.Context, _ io.Reader, name string,
 		return nil, k.resume(ctx, args[1])
 	case len(args) == 2 && name == "drbdsetup" && args[0] == "resume-io":
 		return nil, k.resume(ctx, k.byMinor(args[1]))
+	case len(args) == 3 && name == "drbdsetup" && args[0] == "show":
+		return k.show(args[1]), nil
 	case len(args) == 3 && name == "drbdsetup" && args[0] == "status" && args[2] == "--json":
+		if k.failsStatus() {
+			return nil, errFakeStatus
+		}
+
 		out := k.status(args[1])
 		if out == nil {
 			return nil, errors.Wrap(errNoSuchResource, args[1])
@@ -157,6 +166,20 @@ func (k *fakeKernel) RunWithStdin(ctx context.Context, _ io.Reader, name string,
 	}
 
 	return nil, nil
+}
+
+func (k *fakeKernel) show(name string) []byte {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+
+	return []byte(k.res[name].show)
+}
+
+func (k *fakeKernel) failsStatus() bool {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+
+	return k.statusFails
 }
 
 // addResource loads another resource into the kernel.
@@ -259,10 +282,6 @@ func (k *fakeKernel) suspend(name string) error {
 	}
 
 	r.suspended = true
-
-	if r.onSuspend != nil {
-		r.onSuspend()
-	}
 
 	return nil
 }

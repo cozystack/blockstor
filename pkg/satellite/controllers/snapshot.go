@@ -369,7 +369,7 @@ func (r *SnapshotReconciler) handleSuspendPhase(ctx context.Context, snap *block
 	// Asked before anything is suspended, so a replica that cannot be
 	// copied costs its own node no freeze, and again right before the
 	// take: see refuseNotCurrent.
-	refused, err := r.refuseNotCurrent(ctx, snap)
+	refused, err := r.refuseNotCurrent(ctx, snap, false)
 	if err != nil || refused {
 		return ctrl.Result{}, err
 	}
@@ -416,10 +416,13 @@ func (r *SnapshotReconciler) handleSuspendPhase(ctx context.Context, snap *block
 //
 // The refusal is recorded the way the controller records its own, so the
 // snapshot is removed and the caller told to try again. A state that cannot
-// be read refuses as well: waiting for it here would keep the other nodes
-// suspended.
-func (r *SnapshotReconciler) refuseNotCurrent(ctx context.Context, snap *blockstoriov1alpha1.Snapshot) (bool, error) {
-	reason, err := r.Config.Apply.ReplicaNotCurrent(ctx, naming.Key(snap.Spec.ResourceDefinitionName), snap.Spec.Nodes)
+// be read refuses as well, and so does a resource that left the kernel after
+// the suspend: waiting for it here would keep the other nodes suspended.
+func (r *SnapshotReconciler) refuseNotCurrent(
+	ctx context.Context, snap *blockstoriov1alpha1.Snapshot, suspended bool,
+) (bool, error) {
+	reason, err := r.Config.Apply.ReplicaNotCurrent(ctx, naming.Key(snap.Spec.ResourceDefinitionName),
+		snap.Spec.Nodes, suspended)
 	if err != nil {
 		reason = "its state is unknown: " + err.Error()
 	}

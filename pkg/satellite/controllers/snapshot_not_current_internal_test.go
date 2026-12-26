@@ -19,6 +19,7 @@ limitations under the License.
 package controllers
 
 import (
+	"fmt"
 	"testing"
 
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -90,34 +91,96 @@ func TestCutOffReplicaIsRefusedBeforeTheSuspend(t *testing.T) {
 	}
 }
 
-// TestReplicaCutOffInsideTheWindowIsRefused: the connection drops after the
-// suspend and before the take.
-func TestReplicaCutOffInsideTheWindowIsRefused(t *testing.T) {
+// TestUnreadableReplicaIsRefused: a state that cannot be read does not
+// vouch for the replica.
+func TestUnreadableReplicaIsRefused(t *testing.T) {
 	t.Parallel()
 
 	rig := notCurrentRig(t, peerInSync)
-	res := rig.kernel.res[windowTestResource]
-	rig.kernel.set(func() { res.onSuspend = func() { res.connections = peerCutOff } })
-
+	rig.kernel.set(func() { rig.kernel.statusFails = true })
 	rig.reconcile()
 
-	if !rig.node().SuspendIOAcked {
-		t.Fatal("the suspend of a replica in sync was not acknowledged")
-	}
-
-	rig.controllerSets(true, true)
-	rig.reconcile()
-	eventually(t, "the refusal", func() bool {
-		snap := rig.snapshot()
-
-		return snapshotTakeEnded(&snap)
-	})
 	assertRefusedNotCurrent(t, rig)
+}
 
-	// The node lets I/O go without waiting for the controller.
-	rig.reconcile()
+// TestOutsideReplicaAwayWithoutQuorumIsRefused: the snapshot is asked of n1
+// alone while n2, which has a replica too, is cut off. With quorum off the
+// kernel reports quorum all the same, and n2 may be the one taking writes.
+func TestOutsideReplicaAwayWithoutQuorumIsRefused(t *testing.T) {
+	t.Parallel()
 
-	if rig.kernel.isSuspended() {
-		t.Error("I/O left suspended after a refused take")
+	const show = `[{"resource":"pvc-1","options":{"quorum":"%s"},` +
+		`"connections":[{"net":{"_name":"n2"},"volumes":[{"disk":{"bitmap":%t}}]}]}]`
+
+	for name, tc := range map[string]struct {
+		quorum  string
+		disk    bool
+		refused bool
+	}{
+		"quorum off":                {"off", true, true},
+		"quorum off, diskless peer": {"off", false, false},
+		"majority":                  {"majority", true, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			rig := notCurrentRig(t, peerCutOff)
+			rig.kernel.set(func() { rig.kernel.res[windowTestResource].show = fmt.Sprintf(show, tc.quorum, tc.disk) })
+
+			snap := rig.snapshot()
+			snap.Spec.Nodes = []string{"n1"}
+
+			err := rig.cli.Update(t.Context(), &snap)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			rig.reconcile()
+
+			if tc.refused {
+				assertRefusedNotCurrent(t, rig)
+			} else if !rig.node().SuspendIOAcked {
+				t.Error("a replica nothing can be ahead of was refused")
+			}
+		})
+	}
+}
+
+// TestReplicaCutOffInsideTheWindowIsRefused: the connection drops after the
+// suspend and before the take, or the resource leaves the kernel.
+func TestReplicaCutOffInsideTheWindowIsRefused(t *testing.T) {
+	t.Parallel()
+
+	for name, change := range map[string]func(*fakeKernel, *fakeKernelResource){
+		"cut off":          func(_ *fakeKernel, res *fakeKernelResource) { res.connections = peerCutOff },
+		"no longer loaded": func(k *fakeKernel, _ *fakeKernelResource) { delete(k.res, windowTestResource) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			rig := notCurrentRig(t, peerInSync)
+			rig.reconcile()
+
+			if !rig.node().SuspendIOAcked {
+				t.Fatal("the suspend of a replica in sync was not acknowledged")
+			}
+
+			rig.kernel.set(func() { change(rig.kernel, rig.kernel.res[windowTestResource]) })
+			rig.controllerSets(true, true)
+			rig.reconcile()
+			eventually(t, "the refusal", func() bool {
+				snap := rig.snapshot()
+
+				return snapshotTakeEnded(&snap)
+			})
+			assertRefusedNotCurrent(t, rig)
+
+			// The node lets I/O go without waiting for the controller.
+			rig.reconcile()
+
+			if rig.kernel.isSuspended() {
+				t.Error("I/O left suspended after a refused take")
+			}
+		})
 	}
 }

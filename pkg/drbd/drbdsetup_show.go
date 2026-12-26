@@ -462,4 +462,15 @@ type drbdsetupShowResource struct {
 		Quorum     string `json:"quorum"`
 		OnNoQuorum string `json:"on-no-quorum"`
 	} `json:"options"`
+	Connections []struct {
+		Net struct {
+			Name string `json:"_name"`
+		} `json:"net"`
+		Volumes []struct {
+			Disk struct {
+				// Bitmap is false for a peer configured without a disk.
+				Bitmap *bool `json:"bitmap"`
+			} `json:"disk"`
+		} `json:"volumes"`
+	} `json:"connections"`
 }
