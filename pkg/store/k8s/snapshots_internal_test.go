@@ -285,3 +285,24 @@ func TestCRDToWireSnapshotCarriesDeleteFailures(t *testing.T) {
 		t.Errorf("DeleteFailures: got %+v, want %+v", got, want)
 	}
 }
+
+// TestNodeThatOnlySuspendedIsNotListed: a node whose application was held
+// for the take reports in the status, but has no copy to list, and its
+// report alone does not leave the list empty.
+func TestNodeThatOnlySuspendedIsNotListed(t *testing.T) {
+	t.Parallel()
+
+	crd := &crdv1alpha1.Snapshot{
+		Spec:   crdv1alpha1.SnapshotSpec{SnapshotName: "snap", Nodes: []string{"n1"}},
+		Status: crdv1alpha1.SnapshotStatus{NodeStatus: []crdv1alpha1.SnapshotPerNodeStatus{{NodeName: "n3", SuspendIOAcked: true}}},
+	}
+
+	for range 2 {
+		got := crdToWireSnapshot(crd, nil).Snapshots
+		if len(got) != 1 || got[0].NodeName != "n1" {
+			t.Errorf("per-node snapshots = %+v, want n1 alone", got)
+		}
+
+		crd.Status.NodeStatus = append(crd.Status.NodeStatus, crdv1alpha1.SnapshotPerNodeStatus{NodeName: "n1", Ready: true})
+	}
+}

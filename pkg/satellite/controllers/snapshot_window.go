@@ -1115,7 +1115,7 @@ func (r *SnapshotReconciler) runTake(
 	ctx = log.IntoContext(ctx, logger)
 
 	// The connection may have dropped since the window opened.
-	refused, err := r.refuseNotCurrent(ctx, snap, true)
+	refused, err := r.refuseNotCurrent(ctx, snap, nodesSuspended(snap))
 	if refused {
 		if err != nil {
 			logger.Info("record the refused take; retrying", "error", err.Error())
@@ -1299,7 +1299,7 @@ func (r *SnapshotReconciler) watchWindow(ctx context.Context, name string) {
 		closeAsync(true, "suspend window deadline passed")
 	case perNodeStatusFailed(snap.Status.NodeStatus, r.Config.NodeName):
 		closeAsync(false, "")
-	case snap.Spec.TakeSnapshot && !perNodeStatusReady(snap.Status.NodeStatus, r.Config.NodeName):
+	case snap.Spec.TakeSnapshot && r.takesCopy(&snap) && !perNodeStatusReady(snap.Status.NodeStatus, r.Config.NodeName):
 		r.startTake(ctx, &snap)
 	}
 }

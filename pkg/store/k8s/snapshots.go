@@ -587,34 +587,44 @@ func wireVolumeDefinitions(
 // non-empty between CreateSnapshot and the first satellite ack
 // (linstor-csi's ListSnapshots hard-fails on an empty list).
 func wirePerNodeSnapshots(crd *crdv1alpha1.Snapshot) []apiv1.SnapshotPerNode {
-	switch {
-	case len(crd.Status.NodeStatus) > 0:
-		out := make([]apiv1.SnapshotPerNode, 0, len(crd.Status.NodeStatus))
-		for i := range crd.Status.NodeStatus {
-			out = append(out, apiv1.SnapshotPerNode{
-				SnapshotName:    crd.Spec.SnapshotName,
-				NodeName:        crd.Status.NodeStatus[i].NodeName,
-				CreateTimestamp: crd.Status.NodeStatus[i].CreateTimestamp,
-				SnapshotVolumes: snapshotVolumesFromVDs(crd.Spec.VolumeDefinitions),
-				StoragePool:     crd.Status.NodeStatus[i].StoragePool,
-			})
+	var out []apiv1.SnapshotPerNode
+
+	for i := range crd.Status.NodeStatus {
+		entry := &crd.Status.NodeStatus[i]
+
+		// A node that only suspended I/O for the take has no copy.
+		if !holdsSnapshot(crd, entry.NodeName) {
+			continue
 		}
 
-		return out
-	case len(crd.Spec.Nodes) > 0:
-		out := make([]apiv1.SnapshotPerNode, 0, len(crd.Spec.Nodes))
-		for _, node := range crd.Spec.Nodes {
-			out = append(out, apiv1.SnapshotPerNode{
-				SnapshotName:    crd.Spec.SnapshotName,
-				NodeName:        node,
-				SnapshotVolumes: snapshotVolumesFromVDs(crd.Spec.VolumeDefinitions),
-			})
-		}
+		out = append(out, apiv1.SnapshotPerNode{
+			SnapshotName:    crd.Spec.SnapshotName,
+			NodeName:        entry.NodeName,
+			CreateTimestamp: entry.CreateTimestamp,
+			SnapshotVolumes: snapshotVolumesFromVDs(crd.Spec.VolumeDefinitions),
+			StoragePool:     entry.StoragePool,
+		})
+	}
 
+	if len(out) > 0 {
 		return out
 	}
 
-	return nil
+	for _, node := range crd.Spec.Nodes {
+		out = append(out, apiv1.SnapshotPerNode{
+			SnapshotName:    crd.Spec.SnapshotName,
+			NodeName:        node,
+			SnapshotVolumes: snapshotVolumesFromVDs(crd.Spec.VolumeDefinitions),
+		})
+	}
+
+	return out
+}
+
+// holdsSnapshot reports whether node is one the snapshot is taken on.
+func holdsSnapshot(crd *crdv1alpha1.Snapshot, node string) bool {
+	return len(crd.Spec.Nodes) == 0 ||
+		slices.ContainsFunc(crd.Spec.Nodes, func(n string) bool { return naming.Same(n, node) })
 }
 
 // snapshotVolumesFromVDs derives the per-node `snapshot_volumes[]`
