@@ -52,7 +52,7 @@ On the roadmap:
 
 ## Getting started
 
-Blockstor installs onto an existing cluster and is driven with the standard `linstor` client and piraeus `linstor-csi`. The full walkthrough — installing the control plane, registering nodes and pools, and wiring up CSI — lives in **[`docs/usage.md`](docs/usage.md)**.
+Start with the **[Quickstart](site/content/en/docs/quickstart.md)** to install a release on an existing Kubernetes cluster, connect `linstor-csi`, and verify that a file survives a pod restart. See [the installation and operations reference](docs/usage.md) for other storage backends, CLI commands, and deployment options.
 
 The three images are published to GHCR on every release:
 

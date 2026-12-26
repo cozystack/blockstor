@@ -1,5 +1,11 @@
 # Installing and using blockstor
 
+For a complete first installation and PVC test, start with the
+[Quickstart](../site/content/en/docs/quickstart.md). This page is the
+reference for deployment, storage pools and the LINSTOR-compatible CLI.
+The [native CSI proposal](native-csi-design.md) describes a separate driver
+that would use the blockstor CRD store directly.
+
 This guide covers deploying blockstor onto a Kubernetes cluster and driving it with the upstream `linstor` command-line client. blockstor exposes a LINSTOR-compatible REST API, so the stock `linstor` client (`python-linstor` / `linstor-client`) works unchanged.
 
 If you only want a throwaway local dev environment, use the Talos+QEMU stand instead (`make up && make blockstor`, see the [README](../README.md) Quick start). This page is for installing onto a real cluster.
@@ -10,7 +16,7 @@ blockstor ships three container images, published by CI on every version tag (se
 
 | Image | Dockerfile target | Role |
 |-------|-------------------|------|
-| `ghcr.io/cozystack/blockstor` | `controller` | controller-runtime manager hosting the RD / RG / RP / Snapshot / Resource / Node reconcilers. Runs as a Deployment. |
+| `ghcr.io/cozystack/blockstor-controller` | `controller` | controller-runtime manager hosting the RD / RG / RP / Snapshot / Resource / Node reconcilers. Runs as a Deployment. |
 | `ghcr.io/cozystack/blockstor-apiserver` | `apiserver` | Stateless LINSTOR-compatible REST front end backed by the CRD store. Runs as a multi-replica Deployment behind a Service. This is what the `linstor` client, linstor-csi and piraeus-operator talk to. |
 | `ghcr.io/cozystack/blockstor-satellite` | `satellite` | Per-node manager that reconciles the DRBD / LUKS / STORAGE layers and shells out to `drbdadm` / `lvs` / `zfs` / `cryptsetup`. Runs as a DaemonSet on storage nodes. |
 
@@ -51,6 +57,7 @@ The reference manifests live under `config/crd/bases/` (CRDs) and `stand/` (the 
 3. **Workloads** — the controller, apiserver, and satellite DaemonSet. The manifests in `stand/` carry an `__REGISTRY__/<image>:dev` placeholder for the dev stand; for a real cluster set the `image:` fields to the published tags, e.g. `ghcr.io/cozystack/blockstor-controller:<TAG>`, `ghcr.io/cozystack/blockstor-apiserver:<TAG>`, `ghcr.io/cozystack/blockstor-satellite:<TAG>`:
 
    - `stand/blockstor-deploy.yaml` — controller + RBAC + the `blockstor-system` namespace.
+   - `stand/blockstor-apiserver-tls.yaml` — cert-manager issuers and certificates. Apply after the namespace exists and wait for `blockstor-apiserver-server` and `blockstor-satellite-stream` to be ready before starting the API server and satellites.
    - `stand/blockstor-apiserver-deploy.yaml` — apiserver Deployment + Service.
    - `stand/blockstor-satellite-daemonset.yaml` — satellite DaemonSet.
 
