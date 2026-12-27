@@ -210,6 +210,9 @@ type drbdsetupStatusPeerDevice struct {
 	// refuse `drbdadm primary --force` on a fresh replica when a
 	// connected peer already has data.
 	PeerDiskState string `json:"peer-disk-state"`
+	// PeerClient is true for a peer configured without a disk. A Diskless
+	// peer that is not one lost its disk, on an I/O error for example.
+	PeerClient bool `json:"peer-client"`
 	// ReplicationState is this peer-device's `replication-state` token
 	// (SyncSource / SyncTarget / Established / …). The Bug 350
 	// down-veto reads it to detect an in-flight resync that a stray
