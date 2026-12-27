@@ -145,9 +145,9 @@ func (p *pool) RunWithStdin(ctx context.Context, src io.Reader, name string, arg
 
 	switch len(args) {
 	case 3:
-	case 5:
+	case 7:
 		value, ok := strings.CutPrefix(args[3], "blockstor:received_snapshot=")
-		if args[2] != "-o" || !ok {
+		if args[2] != "-o" || !ok || args[4] != "-o" || !strings.HasPrefix(args[5], "blockstor:restored_from=") {
 			return nil, fmt.Errorf("%w: recv %v", errUnexpected, args)
 		}
 

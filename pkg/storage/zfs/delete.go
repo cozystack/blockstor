@@ -57,6 +57,11 @@ const (
 	// naming the snapshot the stream brought, until that snapshot is removed.
 	receivedSnapshotProp = "blockstor:received_snapshot"
 
+	// restoredFromProp is set on a zvol by the receive that creates it, naming
+	// the snapshot as <definition>:<snapshot>. Unlike receivedSnapshotProp it
+	// stays, so RestoredFrom knows the zvol after the receive is cleaned up.
+	restoredFromProp = "blockstor:restored_from"
+
 	// legacyDeletedMarker is the suffix older blockstor releases put on a
 	// snapshot whose delete was blocked by a clone. Such a snapshot was
 	// renamed because its delete was requested, so it counts as marked.
@@ -378,13 +383,6 @@ func (p *Provider) finishReceive(ctx context.Context, dataset string) error {
 	}
 
 	err = p.dropReceivedSnapshot(ctx, snapshot)
-	if err != nil {
-		return err
-	}
-
-	// The record is also what says the zvol holds the snapshot's data
-	// (RestoredFrom), so it stays until nothing is left that can fail.
-	err = p.ensureRefreservation(ctx, dataset)
 	if err != nil {
 		return err
 	}

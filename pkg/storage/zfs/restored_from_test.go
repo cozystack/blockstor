@@ -42,15 +42,15 @@ func TestRestoredFrom(t *testing.T) {
 		"clone":                       {origin: snapshot, want: true},
 		"clone of another snapshot":   {origin: "tank/pvc-src_00000@snap-2"},
 		"blank zvol":                  {origin: "-"},
-		"receive not cleaned up":      {received: "snap-1", origin: "-", want: true},
-		"receive of another snapshot": {received: "snap-2", origin: "-"},
+		"receive":                     {received: "pvc-src:snap-1", origin: "-", want: true},
+		"receive of another snapshot": {received: "pvc-src:snap-2", origin: "-"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
 			fx := storage.NewFakeExec()
 			answer := func(cmd, out string) { fx.Expect(cmd, storage.FakeResponse{Stdout: []byte(out + "\n")}) }
-			answer("zfs get -H -o value -s local blockstor:received_snapshot "+target, tc.received)
+			answer("zfs get -H -o value -s local blockstor:restored_from "+target, tc.received)
 			answer("zfs get -H -o value origin "+target, tc.origin)
 			answer("zfs list -H -o name "+snapshot, snapshot)
 

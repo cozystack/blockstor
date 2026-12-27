@@ -377,18 +377,17 @@ func (p *Provider) RestoreVolumeFromSnapshot(ctx context.Context, target storage
 }
 
 // RestoredFrom reports whether the zvol came from source. A clone names the
-// snapshot as its origin. A receive leaves the name of the snapshot it brought
-// until its last step is done.
+// snapshot as its origin, a receive leaves restoredFromProp.
 func (p *Provider) RestoredFrom(ctx context.Context, target storage.Volume, source storage.Snapshot) (bool, error) {
 	dataset := p.volumeDataset(target)
 
-	received, err := p.localProperty(ctx, dataset, receivedSnapshotProp)
+	from, err := p.localProperty(ctx, dataset, restoredFromProp)
 	if err != nil {
 		return false, err
 	}
 
-	if received != "" {
-		return received == source.SnapshotName, nil
+	if from != "" {
+		return from == source.ResourceName+":"+source.SnapshotName, nil
 	}
 
 	origin, err := p.property(ctx, dataset, "origin")
@@ -523,7 +522,8 @@ func (p *Provider) RecvSnapshot(ctx context.Context, target storage.Volume, sour
 	// remove, so a receive that stops after `zfs recv` still says what it
 	// brought, and a retry finishes the cleanup instead of keeping it.
 	out, err := p.exec.RunWithStdin(ctx, src, "zfs", "recv", "-F",
-		"-o", receivedSnapshotProp+"="+source.SnapshotName, tgtDS)
+		"-o", receivedSnapshotProp+"="+source.SnapshotName,
+		"-o", restoredFromProp+"="+source.ResourceName+":"+source.SnapshotName, tgtDS)
 	if err != nil {
 		// On failure leave nothing behind — `zfs recv -F` may have
 		// partially created the dataset; destroy it so the next
