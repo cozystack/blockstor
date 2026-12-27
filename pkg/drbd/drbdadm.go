@@ -1325,9 +1325,10 @@ func (a *Adm) LocalVolumeUpToDate(ctx context.Context, resource string, volNumbe
 
 // NoReplicaHoldsVolume reports whether the kernel sees every replica of the
 // volume and none has its data: the local disk is Inconsistent, and each peer
-// is Connected with a disk that is Inconsistent or absent. A peer that is not
-// connected, or whose disk is still being attached, may hold the data, so it
-// answers false, as does a kernel that does not answer.
+// is Connected with a disk that is Inconsistent, or is configured without one. A
+// peer that is not connected, whose disk is still being attached, or who lost
+// its disk, may hold the data, so it answers false, as does a kernel that does
+// not answer.
 func (a *Adm) NoReplicaHoldsVolume(ctx context.Context, resource string, volNumber int32) bool {
 	res, ok := a.kernelState(ctx, resource)
 	if !ok || localVolumeState(res.Devices, volNumber) != DiskStateInconsistent {
@@ -1344,13 +1345,13 @@ func (a *Adm) NoReplicaHoldsVolume(ctx context.Context, resource string, volNumb
 }
 
 // peerVolumeIsBlank reports whether a peer has no data of the volume and will
-// not turn out to have any: its disk is Inconsistent, or it has none.
+// not turn out to have any: its disk is Inconsistent, or it was never meant to have one.
 func peerVolumeIsBlank(devices []drbdsetupStatusPeerDevice, volNumber int32) bool {
 	for _, dev := range devices {
 		if dev.VolumeNumber == volNumber {
 			state := DiskState(dev.PeerDiskState)
 
-			return state == DiskStateInconsistent || state == DiskStateDiskless
+			return state == DiskStateInconsistent || state == DiskStateDiskless && dev.PeerClient
 		}
 	}
 

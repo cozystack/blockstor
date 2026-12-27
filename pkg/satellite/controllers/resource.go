@@ -1112,7 +1112,7 @@ func applyRefusals() []applyRefusal {
 		"the kernel refuses the connection to peers with a smaller disk",
 	}, applyRefusal{
 		satellite.ErrNoRestoredCopy, "NoRestoredCopy",
-		"the volume cannot be used; if this does not clear, delete it and restore the snapshot again",
+		"the volume cannot be used; look at the disks of all its replicas first, and restore the snapshot again if none has the data",
 	})
 }
 

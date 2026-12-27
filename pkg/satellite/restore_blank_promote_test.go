@@ -39,6 +39,8 @@ func TestBlankRestoredReplicaIsNeverPromoted(t *testing.T) {
 		peerDown  = `[{"node-id":0,"role":"Secondary","devices":[{"volume":0,"disk-state":"Inconsistent"}],"connections":[{"peer-node-id":1,"connection-state":"Connecting","peer-role":"Unknown","peer_devices":[{"volume":0,"peer-disk-state":"DUnknown"}]}]}]`
 		peerData  = `[{"node-id":0,"role":"Secondary","devices":[{"volume":0,"disk-state":"Inconsistent"}],"connections":[{"peer-node-id":1,"connection-state":"Connected","peer-role":"Secondary","peer_devices":[{"volume":0,"peer-disk-state":"UpToDate"}]}]}]`
 		peerBlank = `[{"node-id":0,"role":"Secondary","devices":[{"volume":0,"disk-state":"Inconsistent"}],"connections":[{"peer-node-id":1,"connection-state":"Connected","peer-role":"Secondary","peer_devices":[{"volume":0,"peer-disk-state":"Inconsistent"}]}]}]`
+		peerLost  = `[{"node-id":0,"role":"Secondary","devices":[{"volume":0,"disk-state":"Inconsistent"}],"connections":[{"peer-node-id":1,"connection-state":"Connected","peer-role":"Secondary","peer_devices":[{"volume":0,"peer-disk-state":"Diskless","peer-client":false}]}]}]`
+		peerNone  = `[{"node-id":0,"role":"Secondary","devices":[{"volume":0,"disk-state":"Inconsistent"}],"connections":[{"peer-node-id":1,"connection-state":"Connected","peer-role":"Secondary","peer_devices":[{"volume":0,"peer-disk-state":"Diskless","peer-client":true}]}]}]`
 		alone     = `[{"node-id":0,"role":"Secondary","devices":[{"volume":0,"disk-state":"Inconsistent"}],"connections":[]}]`
 		synced    = `[{"node-id":0,"role":"Secondary","devices":[{"volume":0,"disk-state":"UpToDate"}],"connections":[{"peer-node-id":1,"connection-state":"Connecting","peer-role":"Unknown","peer_devices":[{"volume":0,"peer-disk-state":"DUnknown"}]}]}]`
 	)
@@ -53,6 +55,8 @@ func TestBlankRestoredReplicaIsNeverPromoted(t *testing.T) {
 		"elected, the peer has the data":          {status: peerData, restored: true, elected: true, first: true},
 		"nobody has the data":                     {status: peerBlank, restored: true, elected: true, first: true, wantErr: true},
 		"nobody has the data, not elected":        {status: peerBlank, restored: true, wantErr: true},
+		"the peer lost its disk":                  {status: peerLost, restored: true, elected: true},
+		"the peer has no disk by design":          {status: peerNone, restored: true, elected: true, wantErr: true},
 		"alone":                                   {status: alone, restored: true, bornSolo: true, wantErr: true},
 		"alone, cloned":                           {status: alone, restored: true, cloned: true, bornSolo: true, wantPromote: true},
 		"alone, never restored":                   {status: alone, bornSolo: true, wantPromote: true},
