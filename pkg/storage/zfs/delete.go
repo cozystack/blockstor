@@ -383,7 +383,7 @@ func (p *Provider) finishReceive(ctx context.Context, dataset string) error {
 	}
 
 	// The record is also what says the zvol holds the snapshot's data
-	// (RestoreUnfinished), so it stays until nothing is left that can fail.
+	// (RestoredFrom), so it stays until nothing is left that can fail.
 	err = p.ensureRefreservation(ctx, dataset)
 	if err != nil {
 		return err

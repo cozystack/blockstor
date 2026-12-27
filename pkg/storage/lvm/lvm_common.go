@@ -20,6 +20,7 @@ package lvm
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"time"
 
@@ -176,6 +177,43 @@ const RestoreIncompleteTag = "blockstor-restore-incomplete"
 // `blockstor-restore-incomplete-v2` would have matched a bare
 // `strings.Contains` check).
 func lvHasRestoreIncompleteTag(ctx context.Context, ex storage.Exec, vg, lvName string) (bool, error) {
+	return lvHasTag(ctx, ex, vg, lvName, RestoreIncompleteTag)
+}
+
+// RestoredFromTag is the LV tag that says which snapshot the volume was
+// restored from. The lvcreate that makes the LV sets it, so the LV never exists
+// without it: not if the satellite dies right after, and not if lvcreate
+// reports an error for an LV it did create. It stays for the life of the LV.
+// RestoreIncompleteTag is the one that says whether the copy is complete.
+func RestoredFromTag(source storage.Snapshot) string {
+	return "blockstor-restored-from=" + snapshotLVName(source)
+}
+
+// lvRestoredFrom reports whether a restore of source created the LV. A
+// satellite that did not set RestoredFromTag yet still left
+// RestoreIncompleteTag on a copy it had not finished.
+func lvRestoredFrom(ctx context.Context, ex storage.Exec, vg, lvName string, source storage.Snapshot) (bool, error) {
+	return lvHasTag(ctx, ex, vg, lvName, RestoredFromTag(source), RestoreIncompleteTag)
+}
+
+// needSnapshotLV returns storage.ErrNotFound when LVM says the snapshot is not
+// here. The caller makes the volume blank for good once nobody has the
+// snapshot, so a lookup that failed is returned as it is.
+func needSnapshotLV(ctx context.Context, ex storage.Exec, vg, srcName string) error {
+	present, err := lvPresent(ctx, ex, vg, srcName)
+	if err != nil {
+		return err
+	}
+
+	if !present {
+		return errors.Wrapf(storage.ErrNotFound, "snapshot LV %s/%s", vg, srcName)
+	}
+
+	return nil
+}
+
+// lvHasTag reports whether the LV carries any of the tags.
+func lvHasTag(ctx context.Context, ex storage.Exec, vg, lvName string, tags ...string) (bool, error) {
 	ctx, cancel := withProbeTimeout(ctx)
 	defer cancel()
 
@@ -184,11 +222,11 @@ func lvHasRestoreIncompleteTag(ctx context.Context, ex storage.Exec, vg, lvName 
 			"-o", "lv_tags",
 			vg+"/"+lvName)...)
 	if err != nil {
-		return false, errors.Wrapf(err, "read restore tag of %s/%s", vg, lvName)
+		return false, errors.Wrapf(err, "read tags of %s/%s", vg, lvName)
 	}
 
 	for got := range strings.SplitSeq(strings.TrimSpace(string(out)), ",") {
-		if strings.TrimSpace(got) == RestoreIncompleteTag {
+		if slices.Contains(tags, strings.TrimSpace(got)) {
 			return true, nil
 		}
 	}

@@ -92,7 +92,7 @@ func TestCloneProofMarkerSurvivesRestart(t *testing.T) {
 // TestCloneProofOnLVM runs a local clone through the real LVM providers: lvs
 // fails for a target LV that is not there yet, and the clone must still count
 // as made here, or every replica comes up Inconsistent. A probe that fails for
-// another reason proves nothing.
+// another reason proves nothing: the pass ends there and asks again later.
 func TestCloneProofOnLVM(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -134,7 +134,7 @@ func TestCloneProofOnLVM(t *testing.T) {
 			vol := &intent.DesiredVolume{SizeKib: 1024 * 1024, StoragePool: "pool", SourceSnapshot: "pvc-src:snap-1"}
 
 			err := rec.materializeVolume(t.Context(), prov, "pvc-clone", vol, vol.GetSizeKib())
-			if err != nil {
+			if (err == nil) != tc.want {
 				t.Fatalf("materializeVolume: %v", err)
 			}
 
