@@ -44,7 +44,7 @@ func (g unreadableGroups) Get(ctx context.Context, name string) (apiv1.ResourceG
 		return apiv1.ResourceGroup{}, errGroupUnreadable
 	}
 
-	return g.ResourceGroupStore.Get(ctx, name) //nolint:wrapcheck // test double
+	return g.ResourceGroupStore.Get(ctx, name)
 }
 
 // Without DRBD a replacement on another node would be an empty volume. An
