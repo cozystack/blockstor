@@ -416,8 +416,15 @@ func (t *Thin) ddRecvAndClearSentinel(ctx context.Context, target storage.Volume
 	tgtName := volumeLVName(target)
 	devPath := "/dev/" + t.cfg.VolumeGroup + "/" + tgtName
 
+	err := needBlockDevice(ctx, t.exec, devPath)
+	if err != nil {
+		_ = t.DeleteVolume(ctx, target)
+
+		return err
+	}
+
 	out, err := t.exec.RunWithStdin(ctx, src, "dd",
-		"of="+devPath, "bs=1M", "status=none", "conv=fsync")
+		"of="+devPath, "bs=1M", "status=none", "conv=fsync,nocreat")
 	if err != nil {
 		// Roll back the pre-created LV so the next reconcile re-
 		// streams cleanly. Best-effort lvremove — if it also fails

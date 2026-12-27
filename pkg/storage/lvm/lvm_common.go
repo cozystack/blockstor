@@ -212,6 +212,16 @@ func needSnapshotLV(ctx context.Context, ex storage.Exec, vg, srcName string) er
 	return nil
 }
 
+// needBlockDevice fails unless path is a block device, giving udev a few
+// seconds to make the link of a new LV. A copy to a path with no device behind
+// it would succeed into a regular file, and the restore would count as done.
+func needBlockDevice(ctx context.Context, ex storage.Exec, path string) error {
+	_, err := ex.Run(ctx, "sh", "-c",
+		`for i in $(seq 50); do test -b "$1" && exit 0; sleep 0.1; done; exit 1`, "sh", path)
+
+	return errors.Wrapf(err, "%s is not a block device", path)
+}
+
 // lvHasTag reports whether the LV carries any of the tags.
 func lvHasTag(ctx context.Context, ex storage.Exec, vg, lvName string, tags ...string) (bool, error) {
 	ctx, cancel := withProbeTimeout(ctx)

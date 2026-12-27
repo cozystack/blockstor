@@ -362,7 +362,7 @@ func TestThickRestoreDDFailureLeavesSentinel(t *testing.T) {
 	fx.Expect("lvs --config "+lvm.ConfigFilter+" --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-1_snap-1_00000",
 		storage.FakeResponse{Stdout: []byte("/dev/vg/pvc-1_snap-1_00000|1048576.00\n")})
 	// dd FAILS — simulates the crash-mid-copy scenario.
-	fx.Expect("dd if=/dev/vg/pvc-1_snap-1_00000 of=/dev/vg/pvc-2_00000 bs=1M conv=fsync",
+	fx.Expect("dd if=/dev/vg/pvc-1_snap-1_00000 of=/dev/vg/pvc-2_00000 bs=1M conv=fsync,nocreat",
 		storage.FakeResponse{Err: errFakeDDFailure})
 
 	p := lvm.NewThick(lvm.ThickConfig{VolumeGroup: "vg"}, fx)
