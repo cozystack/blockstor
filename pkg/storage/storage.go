@@ -219,16 +219,17 @@ type SnapshotShipper interface {
 	RecvSnapshot(ctx context.Context, target Volume, source Snapshot, src io.Reader) error
 }
 
-// RestoreProber is the optional "did a restore stop half way here" capability.
-// A restore that created the volume and then failed is retried on a later
-// pass, which finds the volume on disk like any other. Only the backend can
-// tell it from a volume that was there before the restore, such as the blank
-// one a replica without the snapshot creates. A provider without it finishes
-// a restore in one step, or cannot tell.
+// RestoreProber is the optional "where did this volume come from" capability.
+// A pass that finds the volume of a restore on disk did not necessarily see it
+// created: the pass before may have failed after that, or the process may have
+// died before it wrote anything down. Only the backend can tell such a volume
+// from one that holds nothing of the snapshot, such as the blank one a replica
+// without the snapshot creates.
 type RestoreProber interface {
-	// RestoreUnfinished reports whether target is on disk because a restore
-	// of source created it, and that restore still has steps to do.
-	RestoreUnfinished(ctx context.Context, target Volume, source Snapshot) (bool, error)
+	// RestoredFrom reports whether target was created by a restore of source,
+	// finished or not. An unfinished one is completed by the next
+	// RestoreVolumeFromSnapshot or RecvSnapshot.
+	RestoredFrom(ctx context.Context, target Volume, source Snapshot) (bool, error)
 }
 
 // ResizeZeroFiller is the optional "grown region reads back as zeros"

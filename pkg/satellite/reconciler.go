@@ -2478,7 +2478,7 @@ func (r *Reconciler) materializeVolume(ctx context.Context, provider storage.Pro
 	if src == "" {
 		// Not a restore-backed volume; nothing for the Bug 397 seed gate
 		// to constrain. A plain blank create is not a snapshot fallback.
-		return provider.CreateVolume(ctx, target) //nolint:wrapcheck // caller wraps
+		return r.createBlank(ctx, provider, target)
 	}
 
 	// Cross-cluster ship guard (scenario 4.17). Upstream LINSTOR's
@@ -2511,9 +2511,13 @@ func (r *Reconciler) materializeVolume(ctx context.Context, provider storage.Pro
 		SnapshotName: snapName,
 		PoolName:     vol.GetStoragePool(),
 	}
-	onDisk := r.restoreTargetOnDisk(ctx, provider, target, source)
 
-	err := provider.RestoreVolumeFromSnapshot(ctx, target, source)
+	onDisk, err := r.restoreTargetOnDisk(ctx, provider, target, source)
+	if err != nil {
+		return err
+	}
+
+	err = provider.RestoreVolumeFromSnapshot(ctx, target, source)
 	if err == nil {
 		return r.recordMaterializedRestore(rdName, vol.GetVolumeNumber(), !onDisk)
 	}
@@ -2574,48 +2578,87 @@ func (r *Reconciler) restoreWithoutFetcher(ctx context.Context, provider storage
 }
 
 // restoreTargetOnDisk reports whether the volume a restore is about to
-// materialise is already on disk, the first time this process sees it.
-// The provider treats a restore onto an existing volume as done, which
-// says nothing about what is in it: it may be a blank fallback from before
-// a restart. A probe that fails for any reason but a missing volume
-// (storage.ErrNotFound, how LVM answers) reads as on disk. Once this
-// process has recorded where the volume came from, the record stands and
-// the probe is skipped.
+// materialise is already on disk and holds nothing of the snapshot, the first
+// time this process sees it. The provider treats a restore onto an existing
+// volume as done, which says nothing about what is in it: it may be a blank
+// fallback from before a restart. Once this process has recorded where the
+// volume came from, the record stands and the probe is skipped.
 //
-// A volume an earlier pass, or an earlier process, created from source and
-// did not finish is not one that was there before: this pass completes the
-// copy (storage.RestoreProber). Without that every replica whose first pass
-// failed would count as holding no data, and none could be the source.
-func (r *Reconciler) restoreTargetOnDisk(ctx context.Context, provider storage.Provider, target storage.Volume, source storage.Snapshot) bool {
+// A volume a restore of source created on an earlier pass, or in an earlier
+// process, is a copy like any other (storage.RestoreProber): the backend knows
+// it even if nobody lived to write it down.
+//
+// A probe that fails proves neither. The answer is recorded for good and a
+// wrong one costs the volume its only copy, so the error goes to the caller and
+// the next pass asks again.
+func (r *Reconciler) restoreTargetOnDisk(ctx context.Context, provider storage.Provider, target storage.Volume, source storage.Snapshot) (bool, error) {
 	r.mu.Lock()
 	_, known := r.restoreClonedHere[restoreSeedKey(target.ResourceName, target.VolumeNumber)]
 	r.mu.Unlock()
 
 	if known {
-		return true
+		return true, nil
 	}
 
-	status, err := provider.VolumeStatus(ctx, target)
-	if errors.Is(err, storage.ErrNotFound) {
-		return false
-	}
-
-	if err != nil {
-		return true
-	}
-
-	if status.State == storage.StateNotProvisioned {
-		return false
+	present, err := volumeOnDisk(ctx, provider, target)
+	if err != nil || !present {
+		return false, err
 	}
 
 	prober, ok := provider.(storage.RestoreProber)
 	if !ok {
-		return true
+		return true, nil
 	}
 
-	unfinished, err := prober.RestoreUnfinished(ctx, target, source)
+	restored, err := prober.RestoredFrom(ctx, target, source)
 
-	return err != nil || !unfinished
+	return !restored, errors.Wrap(err, "find out where the volume came from")
+}
+
+// volumeOnDisk asks the provider whether the volume exists. Only the backend
+// saying so counts as missing (storage.ErrNotFound is how LVM answers).
+func volumeOnDisk(ctx context.Context, provider storage.Provider, vol storage.Volume) (bool, error) {
+	status, err := provider.VolumeStatus(ctx, vol)
+	if errors.Is(err, storage.ErrNotFound) {
+		return false, nil
+	}
+
+	if err != nil {
+		return false, errors.Wrap(err, "look for the volume on disk")
+	}
+
+	return status.State != storage.StateNotProvisioned, nil
+}
+
+// createBlank creates a volume that is not restored from anything. The clone
+// proof of a volume that is gone, together with its disk or by hand, must not
+// pass for one of the empty volume made in its place.
+func (r *Reconciler) createBlank(ctx context.Context, provider storage.Provider, target storage.Volume) error {
+	if r.isRestoredFromSnapshot(target.ResourceName, target.VolumeNumber) {
+		present, err := volumeOnDisk(ctx, provider, target)
+		if err != nil {
+			return err
+		}
+
+		if !present {
+			err = r.dropCloneProof(target.ResourceName, target.VolumeNumber)
+			if err != nil {
+				return err
+			}
+		}
+	}
+
+	return provider.CreateVolume(ctx, target) //nolint:wrapcheck // caller wraps
+}
+
+// dropCloneProof forgets that the volume was cloned here, on disk and in memory.
+func (r *Reconciler) dropCloneProof(rdName string, volNum int32) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	delete(r.restoreClonedHere, restoreSeedKey(rdName, volNum))
+
+	return r.removeCloneProofLocked(rdName, volNum)
 }
 
 // recordRestoreClonedHere records, once, whether this process cloned or

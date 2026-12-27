@@ -255,7 +255,13 @@ func (t *Thin) DeleteSnapshot(ctx context.Context, snap storage.Snapshot) error 
 // An existing LV is reusable unless it still carries a receive marker.
 func (t *Thin) RestoreVolumeFromSnapshot(ctx context.Context, target storage.Volume, src storage.Snapshot) error {
 	tgtName := volumeLVName(target)
-	if t.lvExists(ctx, tgtName) {
+
+	present, err := lvPresent(ctx, t.exec, t.cfg.VolumeGroup, tgtName)
+	if err != nil {
+		return err
+	}
+
+	if present {
 		incomplete, err := lvHasRestoreIncompleteTag(ctx, t.exec, t.cfg.VolumeGroup, tgtName)
 		if err != nil {
 			return err
@@ -269,14 +275,17 @@ func (t *Thin) RestoreVolumeFromSnapshot(ctx context.Context, target storage.Vol
 	}
 
 	srcName := snapshotLVName(src)
-	if !t.lvExists(ctx, srcName) {
-		return errors.Wrapf(storage.ErrNotFound, "snapshot LV %s/%s for clone", t.cfg.VolumeGroup, srcName)
+
+	err = needSnapshotLV(ctx, t.exec, t.cfg.VolumeGroup, srcName)
+	if err != nil {
+		return err
 	}
 
-	_, err := t.exec.Run(ctx, "lvcreate",
+	_, err = t.exec.Run(ctx, "lvcreate",
 		Args("--snapshot",
 			"--setactivationskip", "n",
 			"--activate", "y",
+			"--addtag", RestoredFromTag(src),
 			"--name", tgtName,
 			t.cfg.VolumeGroup+"/"+srcName)...)
 	if err != nil {
@@ -286,10 +295,9 @@ func (t *Thin) RestoreVolumeFromSnapshot(ctx context.Context, target storage.Vol
 	return nil
 }
 
-// RestoreUnfinished reports whether the LV still carries the tag a restore
-// creates it with and takes off once the copy is complete.
-func (t *Thin) RestoreUnfinished(ctx context.Context, target storage.Volume, _ storage.Snapshot) (bool, error) {
-	return lvHasRestoreIncompleteTag(ctx, t.exec, t.cfg.VolumeGroup, volumeLVName(target))
+// RestoredFrom reports whether a restore of source created the LV.
+func (t *Thin) RestoredFrom(ctx context.Context, target storage.Volume, source storage.Snapshot) (bool, error) {
+	return lvRestoredFrom(ctx, t.exec, t.cfg.VolumeGroup, volumeLVName(target), source)
 }
 
 // SendSnapshot streams the snapshot LV's raw bytes for a peer
@@ -339,10 +347,15 @@ func (t *Thin) SendSnapshot(ctx context.Context, snap storage.Snapshot) (io.Read
 // runs, and post-dd `lvchange --deltag` clears the sentinel. The
 // idempotent-skip path inspects the tag: present → re-run the dd;
 // absent → previous run completed cleanly.
-func (t *Thin) RecvSnapshot(ctx context.Context, target storage.Volume, _ storage.Snapshot, src io.Reader) error {
+func (t *Thin) RecvSnapshot(ctx context.Context, target storage.Volume, source storage.Snapshot, src io.Reader) error {
 	tgtName := volumeLVName(target)
 
-	if t.lvExists(ctx, tgtName) {
+	present, err := lvPresent(ctx, t.exec, t.cfg.VolumeGroup, tgtName)
+	if err != nil {
+		return err
+	}
+
+	if present {
 		// Bug 257: idempotent-skip is conditional on the sentinel
 		// being absent. Present → previous run crashed mid-dd; re-run
 		// just the dd + deltag steps (lvcreate is skipped — the LV is
@@ -365,11 +378,12 @@ func (t *Thin) RecvSnapshot(ctx context.Context, target storage.Volume, _ storag
 	// next reconcile (Bug 257).
 	size := storage.SizeArg(target.SizeKib)
 
-	_, err := t.exec.Run(ctx, "lvcreate",
+	_, err = t.exec.Run(ctx, "lvcreate",
 		Args("--thin",
 			"--virtualsize", size,
 			"--name", tgtName,
 			"--addtag", RestoreIncompleteTag,
+			"--addtag", RestoredFromTag(source),
 			t.cfg.VolumeGroup+"/"+t.cfg.ThinPool)...)
 	if err != nil {
 		return errors.Wrapf(err, "pre-create LV %s for recv", tgtName)

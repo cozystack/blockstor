@@ -36,13 +36,13 @@ var errCopyStopped = errors.New("dd: write error: I/O error")
 type stoppingRestoreProvider struct {
 	restoreSeedFakeProvider
 
-	stops      int
-	unfinished bool
+	stops    int
+	restored bool
 }
 
 func (p *stoppingRestoreProvider) RestoreVolumeFromSnapshot(context.Context, storage.Volume, storage.Snapshot) error {
 	if p.absent {
-		p.absent, p.unfinished = false, true
+		p.absent, p.restored = false, true
 	}
 
 	if p.stops > 0 {
@@ -51,13 +51,11 @@ func (p *stoppingRestoreProvider) RestoreVolumeFromSnapshot(context.Context, sto
 		return errCopyStopped
 	}
 
-	p.unfinished = false
-
 	return nil
 }
 
-func (p *stoppingRestoreProvider) RestoreUnfinished(context.Context, storage.Volume, storage.Snapshot) (bool, error) {
-	return p.unfinished, nil
+func (p *stoppingRestoreProvider) RestoredFrom(context.Context, storage.Volume, storage.Snapshot) (bool, error) {
+	return p.restored, nil
 }
 
 // A restore that created the volume and then failed is finished by a later

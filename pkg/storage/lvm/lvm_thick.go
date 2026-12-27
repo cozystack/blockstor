@@ -342,7 +342,12 @@ func (t *Thick) RestoreVolumeFromSnapshot(ctx context.Context, target storage.Vo
 	tgtName := volumeLVName(target)
 	srcName := snapshotLVName(src)
 
-	if t.lvExists(ctx, tgtName) {
+	present, err := lvPresent(ctx, t.exec, t.cfg.VolumeGroup, tgtName)
+	if err != nil {
+		return err
+	}
+
+	if present {
 		// Bug 257: idempotent-skip is conditional on the sentinel
 		// being absent. Present → previous run crashed mid-dd; re-run
 		// just the dd + deltag steps (lvcreate is skipped since the LV
@@ -356,16 +361,17 @@ func (t *Thick) RestoreVolumeFromSnapshot(ctx context.Context, target storage.Vo
 			return nil
 		}
 
-		if !t.lvExists(ctx, srcName) {
-			return errors.Wrapf(storage.ErrNotFound,
-				"snapshot LV %s/%s for restore re-run", t.cfg.VolumeGroup, srcName)
+		err = needSnapshotLV(ctx, t.exec, t.cfg.VolumeGroup, srcName)
+		if err != nil {
+			return err
 		}
 
 		return t.copyAndClearSentinel(ctx, srcName, tgtName)
 	}
 
-	if !t.lvExists(ctx, srcName) {
-		return errors.Wrapf(storage.ErrNotFound, "snapshot LV %s/%s for clone", t.cfg.VolumeGroup, srcName)
+	err = needSnapshotLV(ctx, t.exec, t.cfg.VolumeGroup, srcName)
+	if err != nil {
+		return err
 	}
 
 	// Size the new LV at the origin snapshot's full size — the restored
@@ -390,6 +396,7 @@ func (t *Thick) RestoreVolumeFromSnapshot(ctx context.Context, target storage.Vo
 		ArgsUdevless("--size", size,
 			"--name", tgtName,
 			"--addtag", RestoreIncompleteTag,
+			"--addtag", RestoredFromTag(src),
 			"-Wn", "-Zn",
 			t.cfg.VolumeGroup)...)
 	if err != nil {
@@ -399,10 +406,9 @@ func (t *Thick) RestoreVolumeFromSnapshot(ctx context.Context, target storage.Vo
 	return t.copyAndClearSentinel(ctx, srcName, tgtName)
 }
 
-// RestoreUnfinished reports whether the LV still carries the tag a restore
-// creates it with and takes off once the copy is complete.
-func (t *Thick) RestoreUnfinished(ctx context.Context, target storage.Volume, _ storage.Snapshot) (bool, error) {
-	return lvHasRestoreIncompleteTag(ctx, t.exec, t.cfg.VolumeGroup, volumeLVName(target))
+// RestoredFrom reports whether a restore of source created the LV.
+func (t *Thick) RestoredFrom(ctx context.Context, target storage.Volume, source storage.Snapshot) (bool, error) {
+	return lvRestoredFrom(ctx, t.exec, t.cfg.VolumeGroup, volumeLVName(target), source)
 }
 
 // copyAndClearSentinel runs the dd byte-copy and, on success, clears

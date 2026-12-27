@@ -376,11 +376,10 @@ func (p *Provider) RestoreVolumeFromSnapshot(ctx context.Context, target storage
 	return nil
 }
 
-// RestoreUnfinished reports whether the zvol came from source and a step after
-// the clone or the receive is still to do. A receive leaves the name of the
-// snapshot it brought until it is done. A clone keeps its origin for good, so
-// it is unfinished while the space guarantee `zfs clone` drops is missing.
-func (p *Provider) RestoreUnfinished(ctx context.Context, target storage.Volume, source storage.Snapshot) (bool, error) {
+// RestoredFrom reports whether the zvol came from source. A clone names the
+// snapshot as its origin. A receive leaves the name of the snapshot it brought
+// until its last step is done.
+func (p *Provider) RestoredFrom(ctx context.Context, target storage.Volume, source storage.Snapshot) (bool, error) {
 	dataset := p.volumeDataset(target)
 
 	received, err := p.localProperty(ctx, dataset, receivedSnapshotProp)
@@ -392,31 +391,14 @@ func (p *Provider) RestoreUnfinished(ctx context.Context, target storage.Volume,
 		return received == source.SnapshotName, nil
 	}
 
-	if p.cfg.Thin {
-		return false, nil
-	}
-
 	origin, err := p.property(ctx, dataset, "origin")
 	if err != nil || origin == "" {
 		return false, err
 	}
 
 	srcDS, err := p.locateSnapshot(ctx, source)
-	if err != nil || srcDS != origin {
-		return false, err
-	}
 
-	volsize, err := p.datasetVolsize(ctx, dataset)
-	if err != nil {
-		return false, err
-	}
-
-	reserved, err := p.datasetRefreservation(ctx, dataset)
-	if err != nil {
-		return false, err
-	}
-
-	return reserved < volsize, nil
+	return err == nil && srcDS == origin, err
 }
 
 // SendSnapshot streams `zfs send -p <pool>/<rd>_00000@<snap>` so a peer
