@@ -390,6 +390,17 @@ func (p *Provider) RestoredFrom(ctx context.Context, target storage.Volume, sour
 		return from == source.ResourceName+":"+source.SnapshotName, nil
 	}
 
+	// Satellites before restoredFromProp left only this one, and only until
+	// they finished the receive.
+	received, err := p.localProperty(ctx, dataset, receivedSnapshotProp)
+	if err != nil {
+		return false, err
+	}
+
+	if received != "" {
+		return received == source.SnapshotName, nil
+	}
+
 	origin, err := p.property(ctx, dataset, "origin")
 	if err != nil || origin == "" {
 		return false, err
