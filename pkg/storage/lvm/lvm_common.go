@@ -210,6 +210,14 @@ func needBlockDevice(ctx context.Context, ex storage.Exec, path string) error {
 	return errors.Wrapf(err, "%s is not a block device", path)
 }
 
+// activateUnfinished brings up an LV that an earlier pass created. If that pass
+// died before LVM activated it, the LV has no device and nobody else does it.
+func activateUnfinished(ctx context.Context, ex storage.Exec, vg, lvName string) error {
+	_, err := ex.Run(ctx, "lvchange", ArgsUdevless("--activate", "y", vg+"/"+lvName)...)
+
+	return errors.Wrapf(err, "activate %s/%s", vg, lvName)
+}
+
 // lvHasTag reports whether the LV carries any of the tags.
 func lvHasTag(ctx context.Context, ex storage.Exec, vg, lvName string, tags ...string) (bool, error) {
 	ctx, cancel := withProbeTimeout(ctx)

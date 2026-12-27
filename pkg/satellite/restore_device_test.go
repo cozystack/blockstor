@@ -148,3 +148,48 @@ func TestRestoreCopiesOnlyIntoABlockDevice(t *testing.T) {
 		}
 	}
 }
+
+// A process that dies between creating the LV and activating it leaves nothing
+// to copy into. The next pass has to activate it.
+func TestUnfinishedRestoreActivatesItsVolume(t *testing.T) {
+	t.Parallel()
+
+	const target = "pvc-clone_00000"
+
+	snap := storage.Snapshot{ResourceName: "pvc-src", SnapshotName: "snap-1"}
+
+	for _, thin := range []bool{true, false} {
+		t.Run(map[bool]string{true: "thin receive", false: "thick"}[thin], func(t *testing.T) {
+			t.Parallel()
+
+			vg := &fakeVG{lvs: map[string][]string{
+				target:                 {lvm.RestoreIncompleteTag, lvm.RestoredFromTag(snap)},
+				"pvc-src_snap-1_00000": nil,
+			}}
+
+			active := false
+			vg.failOnce = func(name string, args []string) error {
+				active = active || slices.Contains(args, "--activate")
+
+				if name == "dd" && !active {
+					return errLVNotFound
+				}
+
+				return nil
+			}
+
+			var err error
+			if thin {
+				err = lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "thin"}, vg).
+					RecvSnapshot(t.Context(), storage.Volume{ResourceName: "pvc-clone"}, snap, strings.NewReader("data"))
+			} else {
+				err = lvm.NewThick(lvm.ThickConfig{VolumeGroup: "vg"}, vg).
+					RestoreVolumeFromSnapshot(t.Context(), storage.Volume{ResourceName: "pvc-clone"}, snap)
+			}
+
+			if err != nil || slices.Contains(vg.lvs[target], lvm.RestoreIncompleteTag) {
+				t.Errorf("err = %v, tags = %v; want the copy finished", err, vg.lvs[target])
+			}
+		})
+	}
+}

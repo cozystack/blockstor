@@ -369,6 +369,11 @@ func (t *Thin) RecvSnapshot(ctx context.Context, target storage.Volume, source s
 			return nil
 		}
 
+		err = activateUnfinished(ctx, t.exec, t.cfg.VolumeGroup, tgtName)
+		if err != nil {
+			return err
+		}
+
 		return t.ddRecvAndClearSentinel(ctx, target, src)
 	}
 

@@ -366,6 +366,11 @@ func (t *Thick) RestoreVolumeFromSnapshot(ctx context.Context, target storage.Vo
 			return err
 		}
 
+		err = activateUnfinished(ctx, t.exec, t.cfg.VolumeGroup, tgtName)
+		if err != nil {
+			return err
+		}
+
 		return t.copyAndClearSentinel(ctx, srcName, tgtName)
 	}
 
