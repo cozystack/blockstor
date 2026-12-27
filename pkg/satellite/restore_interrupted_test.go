@@ -250,3 +250,39 @@ func TestBlankVolumeDropsTheProofOfTheOneBeforeIt(t *testing.T) {
 		})
 	}
 }
+
+// The proof in StateDir is enough for a clone that was finished before a
+// restart. A replica that is fine must not fail on a lookup of its old snapshot.
+func TestFinishedCloneIsNotLookedUpAfterARestart(t *testing.T) {
+	t.Parallel()
+
+	vg := &fakeVG{lvs: map[string][]string{"pvc-src_snap-1_00000": nil}}
+	prov := lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "thin"}, vg)
+	cfg := ReconcilerConfig{Providers: map[string]storage.Provider{"pool": prov}, StateDir: t.TempDir(), NodeName: "n1"}
+	vol := &intent.DesiredVolume{SizeKib: 1024, StoragePool: "pool", SourceSnapshot: "pvc-src:snap-1"}
+
+	rec := NewReconciler(cfg)
+
+	onDisk, err := rec.restoreTargetOnDisk(t.Context(), prov, storage.Volume{ResourceName: "pvc-clone"}, storage.Snapshot{ResourceName: "pvc-src", SnapshotName: "snap-1"})
+	if err != nil || onDisk {
+		t.Fatalf("before the restore: on disk = %v, %v", onDisk, err)
+	}
+
+	err = rec.materializeVolume(t.Context(), prov, "pvc-clone", vol, vol.GetSizeKib())
+	if err != nil {
+		t.Fatalf("materializeVolume: %v", err)
+	}
+
+	vg.failOnce = func(name string, args []string) error {
+		if name == "lvs" && slices.Contains(args, "lv_tags") {
+			return errLVMLocked
+		}
+
+		return nil
+	}
+
+	onDisk, err = NewReconciler(cfg).restoreTargetOnDisk(t.Context(), prov, storage.Volume{ResourceName: "pvc-clone"}, storage.Snapshot{ResourceName: "pvc-src", SnapshotName: "snap-1"})
+	if err != nil || !onDisk {
+		t.Errorf("after a restart: on disk = %v, %v", onDisk, err)
+	}
+}

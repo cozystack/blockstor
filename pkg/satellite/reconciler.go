@@ -2605,6 +2605,13 @@ func (r *Reconciler) restoreTargetOnDisk(ctx context.Context, provider storage.P
 		return false, err
 	}
 
+	// The proof on disk is the answer after a restart. Asking the backend again
+	// would fail every pass over a volume that is fine when the lookup of its
+	// old snapshot does.
+	if r.isRestoredFromSnapshot(target.ResourceName, target.VolumeNumber) {
+		return true, nil
+	}
+
 	prober, ok := provider.(storage.RestoreProber)
 	if !ok {
 		return true, nil
