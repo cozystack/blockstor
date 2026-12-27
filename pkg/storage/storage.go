@@ -146,7 +146,9 @@ type Provider interface {
 	ResizeVolume(ctx context.Context, vol Volume) error
 
 	// VolumeStatus reports observed state. DevicePath empty + State
-	// NOT_PROVISIONED means the volume hasn't been created yet.
+	// NOT_PROVISIONED means the volume hasn't been created yet; a backend
+	// may answer ErrNotFound for that instead. Any other error says
+	// nothing about whether the volume is there.
 	VolumeStatus(ctx context.Context, vol Volume) (VolumeStatus, error)
 
 	// CreateSnapshot captures the volume at a point in time. The
@@ -215,6 +217,19 @@ type SnapshotShipper interface {
 	// stream was sent from, so a backend whose receive also leaves a
 	// copy of that snapshot behind can remove it.
 	RecvSnapshot(ctx context.Context, target Volume, source Snapshot, src io.Reader) error
+}
+
+// RestoreProber is the optional "where did this volume come from" capability.
+// A pass that finds the volume of a restore on disk did not necessarily see it
+// created: the pass before may have failed after that, or the process may have
+// died before it wrote anything down. Only the backend can tell such a volume
+// from one that holds nothing of the snapshot, such as the blank one a replica
+// without the snapshot creates.
+type RestoreProber interface {
+	// RestoredFrom reports whether target was created by a restore of source,
+	// finished or not. An unfinished one is completed by the next
+	// RestoreVolumeFromSnapshot or RecvSnapshot.
+	RestoredFrom(ctx context.Context, target Volume, source Snapshot) (bool, error)
 }
 
 // ResizeZeroFiller is the optional "grown region reads back as zeros"
