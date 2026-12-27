@@ -37,13 +37,14 @@ import (
 	blockstoriov1alpha1 "github.com/cozystack/blockstor/api/v1alpha1"
 	"github.com/cozystack/blockstor/pkg/conflict"
 	"github.com/cozystack/blockstor/pkg/naming"
+	"github.com/cozystack/blockstor/pkg/store/k8s"
 )
 
 // SnapshotReconciler orchestrates the Bug-351 cross-satellite
 // snapshot barrier:
 //
 //	Phase 1 ─ broadcast `Spec.SuspendIo=true`. Each satellite that
-//	          hosts a diskful peer of the parent RD runs
+//	          hosts the parent RD, diskless or not, runs
 //	          `drbdsetup suspend-io <rd>` and stamps
 //	          Status.NodeStatus[].SuspendIOAcked.
 //	Phase 2 ─ once every targeted node has acked, stamp
@@ -84,6 +85,7 @@ type SnapshotReconciler struct {
 // +kubebuilder:rbac:groups=blockstor.org,resources=snapshots/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=blockstor.org,resources=snapshots/finalizers,verbs=update
 // +kubebuilder:rbac:groups=blockstor.org,resources=resources,verbs=get;list;watch
+// +kubebuilder:rbac:groups=blockstor.org,resources=nodes,verbs=get;list;watch
 
 // Reconcile runs one pass and retries one that lost an
 // optimistic-concurrency race instead of reporting it as an error;
@@ -202,8 +204,8 @@ func (r *SnapshotReconciler) ReconcilePass(ctx context.Context, req ctrl.Request
 	// that is the pass of whichever sibling got the last resume ack;
 	// a sibling whose own acks landed earlier was reconciled while
 	// the group was still incomplete and gets no further event.
-	if takeCompleted(siblings) {
-		return ctrl.Result{}, r.markGroupSuccessful(ctx, siblings)
+	if takeOver(siblings) {
+		return r.recordSuccess(ctx, siblings)
 	}
 
 	next := r.nextPhase(&snap, siblings)
@@ -285,22 +287,70 @@ func (r *SnapshotReconciler) backfillAdoptedSnapshot(
 	return nil
 }
 
-// takeCompleted reports whether the orchestration of the batch has
-// finished successfully: every sibling's every targeted node took its
-// snapshot and has confirmed the resume. LINSTOR marks the snapshot
-// definitions SUCCESSFUL only once every satellite answered the
-// resume update; clearing Spec.SuspendIO is only the order, and a
-// node whose resume-io keeps failing is still frozen.
-// A failed node or an aborted take never gets here: the abort path
-// runs first and covers both.
-func takeCompleted(siblings []blockstoriov1alpha1.Snapshot) bool {
+// takeOver reports whether the orchestration of the batch has finished: no
+// sibling is being suspended or taken any more and every targeted node took
+// its snapshot. A failed node or an aborted take never gets here: the abort
+// path runs first and covers both.
+func takeOver(siblings []blockstoriov1alpha1.Snapshot) bool {
 	for i := range siblings {
 		if siblings[i].Spec.SuspendIO || siblings[i].Spec.TakeSnapshot {
 			return false
 		}
 	}
 
-	return allSiblingsReady(siblings) && allSiblingsSuspendCleared(siblings)
+	return allSiblingsReady(siblings)
+}
+
+// recordSuccess marks the batch SUCCESSFUL once every node has confirmed
+// the resume. LINSTOR marks the snapshot definitions SUCCESSFUL only once
+// every satellite answered the resume update; clearing Spec.SuspendIO is
+// only the order, and a node whose resume-io keeps failing is still frozen.
+//
+// A node the snapshot takes no copy on is waited for only while it is
+// online: the copies are good without it, and one that died after it
+// suspended would leave the snapshot without an outcome. A node that goes
+// offline is no event for this controller, so it looks again.
+func (r *SnapshotReconciler) recordSuccess(
+	ctx context.Context, siblings []blockstoriov1alpha1.Snapshot,
+) (ctrl.Result, error) {
+	for i := range siblings {
+		for _, entry := range siblings[i].Status.NodeStatus {
+			if !entry.SuspendIOAcked {
+				continue
+			}
+
+			if slices.ContainsFunc(siblings[i].Spec.Nodes, func(n string) bool { return naming.Same(n, entry.NodeName) }) {
+				return ctrl.Result{}, nil
+			}
+
+			offline, err := r.nodeOffline(ctx, entry.NodeName)
+			if err != nil {
+				return ctrl.Result{}, err
+			}
+
+			if !offline {
+				return ctrl.Result{RequeueAfter: resumeConfirmRequeueAfter}, nil
+			}
+		}
+	}
+
+	return ctrl.Result{}, r.markGroupSuccessful(ctx, siblings)
+}
+
+// resumeConfirmRequeueAfter is how often the controller looks whether a node
+// that still has to confirm its resume went offline.
+const resumeConfirmRequeueAfter = 5 * time.Second
+
+// nodeOffline reports whether the node is registered and offline.
+func (r *SnapshotReconciler) nodeOffline(ctx context.Context, node string) (bool, error) {
+	var obj blockstoriov1alpha1.Node
+
+	err := r.Get(ctx, client.ObjectKey{Name: naming.Key(node)}, &obj)
+	if err != nil {
+		return false, errors.Wrapf(client.IgnoreNotFound(err), "get Node %q", node)
+	}
+
+	return isNodeOffline(&obj), nil
 }
 
 // withSuccessfulFlag adds SUCCESSFUL to a Snapshot's status flags.
@@ -458,6 +508,17 @@ func (r *SnapshotReconciler) advancePhase(
 	// snapshot from non-UpToDate DRBD device". On a non-UpToDate
 	// target, abort+resume rather than take a bad snapshot.
 	if isPhase2Promotion(snap, next) {
+		writers, err := r.writersNotSuspended(ctx, siblings)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+
+		if len(writers) > 0 {
+			logger.V(1).Info("holding the take until every writer suspended I/O", "nodes", writers)
+
+			return ctrl.Result{RequeueAfter: time.Second}, nil
+		}
+
 		ok, offending, err := r.allTargetedReplicasUpToDate(ctx, siblings)
 		if err != nil {
 			return ctrl.Result{}, err
@@ -688,6 +749,48 @@ func (r *SnapshotReconciler) suspendGroup(
 	ctx context.Context, siblings []blockstoriov1alpha1.Snapshot,
 ) error {
 	return r.flipGroup(ctx, siblings, true, false)
+}
+
+// writersNotSuspended names the nodes the snapshots take no copy on but
+// where their resource is in use, and which have not suspended I/O yet. An
+// application there writes to every replica, a diskless one included, and
+// the copies differ unless its writes are held as well. A node that is
+// offline is not waited for: the satellites refuse the take if the kernel
+// still shows it writing.
+func (r *SnapshotReconciler) writersNotSuspended(
+	ctx context.Context, siblings []blockstoriov1alpha1.Snapshot,
+) ([]string, error) {
+	var writers []string
+
+	for i := range siblings {
+		snap := &siblings[i]
+
+		replicas, err := k8s.ResourceCRDsOfDefinition(ctx, r.Client, naming.Key(snap.Spec.ResourceDefinitionName))
+		if err != nil {
+			return nil, errors.Wrap(err, "list Resources for the writers of a snapshot")
+		}
+
+		for j := range replicas {
+			node := replicas[j].Spec.NodeName
+			if !replicas[j].Status.InUse ||
+				allNodesSuspendAcked(snap.Status.NodeStatus, []string{node}) {
+				continue
+			}
+
+			offline, err := r.nodeOffline(ctx, node)
+			if err != nil {
+				return nil, err
+			}
+
+			if offline {
+				continue
+			}
+
+			writers = append(writers, node)
+		}
+	}
+
+	return writers, nil
 }
 
 // isPhase2Promotion reports whether the pending phase decision is the

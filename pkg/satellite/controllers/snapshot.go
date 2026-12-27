@@ -114,8 +114,8 @@ func (r *SnapshotReconciler) ReconcilePass(ctx context.Context, req ctrl.Request
 		return ctrl.Result{}, errors.Wrap(err, "get Snapshot")
 	}
 
-	if !slices.ContainsFunc(snap.Spec.Nodes, func(n string) bool { return naming.Same(n, r.Config.NodeName) }) {
-		return ctrl.Result{}, nil
+	if !r.takesCopy(&snap) {
+		return r.suspendWithoutCopy(ctx, &snap)
 	}
 
 	logger.V(1).Info("observed Snapshot",
@@ -153,8 +153,8 @@ func (r *SnapshotReconciler) ReconcilePass(ctx context.Context, req ctrl.Request
 	return r.handleCreate(ctx, &snap)
 }
 
-// SetupWithManager wires the reconciler with a node-membership
-// predicate: Spec.Nodes list contains our NodeName.
+// SetupWithManager wires the reconciler to the Snapshots of this node, and
+// to every other one for as long as it suspends I/O.
 func (r *SnapshotReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	err := ctrl.NewControllerManagedBy(mgr).
 		For(&blockstoriov1alpha1.Snapshot{},
@@ -171,6 +171,82 @@ func (r *SnapshotReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}
 
 	return nil
+}
+
+// takesCopy reports whether snap wants a copy of this node's replica.
+func (r *SnapshotReconciler) takesCopy(snap *blockstoriov1alpha1.Snapshot) bool {
+	return slices.ContainsFunc(snap.Spec.Nodes, func(n string) bool { return naming.Same(n, r.Config.NodeName) })
+}
+
+// suspendWithoutCopy is this node's part in a snapshot that takes no copy
+// here: it hosts the resource without a disk, or with a replica the
+// snapshot leaves out. An application on this node writes to the replicas
+// being copied, and suspend-io on their nodes does not hold its writes
+// back, so the window has to be open here too. LINSTOR suspends every
+// resource of the definition as well (CtrlSnapshotCrtHelper).
+//
+// The controller waits for this node only while the resource is in use on
+// it. The others suspend so that one promoted meanwhile finds its I/O
+// held.
+func (r *SnapshotReconciler) suspendWithoutCopy(
+	ctx context.Context, snap *blockstoriov1alpha1.Snapshot,
+) (ctrl.Result, error) {
+	acked := perNodeStatusSuspendIOAcked(snap.Status.NodeStatus, r.Config.NodeName)
+	open := r.windowsFor().get(snap.Name) != nil
+
+	if !snap.DeletionTimestamp.IsZero() || !snap.Spec.SuspendIO || snapshotTakeEnded(snap) ||
+		perNodeStatusFailed(snap.Status.NodeStatus, r.Config.NodeName) {
+		if acked || open {
+			return r.handleResumePhase(ctx, snap)
+		}
+
+		return ctrl.Result{}, nil
+	}
+
+	if open && !acked {
+		return ctrl.Result{}, r.stampSnapshotPerNodeSuspendAcked(ctx, snap)
+	}
+
+	// Once the take has started a suspend here comes too late, and a
+	// window that has ended is not opened again.
+	if acked || snap.Spec.TakeSnapshot || r.windowEnded(snap.Name) {
+		return ctrl.Result{}, nil
+	}
+
+	loaded, err := r.resourceInKernel(ctx, snap)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+
+	// The volume may be attached here while the others suspend. Nothing
+	// tells this controller when the device is up, so look again.
+	if !loaded {
+		return ctrl.Result{RequeueAfter: snapshotBusyRetry}, nil
+	}
+
+	return r.openAndAck(ctx, snap)
+}
+
+// resourceInKernel reports whether this node hosts snap's resource with a
+// DRBD device that can have a writer. One still being set up has none.
+func (r *SnapshotReconciler) resourceInKernel(
+	ctx context.Context, snap *blockstoriov1alpha1.Snapshot,
+) (bool, error) {
+	resource := naming.Key(snap.Spec.ResourceDefinitionName)
+
+	local, err := r.localResourceNames(ctx)
+	if err != nil || !local[resource] {
+		return false, err
+	}
+
+	needed, err := r.needsWindow(ctx, snap)
+	if err != nil || !needed {
+		return false, err
+	}
+
+	state, err := r.Config.Apply.ResourceSuspendState(ctx, resource)
+
+	return state.Loaded, err //nolint:wrapcheck // names the resource
 }
 
 // dropSharedFinalizer retires the old shared finalizer from a live Snapshot
@@ -369,12 +445,17 @@ func (r *SnapshotReconciler) handleSuspendPhase(ctx context.Context, snap *block
 	// Asked before anything is suspended, so a replica that cannot be
 	// copied costs its own node no freeze, and again right before the
 	// take: see refuseNotCurrent.
-	refused, err := r.refuseNotCurrent(ctx, snap, false)
+	refused, err := r.refuseNotCurrent(ctx, snap, nil)
 	if err != nil || refused {
 		return ctrl.Result{}, err
 	}
 
-	err = r.openWindow(ctx, snap)
+	return r.openAndAck(ctx, snap)
+}
+
+// openAndAck opens this node's window for snap and stamps the ack.
+func (r *SnapshotReconciler) openAndAck(ctx context.Context, snap *blockstoriov1alpha1.Snapshot) (ctrl.Result, error) {
+	err := r.openWindow(ctx, snap)
 
 	switch {
 	case errors.Is(err, errResourceBusy):
@@ -418,8 +499,9 @@ func (r *SnapshotReconciler) handleSuspendPhase(ctx context.Context, snap *block
 // snapshot is removed and the caller told to try again. A state that cannot
 // be read refuses as well, and so does a resource that left the kernel after
 // the suspend: waiting for it here would keep the other nodes suspended.
+// suspended is nil before the suspend, see Reconciler.ReplicaNotCurrent.
 func (r *SnapshotReconciler) refuseNotCurrent(
-	ctx context.Context, snap *blockstoriov1alpha1.Snapshot, suspended bool,
+	ctx context.Context, snap *blockstoriov1alpha1.Snapshot, suspended []string,
 ) (bool, error) {
 	reason, err := r.Config.Apply.ReplicaNotCurrent(ctx, naming.Key(snap.Spec.ResourceDefinitionName),
 		snap.Spec.Nodes, suspended)
@@ -745,6 +827,21 @@ func perNodeStatusSuspendIOAcked(entries []blockstoriov1alpha1.SnapshotPerNodeSt
 	}
 
 	return false
+}
+
+// nodesSuspended lists the nodes that suspended I/O for snap: the ones it
+// takes a copy on, none of which starts before all of them have, and any
+// other that acknowledged it.
+func nodesSuspended(snap *blockstoriov1alpha1.Snapshot) []string {
+	nodes := slices.Clone(snap.Spec.Nodes)
+
+	for i := range snap.Status.NodeStatus {
+		if snap.Status.NodeStatus[i].SuspendIOAcked {
+			nodes = append(nodes, snap.Status.NodeStatus[i].NodeName)
+		}
+	}
+
+	return nodes
 }
 
 // snapshotSourcePeerSlots uses the satellite cache so a take inside a
@@ -1428,8 +1525,9 @@ func (r *SnapshotReconciler) stampSnapshotDeleteFailure(
 }
 
 // snapshotNodePredicate filters Snapshot events to those whose
-// Spec.Nodes contains the given node name. Like
-// nodeNamePredicate but for the membership-list shape.
+// Spec.Nodes contains the given node name, like nodeNamePredicate but for
+// the membership-list shape, and those the node may have to suspend I/O
+// for, or resume it after, without being on the list.
 func snapshotNodePredicate(nodeName string) predicate.Predicate {
 	matches := func(obj client.Object) bool {
 		snap, ok := obj.(*blockstoriov1alpha1.Snapshot)
@@ -1437,7 +1535,8 @@ func snapshotNodePredicate(nodeName string) predicate.Predicate {
 			return false
 		}
 
-		return slices.ContainsFunc(snap.Spec.Nodes, func(n string) bool { return naming.Same(n, nodeName) })
+		return snap.Spec.SuspendIO || perNodeStatusSuspendIOAcked(snap.Status.NodeStatus, nodeName) ||
+			slices.ContainsFunc(snap.Spec.Nodes, func(n string) bool { return naming.Same(n, nodeName) })
 	}
 
 	return predicate.Funcs{

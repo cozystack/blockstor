@@ -116,7 +116,12 @@ func (s *snapshots) ReleaseSnapshotsOnNode(ctx context.Context, node string) err
 
 	for i := range list.Items {
 		snap := &list.Items[i]
-		if !slices.ContainsFunc(snap.Spec.Nodes, func(n string) bool { return naming.Same(n, node) }) {
+
+		// A node without a copy may still be on record as holding I/O
+		// suspended for the take, which keeps it from ever completing.
+		if !slices.ContainsFunc(snap.Spec.Nodes, func(n string) bool { return naming.Same(n, node) }) &&
+			!slices.ContainsFunc(snap.Status.NodeStatus,
+				func(st crdv1alpha1.SnapshotPerNodeStatus) bool { return naming.Same(st.NodeName, node) }) {
 			continue
 		}
 

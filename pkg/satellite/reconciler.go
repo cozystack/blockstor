@@ -861,11 +861,15 @@ func (r *Reconciler) ResourceSuspendState(ctx context.Context, resName string) (
 // ReplicaNotCurrent says why the kernel cannot vouch for this node's
 // replica of resName holding the same data as the replicas on nodes, or
 // "" when it can. See drbd.KernelResource.NotCurrent. A satellite without
-// DRBD has no peers to be behind. suspended says the resource's I/O is
-// already suspended, so the kernel must have it; before that a missing one
-// is left for the suspend to fail on.
+// DRBD has no peers to be behind.
+//
+// suspended is nil before the resource's I/O is suspended, and the nodes
+// that suspended it afterwards. From then on the kernel must have the
+// resource, which before is left for the suspend to fail on, and no other
+// node may be Primary: its writes would reach the replicas while each of
+// them is copied at a moment of its own.
 func (r *Reconciler) ReplicaNotCurrent(
-	ctx context.Context, resName string, nodes []string, suspended bool,
+	ctx context.Context, resName string, nodes, suspended []string,
 ) (string, error) {
 	if r.cfg.Adm == nil {
 		return "", nil
@@ -877,7 +881,7 @@ func (r *Reconciler) ReplicaNotCurrent(
 	}
 
 	if len(resources) == 0 {
-		if suspended {
+		if suspended != nil {
 			return "the kernel does not have the resource", nil
 		}
 
@@ -886,6 +890,14 @@ func (r *Reconciler) ReplicaNotCurrent(
 
 	res := &resources[0]
 	peers := slices.DeleteFunc(slices.Clone(nodes), func(n string) bool { return naming.Same(n, r.cfg.NodeName) })
+
+	if suspended != nil {
+		for _, writer := range res.Writers() {
+			if !slices.ContainsFunc(suspended, func(n string) bool { return naming.Same(n, writer) }) {
+				return "node '" + writer + "' is Primary and did not suspend I/O", nil
+			}
+		}
+	}
 
 	reason := res.NotCurrent(peers)
 	away := res.Away()
