@@ -23,6 +23,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/cockroachdb/errors"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -58,6 +59,10 @@ const AnnotationMigrationBlocked = "blockstor.org/migration-blocked"
 // insufficient candidates) get their own value rather than overloading
 // a free-form string.
 const MigrationBlockedReasonNoRG = "no-rg"
+
+// MigrationBlockedReasonNoDRBD is the value for a definition without DRBD:
+// nothing can copy its data to another node.
+const MigrationBlockedReasonNoDRBD = "no-drbd"
 
 // NodeReconciler watches Node CRDs and drives replica migration when
 // EVICTED / LOST flags appear. EVICTED is the soft "drain me" hint
@@ -171,6 +176,24 @@ func (r *NodeReconciler) migrateResource(ctx context.Context, victim *apiv1.Reso
 		return err
 	}
 
+	hasDRBD, err := r.definitionHasDRBD(ctx, &rd)
+	if err != nil {
+		return err
+	}
+
+	// Without DRBD a replacement would be a second, empty volume, never
+	// UpToDate, and a pod could start on it. The replica stays where its data
+	// is, and the definition says why. On a LOST node the data is gone for
+	// good, so there only the record of the replica goes.
+	if !hasDRBD {
+		err = r.annotateMigrationBlocked(ctx, rdName, MigrationBlockedReasonNoDRBD)
+		if err != nil || !lost {
+			return err
+		}
+
+		return r.pruneSource(ctx, rdName, victim.NodeName)
+	}
+
 	// No RG → no SelectFilter → no topology constraints to migrate
 	// against (which pools, which failure domains the replacement is
 	// allowed to land on). Fail-safe: refuse the migration and stamp the
@@ -245,6 +268,24 @@ func (r *NodeReconciler) migrateResource(ctx context.Context, victim *apiv1.Reso
 	}
 
 	return r.pruneSource(ctx, rdName, victim.NodeName)
+}
+
+// definitionHasDRBD reports whether rd's effective layer stack carries DRBD. A
+// group that cannot be read is an error, not the default stack: the default
+// has DRBD, and acting on it would place an empty volume.
+func (r *NodeReconciler) definitionHasDRBD(ctx context.Context, rd *apiv1.ResourceDefinition) (bool, error) {
+	var groupLayers []string
+
+	if len(rd.LayerStack) == 0 && rd.ResourceGroupName != "" {
+		group, err := r.Store.ResourceGroups().Get(ctx, rd.ResourceGroupName)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return false, err
+		}
+
+		groupLayers = group.SelectFilter.LayerStack
+	}
+
+	return apiv1.LayerInStack(apiv1.ResolveLayerStack(rd.LayerStack, groupLayers), apiv1.LayerKindDRBD), nil
 }
 
 // currentDiskfulTarget returns the diskful redundancy the evacuation
