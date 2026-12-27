@@ -495,18 +495,33 @@ func (s *Server) refuseAutoplaceMultiPlaceWithoutReplication(ctx context.Context
 // resolveRDLayerStack use, so the REST gate and the witness gate
 // (Bug 334) agree on what "no replication layer" means.
 func (s *Server) resolveAutoplaceLayerStack(ctx context.Context, rd *apiv1.ResourceDefinition) []string {
-	if rd != nil && len(rd.LayerStack) > 0 {
-		return rd.LayerStack
+	stack, err := s.effectiveLayerStack(ctx, rd)
+	if err != nil {
+		return apiv1.DefaultLayerStack()
 	}
 
-	if rd != nil && rd.ResourceGroupName != "" {
+	return stack
+}
+
+// effectiveLayerStack is resolveAutoplaceLayerStack for callers that must not
+// take the default, which has DRBD, for a group they could not read.
+func (s *Server) effectiveLayerStack(ctx context.Context, rd *apiv1.ResourceDefinition) ([]string, error) {
+	var rdLayers, rgLayers []string
+
+	if rd != nil {
+		rdLayers = rd.LayerStack
+	}
+
+	if rd != nil && len(rdLayers) == 0 && rd.ResourceGroupName != "" {
 		rg, err := getRGWithCacheRetry(ctx, s.Store, rd.ResourceGroupName)
-		if err == nil && len(rg.SelectFilter.LayerStack) > 0 {
-			return rg.SelectFilter.LayerStack
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return nil, err
 		}
+
+		rgLayers = rg.SelectFilter.LayerStack
 	}
 
-	return apiv1.DefaultLayerStack()
+	return apiv1.ResolveLayerStack(rdLayers, rgLayers), nil
 }
 
 // refuseAutoplaceOnUnknownNodes is Bug 94's autoplace-side guard. The
@@ -2721,10 +2736,21 @@ func decodeMakeAvailableBody(w http.ResponseWriter, r *http.Request) (apiv1.Reso
 // whether a Resource already lives on the target node, and reports
 // whether it created one. Writes the HTTP error response on failure
 // and returns false.
-func (s *Server) applyMakeAvailable(w http.ResponseWriter, r *http.Request, rdName, node string, req *apiv1.ResourceMakeAvailable) (bool, bool) {
+func (s *Server) applyMakeAvailable(w http.ResponseWriter, r *http.Request, rd *apiv1.ResourceDefinition, node string, req *apiv1.ResourceMakeAvailable) (bool, bool) {
+	rdName := rd.Name
+
 	existing, err := s.Store.Resources().Get(r.Context(), rdName, node)
 
 	created := false
+
+	if errors.Is(err, store.ErrNotFound) || (err == nil && isDisklessReplica(&existing)) {
+		refusal := s.checkMakeAvailableWithoutDRBD(r.Context(), rd, node, req)
+		if refusal != nil {
+			writeDualPrimaryError(w, refusal)
+
+			return false, false
+		}
+	}
 
 	switch {
 	case err == nil:
@@ -2802,6 +2828,45 @@ func (s *Server) makeAvailableUpdate(ctx context.Context, existing *apiv1.Resour
 	})
 	if err != nil {
 		return errors.Wrapf(err, "make-available update %s.%s", existing.Name, existing.NodeName)
+	}
+
+	return nil
+}
+
+// checkMakeAvailableWithoutDRBD refuses to make a resource without DRBD
+// available on a node that has no disk of it. A diskless replica reaches the
+// data over DRBD, so it would never get a device, and a disk beside the one
+// that has the data would be a second, empty volume. The first disk of a
+// resource is fine.
+func (s *Server) checkMakeAvailableWithoutDRBD(ctx context.Context, rd *apiv1.ResourceDefinition, node string, req *apiv1.ResourceMakeAvailable) error {
+	layers, err := s.effectiveLayerStack(ctx, rd)
+	if err != nil {
+		return err
+	}
+
+	if len(rd.LayerStack) == 0 && len(req.LayerList) > 0 {
+		layers = req.LayerList
+	}
+
+	if apiv1.LayerInStack(layers, apiv1.LayerKindDRBD) {
+		return nil
+	}
+
+	if !req.Diskful {
+		return needsDRBDRefusal(rd.Name, "Resource '"+rd.Name+"' has no DRBD layer, so node '"+node+
+			"' cannot use it without a disk of its own")
+	}
+
+	replicas, err := s.Store.Resources().ListByDefinition(ctx, rd.Name)
+	if err != nil {
+		return errors.Wrapf(err, "list replicas of %s", rd.Name)
+	}
+
+	for i := range replicas {
+		if !naming.Same(replicas[i].NodeName, node) && !isDisklessReplica(&replicas[i]) {
+			return needsDRBDRefusal(rd.Name, "Resource '"+rd.Name+"' has no DRBD layer to copy its data from '"+
+				replicas[i].NodeName+"' to '"+node+"'")
+		}
 	}
 
 	return nil

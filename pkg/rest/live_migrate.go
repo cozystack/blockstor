@@ -82,8 +82,8 @@ const (
 	apiCallRcFailInvldLayerStack   int64 = 225
 )
 
-// dualPrimaryRefusalError is a make-available or unmake-available the server
-// turns down, with the status and the envelope to answer it with.
+// dualPrimaryRefusalError is a make-available, unmake-available or migrate-disk
+// the server turns down, with the status and the envelope to answer it with.
 type dualPrimaryRefusalError struct {
 	status int
 	rc     apiv1.APICallRc
@@ -212,11 +212,17 @@ func requireDRBDForDualPrimary(rdName string, layers []string) error {
 		return nil
 	}
 
+	return needsDRBDRefusal(rdName, "auto_manage_dual_primary requires DRBD (or a shared storage pool)")
+}
+
+// needsDRBDRefusal turns down a request only a resource with DRBD can serve,
+// with the code LINSTOR has for it.
+func needsDRBDRefusal(rdName, message string) *dualPrimaryRefusalError {
 	return &dualPrimaryRefusalError{
 		status: http.StatusBadRequest,
 		rc: apiv1.APICallRc{
 			RetCode: apiCallRcError | apiCallRcFailInvldLayerStack,
-			Message: "auto_manage_dual_primary requires DRBD (or a shared storage pool)",
+			Message: message,
 			ObjRefs: map[string]string{objRefRscDfn: rdName},
 		},
 	}

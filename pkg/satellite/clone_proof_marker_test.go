@@ -49,7 +49,7 @@ func TestCloneProofMarkerSurvivesRestart(t *testing.T) {
 		StateDir:  dir,
 		NodeName:  "n1",
 	})
-	if err := first.materializeVolume(t.Context(), prov, "pvc-clone", vol, vol.GetSizeKib()); err != nil {
+	if err := first.materializeVolume(t.Context(), prov, "pvc-clone", vol, vol.GetSizeKib(), true); err != nil {
 		t.Fatalf("materializeVolume: %v", err)
 	}
 
@@ -101,7 +101,7 @@ func TestBlankFallbackDoesNotWriteCloneProof(t *testing.T) {
 	})
 
 	for i := 0; i <= restoreSnapshotMissingBudget; i++ {
-		_ = rec.materializeVolume(t.Context(), prov, "pvc-blank", vol, vol.GetSizeKib())
+		_ = rec.materializeVolume(t.Context(), prov, "pvc-blank", vol, vol.GetSizeKib(), true)
 	}
 
 	marker := filepath.Join(dir, "pvc-blank_00000.cloned")
@@ -170,7 +170,7 @@ func TestCloneProofPersistenceRetriesAfterWriteFailure(t *testing.T) {
 	provider := &restoreSeedFakeProvider{kind: ProviderKindZFSThin, absent: true}
 	vol := &intent.DesiredVolume{SourceSnapshot: "source:snapshot"}
 
-	err := rec.materializeVolume(t.Context(), provider, "pvc-clone", vol, vol.GetSizeKib())
+	err := rec.materializeVolume(t.Context(), provider, "pvc-clone", vol, vol.GetSizeKib(), true)
 	if err == nil {
 		t.Fatal("materialization accepted a failed marker write")
 	}
@@ -180,7 +180,7 @@ func TestCloneProofPersistenceRetriesAfterWriteFailure(t *testing.T) {
 		t.Fatalf("create state directory: %v", err)
 	}
 
-	err = rec.materializeVolume(t.Context(), provider, "pvc-clone", vol, vol.GetSizeKib())
+	err = rec.materializeVolume(t.Context(), provider, "pvc-clone", vol, vol.GetSizeKib(), true)
 	if err != nil {
 		t.Fatalf("retry materialization: %v", err)
 	}
@@ -308,7 +308,7 @@ func TestCrossNodeBlankFallbackDoesNotWriteCloneProof(t *testing.T) {
 		StateDir:         dir,
 		NodeName:         "n1",
 	})
-	if err := rec.materializeVolume(t.Context(), prov, "pvc-blank", vol, vol.GetSizeKib()); err != nil {
+	if err := rec.materializeVolume(t.Context(), prov, "pvc-blank", vol, vol.GetSizeKib(), true); err != nil {
 		t.Fatalf("materializeVolume: %v", err)
 	}
 
