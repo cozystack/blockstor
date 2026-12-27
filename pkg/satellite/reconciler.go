@@ -2242,7 +2242,7 @@ func (r *Reconciler) applyStorage(ctx context.Context, dr *intent.DesiredResourc
 		// when the target volume already exists.
 		lowerDisk := lowerDiskKib(dr, vol)
 
-		err := r.materializeVolume(ctx, provider, dr.GetName(), vol, lowerDisk)
+		err := r.materializeVolume(ctx, provider, dr.GetName(), vol, lowerDisk, needsDRBD(dr.GetLayerStack()))
 		if err != nil {
 			return nil, false, false, errors.Wrapf(err, "create/restore volume %s/%d", dr.GetName(), vol.GetVolumeNumber())
 		}
@@ -2467,7 +2467,12 @@ func (r *Reconciler) waitForBlockDevice(ctx context.Context, device string) erro
 // fall back to a blank CreateVolume — DRBD network resync will
 // populate the data, at the cost of a known cloned-metadata vs
 // fresh-metadata GI mismatch on the wire (see Phase 11 notes).
-func (r *Reconciler) materializeVolume(ctx context.Context, provider storage.Provider, rdName string, vol *intent.DesiredVolume, sizeKib int64) error {
+//
+// withDRBD says whether there is such a resync. Without DRBD nothing ever
+// fills a blank volume, so the restore fails instead (createBlankFallback).
+func (r *Reconciler) materializeVolume(
+	ctx context.Context, provider storage.Provider, rdName string, vol *intent.DesiredVolume, sizeKib int64, withDRBD bool,
+) error {
 	target := storage.Volume{
 		ResourceName: rdName,
 		VolumeNumber: vol.GetVolumeNumber(),
@@ -2528,10 +2533,10 @@ func (r *Reconciler) materializeVolume(ctx context.Context, provider storage.Pro
 			return err //nolint:wrapcheck // preserve the unfinished receive for a later attempt
 		}
 
-		return r.restoreWithoutFetcher(ctx, provider, target, src)
+		return r.restoreWithoutFetcher(ctx, provider, target, src, withDRBD)
 	}
 
-	return r.crossNodeClone(ctx, provider, target, srcRD, snapName, onDisk, resumeReceive)
+	return r.crossNodeClone(ctx, provider, target, srcRD, snapName, onDisk, resumeReceive, withDRBD)
 }
 
 // recordMaterializedRestore persists the clone result and resets the snapshot
@@ -2554,15 +2559,35 @@ func (r *Reconciler) recordMaterializedRestore(rdName string, volNum int32, clon
 
 // A local snapshot can land after the restore first reconciles (Bug 038).
 // Give it a bounded number of retries before allocating a DRBD sync target.
-func (r *Reconciler) restoreWithoutFetcher(ctx context.Context, provider storage.Provider, target storage.Volume, source string) error {
+func (r *Reconciler) restoreWithoutFetcher(
+	ctx context.Context, provider storage.Provider, target storage.Volume, source string, withDRBD bool,
+) error {
 	if r.bumpRestoreSnapshotMissing(target.ResourceName, target.VolumeNumber) <= restoreSnapshotMissingBudget {
 		return errors.Wrapf(storage.ErrNotFound,
 			"snapshot %s for %s/%d not yet materialised on this node; requeueing",
 			source, target.ResourceName, target.VolumeNumber)
 	}
 
-	// This replica holds no snapshot data, so it must sync from a real copy.
 	r.clearRestoreSnapshotMissing(target.ResourceName, target.VolumeNumber)
+
+	return r.createBlankFallback(ctx, provider, target, source, withDRBD)
+}
+
+// createBlankFallback creates an empty volume in place of a snapshot no node
+// could supply. It is recorded as holding none of the snapshot's data, so that
+// DRBD syncs it from a real copy.
+//
+// Without DRBD there is no sync, and the volume would stay empty while the
+// restore reports success. That is refused. A volume created before is not
+// affected: every provider takes a target on disk as restored without looking
+// for the snapshot.
+func (r *Reconciler) createBlankFallback(
+	ctx context.Context, provider storage.Provider, target storage.Volume, source string, withDRBD bool,
+) error {
+	if !withDRBD {
+		return errors.Errorf("no node has snapshot %s to restore %s/%d from, and without DRBD nothing would fill an empty volume",
+			source, target.ResourceName, target.VolumeNumber)
+	}
 
 	err := r.recordRestoreBlankFallback(target.ResourceName, target.VolumeNumber, true)
 	if err != nil {
@@ -2699,7 +2724,7 @@ func (r *Reconciler) crossNodeClone(
 	provider storage.Provider,
 	target storage.Volume,
 	srcRD, snapName string,
-	onDisk, resumeReceive bool,
+	onDisk, resumeReceive, withDRBD bool,
 ) error {
 	shipper, ok := provider.(storage.SnapshotShipper)
 	if !ok {
@@ -2708,12 +2733,7 @@ func (r *Reconciler) crossNodeClone(
 		}
 
 		// Provider can't receive a shipped snapshot — blank fallback.
-		blankErr := r.recordRestoreBlankFallback(target.ResourceName, target.VolumeNumber, true)
-		if blankErr != nil {
-			return blankErr
-		}
-
-		return provider.CreateVolume(ctx, target) //nolint:wrapcheck // caller wraps
+		return r.createBlankFallback(ctx, provider, target, srcRD+":"+snapName, withDRBD)
 	}
 
 	body, peer, err := r.cfg.CrossNodeFetcher.Fetch(ctx, srcRD, snapName, target.VolumeNumber)
@@ -2723,12 +2743,7 @@ func (r *Reconciler) crossNodeClone(
 			// resort. Bug 397: blank fallback, this replica holds NO
 			// snapshot data, so resolveVolumeSeed must refuse the day0
 			// skip and let DRBD SyncTarget the real restored peer.
-			blankErr := r.recordRestoreBlankFallback(target.ResourceName, target.VolumeNumber, true)
-			if blankErr != nil {
-				return blankErr
-			}
-
-			return provider.CreateVolume(ctx, target) //nolint:wrapcheck // caller wraps
+			return r.createBlankFallback(ctx, provider, target, srcRD+":"+snapName, withDRBD)
 		}
 
 		return errors.Wrapf(err, "cross-node fetch %s/%s", srcRD, snapName)

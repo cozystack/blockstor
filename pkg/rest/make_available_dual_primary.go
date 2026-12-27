@@ -71,7 +71,7 @@ func (s *Server) makeAvailableAndPrepareMigration(w http.ResponseWriter, r *http
 		}
 	}
 
-	created, ok := s.applyMakeAvailable(w, r, rdName, node, req)
+	created, ok := s.applyMakeAvailable(w, r, rd, node, req)
 	if !ok {
 		return
 	}

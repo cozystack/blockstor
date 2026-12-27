@@ -146,9 +146,19 @@ func (s *Server) migrateDiskCommon(w http.ResponseWriter, r *http.Request, pool 
 	dst := r.PathValue("dst")
 	src := r.PathValue("src")
 
-	_, err := s.Store.ResourceDefinitions().Get(r.Context(), rdName)
+	rd, err := s.Store.ResourceDefinitions().Get(r.Context(), rdName)
 	if err != nil {
 		writeStoreError(w, err)
+
+		return
+	}
+
+	// DRBD is what copies the data to the destination, and its UpToDate is
+	// what lets the source go. Without it the move would never end and leave
+	// two volumes that share nothing. LINSTOR refuses it the same way.
+	if !apiv1.LayerInStack(s.resolveAutoplaceLayerStack(r.Context(), &rd), apiv1.LayerKindDRBD) {
+		needsDRBDRefusal(rdName, "migrate-disk: resource '"+rdName+"' has no DRBD layer to copy its data from '"+
+			src+"' to '"+dst+"'; it stays on '"+src+"'").write(w)
 
 		return
 	}

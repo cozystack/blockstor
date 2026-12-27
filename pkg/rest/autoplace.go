@@ -2721,7 +2721,9 @@ func decodeMakeAvailableBody(w http.ResponseWriter, r *http.Request) (apiv1.Reso
 // whether a Resource already lives on the target node, and reports
 // whether it created one. Writes the HTTP error response on failure
 // and returns false.
-func (s *Server) applyMakeAvailable(w http.ResponseWriter, r *http.Request, rdName, node string, req *apiv1.ResourceMakeAvailable) (bool, bool) {
+func (s *Server) applyMakeAvailable(w http.ResponseWriter, r *http.Request, rd *apiv1.ResourceDefinition, node string, req *apiv1.ResourceMakeAvailable) (bool, bool) {
+	rdName := rd.Name
+
 	existing, err := s.Store.Resources().Get(r.Context(), rdName, node)
 
 	created := false
@@ -2730,7 +2732,7 @@ func (s *Server) applyMakeAvailable(w http.ResponseWriter, r *http.Request, rdNa
 	case err == nil:
 		err = s.makeAvailableUpdate(r.Context(), &existing, req)
 	case errors.Is(err, store.ErrNotFound):
-		err = s.makeAvailableCreate(r.Context(), rdName, node, req)
+		err = s.makeAvailableCreate(r.Context(), rd, node, req)
 		created = err == nil
 
 		if errors.Is(err, store.ErrAlreadyExists) {
@@ -2746,7 +2748,7 @@ func (s *Server) applyMakeAvailable(w http.ResponseWriter, r *http.Request, rdNa
 	}
 
 	if err != nil {
-		writeStoreError(w, err)
+		writeDualPrimaryError(w, err)
 
 		return false, false
 	}
@@ -2811,7 +2813,22 @@ func (s *Server) makeAvailableUpdate(ctx context.Context, existing *apiv1.Resour
 // lives on the target node. Defaults to DISKLESS unless the caller
 // asked for diskful (in which case the placer's regular path would
 // be more appropriate, but we honour the explicit request).
-func (s *Server) makeAvailableCreate(ctx context.Context, rdName, node string, req *apiv1.ResourceMakeAvailable) error {
+//
+// A diskless replica reaches the data over DRBD. Without it the replica would
+// never get a device, so it is refused.
+func (s *Server) makeAvailableCreate(ctx context.Context, rd *apiv1.ResourceDefinition, node string, req *apiv1.ResourceMakeAvailable) error {
+	rdName := rd.Name
+
+	layers := s.resolveAutoplaceLayerStack(ctx, rd)
+	if len(rd.LayerStack) == 0 && len(req.LayerList) > 0 {
+		layers = req.LayerList
+	}
+
+	if !req.Diskful && !apiv1.LayerInStack(layers, apiv1.LayerKindDRBD) {
+		return needsDRBDRefusal(rdName, "Resource '"+rdName+"' has no DRBD layer, so node '"+node+
+			"' cannot use it without a disk of its own")
+	}
+
 	res := apiv1.Resource{
 		Name:     rdName,
 		NodeName: node,

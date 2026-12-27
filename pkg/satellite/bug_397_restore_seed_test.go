@@ -228,7 +228,7 @@ func TestMaterializeVolumeBug397RecordsBlankFallback(t *testing.T) {
 
 		// Every call within the budget requeues, never blank-creates.
 		for i := range restoreSnapshotMissingBudget {
-			err := rec.materializeVolume(t.Context(), prov, "pvc-bf", vol, vol.GetSizeKib())
+			err := rec.materializeVolume(t.Context(), prov, "pvc-bf", vol, vol.GetSizeKib(), true)
 			if !errors.Is(err, storage.ErrNotFound) {
 				t.Fatalf("attempt %d: expected ErrNotFound requeue, got %v", i+1, err)
 			}
@@ -244,7 +244,7 @@ func TestMaterializeVolumeBug397RecordsBlankFallback(t *testing.T) {
 		}
 
 		// Budget exhausted: now it concedes to the blank fallback.
-		if err := rec.materializeVolume(t.Context(), prov, "pvc-bf", vol, vol.GetSizeKib()); err != nil {
+		if err := rec.materializeVolume(t.Context(), prov, "pvc-bf", vol, vol.GetSizeKib(), true); err != nil {
 			t.Fatalf("materializeVolume (budget exhausted): %v", err)
 		}
 
@@ -272,7 +272,7 @@ func TestMaterializeVolumeBug397RecordsBlankFallback(t *testing.T) {
 			SourceSnapshot: "pvc-src:snap-1",
 		}
 
-		if err := rec.materializeVolume(t.Context(), prov, "pvc-clone", vol, vol.GetSizeKib()); err != nil {
+		if err := rec.materializeVolume(t.Context(), prov, "pvc-clone", vol, vol.GetSizeKib(), true); err != nil {
 			t.Fatalf("materializeVolume: %v", err)
 		}
 
@@ -312,7 +312,7 @@ func TestRestoreRestartWinnerWithoutCloneProofRefusesSkip(t *testing.T) {
 		Adm:       drbd.NewAdm(fx),
 		NodeName:  "n3",
 	})
-	if err := restarted.materializeVolume(t.Context(), prov, "pvc-clone", vol, vol.GetSizeKib()); err != nil {
+	if err := restarted.materializeVolume(t.Context(), prov, "pvc-clone", vol, vol.GetSizeKib(), true); err != nil {
 		t.Fatalf("restarted materializeVolume: %v", err)
 	}
 
@@ -346,7 +346,7 @@ func TestRestoreRestartWithoutCloneProofRefusesSkip(t *testing.T) {
 		Adm:       drbd.NewAdm(fx),
 		NodeName:  "n3",
 	})
-	if err := restarted.materializeVolume(t.Context(), prov, "pvc-clone", vol, vol.GetSizeKib()); err != nil {
+	if err := restarted.materializeVolume(t.Context(), prov, "pvc-clone", vol, vol.GetSizeKib(), true); err != nil {
 		t.Fatalf("restarted materializeVolume: %v", err)
 	}
 
