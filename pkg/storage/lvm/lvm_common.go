@@ -86,8 +86,8 @@ const ConfigFilter = `devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] }`
 // activationUdevless is the udev-less activation section appended to
 // the SAME `--config` string the device filter lives in, for write
 // commands that materialise a `/dev/<vg>/<lv>` node (lvcreate,
-// lvextend). The satellite container has no udev daemon; without
-// `udev_sync=0 udev_rules=0` an lvcreate/lvextend blocks waiting for a
+// lvrename). The satellite container has no udev daemon; without
+// `udev_sync=0 udev_rules=0` an lvcreate blocks waiting for a
 // udev cookie that never arrives, then races the node symlink the next
 // reconcile dereferences (Bug 269, P1, @drbd_ru #17589/#13568).
 //
@@ -99,6 +99,13 @@ const ConfigFilter = `devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] }`
 // API/CRD already reported the new one. A single `--config` accepts
 // multiple top-level sections, so we merge both into one string.
 const activationUdevless = `activation { udev_sync=0 udev_rules=0 }`
+
+// resizeActivation is the activation section of lvextend. It does not wait
+// for udev either, but it leaves the udev rules on, unlike
+// activationUdevless. The links of an LV created with the rules on belong to
+// udev on the host. An event that says "no rules" makes udev remove them,
+// /dev/<vg>/<lv> and /dev/mapper/<name> both, and nothing brings them back.
+const resizeActivation = `activation { udev_sync=0 }`
 
 // Args prepends the inline config filter onto the caller's
 // argument list. Use this as the variadic args sent to
@@ -113,7 +120,7 @@ func Args(extra ...string) []string {
 	return out
 }
 
-// ArgsUdevless is Args for write commands (lvcreate, lvextend) that
+// ArgsUdevless is Args for write commands (lvcreate, lvrename) that
 // must run with the udev-less activation workaround. It emits exactly
 // ONE `--config` whose value carries BOTH the device filter and the
 // `activation { udev_sync=0 udev_rules=0 }` section. The LVM CLI
@@ -125,6 +132,11 @@ func ArgsUdevless(extra ...string) []string {
 	out = append(out, extra...)
 
 	return out
+}
+
+// ArgsResize is ArgsUdevless for lvextend, see resizeActivation.
+func ArgsResize(extra ...string) []string {
+	return append([]string{"--config", ConfigFilter + " " + resizeActivation}, extra...)
 }
 
 // RestoreIncompleteTag is the LV tag used as a completion sentinel for

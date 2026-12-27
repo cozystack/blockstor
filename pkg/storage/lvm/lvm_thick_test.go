@@ -105,7 +105,7 @@ func TestThickResizeVolumeIssuesLvextend(t *testing.T) {
 
 	// Bug 305: single `--config` carrying both the device filter and
 	// the udev-less activation section.
-	want := "lvextend --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } activation { udev_sync=0 udev_rules=0 } --size 2097152k vg/pvc-1_00000"
+	want := "lvextend --config devices { filter=['r|^/dev/drbd|','r|^/dev/zd|'] } activation { udev_sync=0 } --size 2097152k vg/pvc-1_00000"
 	if !slices.Contains(fx.CommandLines(), want) {
 		t.Errorf("expected %q; got %v", want, fx.CommandLines())
 	}
