@@ -156,7 +156,14 @@ func (s *Server) migrateDiskCommon(w http.ResponseWriter, r *http.Request, pool 
 	// DRBD is what copies the data to the destination, and its UpToDate is
 	// what lets the source go. Without it the move would never end and leave
 	// two volumes that share nothing. LINSTOR refuses it the same way.
-	if !apiv1.LayerInStack(s.resolveAutoplaceLayerStack(r.Context(), &rd), apiv1.LayerKindDRBD) {
+	layers, err := s.effectiveLayerStack(r.Context(), &rd)
+	if err != nil {
+		writeStoreError(w, err)
+
+		return
+	}
+
+	if !apiv1.LayerInStack(layers, apiv1.LayerKindDRBD) {
 		needsDRBDRefusal(rdName, "migrate-disk: resource '"+rdName+"' has no DRBD layer to copy its data from '"+
 			src+"' to '"+dst+"'; it stays on '"+src+"'").write(w)
 
@@ -260,7 +267,7 @@ func (s *Server) handleResourceToggleDisk(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	if !s.refuseDiskfulWithoutPeerSlot(w, r, rdName, node) {
+	if !s.refuseNewDisk(w, r, rdName, node) {
 		return
 	}
 
@@ -416,7 +423,7 @@ func (s *Server) handleResourceToggleDiskToDiskful(w http.ResponseWriter, r *htt
 	node := r.PathValue("node")
 	pool := r.PathValue("pool")
 
-	if !s.refuseDiskfulWithoutPeerSlot(w, r, rdName, node) {
+	if !s.refuseNewDisk(w, r, rdName, node) {
 		return
 	}
 
@@ -458,13 +465,14 @@ func (s *Server) handleResourceToggleDiskToDiskful(w http.ResponseWriter, r *htt
 	}})
 }
 
-// refuseDiskfulWithoutPeerSlot answers a toggle-disk or migrate-disk
+// refuseNewDisk answers a toggle-disk or migrate-disk
 // that would give the replica on node a disk its definition has no DRBD
 // peer slot for, as LINSTOR refuses it with FAIL_INSUFFICIENT_PEER_SLOTS
 // (CtrlRscToggleDiskApiCallHandler.ensureAllPeersHavePeerSlotLeft). A
-// replica that already has a disk takes no new slot. True means the
-// caller may go on.
-func (s *Server) refuseDiskfulWithoutPeerSlot(w http.ResponseWriter, r *http.Request, rdName, node string) bool {
+// replica that already has a disk takes no new slot. Without DRBD a
+// diskless replica gets no disk at all: the disk would be empty for good.
+// True means the caller may go on.
+func (s *Server) refuseNewDisk(w http.ResponseWriter, r *http.Request, rdName, node string) bool {
 	res, err := s.Store.Resources().Get(r.Context(), rdName, node)
 	if err == nil && !isDisklessReplica(&res) {
 		return true
@@ -476,9 +484,42 @@ func (s *Server) refuseDiskfulWithoutPeerSlot(w http.ResponseWriter, r *http.Req
 		return false
 	}
 
+	// Migrate-disk has checked the layers of a node without a replica.
+	if err == nil && !s.refuseDiskWithoutDRBD(w, r, rdName, node) {
+		return false
+	}
+
 	err = store.CheckPeerSlotsForNewPeer(r.Context(), s.Store, rdName, node)
 	if err != nil {
 		writeStoreError(w, err)
+
+		return false
+	}
+
+	return true
+}
+
+// refuseDiskWithoutDRBD answers a request to give the diskless replica on node
+// a disk when the definition has no DRBD to fill it. True means the caller may
+// go on.
+func (s *Server) refuseDiskWithoutDRBD(w http.ResponseWriter, r *http.Request, rdName, node string) bool {
+	rd, err := s.Store.ResourceDefinitions().Get(r.Context(), rdName)
+	if err != nil {
+		writeStoreError(w, err)
+
+		return false
+	}
+
+	layers, err := s.effectiveLayerStack(r.Context(), &rd)
+	if err != nil {
+		writeStoreError(w, err)
+
+		return false
+	}
+
+	if !apiv1.LayerInStack(layers, apiv1.LayerKindDRBD) {
+		needsDRBDRefusal(rdName, "toggle-disk: resource '"+rdName+
+			"' has no DRBD layer to fill a new disk on '"+node+"'").write(w)
 
 		return false
 	}
@@ -590,7 +631,7 @@ func (s *Server) validateMigrateSrc(w http.ResponseWriter, r *http.Request, rdNa
 // to prune once dst reaches UpToDate.
 func (s *Server) promoteMigrateDst(w http.ResponseWriter, r *http.Request, rdName, dst, pool, src string) bool {
 	// The destination joins with a disk while the source still has one.
-	if !s.refuseDiskfulWithoutPeerSlot(w, r, rdName, dst) {
+	if !s.refuseNewDisk(w, r, rdName, dst) {
 		return false
 	}
 

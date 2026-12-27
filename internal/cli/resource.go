@@ -61,6 +61,10 @@ var (
 	// once the destination is UpToDate, so on this shape it deletes the
 	// replica it was asked to move.
 	errMigrateToSelf = errors.New("migrate-disk needs two different nodes")
+
+	// errNoDRBD refuses a disk for a definition without DRBD: nothing would
+	// copy the data to it. It has no override, the disk would stay empty.
+	errNoDRBD = errors.New("the resource has no DRBD layer to copy its data")
 )
 
 // resourceToggleDisk implements `resource toggle-disk <node> <rd>`.
@@ -169,6 +173,11 @@ func toggleDiskful(ctx context.Context, run *runContext, node, rdName string) er
 	}
 
 	if wasDiskless {
+		err = checkHasDRBD(ctx, run, rdName)
+		if err != nil {
+			return fmt.Errorf("a disk for %s on %s: %w", rdName, node, err)
+		}
+
 		err = checkPeerSlotFor(ctx, run, rdName, node)
 		if err != nil {
 			return err
@@ -176,6 +185,32 @@ func toggleDiskful(ctx context.Context, run *runContext, node, rdName string) er
 	}
 
 	return setDiskless(ctx, run, node, rdName, false)
+}
+
+// checkHasDRBD refuses a definition whose effective layer stack has no DRBD, as
+// the REST API does.
+func checkHasDRBD(ctx context.Context, run *runContext, rdName string) error {
+	def, err := run.Store.ResourceDefinitions().Get(ctx, rdName)
+	if err != nil {
+		return fmt.Errorf("get resource definition %s: %w", rdName, err)
+	}
+
+	var groupLayers []string
+
+	if len(def.LayerStack) == 0 && def.ResourceGroupName != "" {
+		group, err := run.Store.ResourceGroups().Get(ctx, def.ResourceGroupName)
+		if err != nil && !isNotFound(err) {
+			return fmt.Errorf("get resource group %s: %w", def.ResourceGroupName, err)
+		}
+
+		groupLayers = group.SelectFilter.LayerStack
+	}
+
+	if !apiv1.LayerInStack(apiv1.ResolveLayerStack(def.LayerStack, groupLayers), apiv1.LayerKindDRBD) {
+		return errNoDRBD
+	}
+
+	return nil
 }
 
 // checkPeerSlotFor refuses a disk for the replica on node that its
@@ -262,6 +297,11 @@ func migrateDisk(ctx context.Context, run *runContext, dst, rdName string) error
 	// copy you are migrating the intended outcome.
 	if naming.Same(src, dst) {
 		return fmt.Errorf("migrate-disk: source and destination are both %s: %w", dst, errMigrateToSelf)
+	}
+
+	err := checkHasDRBD(ctx, run, rdName)
+	if err != nil {
+		return fmt.Errorf("migrate-disk: %s stays on %s: %w", rdName, src, err)
 	}
 
 	srcRes, err := run.Store.Resources().Get(ctx, rdName, src)
