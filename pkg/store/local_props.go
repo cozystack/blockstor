@@ -223,6 +223,34 @@ func RecordedRestoreVolumes(props map[string]string) ([]apiv1.SnapshotVolumeDef,
 	return out, true
 }
 
+// VolumeWasRestored reports whether a volume of the definition holding props
+// was restored from a snapshot. The record outlives the restore marker, which
+// goes with the snapshot.
+func VolumeWasRestored(props map[string]string, volNum int32) bool {
+	vols, _ := RecordedRestoreVolumes(props)
+
+	return slices.ContainsFunc(vols, func(vol apiv1.SnapshotVolumeDef) bool {
+		return vol.VolumeNumber == volNum
+	})
+}
+
+// ForgetRestoredVolume takes a volume off the record when a new one is created
+// under its number once the restore is over. The new volume is blank on every
+// replica, and none of them would come up UpToDate if it read as restored.
+// While the marker is there the volume is restored from the snapshot, and the
+// record stays.
+func ForgetRestoredVolume(props map[string]string, volNum int32) {
+	if props[RestoreFromSnapshotProp] != "" || !VolumeWasRestored(props, volNum) {
+		return
+	}
+
+	vols, _ := RecordedRestoreVolumes(props)
+
+	props[RestoreVolumesProp] = EncodeRestoreVolumes(slices.DeleteFunc(vols, func(vol apiv1.SnapshotVolumeDef) bool {
+		return vol.VolumeNumber == volNum
+	}))
+}
+
 // TravellingProps copies a props bag for use on another object, leaving out
 // the props that describe the object they were read from and nothing derived
 // from it. Nil stays nil.
