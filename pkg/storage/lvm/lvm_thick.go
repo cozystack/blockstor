@@ -320,7 +320,7 @@ func (t *Thick) DeleteSnapshot(ctx context.Context, snap storage.Snapshot) error
 //  1. `lvcreate --size <origin_size> --addtag @blockstor-restore-incomplete
 //     --name <new>` — fully-allocated independent LV tagged
 //     mid-operation.
-//  2. `dd if=/dev/<vg>/<snap> of=/dev/<vg>/<new> bs=1M conv=fsync` —
+//  2. `dd if=/dev/<vg>/<snap> of=/dev/<vg>/<new> bs=1M conv=fsync,nocreat` —
 //     copy the snapshot bytes onto the new LV.
 //  3. `lvchange --deltag @blockstor-restore-incomplete <vg>/<new>` —
 //     clear the sentinel.
@@ -420,11 +420,16 @@ func (t *Thick) copyAndClearSentinel(ctx context.Context, srcName, tgtName strin
 	srcPath := "/dev/" + t.cfg.VolumeGroup + "/" + srcName
 	tgtPath := "/dev/" + t.cfg.VolumeGroup + "/" + tgtName
 
-	_, err := t.exec.Run(ctx, "dd",
+	err := needBlockDevice(ctx, t.exec, tgtPath)
+	if err != nil {
+		return err
+	}
+
+	_, err = t.exec.Run(ctx, "dd",
 		"if="+srcPath,
 		"of="+tgtPath,
 		"bs=1M",
-		"conv=fsync")
+		"conv=fsync,nocreat")
 	if err != nil {
 		return errors.Wrapf(err, "dd %s → %s for restore", srcName, tgtName)
 	}
