@@ -36,14 +36,16 @@ func TestRestoredFrom(t *testing.T) {
 	)
 
 	for name, tc := range map[string]struct {
-		received, origin string
-		want             bool
+		received, unfinished, origin string
+		want                         bool
 	}{
 		"clone":                       {origin: snapshot, want: true},
 		"clone of another snapshot":   {origin: "tank/pvc-src_00000@snap-2"},
 		"blank zvol":                  {origin: "-"},
 		"receive":                     {received: "pvc-src:snap-1", origin: "-", want: true},
 		"receive of another snapshot": {received: "pvc-src:snap-2", origin: "-"},
+		"unfinished receive by an older satellite":      {unfinished: "snap-1", origin: "-", want: true},
+		"unfinished receive of another by an older one": {unfinished: "snap-2", origin: "-"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -51,6 +53,7 @@ func TestRestoredFrom(t *testing.T) {
 			fx := storage.NewFakeExec()
 			answer := func(cmd, out string) { fx.Expect(cmd, storage.FakeResponse{Stdout: []byte(out + "\n")}) }
 			answer("zfs get -H -o value -s local blockstor:restored_from "+target, tc.received)
+			answer("zfs get -H -o value -s local blockstor:received_snapshot "+target, tc.unfinished)
 			answer("zfs get -H -o value origin "+target, tc.origin)
 			answer("zfs list -H -o name "+snapshot, snapshot)
 
