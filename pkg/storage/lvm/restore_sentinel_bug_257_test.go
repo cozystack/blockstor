@@ -362,7 +362,7 @@ func TestThickRestoreDDFailureLeavesSentinel(t *testing.T) {
 	fx.Expect("lvs --config "+lvm.ConfigFilter+" --noheadings --separator | -o lv_path,lv_size --units k --nosuffix vg/pvc-1_snap-1_00000",
 		storage.FakeResponse{Stdout: []byte("/dev/vg/pvc-1_snap-1_00000|1048576.00\n")})
 	// dd FAILS — simulates the crash-mid-copy scenario.
-	fx.Expect("dd if=/dev/vg/pvc-1_snap-1_00000 of=/dev/vg/pvc-2_00000 bs=1M conv=fsync",
+	fx.Expect("dd if=/dev/vg/pvc-1_snap-1_00000 of=/dev/vg/pvc-2_00000 bs=1M conv=fsync,nocreat",
 		storage.FakeResponse{Err: errFakeDDFailure})
 
 	p := lvm.NewThick(lvm.ThickConfig{VolumeGroup: "vg"}, fx)
@@ -535,6 +535,38 @@ func TestThinRecvIdempotentSkipWithoutTagIsNoop(t *testing.T) {
 		if strings.HasPrefix(line, "lvchange ") && strings.Contains(line, "--deltag") {
 			t.Errorf("clean-state idempotent skip must NOT issue deltag "+
 				"(sentinel was never set); got %q", line)
+		}
+	}
+}
+
+// The tags are also how the satellite tells an LV a restore created, complete
+// or not, from one that holds nothing of the snapshot.
+func TestRestoredFromReadsTheTags(t *testing.T) {
+	t.Parallel()
+
+	source := storage.Snapshot{ResourceName: "pvc-src", SnapshotName: "snap-1"}
+
+	for tags, want := range map[string]bool{
+		lvm.RestoredFromTag(source): true,
+		"other," + lvm.RestoredFromTag(source) + "," + lvm.RestoreIncompleteTag:                 true,
+		lvm.RestoredFromTag(storage.Snapshot{ResourceName: "pvc-src", SnapshotName: "snap-10"}): false,
+		// Left by a satellite that set no other tag.
+		lvm.RestoreIncompleteTag: true,
+		"":                       false,
+		"other":                  false,
+	} {
+		fx := storage.NewFakeExec()
+		fx.Expect("lvs --config "+lvm.ConfigFilter+" --noheadings -o lv_tags vg/pvc-clone_00000",
+			storage.FakeResponse{Stdout: []byte(tags + "\n")})
+
+		for _, prov := range []storage.RestoreProber{
+			lvm.NewThick(lvm.ThickConfig{VolumeGroup: "vg"}, fx),
+			lvm.NewThin(lvm.ThinConfig{VolumeGroup: "vg", ThinPool: "pool"}, fx),
+		} {
+			got, err := prov.RestoredFrom(t.Context(), storage.Volume{ResourceName: "pvc-clone"}, source)
+			if err != nil || got != want {
+				t.Errorf("%T, tags %q: RestoredFrom = %v, %v; want %v", prov, tags, got, err, want)
+			}
 		}
 	}
 }

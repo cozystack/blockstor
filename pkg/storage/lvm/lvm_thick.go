@@ -320,7 +320,7 @@ func (t *Thick) DeleteSnapshot(ctx context.Context, snap storage.Snapshot) error
 //  1. `lvcreate --size <origin_size> --addtag @blockstor-restore-incomplete
 //     --name <new>` — fully-allocated independent LV tagged
 //     mid-operation.
-//  2. `dd if=/dev/<vg>/<snap> of=/dev/<vg>/<new> bs=1M conv=fsync` —
+//  2. `dd if=/dev/<vg>/<snap> of=/dev/<vg>/<new> bs=1M conv=fsync,nocreat` —
 //     copy the snapshot bytes onto the new LV.
 //  3. `lvchange --deltag @blockstor-restore-incomplete <vg>/<new>` —
 //     clear the sentinel.
@@ -342,7 +342,12 @@ func (t *Thick) RestoreVolumeFromSnapshot(ctx context.Context, target storage.Vo
 	tgtName := volumeLVName(target)
 	srcName := snapshotLVName(src)
 
-	if t.lvExists(ctx, tgtName) {
+	present, err := lvPresent(ctx, t.exec, t.cfg.VolumeGroup, tgtName)
+	if err != nil {
+		return err
+	}
+
+	if present {
 		// Bug 257: idempotent-skip is conditional on the sentinel
 		// being absent. Present → previous run crashed mid-dd; re-run
 		// just the dd + deltag steps (lvcreate is skipped since the LV
@@ -356,16 +361,22 @@ func (t *Thick) RestoreVolumeFromSnapshot(ctx context.Context, target storage.Vo
 			return nil
 		}
 
-		if !t.lvExists(ctx, srcName) {
-			return errors.Wrapf(storage.ErrNotFound,
-				"snapshot LV %s/%s for restore re-run", t.cfg.VolumeGroup, srcName)
+		err = needSnapshotLV(ctx, t.exec, t.cfg.VolumeGroup, srcName)
+		if err != nil {
+			return err
+		}
+
+		err = activateUnfinished(ctx, t.exec, t.cfg.VolumeGroup, tgtName)
+		if err != nil {
+			return err
 		}
 
 		return t.copyAndClearSentinel(ctx, srcName, tgtName)
 	}
 
-	if !t.lvExists(ctx, srcName) {
-		return errors.Wrapf(storage.ErrNotFound, "snapshot LV %s/%s for clone", t.cfg.VolumeGroup, srcName)
+	err = needSnapshotLV(ctx, t.exec, t.cfg.VolumeGroup, srcName)
+	if err != nil {
+		return err
 	}
 
 	// Size the new LV at the origin snapshot's full size — the restored
@@ -390,6 +401,7 @@ func (t *Thick) RestoreVolumeFromSnapshot(ctx context.Context, target storage.Vo
 		ArgsUdevless("--size", size,
 			"--name", tgtName,
 			"--addtag", RestoreIncompleteTag,
+			"--addtag", RestoredFromTag(src),
 			"-Wn", "-Zn",
 			t.cfg.VolumeGroup)...)
 	if err != nil {
@@ -397,6 +409,11 @@ func (t *Thick) RestoreVolumeFromSnapshot(ctx context.Context, target storage.Vo
 	}
 
 	return t.copyAndClearSentinel(ctx, srcName, tgtName)
+}
+
+// RestoredFrom reports whether a restore of source created the LV.
+func (t *Thick) RestoredFrom(ctx context.Context, target storage.Volume, source storage.Snapshot) (bool, error) {
+	return lvRestoredFrom(ctx, t.exec, t.cfg.VolumeGroup, volumeLVName(target), source)
 }
 
 // copyAndClearSentinel runs the dd byte-copy and, on success, clears
@@ -408,11 +425,16 @@ func (t *Thick) copyAndClearSentinel(ctx context.Context, srcName, tgtName strin
 	srcPath := "/dev/" + t.cfg.VolumeGroup + "/" + srcName
 	tgtPath := "/dev/" + t.cfg.VolumeGroup + "/" + tgtName
 
-	_, err := t.exec.Run(ctx, "dd",
+	err := needBlockDevice(ctx, t.exec, tgtPath)
+	if err != nil {
+		return err
+	}
+
+	_, err = t.exec.Run(ctx, "dd",
 		"if="+srcPath,
 		"of="+tgtPath,
 		"bs=1M",
-		"conv=fsync")
+		"conv=fsync,nocreat")
 	if err != nil {
 		return errors.Wrapf(err, "dd %s → %s for restore", srcName, tgtName)
 	}

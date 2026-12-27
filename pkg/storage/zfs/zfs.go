@@ -376,6 +376,41 @@ func (p *Provider) RestoreVolumeFromSnapshot(ctx context.Context, target storage
 	return nil
 }
 
+// RestoredFrom reports whether the zvol came from source. A clone names the
+// snapshot as its origin, a receive leaves restoredFromProp.
+func (p *Provider) RestoredFrom(ctx context.Context, target storage.Volume, source storage.Snapshot) (bool, error) {
+	dataset := p.volumeDataset(target)
+
+	from, err := p.localProperty(ctx, dataset, restoredFromProp)
+	if err != nil {
+		return false, err
+	}
+
+	if from != "" {
+		return from == source.ResourceName+":"+source.SnapshotName, nil
+	}
+
+	// Satellites before restoredFromProp left only this one, and only until
+	// they finished the receive.
+	received, err := p.localProperty(ctx, dataset, receivedSnapshotProp)
+	if err != nil {
+		return false, err
+	}
+
+	if received != "" {
+		return received == source.SnapshotName, nil
+	}
+
+	origin, err := p.property(ctx, dataset, "origin")
+	if err != nil || origin == "" {
+		return false, err
+	}
+
+	srcDS, err := p.locateSnapshot(ctx, source)
+
+	return err == nil && srcDS == origin, err
+}
+
 // SendSnapshot streams `zfs send -p <pool>/<rd>_00000@<snap>` so a peer
 // satellite can pipe it into its own `zfs recv` and reproduce the
 // dataset byte-for-byte (including the DRBD metadata block embedded
@@ -498,7 +533,8 @@ func (p *Provider) RecvSnapshot(ctx context.Context, target storage.Volume, sour
 	// remove, so a receive that stops after `zfs recv` still says what it
 	// brought, and a retry finishes the cleanup instead of keeping it.
 	out, err := p.exec.RunWithStdin(ctx, src, "zfs", "recv", "-F",
-		"-o", receivedSnapshotProp+"="+source.SnapshotName, tgtDS)
+		"-o", receivedSnapshotProp+"="+source.SnapshotName,
+		"-o", restoredFromProp+"="+source.ResourceName+":"+source.SnapshotName, tgtDS)
 	if err != nil {
 		// On failure leave nothing behind — `zfs recv -F` may have
 		// partially created the dataset; destroy it so the next
